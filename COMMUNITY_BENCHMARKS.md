@@ -2,7 +2,7 @@
 
 Organized, privacy-preserving results from users who enabled **Help improve ESE**. Raw submissions remain private. Groups with fewer than three verified sweeps are not published.
 
-Last updated: 2026-11-09T16:30:30.721Z
+Last updated: 2026-11-16T15:56:43.636Z
 
 | Architecture | Quant | GPU configuration | Model size | Context | KV | Batch | Average | Range | Samples |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|
