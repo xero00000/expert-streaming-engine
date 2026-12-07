@@ -13,7 +13,7 @@
 #include "tq.cuh"
 
 static constexpr __host__ __device__ int mmvq_rows_per_cuda_block(const ggml_type type, const int ncols_y, const int arch) {
-    const bool two_rows_n1 = (arch <= CC_PASCAL || arch == CC_TURING) && type != GGML_TYPE_Q3_K;
+    const bool two_rows_n1 = ((arch <= CC_PASCAL || arch == CC_TURING) && type != GGML_TYPE_Q3_K) || type == GGML_TYPE_Q6_K;
     return ncols_y == 1 ? (two_rows_n1 ? 2 : 1) : 2;
 }
 
@@ -133,11 +133,10 @@ static __device__ void k_mul_mat_vec_q(
         const int kqs = vdr * (tid % (qi/vdr));
 
 #pragma unroll
-        for (int i = 0; i < rows_per_cuda_block; ++i) {
-            const int row_kbx = min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+        for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
-            for (int j = 0; j < ncols_y; ++j) {
-                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*blocks_per_col_y + kby], row_kbx, kqs);
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*blocks_per_col_y + kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs);
             }
         }
     }
@@ -927,6 +926,11 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
     if ((args.ne2 < 2 || scalar_fused_batch) && cc < CC_RDNA2) { // NVIDIA and AMD older than RDNA2
         nwarps = args.ncols_y <= 4 ? 4 : 2;
         if (args.ncols_y == 1 && ((type == GGML_TYPE_Q2_K && cc < CC_TURING) || (type == GGML_TYPE_Q3_K && cc < CC_AMPERE))) {
+            nwarps = 2;
+        }
+        // High-register K-quants (Q4_K/Q5_K) at ncols_y=2..4 on large row counts benefit from 2 warps/block
+        // (half shared mem, 2x finer SM scheduling, less __syncthreads() contention).
+        if ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) && args.ncols_y >= 2 && args.nrows_x >= 1024 && nwarps == 4) {
             nwarps = 2;
         }
         // Avoid launching idle warps when K fits in 1 or 2 warps (e.g. Q8_0 K=256/512).

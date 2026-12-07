@@ -107,12 +107,21 @@ __global__ void delta_net_recurrent_f32(
 
     __shared__ float sum_helper[num_warps];
 
-    // Keep this warp's state row in registers, coalesced across keys
+    // Keep this warp's state row in registers, coalesced across keys.
+    // For HEAD_DIM == 128 (elems_per_lane == 4), pack 4 consecutive keys per lane for 128-bit float4 loads/stores.
     float state_local[elems_per_lane];
+    if constexpr (elems_per_lane == 4) {
+        const float4 sv = reinterpret_cast<const float4 *>(state_src + row_out * HEAD_DIM)[lane];
+        state_local[0] = sv.x;
+        state_local[1] = sv.y;
+        state_local[2] = sv.z;
+        state_local[3] = sv.w;
+    } else {
 #pragma unroll
-    for (int i = 0; i < elems_per_lane; ++i) {
-        const int col = lane + i * WARP_SIZE;
-        state_local[i] = state_src[row_out * HEAD_DIM + col];
+        for (int i = 0; i < elems_per_lane; ++i) {
+            const int col = lane + i * WARP_SIZE;
+            state_local[i] = state_src[row_out * HEAD_DIM + col];
+        }
     }
 
     for (int64_t t = 0; t < n_tokens; t++) {
@@ -133,20 +142,36 @@ __global__ void delta_net_recurrent_f32(
         const float decay    = kda ? 1.0f : expf(fminf(g_ptr[t * n_heads], 50.0f));
 
         if (kda) {
+            if constexpr (elems_per_lane == 4) {
+                const float4 gv = reinterpret_cast<const float4 *>(g_ptr + t * HEAD_DIM)[lane];
+                state_local[0] *= expf(fminf(gv.x, 50.0f));
+                state_local[1] *= expf(fminf(gv.y, 50.0f));
+                state_local[2] *= expf(fminf(gv.z, 50.0f));
+                state_local[3] *= expf(fminf(gv.w, 50.0f));
+            } else {
 #pragma unroll
-            for (int i = 0; i < elems_per_lane; ++i) {
-                const int col = lane + i * WARP_SIZE;
-                state_local[i] *= expf(fminf(g_ptr[t * HEAD_DIM + col], 50.0f));
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    const int col = lane + i * WARP_SIZE;
+                    state_local[i] *= expf(fminf(g_ptr[t * HEAD_DIM + col], 50.0f));
+                }
             }
         }
 
         float sum1 = 0.0f;
         float sum2 = 0.0f;
+        float4 kv4, qv4;
+        if constexpr (elems_per_lane == 4) {
+            kv4 = reinterpret_cast<const float4 *>(sK)[lane];
+            qv4 = reinterpret_cast<const float4 *>(sQ)[lane];
+            sum1 = fmaf(state_local[0], kv4.x, fmaf(state_local[1], kv4.y, fmaf(state_local[2], kv4.z, state_local[3] * kv4.w)));
+            sum2 = fmaf(state_local[0], qv4.x, fmaf(state_local[1], qv4.y, fmaf(state_local[2], qv4.z, state_local[3] * qv4.w)));
+        } else {
 #pragma unroll
-        for (int i = 0; i < elems_per_lane; ++i) {
-            const int col = lane + i * WARP_SIZE;
-            sum1 += state_local[i] * sK[col];
-            sum2 += state_local[i] * sQ[col];
+            for (int i = 0; i < elems_per_lane; ++i) {
+                const int col = lane + i * WARP_SIZE;
+                sum1 += state_local[i] * sK[col];
+                sum2 += state_local[i] * sQ[col];
+            }
         }
         sum1 = warp_reduce_sum(sum1);
         sum2 = warp_reduce_sum(sum2);
@@ -156,21 +181,33 @@ __global__ void delta_net_recurrent_f32(
             out_base[t * out_token_stride + row_out] = sum2 * decay + sv_new * attn_score;
         }
 
+        if constexpr (elems_per_lane == 4) {
+            state_local[0] = fminf(fmaxf(fmaf(decay, state_local[0], sv_new * kv4.x), -1e6f), 1e6f);
+            state_local[1] = fminf(fmaxf(fmaf(decay, state_local[1], sv_new * kv4.y), -1e6f), 1e6f);
+            state_local[2] = fminf(fmaxf(fmaf(decay, state_local[2], sv_new * kv4.z), -1e6f), 1e6f);
+            state_local[3] = fminf(fmaxf(fmaf(decay, state_local[3], sv_new * kv4.w), -1e6f), 1e6f);
+        } else {
 #pragma unroll
-        for (int i = 0; i < elems_per_lane; ++i) {
-            const int col = lane + i * WARP_SIZE;
-            float new_state_val = decay * state_local[i] + sv_new * sK[col];
-            new_state_val = fminf(fmaxf(new_state_val, -1e6f), 1e6f);
-            state_local[i] = new_state_val;
+            for (int i = 0; i < elems_per_lane; ++i) {
+                const int col = lane + i * WARP_SIZE;
+                float new_state_val = decay * state_local[i] + sv_new * sK[col];
+                new_state_val = fminf(fmaxf(new_state_val, -1e6f), 1e6f);
+                state_local[i] = new_state_val;
+            }
         }
 
         // Save per-step state if requested (coalesced across keys)
         if (saved_states && t < n_tokens - 1) {
             float * state_step_dst = saved_states + batch_idx * state_batch_stride + state_head_offset + t * state_step_stride;
+            if constexpr (elems_per_lane == 4) {
+                reinterpret_cast<float4 *>(state_step_dst + row_out * HEAD_DIM)[lane] =
+                    make_float4(state_local[0], state_local[1], state_local[2], state_local[3]);
+            } else {
 #pragma unroll
-            for (int i = 0; i < elems_per_lane; ++i) {
-                const int col = lane + i * WARP_SIZE;
-                state_step_dst[row_out * HEAD_DIM + col] = state_local[i];
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    const int col = lane + i * WARP_SIZE;
+                    state_step_dst[row_out * HEAD_DIM + col] = state_local[i];
+                }
             }
         }
 
@@ -179,10 +216,15 @@ __global__ void delta_net_recurrent_f32(
         }
     }
     // Copy the final state to its destination (coalesced across keys)
+    if constexpr (elems_per_lane == 4) {
+        reinterpret_cast<float4 *>(state_dst + row_out * HEAD_DIM)[lane] =
+            make_float4(state_local[0], state_local[1], state_local[2], state_local[3]);
+    } else {
 #pragma unroll
-    for (int i = 0; i < elems_per_lane; ++i) {
-        const int col = lane + i * WARP_SIZE;
-        state_dst[row_out * HEAD_DIM + col] = state_local[i];
+        for (int i = 0; i < elems_per_lane; ++i) {
+            const int col = lane + i * WARP_SIZE;
+            state_dst[row_out * HEAD_DIM + col] = state_local[i];
+        }
     }
 }
 
