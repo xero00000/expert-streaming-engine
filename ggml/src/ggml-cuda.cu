@@ -3091,49 +3091,210 @@ static void ggml_cuda_mul_mat_vec_nc(ggml_backend_cuda_context & ctx, const ggml
     ggml_mul_mat_vec_nc_f16_f32_cuda(src0_ddq, src1_ddf, dst_ddf, ne00, ne01, row_stride_x, ne02, ne12, channel_stride_x, main_stream);
 }
 
-template <typename src_t>
-static __global__ void k_simple_gemm_T(int n, int nx, const src_t * x, const float * y, float * z, size_t nb01, size_t nb11) {
-    int ix = blockIdx.x;
-    int iy = blockIdx.y;
-    x += nb01 * ix;
-    y += nb11 * iy;
-    float sum = 0;
+template <typename src_t, int NY>
+static __device__ __forceinline__ void simple_gemm_T_accum(
+        int n, int lane_or_tid, int stride, bool aligned16,
+        const src_t * __restrict__ x, const float * __restrict__ y, size_t nb11,
+        float (&sum)[NY]) {
     if constexpr (std::is_same_v<src_t, float>) {
-        for (int j = threadIdx.x; j < n; j += blockDim.x) {
-            sum += x[j]*y[j];
+        if (aligned16) {
+            const float4 * x4 = (const float4 *)x;
+            const int n4 = n >> 2;
+            for (int j = lane_or_tid; j < n4; j += stride) {
+                const float4 xv = x4[j];
+#pragma unroll
+                for (int iy = 0; iy < NY; ++iy) {
+                    const float4 yv = ((const float4 *)(y + iy * nb11))[j];
+                    sum[iy] = fmaf(xv.x, yv.x, sum[iy]);
+                    sum[iy] = fmaf(xv.y, yv.y, sum[iy]);
+                    sum[iy] = fmaf(xv.z, yv.z, sum[iy]);
+                    sum[iy] = fmaf(xv.w, yv.w, sum[iy]);
+                }
+            }
+        } else {
+            for (int j = lane_or_tid; j < n; j += stride) {
+                const float xv = x[j];
+#pragma unroll
+                for (int iy = 0; iy < NY; ++iy) {
+                    sum[iy] = fmaf(xv, y[iy * nb11 + j], sum[iy]);
+                }
+            }
         }
-    }
-    else if constexpr (std::is_same_v<src_t, half>) {
-        auto x2 = (const half2 *)x;
-        auto y2 = (const float2 *)y;
-        float2 sum2 = {};
-        for (int j = threadIdx.x; j < n/2; j += blockDim.x) {
-            float2 val = __half22float2(x2[j]);
-            sum2.x = fmaf(val.x, y2[j].x, sum2.x);
-            sum2.y = fmaf(val.y, y2[j].y, sum2.y);
+    } else if constexpr (std::is_same_v<src_t, half>) {
+        if (aligned16) {
+            const uint4 * x8 = (const uint4 *)x;
+            const int n8 = n >> 3;
+            for (int j = lane_or_tid; j < n8; j += stride) {
+                const uint4 raw = x8[j];
+                const float2 v0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+                const float2 v1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+                const float2 v2 = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
+                const float2 v3 = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+#pragma unroll
+                for (int iy = 0; iy < NY; ++iy) {
+                    const float4 * y4 = (const float4 *)(y + iy * nb11);
+                    const float4 y0 = y4[2 * j + 0];
+                    const float4 y1 = y4[2 * j + 1];
+                    sum[iy] = fmaf(v0.x, y0.x, sum[iy]);
+                    sum[iy] = fmaf(v0.y, y0.y, sum[iy]);
+                    sum[iy] = fmaf(v1.x, y0.z, sum[iy]);
+                    sum[iy] = fmaf(v1.y, y0.w, sum[iy]);
+                    sum[iy] = fmaf(v2.x, y1.x, sum[iy]);
+                    sum[iy] = fmaf(v2.y, y1.y, sum[iy]);
+                    sum[iy] = fmaf(v3.x, y1.z, sum[iy]);
+                    sum[iy] = fmaf(v3.y, y1.w, sum[iy]);
+                }
+            }
+        } else {
+            const half2 * x2 = (const half2 *)x;
+            const int n2 = n >> 1;
+            for (int j = lane_or_tid; j < n2; j += stride) {
+                const float2 val = __half22float2(x2[j]);
+#pragma unroll
+                for (int iy = 0; iy < NY; ++iy) {
+                    const float2 yv = ((const float2 *)(y + iy * nb11))[j];
+                    sum[iy] = fmaf(val.x, yv.x, sum[iy]);
+                    sum[iy] = fmaf(val.y, yv.y, sum[iy]);
+                }
+            }
         }
-        sum = sum2.x + sum2.y;
     } else {
-        auto x2 = (const nv_bfloat162 *)x;
-        auto y2 = (const float2 *)y;
-        float2 sum2 = {};
-        for (int j = threadIdx.x; j < n/2; j += blockDim.x) {
-            float2 val = __bfloat1622float2(x2[j]);
-            sum2.x = fmaf(val.x, y2[j].x, sum2.x);
-            sum2.y = fmaf(val.y, y2[j].y, sum2.y);
+        if (aligned16) {
+            const uint4 * x8 = (const uint4 *)x;
+            const int n8 = n >> 3;
+            for (int j = lane_or_tid; j < n8; j += stride) {
+                const uint4 raw = x8[j];
+                const float2 v0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&raw.x));
+                const float2 v1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&raw.y));
+                const float2 v2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&raw.z));
+                const float2 v3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&raw.w));
+#pragma unroll
+                for (int iy = 0; iy < NY; ++iy) {
+                    const float4 * y4 = (const float4 *)(y + iy * nb11);
+                    const float4 y0 = y4[2 * j + 0];
+                    const float4 y1 = y4[2 * j + 1];
+                    sum[iy] = fmaf(v0.x, y0.x, sum[iy]);
+                    sum[iy] = fmaf(v0.y, y0.y, sum[iy]);
+                    sum[iy] = fmaf(v1.x, y0.z, sum[iy]);
+                    sum[iy] = fmaf(v1.y, y0.w, sum[iy]);
+                    sum[iy] = fmaf(v2.x, y1.x, sum[iy]);
+                    sum[iy] = fmaf(v2.y, y1.y, sum[iy]);
+                    sum[iy] = fmaf(v3.x, y1.z, sum[iy]);
+                    sum[iy] = fmaf(v3.y, y1.w, sum[iy]);
+                }
+            }
+        } else {
+            const nv_bfloat162 * x2 = (const nv_bfloat162 *)x;
+            const int n2 = n >> 1;
+            for (int j = lane_or_tid; j < n2; j += stride) {
+                const float2 val = __bfloat1622float2(x2[j]);
+#pragma unroll
+                for (int iy = 0; iy < NY; ++iy) {
+                    const float2 yv = ((const float2 *)(y + iy * nb11))[j];
+                    sum[iy] = fmaf(val.x, yv.x, sum[iy]);
+                    sum[iy] = fmaf(val.y, yv.y, sum[iy]);
+                }
+            }
         }
-        sum = sum2.x + sum2.y;
     }
-    sum = warp_reduce_sum(sum);
-    __shared__ float tmp[32];
-    int lane_id = threadIdx.x % WARP_SIZE;
-    int warp_id = threadIdx.x / WARP_SIZE;
-    if (lane_id == 0) tmp[warp_id] = sum;
+}
+
+template <typename src_t, int NY, int ROWS_PER_BLOCK>
+static __global__ void k_simple_gemm_T_warp(
+        int n, int nx, bool aligned16,
+        const src_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ z,
+        size_t nb01, size_t nb11, size_t nbd1) {
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const int ix = blockIdx.x * ROWS_PER_BLOCK + warp_id;
+    if (ix >= nx) {
+        return;
+    }
+    float sum[NY] = {};
+    simple_gemm_T_accum<src_t, NY>(n, lane_id, WARP_SIZE, aligned16, x + nb01 * ix, y, nb11, sum);
+#pragma unroll
+    for (int iy = 0; iy < NY; ++iy) {
+        sum[iy] = warp_reduce_sum(sum[iy]);
+        if (lane_id == 0) {
+            z[iy * nbd1 + ix] = sum[iy];
+        }
+    }
+}
+
+template <typename src_t, int NY>
+static __global__ void k_simple_gemm_T_block(
+        int n, int nx, bool aligned16,
+        const src_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ z,
+        size_t nb01, size_t nb11, size_t nbd1) {
+    const int ix = blockIdx.x;
+    if (ix >= nx) {
+        return;
+    }
+    float sum[NY] = {};
+    simple_gemm_T_accum<src_t, NY>(n, threadIdx.x, blockDim.x, aligned16, x + nb01 * ix, y, nb11, sum);
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int nwarps  = blockDim.x / WARP_SIZE;
+    __shared__ float tmp[32][NY];
+#pragma unroll
+    for (int iy = 0; iy < NY; ++iy) {
+        sum[iy] = warp_reduce_sum(sum[iy]);
+        if (lane_id == 0) {
+            tmp[warp_id][iy] = sum[iy];
+        }
+    }
     __syncthreads();
-    sum = lane_id < blockDim.x/WARP_SIZE ? tmp[lane_id] : 0.0f;
-    sum = warp_reduce_sum(sum);
-    if (threadIdx.x == 0) {
-        z[iy*nx + ix] = sum;
+    if (warp_id == 0) {
+#pragma unroll
+        for (int iy = 0; iy < NY; ++iy) {
+            float s = lane_id < nwarps ? tmp[lane_id][iy] : 0.0f;
+            s = warp_reduce_sum(s);
+            if (lane_id == 0) {
+                z[iy * nbd1 + ix] = s;
+            }
+        }
+    }
+}
+
+template <typename src_t, int NY>
+static void launch_simple_gemm_T_ny(
+        int n, int nx, int nsm,
+        const src_t * x, const float * y, float * z,
+        size_t nb01, size_t nb11, size_t nbd1, cudaStream_t stream) {
+    constexpr int vec_elems = std::is_same_v<src_t, float> ? 4 : 8;
+    const bool aligned16 =
+        (((uintptr_t)x & 15) == 0) &&
+        (((uintptr_t)y & 15) == 0) &&
+        (n % vec_elems == 0) &&
+        (nx == 1 || ((nb01 * sizeof(src_t)) & 15) == 0) &&
+        (NY == 1 || ((nb11 * sizeof(float)) & 15) == 0);
+    if (nx >= 2 * nsm) {
+        constexpr int ROWS_PER_BLOCK = 2;
+        const int blocks = (nx + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
+        k_simple_gemm_T_warp<src_t, NY, ROWS_PER_BLOCK><<<blocks, ROWS_PER_BLOCK * WARP_SIZE, 0, stream>>>(
+                n, nx, aligned16, x, y, z, nb01, nb11, nbd1);
+    } else {
+        const int nwarps = (nx <= 16 && n >= 1024) ? 16 : (n >= 1024 ? 4 : 2);
+        k_simple_gemm_T_block<src_t, NY><<<nx, nwarps * WARP_SIZE, 0, stream>>>(
+                n, nx, aligned16, x, y, z, nb01, nb11, nbd1);
+    }
+}
+
+template <typename src_t>
+static void launch_simple_gemm_T(
+        int n, int nx, int ny, int nsm,
+        const src_t * x, const float * y, float * z,
+        size_t nb01, size_t nb11, size_t nbd1, cudaStream_t stream) {
+    switch (ny) {
+        case 1: launch_simple_gemm_T_ny<src_t, 1>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        case 2: launch_simple_gemm_T_ny<src_t, 2>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        case 3: launch_simple_gemm_T_ny<src_t, 3>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        case 4: launch_simple_gemm_T_ny<src_t, 4>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        case 5: launch_simple_gemm_T_ny<src_t, 5>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        case 6: launch_simple_gemm_T_ny<src_t, 6>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        case 7: launch_simple_gemm_T_ny<src_t, 7>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        case 8: launch_simple_gemm_T_ny<src_t, 8>(n, nx, nsm, x, y, z, nb01, nb11, nbd1, stream); break;
+        default: GGML_ABORT("launch_simple_gemm_T: unsupported ny=%d", ny);
     }
 }
 static __global__ void k_compute_batched_ptrs(
@@ -3936,28 +4097,28 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 
     if ((src0->type == GGML_TYPE_F32 || ((src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) && src0->ne[0] % 2 == 0)) &&
-         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src0->ne[1] > 1 &&
-         src0->ne[0] >= 256 && src0->ne[2]*src0->ne[3] == 1 && src1->ne[2]*src1->ne[3] == 1 && src1->ne[1] <= 8) {
+         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src0->ne[1] >= 1 &&
+         src0->ne[0] >= 256 && src0->ne[2]*src0->ne[3] == 1 && src1->ne[2]*src1->ne[3] == 1 &&
+         src1->ne[1] >= 1 && src1->ne[1] <= 8) {
         const auto & dev_info = ggml_cuda_info().devices[ctx.device];
         const auto nsm = dev_info.nsm;
         const bool non_split = !(src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft));
-        const bool few_rows = src0->ne[0] >= 1024 && src0->ne[1] * src1->ne[1] <= nsm;
-        const bool small_batch_half = non_split && src0->type != GGML_TYPE_F32 &&
-            (src1->ne[1] == 1 || (src0->type == GGML_TYPE_BF16 && (dev_info.cc < CC_AMPERE || src1->ne[1] <= 4)));
-        if (few_rows || small_batch_half) {
-            int nth = few_rows ? 1024 : (src0->ne[0] >= 1024 ? 256 : 128);
-            dim3 grid(src0->ne[1], src1->ne[1], 1);
+        const bool contig_rows = src0->nb[0] == ggml_type_size(src0->type) &&
+                                 src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float);
+        if (non_split && contig_rows) {
+            const size_t nbd1 = dst->nb[1] / sizeof(float);
             if (src0->type == GGML_TYPE_F32) {
-                k_simple_gemm_T<<<grid, nth, 0, ctx.stream()>>>(src0->ne[0], src0->ne[1], (const float *)src0->data,
-                        (const float *)src1->data, (float *)dst->data, src0->nb[1]/sizeof(float), src1->nb[1]/sizeof(float));
-            }
-            else if (src0->type == GGML_TYPE_F16) {
-                k_simple_gemm_T<<<grid, nth, 0, ctx.stream()>>>(src0->ne[0], src0->ne[1], (const half *)src0->data,
-                        (const float *)src1->data, (float *)dst->data, src0->nb[1]/sizeof(half), src1->nb[1]/sizeof(float));
-            }
-            else {
-                k_simple_gemm_T<<<grid, nth, 0, ctx.stream()>>>(src0->ne[0], src0->ne[1], (const nv_bfloat16 *)src0->data,
-                        (const float *)src1->data, (float *)dst->data, src0->nb[1]/sizeof(nv_bfloat16), src1->nb[1]/sizeof(float));
+                launch_simple_gemm_T<float>(src0->ne[0], src0->ne[1], src1->ne[1], nsm,
+                        (const float *)src0->data, (const float *)src1->data, (float *)dst->data,
+                        src0->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), nbd1, ctx.stream());
+            } else if (src0->type == GGML_TYPE_F16) {
+                launch_simple_gemm_T<half>(src0->ne[0], src0->ne[1], src1->ne[1], nsm,
+                        (const half *)src0->data, (const float *)src1->data, (float *)dst->data,
+                        src0->nb[1]/sizeof(half), src1->nb[1]/sizeof(float), nbd1, ctx.stream());
+            } else {
+                launch_simple_gemm_T<nv_bfloat16>(src0->ne[0], src0->ne[1], src1->ne[1], nsm,
+                        (const nv_bfloat16 *)src0->data, (const float *)src1->data, (float *)dst->data,
+                        src0->nb[1]/sizeof(nv_bfloat16), src1->nb[1]/sizeof(float), nbd1, ctx.stream());
             }
             return node_n;
         }
