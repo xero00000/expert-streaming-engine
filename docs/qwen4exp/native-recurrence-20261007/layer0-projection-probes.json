@@ -1,0 +1,116 @@
+{
+  "header_bytes": 39296,
+  "header_file": "checkpoint-layer0-header.json",
+  "header_sha256": "bd0ba6edc3cffdcfb05456a7e1c3973ac7380a6c43fc47ddfd220a91a283fea5",
+  "key_heads": 16,
+  "layer": 0,
+  "probes": [
+    {
+      "dtype": "BF16",
+      "expectation": "identity",
+      "fetch_row_start": 0,
+      "file": "layer0-in_proj_qkv-qk.bin",
+      "gguf": "blk.0.attn_qkv.weight",
+      "name": "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+      "permutation_axis": "rows",
+      "row_count": 384,
+      "sha256": "7496eee58a4f490dfed3659f760ae00af7e64b9eea4a2434d5db8c99c776250f",
+      "shape": [
+        10240,
+        2560
+      ],
+      "size_bytes": 1966080,
+      "source_heads": [
+        0,
+        1,
+        2
+      ],
+      "source_offset": 26950216,
+      "tag": "in_proj_qkv_qk"
+    },
+    {
+      "dtype": "BF16",
+      "expectation": "cyclic",
+      "fetch_row_start": 4096,
+      "file": "layer0-in_proj_qkv-v.bin",
+      "gguf": "blk.0.attn_qkv.weight",
+      "name": "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+      "permutation_axis": "rows",
+      "row_count": 768,
+      "sha256": "9b2f8b48d17065bf4569f0e905ca245c0a927adef360f1896a0bb21a74ac0746",
+      "shape": [
+        10240,
+        2560
+      ],
+      "size_bytes": 3932160,
+      "source_heads": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "source_offset": 47921736,
+      "tag": "in_proj_qkv_v"
+    },
+    {
+      "dtype": "BF16",
+      "expectation": "cyclic",
+      "fetch_row_start": 0,
+      "file": "layer0-in_proj_z.bin",
+      "gguf": "blk.0.attn_gate.weight",
+      "name": "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+      "permutation_axis": "rows",
+      "row_count": 768,
+      "sha256": "5b20db72f50c653e3a24a70b8510696dd4b0fcb82a66289c8127a30c28e7f821",
+      "shape": [
+        6144,
+        2560
+      ],
+      "size_bytes": 3932160,
+      "source_heads": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "source_offset": 79379016,
+      "tag": "in_proj_z"
+    },
+    {
+      "dtype": "BF16",
+      "expectation": "cyclic",
+      "fetch_row_start": 0,
+      "file": "layer0-out_proj.bin",
+      "gguf": "blk.0.ssm_out.weight",
+      "name": "model.language_model.layers.0.linear_attn.out_proj.weight",
+      "permutation_axis": "columns",
+      "row_count": 64,
+      "sha256": "34954a4b147933f63f56b57d86b4106a99de6295738d045d5284bd420bb0cfb7",
+      "shape": [
+        2560,
+        6144
+      ],
+      "size_bytes": 786432,
+      "source_heads": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "source_offset": 110836552,
+      "tag": "out_proj"
+    }
+  ],
+  "repository": "Qwen/Qwen3.8-Flash-Next",
+  "revision": "f5d08274bafd880402bd16f5e3e6c514136ec06c",
+  "schema_version": 1,
+  "shard": "model-00001-of-00131.safetensors",
+  "value_heads": 48,
+  "width": 128
+}

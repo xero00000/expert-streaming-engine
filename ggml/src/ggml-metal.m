@@ -1208,6 +1208,9 @@ static bool ggml_metal_supports_op(const struct ggml_backend_metal_context * ctx
             if (!ctx->support_simdgroup_mm) {
                 return false; // TODO: over-restricted for vec-kernels
             }
+            if (!op->src[3] && op->src[5]) {
+                return false;
+            }
             if (op->src[1]->type != op->src[2]->type ||
                (op->src[1]->type != GGML_TYPE_F16 && op->src[1]->type != GGML_TYPE_Q8_0)) {
                 return false;
@@ -1220,11 +1223,17 @@ static bool ggml_metal_supports_op(const struct ggml_backend_metal_context * ctx
                     op->src[1]->ne[0] ==  96 || op->src[1]->ne[0] == 112 ||
                     op->src[1]->ne[0] == 128 || op->src[1]->ne[0] == 256);
         case GGML_OP_MUL_MAT:
-            return ctx->support_simdgroup_reduction &&
+            return ctx->support_simdgroup_reduction && op->src[0]->type != GGML_TYPE_IQ1_KT && op->src[0]->type != GGML_TYPE_IQ4_KT && op->src[0]->type != GGML_TYPE_NVFP4_KS &&
+                op->src[0]->type != GGML_TYPE_F8_E4M3_KS && op->src[0]->type != GGML_TYPE_F8_E4M3_B128 &&
+                (op->src[0]->type != GGML_TYPE_IQ2_KT || op->src[0]->ne[0] % ggml_blck_size(GGML_TYPE_IQ2_KT) == 0) &&
+                (op->src[0]->type != GGML_TYPE_IQ3_KT || op->src[0]->ne[0] % ggml_blck_size(GGML_TYPE_IQ3_KT) == 0) &&
                 (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
                !(op->src[0]->type >= GGML_TYPE_Q4_0_R8 && op->src[0]->type <= GGML_TYPE_Q8_K_R8);
         case GGML_OP_MUL_MAT_ID:
-            return ctx->support_simdgroup_reduction &&
+            return ctx->support_simdgroup_reduction && op->src[0]->type != GGML_TYPE_IQ1_KT && op->src[0]->type != GGML_TYPE_IQ4_KT && op->src[0]->type != GGML_TYPE_NVFP4_KS &&
+                op->src[0]->type != GGML_TYPE_F8_E4M3_KS && op->src[0]->type != GGML_TYPE_F8_E4M3_B128 &&
+                (op->src[0]->type != GGML_TYPE_IQ2_KT || op->src[0]->ne[0] % ggml_blck_size(GGML_TYPE_IQ2_KT) == 0) &&
+                (op->src[0]->type != GGML_TYPE_IQ3_KT || op->src[0]->ne[0] % ggml_blck_size(GGML_TYPE_IQ3_KT) == 0) &&
                 (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F32);
         case GGML_OP_CPY:
         case GGML_OP_DUP:
@@ -1258,8 +1267,12 @@ static bool ggml_metal_supports_op(const struct ggml_backend_metal_context * ctx
                         return false;
                 };
             }
-        case GGML_OP_DIAG_MASK_INF:
         case GGML_OP_GET_ROWS:
+            return op->ne[3] == 1 && op->src[0]->type != GGML_TYPE_IQ1_KT && op->src[0]->type != GGML_TYPE_IQ4_KT && op->src[0]->type != GGML_TYPE_NVFP4_KS &&
+                op->src[0]->type != GGML_TYPE_F8_E4M3_KS && op->src[0]->type != GGML_TYPE_F8_E4M3_B128 &&
+                (op->src[0]->type != GGML_TYPE_IQ2_KT || op->src[0]->ne[0] % ggml_blck_size(GGML_TYPE_IQ2_KT) == 0) &&
+                (op->src[0]->type != GGML_TYPE_IQ3_KT || op->src[0]->ne[0] % ggml_blck_size(GGML_TYPE_IQ3_KT) == 0);
+        case GGML_OP_DIAG_MASK_INF:
             {
                 return op->ne[3] == 1;
             }
@@ -1626,7 +1639,7 @@ static void ggml_metal_encode_node(
                 const bool inplace = (bool) ((int32_t *) dst->op_params)[4];
 
                 if (!inplace) {
-                    // run a separete kernel to cpy src->dst
+                    // run a separate kernel to cpy src->dst
                     // not sure how to avoid this
                     // TODO: make a simpler cpy_bytes kernel
 
@@ -4349,6 +4362,21 @@ GGML_CALL ggml_backend_buffer_type_t ggml_backend_metal_buffer_type(void) {
     return &ggml_backend_buffer_type_metal;
 }
 
+// unified memory: report the working set the GPU may use, not free host RAM
+void ggml_backend_metal_get_device_memory(size_t * free, size_t * total) {
+    *free  = 0;
+    *total = 0;
+    if (@available(macOS 10.12, iOS 16.0, *)) {
+        id<MTLDevice> device = ggml_backend_metal_get_device();
+        if (device != nil) {
+            *total = device.recommendedMaxWorkingSetSize;
+            size_t used = device.currentAllocatedSize;
+            *free  = *total > used ? *total - used : 0;
+        }
+        ggml_backend_metal_free_device();
+    }
+}
+
 // buffer from ptr
 
 GGML_CALL ggml_backend_buffer_t ggml_backend_metal_buffer_from_ptr(void * data, size_t size, size_t max_size) {
@@ -4508,6 +4536,8 @@ ggml_backend_t ggml_backend_metal_init(void) {
         /* .interface = */ ggml_backend_metal_i,
         /* .context   = */ ctx,
     };
+
+    ggml_backend_metal_set_n_cb(metal_backend, 1);
 
     return metal_backend;
 }

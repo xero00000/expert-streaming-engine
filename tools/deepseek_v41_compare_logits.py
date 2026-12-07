@@ -9,12 +9,15 @@ import numpy as np
 
 def read(path):
     meta = json.loads(Path(str(path) + '.json').read_text())
-    if meta['dtype'] != 'float32-native':
+    if not isinstance(meta, dict) or meta.get('dtype') != 'float32-native':
         raise ValueError('unsupported logit dtype')
-    shape = (meta['rows'], meta['vocabulary'])
-    if path.stat().st_size != int(np.prod(shape)) * 4:
+    rows, vocabulary = meta.get('rows'), meta.get('vocabulary')
+    for name, value in (('rows', rows), ('vocabulary', vocabulary)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f'invalid logit metadata field: {name}')
+    if path.stat().st_size != rows * vocabulary * 4:
         raise ValueError(f'logit file size mismatch: {path}')
-    return meta, np.memmap(path, dtype=np.float32, mode='r', shape=shape)
+    return meta, np.memmap(path, dtype=np.float32, mode='r', shape=(rows, vocabulary))
 
 
 def main():

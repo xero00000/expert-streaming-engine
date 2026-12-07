@@ -82,15 +82,15 @@ state; it is not a generated conversation or performance demonstration.
 The [beginner guide](docs/START_HERE.md) walks through your first launch and
 explains the unfamiliar terms along the way.
 
-**Release:** the v0.2.1 desktop installers include ESE Studio, the launcher
+**Release:** the v0.3.0 desktop installers include ESE Studio, the launcher
 and matching native runtimes. Get the packages and checksums from the
-[versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v0.2.1).
+[versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v0.3.0).
 Always use the instructions and checksums for the version you download.
 
-| Your system | v0.2.1 package |
+| Your system | v0.3.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_0.2.1_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_0.2.1_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_0.3.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_0.3.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally.

@@ -235,9 +235,9 @@
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
 #ifndef GGML_MAX_CONTEXTS
-// Maximum number of model contexts (e.g., for model shards).
-// Increase this value using -DGGML_MAX_CONTEXTS=<value> in CMake
-// if you need to load more than 64 model shards.
+// Legacy build setting; this does not limit the number of live ggml_context objects.
+// The llama.cpp Windows model loader uses values above 512 to raise the stdio
+// limit when loading models split into many shards.
 #define GGML_MAX_CONTEXTS       64
 #endif
 #ifndef GGML_MAX_SRC
@@ -377,7 +377,9 @@ extern "C" {
     GGML_API void        ggml_fp32_to_fp16_row(const float *, ggml_fp16_t *, int64_t);
 
     // google brain half-precision bfloat16
+    typedef struct { uint8_t bits; } ggml_fp8_e4m3_t;
     typedef struct { uint16_t bits; } ggml_bf16_t;
+    GGML_API void ggml_fp8_e4m3_to_bf16_row(const ggml_fp8_e4m3_t *, ggml_bf16_t *, int64_t);
     GGML_API ggml_bf16_t ggml_fp32_to_bf16(float);
     GGML_API float       ggml_bf16_to_fp32(ggml_bf16_t);  // consider just doing << 16
     GGML_API void        ggml_bf16_to_fp32_row(const ggml_bf16_t *, float *, int64_t);
@@ -425,13 +427,19 @@ extern "C" {
         GGML_TYPE_Q4_0_8_8  = 33,
         GGML_TYPE_TQ1_0     = 34,  // mainline ternary (TriLM/Maple); kept for GGUF interop
         GGML_TYPE_TQ2_0     = 35,  // mainline ternary 2.06bpw (Maple experts/projections)
+        // GGML_TYPE_Q4_0_4_4  = 31, <--- retired
+        // GGML_TYPE_Q4_0_4_8  = 32, <--- retired
+        // GGML_TYPE_Q4_0_8_8  = 33, <--- retired
         GGML_TYPE_I2_S      = 36,  // So we are able to consume MS BitNet I2_S quants
         GGML_TYPE_MXFP4     = 39,  // so we are compatible with mainline
+        GGML_TYPE_NVFP4     = 40,
         GGML_TYPE_Q1_0_G128 = 41,  // Bonsai 1-bit quants
         GGML_TYPE_Q2_0      = 42,  // 64-element, 18-byte GSQ blocks
+        GGML_TYPE_F8_E4M3   = 43,
         //
         //
-        GGML_TYPE_TURBO3_0 = 43,  // internal Phase 1 CPU reference; not a public KV-cache option
+        // Offset Turbo3 past GGUF's F8_E4M3 (43) so type_traits[43] is not overwritten.
+        GGML_TYPE_TURBO3_0 = 49,  // internal Phase 1 CPU reference; not a public KV-cache option
         GGML_TYPE_TURBO4_0 = 44,  // internal Phase 1 CPU reference; not a public KV-cache option
         GGML_TYPE_TURBO2_0 = 45,  // internal Phase 1 CPU reference; not a public KV-cache option
         GGML_TYPE_TURBO3_TCQ = 46, // internal Phase 1 TCQ reference; not a public KV-cache option
@@ -450,8 +458,9 @@ extern "C" {
         GGML_TYPE_IQ4_K   = 139,
         GGML_TYPE_IQ5_K   = 140,
         GGML_TYPE_IQ6_K   = 141,
-        // depricated: GGML_TYPE_IQ2_TN  = 142,
-        // depricated: GGML_TYPE_IQ1_TN  = 143,
+        // Prism ternary (ids match PrismML-Eng/llama.cpp)
+        GGML_TYPE_PQ2_0   = 142,
+        GGML_TYPE_PTQ1_0  = 143,
         GGML_TYPE_IQ4_KS  = 144,
         GGML_TYPE_IQ2_KS  = 145,
         GGML_TYPE_IQ4_KSS = 146,
@@ -468,36 +477,54 @@ extern "C" {
         GGML_TYPE_IQ2_KL  = 157,
         GGML_TYPE_IQ1_KT  = 158,
 
-        GGML_TYPE_Q4_0_R8   = 202,
-        GGML_TYPE_Q5_0_R4   = 206,
-        GGML_TYPE_Q8_0_R8   = 208,
-        GGML_TYPE_Q2_K_R4   = 210,
-        GGML_TYPE_Q3_K_R4   = 211,
-        GGML_TYPE_Q4_K_R4   = 212,
-        GGML_TYPE_Q5_K_R4   = 213,
-        GGML_TYPE_Q6_K_R4   = 214,
-        GGML_TYPE_IQ2_XXS_R4= 216,
-        GGML_TYPE_IQ2_XS_R4 = 217,
-        GGML_TYPE_IQ3_XXS_R4= 218,
-        GGML_TYPE_IQ1_S_R4  = 219,
-        GGML_TYPE_IQ4_NL_R4 = 220,
-        GGML_TYPE_IQ3_S_R4  = 221,
-        GGML_TYPE_IQ2_S_R4  = 222,
-        GGML_TYPE_IQ4_XS_R8 = 223,
-        GGML_TYPE_IQ1_M_R4  = 229,
-        GGML_TYPE_BF16_R16  = 230,
-        GGML_TYPE_Q6_0_R4   = 233,
-        GGML_TYPE_IQ2_BN_R4 = 335,
-        GGML_TYPE_IQ2_K_R4  = 337,
-        GGML_TYPE_IQ3_K_R4  = 338,
-        GGML_TYPE_IQ4_K_R4  = 339,
-        GGML_TYPE_IQ5_K_R4  = 340,
-        GGML_TYPE_IQ4_KS_R4 = 344,
-        GGML_TYPE_IQ5_KS_R4 = 352,
-        GGML_TYPE_MXFP4_R8  = 353,
-        GGML_TYPE_Q8_K_R16  = 397,
-        GGML_TYPE_Q8_KV_R8  = 398,
-        GGML_TYPE_Q8_K_R8   = 399,
+        GGML_TYPE_Q1_0_G128_R8 = 159, // 8-row repacked Q1_0_G128 (Bonsai), vec_dot_type = Q8_K128
+        GGML_TYPE_PQ2_0_R8   = 160, // 8-row repacked PQ2_0 (Prism ternary)
+        GGML_TYPE_PTQ1_0_R8  = 161, // 8-row repacked PTQ1_0 (Prism ternary, base-3)
+
+        GGML_TYPE_TQK6       = 162, // trellis-coded K=6, group 128 (Agention; on-disk id 145, remapped at load)
+        GGML_TYPE_TQK7       = 163, // trellis-coded K=7, group 128 (Agention; on-disk id 146, remapped at load)
+        GGML_TYPE_TQ2_T      = 164, // trellis-coded 2.125 bpw (Agention; on-disk id 144, remapped at load)
+        GGML_TYPE_TQP5       = 165, // pair trellis K=5, group 128 (Agention; on-disk id 147, remapped at load)
+        GGML_TYPE_TQP6       = 166, // pair trellis K=6, group 128 (Agention; on-disk id 148, remapped at load)
+        GGML_TYPE_TQP7       = 167, // pair trellis K=7, group 128 (Agention; on-disk id 149, remapped at load)
+        GGML_TYPE_NVFP4_KS   = 168,
+        GGML_TYPE_F8_E4M3_KS = 169,
+        GGML_TYPE_F8_E4M3_B128 = 170,
+
+        GGML_TYPE_Q4_0_R8    = 202,
+        GGML_TYPE_Q5_0_R4    = 206,
+        GGML_TYPE_Q8_0_R8    = 208,
+        GGML_TYPE_Q2_K_R4    = 210,
+        GGML_TYPE_Q3_K_R4    = 211,
+        GGML_TYPE_Q4_K_R4    = 212,
+        GGML_TYPE_Q5_K_R4    = 213,
+        GGML_TYPE_Q6_K_R4    = 214,
+        GGML_TYPE_IQ2_XXS_R4 = 216,
+        GGML_TYPE_IQ2_XS_R4  = 217,
+        GGML_TYPE_IQ3_XXS_R4 = 218,
+        GGML_TYPE_IQ1_S_R4   = 219,
+        GGML_TYPE_IQ4_NL_R4  = 220,
+        GGML_TYPE_IQ3_S_R4   = 221,
+        GGML_TYPE_IQ2_S_R4   = 222,
+        GGML_TYPE_IQ4_XS_R8  = 223,
+        GGML_TYPE_IQ1_M_R4   = 229,
+        GGML_TYPE_BF16_R16   = 230,
+        GGML_TYPE_Q6_0_R4    = 233,
+        GGML_TYPE_IQ2_BN_R4  = 335,
+        GGML_TYPE_IQ2_K_R4   = 337,
+        GGML_TYPE_IQ3_K_R4   = 338,
+        GGML_TYPE_IQ4_K_R4   = 339,
+        GGML_TYPE_IQ5_K_R4   = 340,
+        GGML_TYPE_IQ4_KS_R4  = 344,
+        GGML_TYPE_IQ4_KS_R16 = 345,
+        GGML_TYPE_IQ3_KS_R16 = 346,
+        GGML_TYPE_IQ5_KS_R16 = 347,
+        GGML_TYPE_IQ5_KS_R4  = 352,
+        GGML_TYPE_MXFP4_R8   = 353,
+        GGML_TYPE_Q8_0_R16   = 396,
+        GGML_TYPE_Q8_K_R16   = 397,
+        GGML_TYPE_Q8_KV_R8   = 398,
+        GGML_TYPE_Q8_K_R8    = 399,
         GGML_TYPE_COUNT,
     };
 
@@ -505,6 +532,9 @@ extern "C" {
     enum ggml_prec {
         GGML_PREC_DEFAULT,
         GGML_PREC_F32,
+        // Keep the source operand type (e.g. F16 tensor-core products) but
+        // accumulate and return F32. Used by split-precision reductions.
+        GGML_PREC_F32_ACC,
     };
 
     enum ggml_backend_type {
@@ -540,9 +570,6 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ1_M   = 23, // except 1d tensors
         GGML_FTYPE_MOSTLY_BF16    = 24, // except 1d tensors
         GGML_FTYPE_MOSTLY_MXFP4   = 25, // except 1d tensors, using 26 to be compatible with mainline
-        GGML_FTYPE_MOSTLY_Q4_0_4_4 = 26, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q4_0_4_8 = 27, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q4_0_8_8 = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0_128 = 29, // except 1d tensors
         //
         GGML_FTYPE_MOSTLY_Q6_0    = 127, // except 1d tensors
@@ -553,8 +580,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ4_K   = 132, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ5_K   = 133, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ6_K   = 134, // except 1d tensors
-        // depricated: GGML_FTYPE_MOSTLY_IQ2_TN  = 135, // except 1d tensors
-        // depricated: GGML_FTYPE_MOSTLY_IQ1_TN  = 136, // except 1d tensors
+        // deprecated: GGML_FTYPE_MOSTLY_IQ2_TN  = 135, // except 1d tensors
+        // deprecated: GGML_FTYPE_MOSTLY_IQ1_TN  = 136, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ4_KS  = 137, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ2_KS  = 138, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ4_KSS = 139, // except 1d tensors
@@ -566,6 +593,15 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ3_KS  = 145, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ2_KL  = 146, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ1_KT  = 147, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PQ2_0   = 148, // except 1d tensors (Prism ternary)
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 149, // except 1d tensors (Prism ternary)
+        GGML_FTYPE_MOSTLY_TQK6    = 150, // except 1d tensors (trellis, group-128)
+        GGML_FTYPE_MOSTLY_TQK7    = 151, // except 1d tensors (trellis, group-128)
+        GGML_FTYPE_MOSTLY_TQ2_T   = 152, // except 1d tensors (trellis, group-128)
+        GGML_FTYPE_MOSTLY_TQP5    = 153, // except 1d tensors (trellis, group-128)
+        GGML_FTYPE_MOSTLY_TQP6    = 154, // except 1d tensors (trellis, group-128)
+        GGML_FTYPE_MOSTLY_TQP7    = 155, // except 1d tensors (trellis, group-128)
+        GGML_FTYPE_MOSTLY_NVFP4_KS = 156,
                                          //
         GGML_FTYPE_MOSTLY_Q4_0_R8   = 202, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q8_0_R8   = 207, // except 1d tensors
@@ -592,6 +628,9 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ4_K_R4  = 332, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ5_K_R4  = 333, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ4_KS_R4 = 337, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ4_KS_R16= 338, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_KS_R16= 339, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ5_KS_R16= 340, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ5_KS_R4 = 341, // except 1d tensors
         GGML_FTYPE_MOSTLY_MXFP4_R8  = 342, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q8_K_R16  = 397, // except 1d tensors
@@ -725,6 +764,9 @@ extern "C" {
         GGML_OP_LATENT_ATTN,
         GGML_OP_DS4_COMP,
 
+        GGML_OP_FMA,
+        GGML_OP_MULTI_ADD_UNARY,
+
         GGML_OP_COUNT,
     };
 
@@ -748,6 +790,7 @@ extern "C" {
         GGML_UNARY_OP_EXP,
         GGML_UNARY_OP_SOFTPLUS,
         GGML_UNARY_OP_SQRT_SOFTPLUS,
+        GGML_UNARY_OP_SITU_GLU,
 
         GGML_UNARY_OP_COUNT,
     };
@@ -772,6 +815,7 @@ extern "C" {
         GGML_TENSOR_FLAG_OUTPUT = 2,
         GGML_TENSOR_FLAG_PARAM  = 4,
         GGML_TENSOR_FLAG_LOSS   = 8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+        GGML_TENSOR_FLAG_CROSS_SPLIT = 16, // ...has a reader outside the graph that the backend receives
     };
 
     enum ggml_tri_type {
@@ -854,6 +898,9 @@ extern "C" {
 
     // the compute plan that needs to be prepared for ggml_graph_compute()
     // since https://github.com/ggerganov/ggml/issues/287
+    // maximum number of logical CPU ids that can be pinned via ggml_cplan.cpu_affinity
+    #define GGML_MAX_CPU_AFFINITY 1024
+
     struct ggml_cplan {
         size_t    work_size; // size of work buffer, calculated by `ggml_graph_plan()`
         uint8_t * work_data; // work buffer, to be allocated by caller before calling to `ggml_graph_compute()`
@@ -872,6 +919,9 @@ extern "C" {
         ggml_expert_release_callback expert_lease_release;
         void * expert_lease_user_data;
         bool expert_lease_required;
+        // optional CPU affinity: pin worker ith to cpu_affinity[ith % n_cpu_affinity]
+        const int32_t * cpu_affinity;
+        int32_t         n_cpu_affinity;
     };
 
     enum ggml_cgraph_eval_order {
@@ -890,6 +940,7 @@ extern "C" {
 
     // computation graph
     struct ggml_cgraph {
+        uint64_t uid;
         int size;
         int n_nodes;
         int n_leafs;
@@ -955,6 +1006,10 @@ extern "C" {
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);
 
+    GGML_API void ggml_set_input_scale(struct ggml_tensor * tensor, float scale);
+    GGML_API float ggml_get_input_scale(const struct ggml_tensor * tensor);
+    GGML_API bool  ggml_mxfp4_to_nvfp4_ks(const void * src, void * dst, int n_per_row);
+
     GGML_API GGML_CALL int64_t ggml_nelements   (const struct ggml_tensor * tensor);
     GGML_API GGML_CALL int64_t ggml_nrows       (const struct ggml_tensor * tensor);
     GGML_API GGML_CALL size_t  ggml_nbytes      (const struct ggml_tensor * tensor);
@@ -962,6 +1017,7 @@ extern "C" {
 
     // TODO: remove the following from the public API to avoid unnecessary assumptions about data layout
     GGML_API GGML_CALL int64_t ggml_blck_size(enum ggml_type type);
+    GGML_API GGML_CALL int64_t ggml_row_blck_size(enum ggml_type type);
     GGML_API GGML_CALL size_t  ggml_type_size(enum ggml_type type);             // size in bytes for all elements in a block
     GGML_API GGML_CALL size_t  ggml_row_size (enum ggml_type type, int64_t ne); // size in bytes for all elements in a row
 
@@ -1161,11 +1217,25 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    GGML_API struct ggml_tensor * ggml_multi_add_unary_scale(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            int                   nadd,
+            float                 scale,
+            enum ggml_unary_op    unary_op);
+
     // Source may be F32, F16, or a supported quantized type; output is always F32.
     GGML_API struct ggml_tensor * ggml_hadamard(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   n);
+
+    GGML_API struct ggml_tensor * ggml_signed_hadamard(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * signs,
+            int                   n, int before);
 
     // dst = a
     // view(dst, nb1, nb2, nb3, offset) += b
@@ -1448,6 +1518,20 @@ extern "C" {
             float                 alpha,
             float                 limit);
 
+    // c + a*b. a and b must be broadcastable to c
+    GGML_API struct ggml_tensor * ggml_fma(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
+    // c += a*b. a and b must be broadcastable to c
+    GGML_API struct ggml_tensor * ggml_fma_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
     //
     // *** from mainline begin ***
     //
@@ -1599,6 +1683,17 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             float                 eps);
+
+    // a must be contiguous. b must have one row and b->ne[0] must be eqal a->ne[0]
+    // a and b must be contiguous
+    // b must be GGML_TYPE_F32
+    // a must be GGML_TYPE_F32 || GGML_TYPE_F16 || GGML_TYPE_BF16 || GGML_TYPE_Q8_0
+    GGML_API struct ggml_tensor * ggml_fused_grouped_rms_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 eps,
+            int                   ngroups);
 
     GGML_API struct ggml_tensor * ggml_fused_norm(
             struct ggml_context * ctx,
@@ -2455,7 +2550,7 @@ extern "C" {
             struct ggml_tensor  * a,
             float                 c);
 
-    // Overwrite values in a with c for the indeces stored in b
+    // Overwrite values in a with c for the indices stored in b
     GGML_API struct ggml_tensor * ggml_blend(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2466,6 +2561,13 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
             struct ggml_tensor  * topk);
+
+    // n_visible is I32 [1, n_rows]; row i of the result is 0 in its first n_visible[i] columns, -INFINITY after
+    GGML_API struct ggml_tensor * ggml_visible_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * n_visible,
+            int64_t               n_kv,
+            enum ggml_type        type);
 
 
     // sort rows
@@ -2510,7 +2612,11 @@ extern "C" {
             int                   nk,
             int                   topk_experts);
 
+#if GGML_USE_VULKAN
+#define GGML_KQ_MASK_PAD 64
+#else
 #define GGML_KQ_MASK_PAD 16
+#endif
 
     // q:    [n_embd, n_batch,     n_head,    1]
     // k:    [n_embd, n_kv,        n_head_kv, 1]
@@ -2595,6 +2701,12 @@ extern "C" {
            struct ggml_tensor  * d,
            bool                  masked);
 
+    // ssm_conv: two layouts, selected by the caller
+    //   legacy (Mamba-1 / GDN / LFM2 / OpenPangu): s = conv state {d_conv-1, d_inner, n_kv},
+    //       x = input {d_inner, n_tokens}, sq = per-token seq slots {n_kv, n_tokens}.
+    //   mamba-2 (Nemotron-H etc.): s = conv_x {d_conv-1 + n_t, d_inner, n_s}, x = NULL,
+    //       c = conv1d.weight, sq = NULL. Returns only the conv result; the caller slides
+    //       the state window in the graph (mirrors upstream llama.cpp).
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2612,6 +2724,31 @@ extern "C" {
             struct ggml_tensor  * B,
             struct ggml_tensor  * C,
             struct ggml_tensor  * sq);
+
+    // Mamba-2 layout (Nemotron-H etc.): x is {head_dim, n_head, n_seq_tokens, n_seqs}, sq is
+    // the {n_seqs} int32 ids tensor and K (>= 1) selects the number of state snapshots kept in
+    // the result. Separate entry point so the legacy signature above stays untouched.
+    GGML_API struct ggml_tensor * ggml_ssm_scan_m2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * A,
+            struct ggml_tensor  * B,
+            struct ggml_tensor  * C,
+            struct ggml_tensor  * sq,
+            int64_t               K,
+            struct ggml_tensor  * state_out); // optional: write the final state there (K must be 1)
+
+    // Mamba-2 layout of the 1-D convolution: s is conv_x {d_conv - 1 + n_t, ch, n_s} and c is
+    // the conv weight {d_conv, ch}; returns the convolution of the sliding window. This builds
+    // the same op as the legacy call with x == NULL (the encoding upstream llama.cpp uses for
+    // the Mamba-2 form, and the one the CUDA backend dispatches on); the named entry point just
+    // keeps callers from passing a null argument.
+    GGML_API struct ggml_tensor * ggml_ssm_conv_m2(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * c);
 
     // partition into non-overlapping windows with padding if needed
     // example:
@@ -2690,8 +2827,12 @@ extern "C" {
             struct ggml_tensor  * q,
             struct ggml_tensor  * w,
             struct ggml_tensor  * mask,
+            struct ggml_tensor  * blk_idx,
             enum ggml_unary_op    op,
-            int                   n_top_k);
+            int                   n_top_k,
+            int                   group_size,
+            bool                  select_groups,
+            struct ggml_tensor  * top_k_out);
 
     // Sinkhorn normalization of a flat [S*S, T] batch of S x S matrices into
     // doubly-stochastic form: softmax over columns, then column normalization,
@@ -2716,7 +2857,8 @@ extern "C" {
             struct ggml_tensor  * bias,
             int                   S,
             int                   n_iters,
-            float                 eps);
+            float                 eps,
+            float                 clamp);
 
     GGML_API struct ggml_tensor * ggml_hc_post(
             struct ggml_context * ctx,
@@ -2728,6 +2870,21 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_mask_to_index(
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
+            int                   max_row_size);
+
+    // ggml_mask_to_index(concat(mask, ggml_indexer_mask(ggml_visible_mask(n_visible), topk), 0), max_row_size) without the concat
+    GGML_API struct ggml_tensor * ggml_mask_to_index_topk(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * topk,
+            struct ggml_tensor  * n_visible,
+            int                   max_row_size);
+
+    // ggml_mask_to_index(ggml_indexer_mask(mask, topk), max_row_size) without the dense mask
+    GGML_API struct ggml_tensor * ggml_indexer_mask_to_index(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * topk,
             int                   max_row_size);
 
     GGML_API struct ggml_tensor * ggml_ds4_comp(
@@ -3377,6 +3534,9 @@ extern "C" {
             struct ggml_context         * ctx,
             struct ggml_tensor          * dst,
             struct ggml_tensor          * src);
+
+    GGML_API void  ggml_set_quantize_fudge_factor(enum ggml_type type, float fudge);
+    GGML_API float ggml_get_quantize_fudge_factor(enum ggml_type type);
 
 #ifdef  __cplusplus
 }

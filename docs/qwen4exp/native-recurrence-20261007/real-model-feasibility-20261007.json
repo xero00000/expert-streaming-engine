@@ -1,0 +1,58 @@
+{
+  "evidence_sha256": "aba4f1c05ea6af895762175f5d509395f14c150c3ddeccbb97572a48a00a84d5",
+  "finding": "A resident full-model diagnostic run is not possible on this host as observed: 54.39 GiB of weights against 12.54 GiB free host RAM and 8.4 GiB free device memory. 50.24 GiB (92.2%) is streamable by design (26.82 GiB per-layer token embedding table, 23.42 GiB routed experts), but the qwen4exp PLE staging and expert-deferral paths that would carry it are D-roadmap features that are not yet correctness-qualified, so the full-model per-layer divergence gate cannot be closed by simply running today's binary.",
+  "host": {
+    "contention": "The launcher-owned Strata service occupies CUDA0+CUDA2 and most host RAM. It was not touched; the snapshot is what a diagnostic run would actually have to fit in.",
+    "gpus": [
+      {
+        "free_mib": 448,
+        "index": 0,
+        "name": "NVIDIA GeForce RTX 3060 Ti",
+        "total_mib": 8192,
+        "used_mib": 7394
+      },
+      {
+        "free_mib": 7786,
+        "index": 1,
+        "name": "NVIDIA GeForce RTX 2080 SUPER",
+        "total_mib": 8192,
+        "used_mib": 2
+      },
+      {
+        "free_mib": 193,
+        "index": 2,
+        "name": "NVIDIA GeForce RTX 3080",
+        "total_mib": 10240,
+        "used_mib": 9682
+      }
+    ],
+    "ram_available_bytes": 13462618112,
+    "ram_total_bytes": 50417385472
+  },
+  "inventory_file": "coder-iq1m-inventory.json",
+  "inventory_sha256": "9d3246c2db79f323109072ef873dc59c2a22efc3367692ad7659de98af84504e",
+  "method": [
+    "byte classes recomputed from the committed tensor inventory (`tools/qwen4exp_manifest.py --skip-sha256`)",
+    "host memory from `free -b`",
+    "device memory from `nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv,noheader`"
+  ],
+  "model": {
+    "note": "Only `other_resident_bytes` need to be resident; the PLE table and routed experts are the two streamable classes.",
+    "other_resident_bytes": 4451258880,
+    "path": "/home/xero/Desktop/strata/Strata-data/models/coder-IQ1_M",
+    "per_layer_token_embd_bytes": 28800138240,
+    "routed_experts_bytes": 25146163200,
+    "shards": 2,
+    "total_bytes": 58397560320
+  },
+  "observed_at": "2026-10-07T20:55:59Z",
+  "schema_version": 1,
+  "scope": "Resource measurement and its consequence. Not a correctness result and not a performance claim.",
+  "tensor_inventory_sha256": "d40fb528b06f3b2dd40178cc957abbb5d8e6c78f95e383c39812bf5474a71c87",
+  "title": "Real-model diagnostic-path feasibility, measured before attempting a full-model run",
+  "unblocks": [
+    "Free host RAM (stop or relocate the launcher-owned Strata service, which is the owner's decision) so the 4.15 GiB resident set plus KV and graph scratch fit with margin.",
+    "Or qualify the qwen4exp PLE exact-row staging and deferred-expert pread path, which is D1/D3 work and must not precede correctness foundations.",
+    "The layer-0 per-layer comparison does not need a full-model run and should be done first; see README.md."
+  ]
+}

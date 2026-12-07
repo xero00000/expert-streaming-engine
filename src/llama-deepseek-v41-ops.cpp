@@ -37,7 +37,7 @@ hc_mixes build_hc_mixes(ggml_context * ctx, ggml_tensor * x,
     auto * raw_projection = ggml_mul_mat(ctx, projection, flat);
     ggml_mul_mat_set_prec(raw_projection, GGML_PREC_F32);
     auto * projected = ggml_div(ctx, raw_projection, deviation);
-    auto * coefficients = ggml_hc_pre(ctx, projected, scale, base, int(streams), sinkhorn_iterations, hc_eps);
+    auto * coefficients = ggml_hc_pre(ctx, projected, scale, base, int(streams), sinkhorn_iterations, hc_eps, 0.0f);
     hc_mixes result;
     result.pre = ggml_view_2d(ctx, coefficients, streams, tokens, streams * sizeof(float), 0);
     result.post = ggml_view_2d(ctx, coefficients, streams, tokens, streams * sizeof(float), streams * tokens * sizeof(float));

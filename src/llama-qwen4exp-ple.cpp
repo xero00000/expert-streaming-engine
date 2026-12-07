@@ -30,14 +30,16 @@ void qwen4exp_ple_dequantize_iq4_nl_backend(
         size_t row_count,
         float * output,
         size_t output_count) {
-    constexpr size_t values_per_row = 160;
-    constexpr size_t bytes_per_row = 90;
     if (backend == nullptr || rows == nullptr || output == nullptr || row_count == 0 ||
-            row_count > std::numeric_limits<size_t>::max() / values_per_row ||
-            output_count != row_count * values_per_row ||
-            row_count > size_t(std::numeric_limits<int64_t>::max())) {
+            row_count > size_t(std::numeric_limits<int64_t>::max()) ||
+            output_count == 0 || output_count % row_count != 0) {
         throw std::invalid_argument("qwen4exp PLE backend dequantization geometry is invalid");
     }
+    const size_t values_per_row = output_count / row_count;
+    if (values_per_row % 32 != 0) {
+        throw std::invalid_argument("qwen4exp PLE backend dequantization geometry is invalid");
+    }
+    const size_t bytes_per_row = ggml_row_size(GGML_TYPE_IQ4_NL, values_per_row);
 
     const size_t context_size = ggml_tensor_overhead() * 4 + ggml_graph_overhead_custom(8, false);
     ggml_init_params params = {context_size, nullptr, true};
@@ -225,12 +227,12 @@ bool qwen4exp_ple_sequence_state::set_memory_budget(uint64_t bytes) {
 }
 
 std::array<uint64_t, 16> qwen4exp_ple_sequence_state::accept(
-        int32_t seq_id, int64_t position, uint32_t token_id) {
+        int32_t seq_id, int64_t position, uint32_t token_id, bool allow_coincident) {
     if (position < 0 || position == std::numeric_limits<int64_t>::max())
         throw std::invalid_argument("qwen4exp PLE token position is invalid");
     auto [it, inserted] = sequences_.try_emplace(seq_id, config_, memory_);
     sequence & state = it->second;
-    if (position <= state.max_position)
+    if (allow_coincident ? (position < state.max_position) : (position <= state.max_position))
         throw std::invalid_argument("qwen4exp PLE new token position must follow retained positions");
     if (!state.tokens.empty() && state.tokens.rbegin()->first >= std::numeric_limits<int64_t>::max() - 1)
         throw std::invalid_argument("qwen4exp PLE chronological order overflows");

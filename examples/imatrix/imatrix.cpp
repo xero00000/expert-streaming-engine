@@ -6,6 +6,7 @@
 //
 
 #include "common.h"
+#include "speculative.h"
 #include "llama.h"
 #include "llama-spec-features.h"
 
@@ -872,6 +873,7 @@ static void process_logits(
 
 static gpt_params build_draft_imatrix_params(const gpt_params & params) {
     gpt_params draft_params = params;
+    common_speculative_reset_draft_offload_defaults(draft_params);
 
     draft_params.model = params.speculative.model;
     draft_params.model_url.clear();
@@ -1232,6 +1234,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "%s : failed to init\n", __func__);
         return 1;
     }
+    fp8_auto_warning(model, params.fp8_precision);
 
     if (!use_paired_gemma4_mtp && llama_model_is_gemma4_mtp_assistant(model) && !params.process_output) {
         fprintf(stderr, "%s: warning: standalone Gemma 4 assistant imatrix does not exercise the assistant layers. Use '-m <target> -md <assistant> --spec-type mtp:n_max=1,p_min=0.0' for meaningful calibration.\n", __func__);

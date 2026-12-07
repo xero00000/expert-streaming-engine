@@ -1556,7 +1556,8 @@ bool common_resource_rebalance_preparation_peak(
                 return false;
             }
             for (const uint64_t bytes : {current.expert_ram_bytes, current.qwen4exp_ple_ram_bytes,
-                    current.aux_ram_bytes, current.io_staging_bytes, current.host_graph_metadata_bytes, current.host_context_metadata_bytes, current.host_graph_workspace_bytes}) {
+                    current.aux_ram_bytes, current.io_staging_bytes, current.host_graph_metadata_bytes,
+                    current.host_context_metadata_bytes, current.host_graph_workspace_bytes}) {
                 if (!add_checked(other_reservations, bytes)) {
                     error = "host RAM reservations overflow 64-bit accounting";
                     return false;

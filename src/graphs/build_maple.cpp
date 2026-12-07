@@ -43,19 +43,19 @@ ggml_cgraph * llm_build_context::build_maple() {
                 model.layers[il].ffn_up_exps,   nullptr,
                 model.layers[il].ffn_gate_exps, nullptr,
                 model.layers[il].ffn_down_exps, nullptr,
-                nullptr,
+                model.layers[il].ffn_exp_probs_b,
                 nullptr, nullptr,
                 nullptr, nullptr,
                 nullptr, nullptr,
                 n_expert, n_expert_used,
                 LLM_FFN_SILU, true, false, 0.0f,
                 LLM_EXPERT_GATING_FUNC_SOFTMAX,
-                LLM_FFN_SILU, cb, il, gf, true,
-                model.layers[il].ffn_up_gate_exps);
+                LLM_FFN_SILU, cb, il, gf, true);
 
         cur = lctx.cvec.apply_to(ctx0, cur, il);
         cb(cur, "l_out", il);
 
+        // input for next layer
         inpL = cur;
     }
 

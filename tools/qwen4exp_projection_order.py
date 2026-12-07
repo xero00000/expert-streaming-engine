@@ -122,15 +122,16 @@ def default_probes(layer: int, key_heads: int, value_heads: int, width: int) -> 
 
 
 def head_block(matrix: np.ndarray, head: int, width: int, axis: str) -> np.ndarray:
-    """Flatten one width-wide head block of a value-head-grouped matrix."""
-    if width <= 0 or head < 0:
+    """Flatten one complete width-wide head block of a grouped matrix."""
+    if matrix.ndim != 2 or isinstance(head, (bool, np.bool_)) or isinstance(width, (bool, np.bool_)) or not isinstance(head, (int, np.integer)) or not isinstance(width, (int, np.integer)) or head < 0 or width <= 0:
         raise ValueError("invalid head block request")
-    if axis == "rows":
-        block = matrix[head * width:(head + 1) * width, :]
-    elif axis == "columns":
-        block = matrix[:, head * width:(head + 1) * width]
-    else:
+    if axis not in ("rows", "columns"):
         raise ValueError("unknown permutation axis")
+    head, width = int(head), int(width)
+    dimension = matrix.shape[0 if axis == "rows" else 1]
+    if (head + 1) * width > dimension:
+        raise ValueError("head block extends beyond matrix")
+    block = matrix[head*width:(head+1)*width, :] if axis == "rows" else matrix[:, head*width:(head+1)*width]
     return np.ascontiguousarray(block).reshape(-1)
 
 
@@ -181,7 +182,7 @@ def locate_heads(source_window: np.ndarray, stored_window: np.ndarray, source_he
     if any(block.shape != stored_blocks[0].shape for block in stored_blocks):
         raise ValueError("stored head blocks are not uniform")
 
-    source_blocks = {head: head_block(source_window, head, width, axis) for head in source_heads}
+    source_blocks = {head: head_block(source_window, index if axis == "rows" else head, width, axis) for index, head in enumerate(source_heads)}
     forward = []
     reverse = []
     for head in source_heads:

@@ -27,6 +27,11 @@ using common_speculative_feature_view = llama_spec_feature_view;
 static constexpr common_speculative_feature_kind COMMON_SPECULATIVE_FEATURE_NONE = LLAMA_SPEC_FEATURE_NONE;
 static constexpr common_speculative_feature_kind COMMON_SPECULATIVE_FEATURE_HIDDEN_STATE = LLAMA_SPEC_FEATURE_HIDDEN_STATE;
 
+struct common_speculative_token_dist {
+    llama_tokens ids;
+    std::vector<float> probs;
+};
+
 struct common_speculative_checkpoint {
     bool valid = false;
     int mode = LLAMA_SPEC_CKPT_NONE;
@@ -42,6 +47,7 @@ struct common_speculative_checkpoint {
 
 struct common_speculative_draft_result {
     llama_tokens tokens;
+    std::vector<common_speculative_token_dist> proposal_dists; // Sparse proposal distributions populated by stochastic DFlash2
     common_speculative_type type = COMMON_SPECULATIVE_TYPE_NONE;
     bool target_only = false;
 };
@@ -93,6 +99,9 @@ std::string common_speculative_type_to_str(enum common_speculative_type type);
 // note: clears the memory of the context
 bool common_speculative_is_compat(llama_context * ctx_tgt);
 
+// true if the target must keep the hidden state of every prompt token
+bool common_speculative_needs_all_target_hidden(const common_speculative * spec);
+
 common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt);
@@ -102,7 +111,7 @@ common_speculative_init_status common_speculative_try_init(
         llama_context             * ctx_tgt,
         common_speculative      ** out_spec);
 
-void common_speculative_prepare_startup(
+bool common_speculative_prepare_startup(
         gpt_params & params_base,
         bool         allow_parallel_mtp = true);
 
@@ -113,6 +122,8 @@ bool common_speculative_finalize_startup(
 bool common_speculative_load_draft_model(
         common_params_speculative & params,
         const gpt_params         & params_base);
+
+void common_speculative_reset_draft_offload_defaults(gpt_params & params);
 
 bool common_speculative_prepare_mtp_runtime(
         common_params_speculative & params,
@@ -149,9 +160,13 @@ common_speculative_draft_result common_speculative_draft_ex(
                      const llama_tokens & prompt,
                             llama_token   id_last,
                             llama_pos     draft_base_pos = -1,
-                            llama_seq_id  draft_seq_id = 0);
+                            llama_seq_id  draft_seq_id = 0,
+                            const common_params_sampling * sampling = nullptr);
 
 int common_speculative_get_configured_n_max(const common_speculative * spec);
+
+// apply -td/--threads-draft to a draft params copy
+void common_speculative_apply_draft_threads(const common_params_speculative & spec, gpt_params & out);
 
 // informs the speculative decoder that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted);
@@ -295,6 +310,8 @@ void common_speculative_mtp_transaction_free(
 bool common_speculative_suspend_mtp(common_speculative * spec);
 bool common_speculative_resume_mtp(common_speculative * spec);
 bool common_speculative_mtp_resident(const common_speculative * spec);
+// the draft, MTP and DFlash contexts that the stages of spec own
+std::vector<const llama_context *> common_speculative_get_draft_contexts(const common_speculative * spec);
 
 int32_t common_speculative_on_target_seq_batch(
     common_speculative * spec,

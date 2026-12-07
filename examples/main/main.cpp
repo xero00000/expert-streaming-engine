@@ -127,7 +127,9 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    common_speculative_prepare_startup(params);
+    if (!common_speculative_prepare_startup(params)) {
+        return 1;
+    }
 
     common_params_sampling & sparams = params.sparams;
 
@@ -273,10 +275,6 @@ int main(int argc, char ** argv) {
 
     auto chat_templates = common_chat_templates_init(model, params.chat_template);
 
-    if (params.has_mtp) {
-        llama_set_embeddings(ctx, true);
-    }
-
     if (requested_spec) {
         if (!common_speculative_is_compat(ctx)) {
             LOG_TEE("%s: error: speculative decoding is not supported by this context\n", __func__);
@@ -303,6 +301,11 @@ int main(int argc, char ** argv) {
         case COMMON_SPECULATIVE_INIT_SKIPPED:
             break;
         }
+    }
+
+    // all-token embeddings are only needed by MTP variants that consume them
+    if (params.has_mtp && common_speculative_needs_all_target_hidden(spec)) {
+        llama_set_embeddings(ctx, true);
     }
 
     const int n_ctx_train = llama_n_ctx_train(model);
@@ -715,7 +718,12 @@ int main(int argc, char ** argv) {
                 // if we run out of context:
                 // - take the n_keep first tokens from the original prompt (via n_past)
                 // - take half of the last (n_ctx - n_keep) tokens and recompute the logits in batches
-                if (n_past + (int) embd.size() + std::max<int>(0, guidance_offset) >= n_ctx) {
+                const bool context_full = n_past + (int) embd.size() + std::max<int>(0, guidance_offset) >= n_ctx;
+                if (context_full && !params.ctx_shift) {
+                    LOG_TEE("\n\n%s: context full and context shifting is disabled, stopping\n", __func__);
+                    break;
+                }
+                if (context_full) {
                     if (params.n_predict == -2) {
                         LOG_TEE("\n\n%s: context full and n_predict == -%d => stopping\n", __func__, params.n_predict);
                         break;
@@ -727,7 +735,7 @@ int main(int argc, char ** argv) {
                     LOG("context full, swapping: n_past = %d, n_left = %d, n_ctx = %d, n_keep = %d, n_discard = %d\n",
                             n_past, n_left, n_ctx, params.n_keep, n_discard);
 
-                    llama_kv_cache_seq_rm (ctx, 0, params.n_keep            , params.n_keep + n_discard);
+                    llama_kv_cache_seq_rm (ctx, 0, params.n_keep , params.n_keep + n_discard);
                     llama_kv_cache_seq_add(ctx, 0, params.n_keep + n_discard, n_past, -n_discard);
                     if (spec != nullptr) {
                         common_speculative_context_shift(spec, 0, params.n_keep, n_discard, n_past);
@@ -845,11 +853,14 @@ int main(int argc, char ** argv) {
 
                 LOG("eval: %s\n", LOG_TOKENS_TOSTR_PRETTY(ctx, embd).c_str());
 
-                const bool need_prompt_target_features =
+                const bool prompt_needs_target_features =
                     embd_is_prompt &&
                     spec != nullptr &&
-                    (params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP) ||
-                     params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_DFLASH));
+                    params.speculative.uses_target_features();
+                // stateless MTP: only the last prompt hidden is needed
+                const bool need_prompt_target_features =
+                    prompt_needs_target_features &&
+                    common_speculative_needs_all_target_hidden(spec);
 
                 llama_batch batch = {};
                 if (need_prompt_target_features) {
@@ -877,6 +888,10 @@ int main(int argc, char ** argv) {
                             return 1;
                         }
                         final_prompt_output_index = n_eval - 1;
+                        final_prompt_hidden_pos = n_past + n_eval - 1;
+                    } else if (prompt_needs_target_features) {
+                        // last prompt ubatch has a single output row
+                        final_prompt_output_index = 0;
                         final_prompt_hidden_pos = n_past + n_eval - 1;
                     } else if (!embd_is_prompt) {
                         speculative_tokens.insert(speculative_tokens.end(), embd.begin() + i, embd.begin() + i + n_eval);
@@ -972,9 +987,11 @@ int main(int argc, char ** argv) {
                     draft_history,
                     sampled_before,
                     n_past,
-                    0);
+                    0,
+                    &sparams);
 
                 auto & draft = draft_result.tokens;
+                auto & proposal_dists = draft_result.proposal_dists;
                 int max_usable_draft = (int) draft.size();
                 if (n_predict_budget >= 0 && n_predict_budget != std::numeric_limits<int>::max()) {
                     max_usable_draft = std::min(max_usable_draft, std::max(0, n_predict_budget - 2));
@@ -983,6 +1000,9 @@ int main(int argc, char ** argv) {
                 max_usable_draft = std::min(max_usable_draft, std::max(0, (int) llama_n_batch(ctx) - 1));
                 if ((int) draft.size() > max_usable_draft) {
                     draft.resize(max_usable_draft);
+                    if (!proposal_dists.empty()) {
+                        proposal_dists.resize(max_usable_draft);
+                    }
                 }
 
                 const int min_usable_draft = params.speculative.get_min_usable_stage_n_min();
@@ -1021,16 +1041,16 @@ int main(int argc, char ** argv) {
                             LOG_TEE("%s : failed to eval speculative batch\n", __func__);
                             return 1;
                         }
-
                         std::vector<llama_token> ids;
                         try {
-                            ids = common_sampler_sample_and_accept_n(ctx_sampling, ctx, verify_indices, draft);
+                            ids = proposal_dists.empty()
+                                ? common_sampler_sample_and_accept_n(ctx_sampling, ctx, verify_indices, draft)
+                                : common_sampler_sample_and_accept_n(ctx_sampling, ctx, verify_indices, draft, proposal_dists);
                         } catch (const std::exception & e) {
                             llama_batch_free(verify_batch);
                             LOG_TEE("%s: speculative sampling failed: %s\n", __func__, e.what());
                             return 1;
                         }
-
                         std::vector<int32_t> accepted_output_indices;
                         if (!ids.empty()) {
                             accepted_output_indices.assign(verify_indices.begin(), verify_indices.begin() + ids.size());
@@ -1050,7 +1070,6 @@ int main(int argc, char ** argv) {
                             LOG_TEE("%s: speculative checkpoint restore/commit failed\n", __func__);
                             return 1;
                         }
-
                         llama_batch_free(verify_batch);
 
                         if (!ids.empty()) {

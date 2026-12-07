@@ -374,7 +374,6 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_final() {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
-
     json choice{
         {"finish_reason", finish_reason},
         {"index", 0},
@@ -1093,7 +1092,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         tokens_new_ex = tokens_new.get_tokens_exclude_think(ctx, think_tokens);
     }
     else {
-        prompt_tokens = std::move(prompt.tokens); 
+        prompt_tokens = prompt.tokens.clone();
         tokens_new_ex = tokens_new.clone();
     }
     const auto lcp_best = prompt_tokens.get_common_prefix(ctx, tokens_new_ex);
@@ -1110,7 +1109,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             tokens = it->tokens.get_tokens_exclude_think(ctx, think_tokens);
         }
         else {
-            tokens = std::move(it->tokens);
+            tokens = it->tokens.clone();
         }
         const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
         const float f_keep_cur = float(lcp_cur.first) / tokens.size();
@@ -1211,6 +1210,23 @@ void server_prompt_cache::update() {
             LLAMA_LOG_INFO(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
             states.pop_front();
+        }
+
+        // Trim checkpoints when the remaining state exceeds the limit. Keep the
+        // prompt-end checkpoint while another checkpoint can be evicted instead.
+        for (auto& state : states) {
+            while (size() > limit_size && !state.checkpoints.empty()) {
+                auto it = state.checkpoints.begin();
+                if (it->prompt_end && std::next(it) != state.checkpoints.end()) {
+                    ++it;
+                }
+                LLAMA_LOG_INFO(" - cache size limit reached, dropping a checkpoint (size = %.3f MiB)\n",
+                    it->size() / (1024.0 * 1024.0));
+                if (!it->spill_path.empty()) {
+                    remove(it->spill_path.c_str());
+                }
+                state.checkpoints.erase(it);
+            }
         }
     }
 

@@ -2,6 +2,7 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 
+#include <algorithm>
 #include <vector>
 
 // Per-rank attention for DEEPSEEK2 under -sm graph (requires -fa + -mla>=1).
@@ -111,6 +112,14 @@ ggml_tensor * llm_build_context::build_deepseek2_tp_attention(
         } else if (rope_cache) {
             q_rope = ggml_rope_fast(ctx0, q_rope, rope_cache);
             k_rope = ggml_rope_fast(ctx0, k_rope, rope_cache);
+        } else if (hparams.use_mrope()) {
+            // BailingMoe3-VL: mrope sections over the rotary part of Q/K
+            int sections[4];
+            std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+            q_rope = ggml_rope_multi(ctx0, q_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+            k_rope = ggml_rope_multi(ctx0, k_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
         } else {
             q_rope = ggml_rope_ext(ctx0, q_rope, inp_pos, nullptr, n_rot, rope_type,
                     n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
@@ -303,6 +312,13 @@ ggml_tensor * llm_build_context::build_deepseek2_tp_attention(
                 kqv = ggml_cont(ctx0, ggml_permute(ctx0, kqv, 0, 2, 1, 3));
             }
             kqv_2d = ggml_reshape_2d(ctx0, kqv, n_embd_head_v * n_head_local, n_tokens);
+        }
+
+        if (model.layers[il].wqkv_gate) {
+            auto gate_split = (const ggml_split_tensor_t *) model.layers[il].wqkv_gate->extra;
+            GGML_ASSERT(gate_split && gate_split->splits[id]);
+            kqv_2d = build_mla_output_gate(lctx, ctx0, kqv_2d, cur, gate_split->splits[id],
+                    n_embd_head_v, n_head_local, il_id, cb);
         }
 
         ggml_tensor * partial = llm_build_lora_mm(lctx, ctx0, wo_split->splits[id], kqv_2d);
@@ -499,7 +515,8 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
             cb(indexer_score, "dsa_indexer_score_sink", il);
             ggml_build_forward_expand(gf, indexer_score);
         }
-        auto topk = ggml_indexer_topk(ctx0, indexer_k_b, indexer_q, indexer_weights, indexer_score, GGML_UNARY_OP_RELU, n_top_k);
+        auto topk = ggml_indexer_topk(ctx0, indexer_k_b, indexer_q, indexer_weights, indexer_score, nullptr,
+                GGML_UNARY_OP_RELU, n_top_k, 0, false, nullptr);
         if (supports_op(topk)) {
             ggml_build_forward_expand(gf, topk);
             return topk;
@@ -722,8 +739,10 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
         bool use_f32_attn_precision,
         bool is_lite,
         bool pp_opt) {
+    const uint32_t n_embd_head_k       = hparams.n_embd_head_k_mla_impl ? hparams.n_embd_head_k_mla() : hparams.n_embd_head_k(0);
+    const uint32_t n_embd_head_v       = hparams.n_embd_head_v_mla_impl ? hparams.n_embd_head_v_mla() : hparams.n_embd_head_v(0);
     const uint32_t n_embd_head_qk_rope = hparams.n_rot;
-    const uint32_t n_embd_head_qk_nope = hparams.n_embd_head_k(0) - hparams.n_rot;
+    const uint32_t n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
     const uint32_t kv_lora_rank = hparams.n_lora_kv;
     const uint32_t q_lora_rank  = hparams.n_lora_q;
     const bool latent_first = rope_type == LLAMA_ROPE_TYPE_NONE;
@@ -732,6 +751,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
     // norm
     cur = llm_build_norm(ctx0, inpL, hparams, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, cb, il);
     cb(cur, "attn_norm", il);
+    auto input_normed = cur;
 
     // DSA lightning indexer (GLM-5.2 / DeepSeek-V3.2). Built below from the q_lora latent
     // and used to construct a sparse causal mask. Defaults to the dense KQ_mask.
@@ -771,9 +791,9 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                 qnb1 = mqa->nb[1];
             }
             q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens,
-                ggml_row_size(q->type, hparams.n_embd_head_k(il)), qnb1, 0);
+                ggml_row_size(q->type, n_embd_head_k), qnb1, 0);
             q_rope = ggml_view_3d(ctx0, q, n_embd_head_qk_rope, n_head, n_tokens,
-                ggml_row_size(q->type, hparams.n_embd_head_k(il)), qnb1, ggml_row_size(q->type, n_embd_head_qk_nope));
+                ggml_row_size(q->type, n_embd_head_k), qnb1, ggml_row_size(q->type, n_embd_head_qk_nope));
             k_rope = ggml_view_3d(ctx0, kv_rope_compressed, n_embd_head_qk_rope, 1, n_tokens,
                     mqa->nb[1], mqa->nb[1], ggml_row_size(kv_rope_compressed->type, kv_lora_rank));
             kv_compressed = ggml_view_2d(ctx0, kv_rope_compressed, kv_lora_rank, n_tokens, mqa->nb[1], 0);
@@ -838,12 +858,12 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
             }
 
             q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens,
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il)),
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il) * n_head), 0);
+                    ggml_row_size(q->type, n_embd_head_k),
+                    ggml_row_size(q->type, n_embd_head_k * n_head), 0);
 
             q_rope = ggml_view_3d(ctx0, q, n_embd_head_qk_rope, n_head, n_tokens,
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il)),
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il) * n_head),
+                    ggml_row_size(q->type, n_embd_head_k),
+                    ggml_row_size(q->type, n_embd_head_k * n_head),
                     ggml_row_size(q->type, n_embd_head_qk_nope));
 
             k_rope = ggml_view_3d(ctx0, kv_rope_compressed, n_embd_head_qk_rope, 1, n_tokens,
@@ -867,6 +887,14 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
         } else if (rope_cache) {
             q_rope = ggml_rope_fast(ctx0, q_rope, rope_cache);
             k_rope = ggml_rope_fast(ctx0, k_rope, rope_cache);
+        } else if (hparams.use_mrope()) {
+            // BailingMoe3-VL: mrope sections over the rotary part of Q/K
+            int sections[4];
+            std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+            q_rope = ggml_rope_multi(ctx0, q_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+            k_rope = ggml_rope_multi(ctx0, k_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
         } else {
             q_rope = ggml_rope_ext(ctx0, q_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                     ext_factor, attn_factor_scaled, beta_fast, beta_slow);
@@ -973,7 +1001,6 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                     : ggml_concat(ctx0, q_rope, q_nope, 0);
                 q = ggml_permute(ctx0, q, 0, 2, 1, 3);
                 cb(q, "q_concat", il);
-
                 ggml_build_forward_expand(gf, q);
 
                 for (int iter = 0; iter < n_head/n_max_head; ++iter) {
@@ -1032,7 +1059,23 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                     ggml_build_forward_expand(gf, cur);
 
                 }
+                mla_pp_params p;
+                p.gf = gf;
+                p.il = il;
+                p.q = q;
+                p.cache = kv_self.k_l[il];
+                p.wkv_b = model.layers[il].wkv_b;
+                p.mask = sparse_mask_fa;
+                p.dsa_last_full_sorted = use_dsa ? dsa_last_full_sorted : nullptr;
+                p.n_head = n_head;
+                p.n_embd_head_k = n_embd_head_qk_nope + n_embd_head_qk_rope;
+                p.n_embd_head_v = n_embd_head_v;
+                p.n_extra = n_embd_head_qk_rope;
+                p.kv_lora_rank = kv_lora_rank;
+                p.kq_scale = kq_scale;
+                p.force_flash_f32 = use_f32_attn_precision;
 
+                cur = build_mla_expanded_pp(p);
             }
             else {
 
@@ -1183,6 +1226,10 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
 
             }
 
+            if (model.layers[il].wqkv_gate) {
+                cur = build_mla_output_gate(lctx, ctx0, cur, input_normed, model.layers[il].wqkv_gate,
+                        n_embd_head_v, n_head, il, cb);
+            }
             ggml_build_forward_expand(gf, cur);
 
             cur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wo, cur);
@@ -1197,23 +1244,23 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
 
             // split into {n_head * n_embd_head_qk_nope, n_tokens}
             struct ggml_tensor * k_nope = ggml_view_3d(ctx0, kv, n_embd_head_qk_nope, n_head, n_tokens,
-                    ggml_row_size(kv->type, n_embd_head_qk_nope + hparams.n_embd_head_v_full),
-                    ggml_row_size(kv->type, n_head * (n_embd_head_qk_nope + hparams.n_embd_head_v_full)),
+                    ggml_row_size(kv->type, n_embd_head_qk_nope + n_embd_head_v),
+                    ggml_row_size(kv->type, n_head * (n_embd_head_qk_nope + n_embd_head_v)),
                     0);
             cb(k_nope, "k_nope", il);
 
             // and {n_head * n_embd_head_v, n_tokens}
-            struct ggml_tensor * v_states = ggml_view_3d(ctx0, kv, hparams.n_embd_head_v_full, n_head, n_tokens,
-                    ggml_row_size(kv->type, (n_embd_head_qk_nope + hparams.n_embd_head_v_full)),
-                    ggml_row_size(kv->type, (n_embd_head_qk_nope + hparams.n_embd_head_v_full)*n_head),
+            struct ggml_tensor * v_states = ggml_view_3d(ctx0, kv, n_embd_head_v, n_head, n_tokens,
+                    ggml_row_size(kv->type, (n_embd_head_qk_nope + n_embd_head_v)),
+                    ggml_row_size(kv->type, (n_embd_head_qk_nope + n_embd_head_v)*n_head),
                     ggml_row_size(kv->type, (n_embd_head_qk_nope)));
             cb(v_states, "v_states", il);
 
             v_states = ggml_cont(ctx0, v_states);
             cb(v_states, "v_states", il);
 
-            v_states = ggml_view_2d(ctx0, v_states, hparams.n_embd_head_v_full * n_head, n_tokens,
-                    ggml_row_size(kv->type, hparams.n_embd_head_v_full * n_head),
+            v_states = ggml_view_2d(ctx0, v_states, n_embd_head_v * n_head, n_tokens,
+                    ggml_row_size(kv->type, n_embd_head_v * n_head),
                     0);
             cb(v_states, "v_states", il);
 
@@ -1223,9 +1270,19 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
             struct ggml_tensor * k_states = ggml_concat(ctx0, k_nope, ggml_repeat(ctx0, k_rope, q_rope), 0);
             cb(k_states, "k_states", il);
 
-            cur = llm_build_kv(ctx0, lctx, kv_self, gf,
-                    model.layers[il].wo, NULL,
-                    k_states, v_states, q_states, KQ_mask, n_tokens, kv_head, n_kv, kq_scale, cb, il);
+            if (model.layers[il].wqkv_gate) {
+                cur = llm_build_kv(ctx0, lctx, kv_self, gf,
+                        nullptr, nullptr,
+                        k_states, v_states, q_states, KQ_mask, n_tokens, kv_head, n_kv, kq_scale, cb, il);
+                cur = build_mla_output_gate(lctx, ctx0, cur, input_normed, model.layers[il].wqkv_gate,
+                        n_embd_head_v, n_head, il, cb);
+                cur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wo, cur);
+                cb(cur, "kqv_out", il);
+            } else {
+                cur = llm_build_kv(ctx0, lctx, kv_self, gf,
+                        model.layers[il].wo, nullptr,
+                        k_states, v_states, q_states, KQ_mask, n_tokens, kv_head, n_kv, kq_scale, cb, il);
+            }
 
         }
     }
@@ -1234,8 +1291,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
 }
 
 ggml_cgraph * llm_build_context::build_deepseek2() {
-    const bool tp_mode = (model.split_mode == LLAMA_SPLIT_MODE_GRAPH ||
-                          model.split_mode == LLAMA_SPLIT_MODE_ATTN);
+    const bool tp_mode = model.split_mode == LLAMA_SPLIT_MODE_GRAPH;
 #ifdef GGML_USE_VULKAN
     const bool use_f32_attn_precision = true;
 #else
@@ -1427,7 +1483,24 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
         inpL = cur;
     }
 
-    cur = build_output(lctx, ctx0, inpL, model.output, model.output_norm, cb);
+    if (lctx.cparams.mtp) {
+        ggml_tensor * mtp_hidden = llm_build_norm(ctx0, inpL, hparams, model.output_norm,
+                nullptr, LLM_NORM_RMS, cb, -1);
+        cb(mtp_hidden, "result_norm", -1);
+        ggml_set_output(mtp_hidden);
+
+        if (n_outputs == 0) {
+            ggml_build_forward_expand(gf, mtp_hidden);
+            return gf;
+        }
+
+        if (mtp_hidden->ne[1] > n_outputs) {
+            mtp_hidden = ggml_get_rows(ctx0, mtp_hidden, build_inp_out_ids());
+        }
+        cur = build_output(lctx, ctx0, mtp_hidden, model.output, cb);
+    } else {
+        cur = build_output(lctx, ctx0, inpL, model.output, model.output_norm, cb);
+    }
     cb(cur, "result_output", -1);
 
     ggml_build_forward_expand(gf, cur);
@@ -1448,6 +1521,8 @@ struct ggml_tensor * llm_build_context::build_deepseek2_mtp(
 #endif
 
     const int il = hparams.n_layer - 1;
+    const bool emit_logits = lctx.cparams.mtp_op_type == MTP_OP_DRAFT_GEN ||
+                             lctx.cparams.mtp_op_type == MTP_OP_UPDATE_ACCEPTED;
 
     const uint32_t n_embd_head_k_mtp   = hparams.n_embd_head_k(il);
 
@@ -1476,6 +1551,10 @@ struct ggml_tensor * llm_build_context::build_deepseek2_mtp(
     cur = build_deepseek2_layer_attention(gf, il, cur, KQ_mask, inp_pos, nullptr,
                                                   kq_scale, attn_factor_scaled,
                                                   use_f32_attn_precision, false, false);
+
+    if (!emit_logits) {
+        return cur;
+    }
 
     // Residual + FFN
     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);

@@ -358,9 +358,10 @@ struct file_source::impl {
         }
 
         std::lock_guard<std::mutex> lock(ring_mutex);
+        const unsigned batch_limit = std::min<unsigned>(ring_entries, 64u);
         size_t first = 0;
         while (first < requests.size()) {
-            const unsigned count = unsigned(std::min<size_t>(ring_entries, requests.size() - first));
+            const unsigned count = unsigned(std::min<size_t>(batch_limit, requests.size() - first));
             const unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
             for (unsigned index = 0; index < count; ++index) {
                 const unsigned ring_index = (tail + index) & *sq_mask;
@@ -1281,13 +1282,45 @@ bool load_queue::next(completion & result, bool wait) {
     stats_.outstanding_bytes -= found->desc->bytes();
     found->desc.reset();
     found->state = phase::free;
+    std::vector<std::shared_ptr<const idle_notifier>> notifiers;
+    if (stats_.outstanding == 0) {
+        notifiers = take_idle_notifiers_locked();
+    }
     completion_changed_.notify_all();
+    lock.unlock();
+    for (const auto & notify : notifiers) {
+        (*notify)();
+    }
     return true;
 }
 
 load_queue::queue_stats load_queue::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+void load_queue::add_idle_notifier(std::weak_ptr<const idle_notifier> notifier) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    idle_notifiers_.erase(
+        std::remove_if(idle_notifiers_.begin(), idle_notifiers_.end(),
+            [](const std::weak_ptr<const idle_notifier> & item) { return item.expired(); }),
+        idle_notifiers_.end());
+    idle_notifiers_.push_back(std::move(notifier));
+}
+
+std::vector<std::shared_ptr<const load_queue::idle_notifier>> load_queue::take_idle_notifiers_locked() {
+    std::vector<std::shared_ptr<const idle_notifier>> active;
+    active.reserve(idle_notifiers_.size());
+    idle_notifiers_.erase(
+        std::remove_if(idle_notifiers_.begin(), idle_notifiers_.end(),
+            [&](const std::weak_ptr<const idle_notifier> & item) {
+                auto locked = item.lock();
+                if (!locked) return true;
+                active.push_back(std::move(locked));
+                return false;
+            }),
+        idle_notifiers_.end());
+    return active;
 }
 
 void load_queue::worker() {
@@ -1322,6 +1355,13 @@ read_ahead_queue::read_ahead_queue(ram_cache & cache, load_queue * demand, uint6
     : cache_(cache), demand_(demand), pass_byte_limit_(pass_byte_limit) {
     if (pass_byte_limit == 0 || pass_byte_limit > (1ULL << 30))
         throw std::invalid_argument("expert read-ahead pass budget must be in (0, 1 GiB]");
+    if (demand_) {
+        idle_notifier_ = std::make_shared<const load_queue::idle_notifier>([this]() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            changed_.notify_all();
+        });
+        demand_->add_idle_notifier(idle_notifier_);
+    }
     worker_ = std::thread(&read_ahead_queue::worker, this);
 }
 
@@ -1391,7 +1431,7 @@ void read_ahead_queue::worker() {
         changed_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
         if (stopping_) return;
         if (demand_ && demand_->stats().outstanding) {
-            changed_.wait_for(lock, std::chrono::milliseconds(1));
+            changed_.wait(lock);
             continue;
         }
         auto value = pending_.front();

@@ -35,6 +35,7 @@ int main() {
         hp.n_head_arr.fill(1);hp.n_head_kv_arr.fill(1);hp.n_embd_head_k_full=hp.n_embd_head_v_full=32;
         hp.recurrent_layer_arr.fill(false);hp.recurrent_layer_arr[0]=true;
         hp.ssm_d_state=128;hp.ssm_d_inner=2048;hp.ssm_dt_rank=8;hp.ssm_n_group=2;hp.ssm_d_conv=2;
+        hp.use_qnext_state_layout=true;
         hp.indexer_head_size=32;
         model.layers.resize(2);model.buft_layer.assign(2,llama_model::layer_buft(ggml_backend_cpu_buffer_type()));
         llama_context ctx(model);model.arch=LLM_ARCH_QWEN4EXP;

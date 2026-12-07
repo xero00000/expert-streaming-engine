@@ -93,8 +93,7 @@ int capture_routes(ggml_tensor * tensor, bool ask, void * user_data) {
     const bool wanted_head = std::getenv("ESE_LIFECYCLE_ASSERT_HEAD_F32") && std::strcmp(tensor->name, "result_output") == 0;
     if (wanted_head) {
         capture.invalid_head_precision |= tensor->op != GGML_OP_MUL_MAT || tensor->op_params[0] != GGML_PREC_F32 ||
-                !tensor->src[0] ||
-                (tensor->src[0]->type != GGML_TYPE_Q6_K && tensor->src[0]->type != GGML_TYPE_IQ4_XS);
+                !tensor->src[0] || tensor->src[0]->type != GGML_TYPE_Q6_K;
         if (!ask) {
             ++capture.head_ops;
             if (tensor->buffer && !ggml_backend_buffer_is_host(tensor->buffer)) ++capture.head_gpu_ops;
@@ -689,10 +688,9 @@ int main(int argc,char ** argv) {
                     transform(mode, 1);
                     const auto target = save_seq(ctx, 1);
                     const auto other_after = save_seq(ctx, 0);
-                    save_state_artifact(("shared-" + mode + "-target-sequence.bin").c_str(), target);
-                    save_state_artifact(("shared-" + mode + "-other-before-sequence.bin").c_str(), other_before);
-                    save_state_artifact(("shared-" + mode + "-other-sequence.bin").c_str(), other_after);
                     require(other_after == other_before, "shared transform changed other sequence snapshot");
+                    save_state_artifact(("shared-" + mode + "-target-sequence.bin").c_str(), target);
+                    save_state_artifact(("shared-" + mode + "-other-sequence.bin").c_str(), other_after);
                     compare((mode + "_shared_target").c_str(), private_control,
                             decode(ctx, model, capture, tokens[prefix], next, 1), false);
                     compare((mode + "_shared_other").c_str(), other_control, continuation(0), false);

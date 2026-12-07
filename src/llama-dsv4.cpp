@@ -24,7 +24,34 @@ static bool dsv4_cache_type_supported(ggml_type type) {
 
 // Per-step capture is limited to the eight-row CSA/LID ring.
 // TODO: Expand to a larger number
-static constexpr int DSV4_PER_STEP_MAX_STATE_ROWS = 8;
+static constexpr int64_t DSV4_IDX_SCORE_CHUNK       = 256;
+static constexpr int64_t DSV4_IDX_KQ_MAX_MIB        = 512;
+static constexpr int64_t DSV4_IDX_CHUNK_GRAPH_NODES = 12;
+
+int64_t llama_dsv4_idx_score_chunk(int64_t n_lid, int64_t n_indexer_head, int64_t n_stream) {
+    int64_t chunk = DSV4_IDX_SCORE_CHUNK;
+    while (chunk > 32 &&
+            n_lid*chunk*n_indexer_head*n_stream*(int64_t) sizeof(float) > (DSV4_IDX_KQ_MAX_MIB << 20)) {
+        chunk >>= 1;
+    }
+    return chunk;
+}
+
+int64_t llama_dsv4_idx_chunk_nodes(int64_t n_tokens, int64_t n_lid, int64_t n_indexer_head, int64_t n_stream, int64_t n_unfused) {
+    if (n_tokens <= 0 || n_unfused <= 0) {
+        return 0;
+    }
+    const int64_t chunk = llama_dsv4_idx_score_chunk(n_lid, n_indexer_head, n_stream);
+    if (chunk <= 0 || n_tokens <= chunk) {
+        return 0;
+    }
+    const int64_t n_chunks = (n_tokens + chunk - 1)/chunk;
+    return n_unfused*n_chunks*DSV4_IDX_CHUNK_GRAPH_NODES;
+}
+
+bool llama_dsv4_per_step_capture_active(const llama_context & ctx) {
+    return ctx.kv_self.ckpt.selected_spec_mode == LLAMA_SPEC_CKPT_PER_STEP && ctx.cparams.mtp_op_type == MTP_OP_NONE;
+}
 
 static bool dsv4_validate_cache_type(ggml_type type, int64_t width, const char * name) {
     if (!dsv4_cache_type_supported(type)) {

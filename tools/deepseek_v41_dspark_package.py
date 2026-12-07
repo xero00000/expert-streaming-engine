@@ -36,11 +36,18 @@ NAMES = {
 
 def repack_mxfp4(packed, scales):
     """Original adjacent nibbles -> GGML low-half/high-half 32-element blocks."""
+    if not isinstance(packed, np.ndarray) or packed.ndim != 2 or packed.dtype != np.uint8:
+        raise ValueError('packed weights must be a rank-2 uint8 array')
     rows, packed_width = packed.shape
+    if rows == 0 or packed_width == 0 or packed_width % 16 != 0:
+        raise ValueError('packed weights must be nonempty with byte width divisible by 16')
+    if not isinstance(scales, np.ndarray) or scales.ndim != 2 or scales.dtype != np.uint8:
+        raise ValueError('scales must be a rank-2 uint8 array')
+    if scales.shape != (rows, packed_width // 16):
+        raise ValueError('scales must have shape (rows, packed_width // 16)')
     codes = np.empty((rows, packed_width * 2), dtype=np.uint8)
     codes[:, 0::2], codes[:, 1::2] = packed & 15, packed >> 4
     codes = codes.reshape(rows, -1, 32)
-    assert scales.shape == codes.shape[:2]
     result = np.empty((*scales.shape, 17), dtype=np.uint8)
     result[:, :, 0] = scales
     result[:, :, 1:] = codes[:, :, :16] | (codes[:, :, 16:] << 4)
