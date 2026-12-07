@@ -363,6 +363,56 @@ static __global__ void fused_rms_norm_f32(const src_t * x, const float * y, floa
     }
 }
 
+template <int block_size, int vecs_per_thread, bool grouped>
+static __global__ void fused_rms_norm_f32_vec4(
+        const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int ngroups, const float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + (size_t) row * ncols);
+    float4 vx[vecs_per_thread];
+    float tmp = 0.0f;
+
+#pragma unroll
+    for (int v = 0; v < vecs_per_thread; ++v) {
+        const float4 xi = x4[tid + v * block_size];
+        vx[v] = xi;
+        tmp = fmaf(xi.x, xi.x, tmp);
+        tmp = fmaf(xi.y, xi.y, tmp);
+        tmp = fmaf(xi.z, xi.z, tmp);
+        tmp = fmaf(xi.w, xi.w, tmp);
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if constexpr (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        const int warp_id = tid / WARP_SIZE;
+        const int lane_id = tid % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float scale = rsqrtf(tmp / ncols + eps);
+    const float4 * y4 = reinterpret_cast<const float4 *>(y + (grouped ? (size_t) ncols * (row % ngroups) : 0));
+    float4 * dst4 = reinterpret_cast<float4 *>(dst + (size_t) row * ncols);
+
+#pragma unroll
+    for (int v = 0; v < vecs_per_thread; ++v) {
+        const float4 yi = y4[tid + v * block_size];
+        float4 out;
+        out.x = scale * yi.x * vx[v].x;
+        out.y = scale * yi.y * vx[v].y;
+        out.z = scale * yi.z * vx[v].z;
+        out.w = scale * yi.w * vx[v].w;
+        dst4[tid + v * block_size] = out;
+    }
+}
+
 template <int block_size, typename src_t>
 static __global__ void fused_grouped_rms_norm_f32(const src_t * x, const float * y, float * dst, const int ncols, int ngroups, const float eps) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
@@ -583,6 +633,21 @@ static void fused_rms_norm_f32_cuda(const src_t * x, const float * y, float * ds
             fused_norm_f32<1024><<<nrows, block_dims, 0, stream>>>(x, y, dst, ncols, eps);
         }
     } else {
+        if constexpr (std::is_same_v<src_t, float>) {
+            const bool aligned16 = ((((uintptr_t)x | (uintptr_t)y | (uintptr_t)dst) & 15) == 0);
+            if (aligned16 && ncols == 1024) {
+                fused_rms_norm_f32_vec4<256, 1, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps);
+                return;
+            }
+            if (aligned16 && ncols == 2048) {
+                fused_rms_norm_f32_vec4<256, 2, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps);
+                return;
+            }
+            if (aligned16 && ncols == 4096) {
+                fused_rms_norm_f32_vec4<256, 4, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps);
+                return;
+            }
+        }
         if (ncols < kBlockSize) {
             switch (ncols) {
                 case  32: fused_rms_norm_f32< 32><<<nrows,  32, 0, stream>>>(x, y, dst, ncols, eps); break;
@@ -609,6 +674,21 @@ static void fused_grouped_rms_norm_f32_cuda(const src_t * x, const float * y, fl
         const int ncols, const int nrows, const float eps, int ngroups, cudaStream_t stream) {
     constexpr int kBlockSize = 256;
     GGML_ASSERT(ncols % WARP_SIZE == 0);
+    if constexpr (std::is_same_v<src_t, float>) {
+        const bool aligned16 = ((((uintptr_t)x | (uintptr_t)y | (uintptr_t)dst) & 15) == 0);
+        if (aligned16 && ncols == 1024) {
+            fused_rms_norm_f32_vec4<256, 1, true><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, ngroups, eps);
+            return;
+        }
+        if (aligned16 && ncols == 2048) {
+            fused_rms_norm_f32_vec4<256, 2, true><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, ngroups, eps);
+            return;
+        }
+        if (aligned16 && ncols == 4096) {
+            fused_rms_norm_f32_vec4<256, 4, true><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, ngroups, eps);
+            return;
+        }
+    }
     if (ncols < kBlockSize) {
         switch (ncols) {
             case  32: fused_grouped_rms_norm_f32< 32><<<nrows,  32, 0, stream>>>(x, y, dst, ncols, ngroups, eps); break;

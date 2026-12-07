@@ -4424,14 +4424,13 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                     group.query_count != input.query_count || group.key_count != input.key_count ||
                     (input.uses_identity_order && !group.identity_order) || group.physical_rows.empty())
                 throw std::runtime_error("Qwen attention input shape changed");
-            for (auto * tensor : {input.causal_mask, input.block_pos, input.block_end,
-                    input.block_map, input.tail})
-                GGML_ASSERT(tensor && ggml_backend_buffer_is_host(tensor->buffer));
-            if (input.rows && input.rows->buffer) {
-                GGML_ASSERT(ggml_backend_buffer_is_host(input.rows->buffer));
-            }
-            if (input.tail_enabled && input.tail_enabled->buffer) {
-                GGML_ASSERT(ggml_backend_buffer_is_host(input.tail_enabled->buffer));
+            GGML_ASSERT(input.causal_mask && input.causal_mask->buffer &&
+                    ggml_backend_buffer_is_host(input.causal_mask->buffer));
+            for (auto * tensor : {input.block_pos, input.block_end, input.block_map,
+                    input.tail, input.rows, input.tail_enabled}) {
+                if (tensor && tensor->buffer) {
+                    GGML_ASSERT(ggml_backend_buffer_is_host(tensor->buffer));
+                }
             }
             if (input.rows && input.rows->buffer) {
                 auto * rows = static_cast<int32_t *>(input.rows->data);
@@ -4450,7 +4449,8 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
             } else {
                 std::fill_n(mask_f32, ggml_nelements(input.causal_mask), -INFINITY);
             }
-            auto * tails = static_cast<int32_t *>(input.tail->data);
+            auto * tails = (input.tail && input.tail->buffer)
+                    ? static_cast<int32_t *>(input.tail->data) : nullptr;
             auto * enabled = (input.tail_enabled && input.tail_enabled->buffer)
                     ? static_cast<float *>(input.tail_enabled->data) : nullptr;
             const int64_t ratio = input.block_map->ne[0];
@@ -4475,19 +4475,25 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                 }
                 const size_t tail_count = visible % ratio;
                 if (enabled) enabled[query] = tail_count ? 1 : 0;
-                for (int64_t tail = 0; tail < ratio - 1; ++tail)
-                    tails[query * (ratio - 1) + tail] = size_t(tail) < tail_count
-                            ? int32_t(visible - tail_count + tail) : (tail_count ? int32_t(visible - tail_count) : -1);
+                if (tails) {
+                    for (int64_t tail = 0; tail < ratio - 1; ++tail)
+                        tails[query * (ratio - 1) + tail] = size_t(tail) < tail_count
+                                ? int32_t(visible - tail_count + tail) : (tail_count ? int32_t(visible - tail_count) : -1);
+                }
             }
-            auto * starts = static_cast<int32_t *>(input.block_pos->data);
-            auto * ends = static_cast<int32_t *>(input.block_end->data);
-            auto * map = static_cast<int32_t *>(input.block_map->data);
-            for (int64_t block = 0; block < input.block_map->ne[1]; ++block) {
-                const size_t first = size_t(block * ratio);
-                starts[block] = first < group.physical_rows.size() ? kv_self.cells[group.physical_rows[first]].pos : 0;
-                ends[block] = int32_t((block + 1) * ratio - 1);
-                for (int64_t offset = 0; offset < ratio; ++offset)
-                    map[block * ratio + offset] = int32_t(block * ratio + offset);
+            if (input.block_pos && input.block_pos->buffer &&
+                input.block_end && input.block_end->buffer &&
+                input.block_map && input.block_map->buffer) {
+                auto * starts = static_cast<int32_t *>(input.block_pos->data);
+                auto * ends = static_cast<int32_t *>(input.block_end->data);
+                auto * map = static_cast<int32_t *>(input.block_map->data);
+                for (int64_t block = 0; block < input.block_map->ne[1]; ++block) {
+                    const size_t first = size_t(block * ratio);
+                    starts[block] = first < group.physical_rows.size() ? kv_self.cells[group.physical_rows[first]].pos : 0;
+                    ends[block] = int32_t((block + 1) * ratio - 1);
+                    for (int64_t offset = 0; offset < ratio; ++offset)
+                        map[block * ratio + offset] = int32_t(block * ratio + offset);
+                }
             }
             input.physical_rows = group.physical_rows;
         }
