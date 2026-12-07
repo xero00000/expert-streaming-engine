@@ -2712,7 +2712,12 @@ llm_expert_gating_func_type   gating_op,
                     auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur,
                             qwen4exp_explicit_arithmetic(lctx) ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
                     cb(shared_gate, "shared_expert_gate", il);
-                    if (shared_gate->ne[1] == 1) {
+                    if (shared_gate->ne[0] == 1 &&
+                        shared_gate->ne[1] == shared_out->ne[1] &&
+                        shared_gate->ne[2] == shared_out->ne[2] &&
+                        shared_gate->ne[3] == shared_out->ne[3] &&
+                        shared_gate->type == GGML_TYPE_F32 &&
+                        shared_out->type == GGML_TYPE_F32) {
                         shared_out = ggml_fused_mul_unary(ctx, shared_gate, shared_out, GGML_UNARY_OP_SIGMOID);
                     } else {
                         shared_gate = ggml_sigmoid(ctx, shared_gate);

@@ -13986,7 +13986,15 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 backends.insert(copy.backend);
             }
         }
-        for (auto * backend : backends) ggml_backend_synchronize(backend);
+        // For direct partial-accept restores (step >= 0), the async D2D copies
+        // are ordered on each backend's stream ahead of any subsequent decode
+        // graph on this context, allowing them to overlap with MTP drafting on
+        // the separate MTP context stream. Base restores (step < 0) and shadow
+        // restores still synchronize eagerly for callers that inspect state
+        // directly.
+        if (!(step >= 0 && direct)) {
+            for (auto * backend : backends) ggml_backend_synchronize(backend);
+        }
     }
     const llama_pos end = n_past + step + 1;
     if (!llama_kv_cache_seq_rm(&ctx, seq_id, end, -1)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;

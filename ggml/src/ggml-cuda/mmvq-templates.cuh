@@ -768,8 +768,10 @@ static __device__ void k_fused_mul_mat_vec_q(
 
 template <ggml_type type, int ncols_y, int nwarps>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
-// tell the compiler to use as many registers as it wants, see nwarps definition below
-__launch_bounds__((nwarps == 1 ? 4 : nwarps)*WARP_SIZE, 1)
+// Cap Q6_K ncols_y=2..4 nwarps=4 to <=64 regs/thread (8 blocks/SM = 32 warps/SM on sm_75/sm_86)
+// to boost output.weight DRAM MLP; other types use unrestricted register budgets.
+__launch_bounds__((nwarps == 1 ? 4 : nwarps)*WARP_SIZE,
+    (type == GGML_TYPE_Q6_K && nwarps == 4 && ncols_y >= 2 && ncols_y <= 4) ? 8 : 1)
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 static __global__ void mul_mat_vec_q(
     const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
