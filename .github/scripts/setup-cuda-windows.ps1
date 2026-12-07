@@ -1,16 +1,16 @@
 $ErrorActionPreference = "Stop"
 
-$cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4"
-$downloadRoot = Join-Path $env:RUNNER_TEMP "ese-cuda-12.4"
+$cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+$downloadRoot = Join-Path $env:RUNNER_TEMP "ese-cuda-12.8"
 New-Item -ItemType Directory -Force -Path $cudaRoot, $downloadRoot | Out-Null
 
 $packages = @(
-    @("cuda_cudart", "12.4.127"),
-    @("cuda_nvcc", "12.4.131"),
-    @("cuda_nvrtc", "12.4.127"),
-    @("libcublas", "12.4.5.8"),
-    @("cuda_cccl", "12.4.127"),
-    @("visual_studio_integration", "12.4.127")
+    @("cuda_cudart", "12.8.90"),
+    @("cuda_nvcc", "12.8.93"),
+    @("cuda_nvrtc", "12.8.93"),
+    @("libcublas", "12.8.4.1"),
+    @("cuda_cccl", "12.8.90"),
+    @("visual_studio_integration", "12.8.90")
 )
 
 foreach ($package in $packages) {
@@ -32,7 +32,7 @@ foreach ($package in $packages) {
 }
 
 Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH=$cudaRoot"
-Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH_V12_4=$cudaRoot"
+Add-Content -Path $env:GITHUB_ENV -Value "CUDA_PATH_V12_8=$cudaRoot"
 Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $cudaRoot "bin")
 
 & (Join-Path $cudaRoot "bin\nvcc.exe") --version
