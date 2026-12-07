@@ -543,24 +543,47 @@ void llama_sample_repetition_penalties_impl(
         token_count[last_tokens[i]]++;
     }
 
-    // Apply frequency and presence penalties to the candidates
-    for (size_t i = 0; i < candidates->size; ++i) {
-        const auto token_iter = token_count.find(candidates->data[i].id);
-        if (token_iter == token_count.end()) {
-            continue;
+    // Fast O(|token_count|) path when candidates are in identity ID order (standard before top-k/sort).
+    bool identity_direct = true;
+    for (const auto & kv : token_count) {
+        const llama_token tok = kv.first;
+        if (tok < 0 || (size_t) tok >= candidates->size || candidates->data[tok].id != tok) {
+            identity_direct = false;
+            break;
         }
-
-        const int count = token_iter->second;
-
-        // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
-        // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (candidates->data[i].logit <= 0) {
-            candidates->data[i].logit *= penalty_repeat;
-        } else {
-            candidates->data[i].logit /= penalty_repeat;
+    }
+    if (identity_direct) {
+        for (const auto & kv : token_count) {
+            const llama_token tok = kv.first;
+            const int count = kv.second;
+            float & logit = candidates->data[tok].logit;
+            if (logit <= 0) {
+                logit *= penalty_repeat;
+            } else {
+                logit /= penalty_repeat;
+            }
+            logit -= float(count) * penalty_freq + float(count > 0) * penalty_present;
         }
+    } else {
+        // Apply frequency and presence penalties to the candidates
+        for (size_t i = 0; i < candidates->size; ++i) {
+            const auto token_iter = token_count.find(candidates->data[i].id);
+            if (token_iter == token_count.end()) {
+                continue;
+            }
 
-        candidates->data[i].logit -= float(count) * penalty_freq + float(count > 0) * penalty_present;
+            const int count = token_iter->second;
+
+            // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
+            // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
+            if (candidates->data[i].logit <= 0) {
+                candidates->data[i].logit *= penalty_repeat;
+            } else {
+                candidates->data[i].logit /= penalty_repeat;
+            }
+
+            candidates->data[i].logit -= float(count) * penalty_freq + float(count > 0) * penalty_present;
+        }
     }
 
     candidates->sorted = false;

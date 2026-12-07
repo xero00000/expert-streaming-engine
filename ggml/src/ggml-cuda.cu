@@ -6365,7 +6365,28 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #ifdef USE_CUDA_GRAPH
 
 static inline const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // Include graph structure and boundary shapes in the key so graphs rebuilt
+    // in the same scheduler arena with different token counts (e.g. MTP
+    // n_tokens=1 vs 2 vs 3) keep distinct CUDA graphs instead of colliding and
+    // tripping the consecutive-update disable threshold.
+    uint64_t h = (uint64_t)(uintptr_t) cgraph->nodes[0];
+    auto mix = [&h](uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix((uint64_t) cgraph->n_nodes);
+    if (cgraph->n_nodes > 0) {
+        const ggml_tensor * first = cgraph->nodes[0];
+        const ggml_tensor * last  = cgraph->nodes[cgraph->n_nodes - 1];
+        const ggml_tensor * mid   = cgraph->nodes[cgraph->n_nodes / 2];
+        for (const ggml_tensor * t : {first, mid, last}) {
+            mix((uint64_t) t->op);
+            mix((uint64_t) t->ne[0]);
+            mix((uint64_t) t->ne[1]);
+            mix((uint64_t) t->ne[2]);
+        }
+    }
+    if (h == 0) h = 1;
+    return (const void *)(uintptr_t) h;
 }
 
 static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & ctx, const void * key) {
@@ -6571,7 +6592,9 @@ static bool ggml_graph_node_has_matching_properties(ggml_tensor * node, ggml_gra
     // In particular, reusing the same allocation for RoPE with a different
     // theta/YaRN configuration must update the CUDA graph. Comparing only
     // SCALE/LATENT_ATTN silently replayed the preceding rotation parameters.
-    if (memcmp(graph_node_properties->op_params, node->op_params, GGML_MAX_OP_PARAMS) != 0) {
+    // GGML_OP_VIEW is a pointer-offset noop storing view_offs in op_params;
+    // any non-CPY consumer that reads a shifted view will mismatch src_address.
+    if (node->op != GGML_OP_VIEW && memcmp(graph_node_properties->op_params, node->op_params, GGML_MAX_OP_PARAMS) != 0) {
         return false;
     }
 
@@ -6691,13 +6714,28 @@ static bool is_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph *
     }
 
     // Loop over nodes in GGML graph to determine if CUDA graph update is required
-    // and store properties to allow this comparison for the next token
+    // and store properties to allow this comparison for the next token.
+    // Use ggml_graph_node_has_matching_properties when an instance already exists
+    // so rebuilt graphs that only advance GGML_OP_CPY KV-cache destinations reuse
+    // cpy_dest_ptrs indirection instead of recapturing on every step.
+    const bool check_existing = graph->instance != nullptr && !cuda_graph_update_required;
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_graph_node_properties new_props;
-        set_ggml_graph_node_properties(cgraph->nodes[i], &new_props);
-        if (memcmp(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props)) != 0) {
-            cuda_graph_update_required = true;
-            memcpy(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props));
+        ggml_tensor * node = cgraph->nodes[i];
+        const bool is_last = (i == cgraph->n_nodes - 1);
+        if (check_existing) {
+            const bool matched = ggml_graph_node_has_matching_properties(node, &graph->ggml_graph_properties[i])
+                && (!is_last || node->data == graph->ggml_graph_properties[i].node_address);
+            if (!matched) {
+                cuda_graph_update_required = true;
+                set_ggml_graph_node_properties(node, &graph->ggml_graph_properties[i]);
+            }
+        } else {
+            ggml_graph_node_properties new_props;
+            set_ggml_graph_node_properties(node, &new_props);
+            if (memcmp(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props)) != 0) {
+                cuda_graph_update_required = true;
+                memcpy(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props));
+            }
         }
     }
 

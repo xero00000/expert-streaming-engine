@@ -283,6 +283,7 @@ struct common_speculative_state_mtp : public common_speculative_state {
     }
     // For Gemma 4 external MTP assistant: draft positions are held constant
     bool constant_draft_positions = false;
+    bool need_draft_prob = true;
     int n_embd = 0;
     std::unordered_map<llama_seq_id, std::vector<float>> target_hidden_by_seq;
     std::unordered_map<llama_seq_id, mtp_last_embd> draft_cache_by_seq;
@@ -2244,8 +2245,13 @@ bool common_speculative_prepare_mtp_runtime(
     params.cparams_dft.embeddings  = true;
     // MTP requests logits for at most one token per sequence (never the full ubatch),
     // so capping worst_case_tokens avoids reserving a full-ubatch vocab logits arena in VRAM.
+    // Also cap n_ubatch to 256 so the 1-layer MTP context does not reserve oversized
+    // intermediate activation buffers on the output GPU during prompt warmup.
     if (params.cparams_dft.worst_case_tokens <= 0) {
         params.cparams_dft.worst_case_tokens = std::max<int32_t>(1, (int32_t) params.cparams_dft.n_seq_max);
+    }
+    if (params.cparams_dft.n_ubatch > 256) {
+        params.cparams_dft.n_ubatch = 256;
     }
 
     return true;
@@ -3442,7 +3448,10 @@ static int32_t mtp_accept_batch(
         if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, last.embd.data(), last.embd.size())) {
             return -1;
         }
-        last.last_id = common_sampler_sample_speculative(nullptr, state.ctx_mtp, accepted_batch.n_tokens - 1, &last.prob);
+        last.prob = 1.0f;
+        last.last_id = common_sampler_sample_speculative(
+                nullptr, state.ctx_mtp, accepted_batch.n_tokens - 1,
+                state.need_draft_prob ? &last.prob : nullptr);
     }
 
     return 0;
@@ -3741,6 +3750,10 @@ std::vector<llama_token> mtp_speculative_gen_draft(
 
         drafts.push_back(id_next);
 
+        if (i + 1 >= n_draft) {
+            break;
+        }
+
         const float * emb = llama_get_embeddings_ith(ctx, 0);
         if (!emb) {
             break;
@@ -3882,6 +3895,16 @@ common_speculative_round_result common_speculative_run_round(
         common_sampler_accept(sampler, ctx, result.sampled_before, true);
     }
     result.sampled_before_ready = true;
+
+    if (auto * mtp_state = common_speculative_get_mtp_state(spec); mtp_state != nullptr) {
+        bool need_prob = params.p_min > 0.0f;
+        for (const auto & stage : params.stages) {
+            if (stage.type == COMMON_SPECULATIVE_TYPE_MTP && stage.has_p_min_override()) {
+                need_prob = need_prob || stage.p_min > 0.0f;
+            }
+        }
+        mtp_state->need_draft_prob = need_prob;
+    }
 
     auto draft_result = common_speculative_draft_ex(
         spec,

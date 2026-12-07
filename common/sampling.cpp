@@ -507,6 +507,11 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+__attribute__((target("avx2")))
+static bool common_sampler_speculative_top1_avx2(const float * logits, const int n_vocab, int & best_id, float & max_val);
+#endif
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -520,6 +525,86 @@ static llama_token llama_sampling_sample_impl(
     const float   mirostat_tau    = params.mirostat_tau;
     const float   mirostat_eta    = params.mirostat_eta;
     const float   adaptive_target = params.adaptive_target;
+
+    // Fast AVX2 greedy path: avoids materializing a full n_vocab llama_token_data
+    // array (~3 MB for 248K vocab) when sampling greedily with temp == 0.0f.
+    if (temp == 0.0f &&
+        ctx_cfg == nullptr &&
+        ctx_sampling->grammar == nullptr &&
+        ctx_sampling->rbudget == nullptr &&
+        params.n_probs == 0 &&
+        ctx_sampling->elb_states.size() <= ctx_sampling->elb_idx &&
+        (ctx_sampling->server_biases == nullptr ||
+         (int) ctx_sampling->server_biases->size() != llama_n_vocab(llama_get_model(ctx_main)))) {
+        const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
+        float * logits = llama_get_logits_ith(ctx_main, idx);
+        for (const auto & kv : params.logit_bias) {
+            logits[kv.first] += kv.second;
+        }
+
+        const int32_t penalty_last_n  = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
+        const float   penalty_repeat  = params.penalty_repeat;
+        const float   penalty_freq    = params.penalty_freq;
+        const float   penalty_present = params.penalty_present;
+        const bool    has_penalties   = penalty_last_n != 0 &&
+            (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
+
+        std::vector<std::pair<llama_token, float>> saved_logits;
+        if (has_penalties) {
+            const auto & penalty_tokens = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : ctx_sampling->prev;
+            const int n_used = std::min((int) penalty_tokens.size(), penalty_last_n);
+            if (n_used > 0) {
+                const llama_token nl_token = params.penalize_nl ? LLAMA_TOKEN_NULL : llama_token_nl(llama_get_model(ctx_main));
+                std::unordered_map<llama_token, int> token_count;
+                token_count.reserve(n_used);
+                const llama_token * ptr = penalty_tokens.data() + penalty_tokens.size() - n_used;
+                for (int i = 0; i < n_used; ++i) {
+                    const llama_token tok = ptr[i];
+                    if (tok >= 0 && tok < n_vocab && tok != nl_token) {
+                        token_count[tok]++;
+                    }
+                }
+                saved_logits.reserve(token_count.size());
+                for (const auto & kv : token_count) {
+                    const llama_token tok = kv.first;
+                    const int count = kv.second;
+                    saved_logits.emplace_back(tok, logits[tok]);
+                    float v = logits[tok];
+                    if (v <= 0.0f) {
+                        v *= penalty_repeat;
+                    } else {
+                        v /= penalty_repeat;
+                    }
+                    v -= float(count) * penalty_freq + float(count > 0) * penalty_present;
+                    logits[tok] = v;
+                }
+            }
+        }
+
+        int best_id = 0;
+        float max_val = logits[0];
+        bool found = false;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        if (has_avx2) {
+            found = common_sampler_speculative_top1_avx2(logits, n_vocab, best_id, max_val);
+        }
+#endif
+        if (!found) {
+            for (int i = 1; i < n_vocab; ++i) {
+                if (logits[i] > max_val) {
+                    max_val = logits[i];
+                    best_id = i;
+                }
+            }
+        }
+
+        for (const auto & kv : saved_logits) {
+            logits[kv.first] = kv.second;
+        }
+        ctx_sampling->n_valid = 0;
+        return best_id;
+    }
 
     std::vector<float> original_logits;
     llama_sampling_prepare(ctx_sampling, ctx_main, ctx_cfg, idx, /* grammar_first= */ grammar_first, &original_logits);
@@ -810,7 +895,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
-    auto old_bias = gsmpl->params.logit_bias;
+    std::unordered_map<llama_token, float> old_bias;
+    if (positional_ban) {
+        old_bias = gsmpl->params.logit_bias;
+    }
     size_t i = 0;
     for (; i < draft.size(); i++) {
         update_logit_bias(gsmpl, positional_ban, i);

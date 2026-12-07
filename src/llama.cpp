@@ -4353,19 +4353,30 @@ std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_la
         if (result.empty() || result.back().sequence != sequence) {
             llama_context::qwen4exp_attention_input group;
             group.sequence = sequence; group.first_query = query;
-            for (uint32_t row = 0; row < kv.n; ++row) {
-                if (kv.cells[row].pos >= 0 && kv.cells[row].has_seq_id(sequence))
-                    group.physical_rows.push_back(int32_t(row));
-            }
+            group.physical_rows.reserve(kv.n);
             const auto order = [&](int32_t row) {
                 return kv.cells[row].qwen4exp_order >= 0 ? kv.cells[row].qwen4exp_order : int64_t(kv.cells[row].pos);
             };
-            std::sort(group.physical_rows.begin(), group.physical_rows.end(), [&](int32_t a, int32_t b) {
-                return order(a) < order(b);
-            });
-            for (size_t i = 1; i < group.physical_rows.size(); ++i) {
-                if (order(group.physical_rows[i - 1]) == order(group.physical_rows[i]))
-                    throw std::runtime_error("Qwen attention cache contains duplicate chronological token order");
+            bool already_sorted = true;
+            int64_t prev_order = INT64_MIN;
+            for (uint32_t row = 0; row < kv.n; ++row) {
+                if (kv.cells[row].pos >= 0 && kv.cells[row].has_seq_id(sequence)) {
+                    const int64_t cur_order = order(int32_t(row));
+                    if (!group.physical_rows.empty() && cur_order <= prev_order) {
+                        already_sorted = false;
+                    }
+                    prev_order = cur_order;
+                    group.physical_rows.push_back(int32_t(row));
+                }
+            }
+            if (!already_sorted) {
+                std::sort(group.physical_rows.begin(), group.physical_rows.end(), [&](int32_t a, int32_t b) {
+                    return order(a) < order(b);
+                });
+                for (size_t i = 1; i < group.physical_rows.size(); ++i) {
+                    if (order(group.physical_rows[i - 1]) == order(group.physical_rows[i]))
+                        throw std::runtime_error("Qwen attention cache contains duplicate chronological token order");
+                }
             }
             group.key_count = reservation_rows > 0 ? reservation_rows :
                     int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(group.physical_rows.size(), padding))));
@@ -9343,7 +9354,8 @@ static ggml_status llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
                   int   n_threads,
-                 bool   single_token_decode = false) {
+                 bool   single_token_decode = false,
+                 bool   refresh_budgets = true) {
 #ifdef GGML_USE_METAL
     if (ggml_backend_is_metal(lctx.backend_metal)) {
         ggml_backend_metal_set_n_cb(lctx.backend_metal, n_threads);
@@ -9362,7 +9374,7 @@ static ggml_status llama_graph_compute(
                 lctx.model.expert_sidecar_only);
     }
 
-    if(!llama_refresh_compute_budgets(lctx)) return GGML_STATUS_ALLOC_FAILED;
+    if (refresh_budgets && !llama_refresh_compute_budgets(lctx)) return GGML_STATUS_ALLOC_FAILED;
     const bool periodic_tg_eligible = single_token_decode && !lctx.cparams.warmup && lctx.moe_cache;
     if (lctx.moe_cache) lctx.moe_cache->begin_compute(periodic_tg_eligible);
     const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
@@ -9831,7 +9843,11 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
             tim1 = ggml_time_us();
 #endif
-            if (!llama_refresh_compute_budgets(lctx) || !ggml_backend_sched_alloc_graph(lctx.sched, gf)) return GGML_STATUS_ALLOC_FAILED;
+            if (!ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
+                if (!llama_refresh_compute_budgets(lctx) || !ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
+                    return GGML_STATUS_ALLOC_FAILED;
+                }
+            }
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
             printf("sched_alloc_graph(...): %d us\n", int(tim2-tim1));
@@ -9937,7 +9953,7 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
-        const auto graph_status = llama_graph_compute(lctx, gf, n_threads);
+        const auto graph_status = llama_graph_compute(lctx, gf, n_threads, false, lctx.moe_cache != nullptr);
         if (graph_status != GGML_STATUS_SUCCESS) {
             // An aborted/failed graph has no completed outputs or PLE history
             // to commit. The caller must restore its checkpoint before replay.
@@ -10067,73 +10083,8 @@ static int llama_decode_internal(
                 res = nullptr;
             }
         }
-        if (res) {
-#if IK_PRINT_TIMING
-            tim1 = ggml_time_us();
-#endif
-            // Do not process logits if MTP is only updating the KV cache.
-            if (cparams.mtp_op_type != MTP_OP_WARMUP) { // && cparams.mtp_op_type != MTP_OP_UPDATE_ACCEPTED) {
-                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(lctx.sched, res);
-                GGML_ASSERT(backend_res != nullptr);
-                GGML_ASSERT(lctx.logits != nullptr);
-
-                float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
-                const int32_t n_outputs_new = lctx.n_outputs;
-
-                if (n_outputs_new) {
-                    GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
-                    GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
-
-                    if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
-                        int32_t i_out = 0;
-                        if (u_batch.logits && !embd_pooled) {
-                            for (uint32_t i = 0; i < n_tokens; i++) {
-                                if (u_batch.logits[i]) {
-                                    ggml_backend_tensor_get_async(backend_res, res, logits_out + i_out*n_vocab, i*n_vocab*sizeof(float), n_vocab*sizeof(float));
-                                    i_out++;
-                                }
-                            }
-                        } else if (cur_token + n_tokens >= n_tokens_all) {
-                            ggml_backend_tensor_get_async(backend_res, res, logits_out, (n_tokens - 1)*n_vocab*sizeof(float), n_vocab*sizeof(float));
-                        }
-                    } else {
-                        ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
-                    }
-                    if (model.arch == LLM_ARCH_QWEN4EXP) {
-                        const llama_seq_id seq = llama_qwen4exp_batch_seq(u_batch);
-                        GGML_ASSERT(seq >= 0 && size_t(seq) < lctx.qwen4exp_last_logit_pos.size());
-                        int last_input = int(n_tokens) - 1;
-                        if (u_batch.logits && !embd_pooled) {
-                            while (last_input >= 0 && !u_batch.logits[last_input]) --last_input;
-                        }
-                        GGML_ASSERT(last_input >= 0);
-                        // Reuse the single D2H transfer into logits_out instead of issuing
-                        // duplicate PCIe transfers for last_logits and prefix_logits.
-                        ggml_backend_synchronize(backend_res);
-                        std::memcpy(lctx.qwen4exp_last_logits.data() + size_t(seq) * n_vocab,
-                                logits_out + size_t(n_outputs_new - 1) * n_vocab,
-                                size_t(n_vocab) * sizeof(float));
-                        lctx.qwen4exp_last_logit_pos[seq] = u_batch.pos[last_input];
-                        if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
-                            auto & ckpt = kv_self.ckpt;
-                            GGML_ASSERT(n_outputs_new == int32_t(n_tokens) && res->ne[1] == n_tokens);
-                            GGML_ASSERT(ckpt.qwen4exp_prefix_tokens[seq] + int32_t(n_tokens) <= ckpt.per_step_max_allocated);
-                            float * saved = ckpt.qwen4exp_prefix_logits.data() +
-                                    (size_t(seq) * ckpt.per_step_max_allocated + ckpt.qwen4exp_prefix_tokens[seq]) * n_vocab;
-                            std::memcpy(saved, logits_out, size_t(n_outputs_new) * n_vocab * sizeof(float));
-                            ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
-                        }
-                    }
-                }
-            }
-#if IK_PRINT_TIMING
-            tim2 = ggml_time_us();
-            printf("get_result(...): %d us\n", int(tim2-tim1));
-#endif
-        }
-
-        // extract embeddings
-        //if (embd && (cparams.mtp_op_type == MTP_OP_NONE || cparams.mtp_op_type == MTP_OP_DRAFT_GEN)) {
+        // Queue async embedding D2H before any synchronous logits copy so both
+        // transfers overlap on the device stream.
         if (embd && cparams.mtp_op_type != MTP_OP_WARMUP) {
 #if IK_PRINT_TIMING
             tim1 = ggml_time_us();
@@ -10180,6 +10131,72 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
             printf("get_embedding(...): %d us\n", int(tim2-tim1));
+#endif
+        }
+        if (res) {
+#if IK_PRINT_TIMING
+            tim1 = ggml_time_us();
+#endif
+            // Do not process logits if MTP is only updating the KV cache.
+            if (cparams.mtp_op_type != MTP_OP_WARMUP) { // && cparams.mtp_op_type != MTP_OP_UPDATE_ACCEPTED) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(lctx.sched, res);
+                GGML_ASSERT(backend_res != nullptr);
+                GGML_ASSERT(lctx.logits != nullptr);
+
+                float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
+                const int32_t n_outputs_new = lctx.n_outputs;
+
+                if (n_outputs_new) {
+                    GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
+                    GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
+
+                    if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
+                        int32_t i_out = 0;
+                        if (u_batch.logits && !embd_pooled) {
+                            for (uint32_t i = 0; i < n_tokens; i++) {
+                                if (u_batch.logits[i]) {
+                                    ggml_backend_tensor_get_async(backend_res, res, logits_out + i_out*n_vocab, i*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                                    i_out++;
+                                }
+                            }
+                        } else if (cur_token + n_tokens >= n_tokens_all) {
+                            ggml_backend_tensor_get_async(backend_res, res, logits_out, (n_tokens - 1)*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                        }
+                    } else {
+                        ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
+                    }
+                    // MTP draft/update contexts never participate in target prefix rollback
+                    // or state serialization, so skip the synchronous 1 MB last-logits copy.
+                    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_op_type == MTP_OP_NONE) {
+                        const llama_seq_id seq = llama_qwen4exp_batch_seq(u_batch);
+                        GGML_ASSERT(seq >= 0 && size_t(seq) < lctx.qwen4exp_last_logit_pos.size());
+                        int last_input = int(n_tokens) - 1;
+                        if (u_batch.logits && !embd_pooled) {
+                            while (last_input >= 0 && !u_batch.logits[last_input]) --last_input;
+                        }
+                        GGML_ASSERT(last_input >= 0);
+                        // Reuse the single D2H transfer into logits_out instead of issuing
+                        // duplicate PCIe transfers for last_logits and prefix_logits.
+                        ggml_backend_synchronize(backend_res);
+                        std::memcpy(lctx.qwen4exp_last_logits.data() + size_t(seq) * n_vocab,
+                                logits_out + size_t(n_outputs_new - 1) * n_vocab,
+                                size_t(n_vocab) * sizeof(float));
+                        lctx.qwen4exp_last_logit_pos[seq] = u_batch.pos[last_input];
+                        if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
+                            auto & ckpt = kv_self.ckpt;
+                            GGML_ASSERT(n_outputs_new == int32_t(n_tokens) && res->ne[1] == n_tokens);
+                            GGML_ASSERT(ckpt.qwen4exp_prefix_tokens[seq] + int32_t(n_tokens) <= ckpt.per_step_max_allocated);
+                            float * saved = ckpt.qwen4exp_prefix_logits.data() +
+                                    (size_t(seq) * ckpt.per_step_max_allocated + ckpt.qwen4exp_prefix_tokens[seq]) * n_vocab;
+                            std::memcpy(saved, logits_out, size_t(n_outputs_new) * n_vocab * sizeof(float));
+                            ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
+                        }
+                    }
+                }
+            }
+#if IK_PRINT_TIMING
+            tim2 = ggml_time_us();
+            printf("get_result(...): %d us\n", int(tim2-tim1));
 #endif
         }
         // persist the multi-head MTP carries (each head's output at the last committed row)
