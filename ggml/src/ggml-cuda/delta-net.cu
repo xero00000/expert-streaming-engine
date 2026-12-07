@@ -500,38 +500,6 @@ static void delta_net_f32_cuda(
     CUDA_CHECK(cudaGetLastError());
 }
 
-// PATH D1 helper: de-interleave v from ik_llama's interleaved SSM buffer.
-// ik_llama's qwen3-next graph builder stores v interleaved with the z gate:
-//   source layout: [S_v, n_tokens, H_v, n_seqs]  (dim1=n_tokens, dim2=H_v)
-//   nb = [4, S_v*4, S_v*n_tokens*4, 2*S_v*n_tokens*H_v*4]  <- nb[3] is 2x tight
-// Output layout: [S_v, H_v, n_tokens, n_seqs] contiguous (what chunked expects)
-//   nb_tight = [4, S_v*4, S_v*H_v*4, S_v*H_v*n_tokens*4]
-// One thread per output element. Total elements = S_v * H_v * n_tokens * n_seqs.
-__global__ void extract_v_interleaved(
-    const float * __restrict__ src,   // original v buffer (interleaved)
-    float       * __restrict__ dst,   // tight output buffer
-    int64_t S_v, int64_t H_v, int64_t n_tokens, int64_t n_seqs,
-    int64_t src_nb1,   // token stride in floats  (= S_v)
-    int64_t src_nb2,   // head stride in floats   (= S_v * n_tokens)
-    int64_t src_nb3    // seq stride in floats    (= 2 * S_v * n_tokens * H_v, interleaved)
-) {
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t total = S_v * H_v * n_tokens * n_seqs;
-    if (idx >= total) return;
-
-    // Decode flat index into (d, h, t, s) for the tight [S_v, H_v, n_tokens, n_seqs] layout
-    const int64_t d = idx % S_v;
-    const int64_t h = (idx / S_v) % H_v;
-    const int64_t t = (idx / (S_v * H_v)) % n_tokens;
-    const int64_t s = idx / (S_v * H_v * n_tokens);
-
-    // Read from source using ik_llama's original strides:
-    //   src layout: [S_v, n_tokens, H_v, n_seqs]
-    //   index: s * src_nb3 + h * src_nb2 + t * src_nb1 + d
-    const int64_t src_idx = s * src_nb3 + h * src_nb2 + t * src_nb1 + d;
-    dst[idx] = src[src_idx];
-}
-
 void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];  // q
     const ggml_tensor * src1 = dst->src[1];  // k
@@ -619,68 +587,24 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // Do not mistake [tokens, 1, heads, sequences] scalar decay for per-key
     // KDA when tokens == head_dim. KDA also has a full token axis.
     const bool kda = src3->ne[0] == head_dim && src3->ne[1] == n_tokens;
-    // 2026-05-26: ggml_are_same_stride() checks ALL nb[i] including trivial
-    // dims (size 1). After our permute alignment, g and beta have identical
-    // strides EXCEPT nb[0] (which is 256 vs 128 in our shape [1,n_tokens,H_v,1])
-    // — and ne[0]=1 means that stride can never actually be traversed. Use a
-    // size-aware check that only requires strides match for dims with ne > 1.
-    auto same_meaningful_stride = [](const ggml_tensor * a, const ggml_tensor * b) {
-        if (a->type != b->type) return false;
-        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-            if (a->ne[i] != b->ne[i]) return false;
-            if (a->ne[i] > 1 && a->nb[i] != b->nb[i]) return false;
-        }
-        return true;
-    };
-    const bool same_g_beta_stride = same_meaningful_stride(src3, src4);
-    // DIAG: log first prefill and first decode call separately
-    static bool _logged_pref = false, _logged_dec = false;
-    const bool will_chunk = !kda && n_tokens > 1 && head_dim == 128 && src6 == nullptr && same_g_beta_stride;
-    if ((n_tokens > 1 && !_logged_pref) || (n_tokens == 1 && !_logged_dec)) {
-        fprintf(stderr, "[CHUNKED-DISPATCH] kda=%d n_tokens=%ld head_dim=%ld src6=%p same_stride=%d -> %s\n",
-                kda, n_tokens, head_dim, const_cast<void*>(static_cast<const void*>(src6)), same_g_beta_stride,
-                will_chunk ? "CHUNKED" : "sequential");
-        fprintf(stderr, "  g    ne=[%ld %ld %ld %ld] nb=[%ld %ld %ld %ld]\n",
-                src3->ne[0], src3->ne[1], src3->ne[2], src3->ne[3],
-                src3->nb[0], src3->nb[1], src3->nb[2], src3->nb[3]);
-        fprintf(stderr, "  beta ne=[%ld %ld %ld %ld] nb=[%ld %ld %ld %ld]\n",
-                src4->ne[0], src4->ne[1], src4->ne[2], src4->ne[3],
-                src4->nb[0], src4->nb[1], src4->nb[2], src4->nb[3]);
-        fflush(stderr);
-        if (n_tokens > 1) _logged_pref = true; else _logged_dec = true;
-    }
-    // 2026-05-26 PATH C + D1:
-    // Path C overrides q/k/v/g metadata so am17an's chunked kernel can read
-    // them without a physical copy (ne[1]↔ne[2], nb[1]↔nb[2] swap).
-    // Path D1 additionally de-interleaves v into a tight temp buffer before
-    // calling delta_net_chunk(), because v's buffer is interleaved with the
-    // SSM z gate: nb[3] = 2× tight size. The chunked kernel's sv2 stride
-    // would otherwise span v+z, corrupting the computation.
-    //
-    // Gated behind GDN_CHUNK=1 env var so default behavior is unchanged.
-    static const bool _enable_path_c = []() {
+    // Opt-in chunked TF32 WMMA prefill on Ampere+ (cc >= 800) via GDN_CHUNK=1.
+    // Default stays on delta_net_tiled_f32 which is faster at typical ubatch sizes (ub <= 1024).
+    static const bool _enable_chunk = []() {
         const char * e = std::getenv("GDN_CHUNK");
         return e && *e && *e != '0';
     }();
-    // 2026-07-19 (RTX 2080 SUPER / sm_75 port): the chunked prefill kernel uses
-    // Ampere-only TF32 WMMA and is stubbed to an empty body on sm_75. Never launch
-    // it on a pre-Ampere device — fall through to the sequential per-token kernel,
-    // which is arch-portable and already the default path. Belt-and-braces: the
-    // chunked path is also off unless GDN_CHUNK=1.
-    const int gdn_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!_enable_path_c || gdn_cc < 800 || kda || n_tokens < 64 || head_dim != 128 || src6 != nullptr) {
-        // Path C+D1 disabled or doesn't meet preconditions; fall through to sequential.
-    } else {
+    const int gdn_cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (_enable_chunk && gdn_cc >= 800 && !kda && n_tokens >= 64 && head_dim == 128 && src6 == nullptr &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous_rows(src2) &&
+        ggml_is_contiguous(src5)) {
         ggml_tensor * src_q_mut    = dst->src[0];
         ggml_tensor * src_k_mut    = dst->src[1];
         ggml_tensor * src_v_mut    = dst->src[2];
         ggml_tensor * src_g_mut    = dst->src[3];
         ggml_tensor * src_beta_mut = dst->src[4];
 
-        // Save original metadata for all 5 tensors (restored after the call).
         int64_t saved_q_ne[4], saved_k_ne[4], saved_v_ne[4], saved_g_ne[4], saved_b_ne[4];
         size_t  saved_q_nb[4], saved_k_nb[4], saved_v_nb[4], saved_g_nb[4], saved_b_nb[4];
-        void *  saved_v_data = src_v_mut->data;
         for (int i = 0; i < 4; i++) {
             saved_q_ne[i] = src_q_mut->ne[i];    saved_q_nb[i] = src_q_mut->nb[i];
             saved_k_ne[i] = src_k_mut->ne[i];    saved_k_nb[i] = src_k_mut->nb[i];
@@ -689,102 +613,26 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             saved_b_ne[i] = src_beta_mut->ne[i]; saved_b_nb[i] = src_beta_mut->nb[i];
         }
 
-        // q/k: swap ne[1]↔ne[2] and nb[1]↔nb[2] to reinterpret
-        // ik_llama's [S, T, H, Sq] as am17an's expected [S, H, T, Sq].
-        // Memory unchanged; the new strides correctly describe the per-head/
-        // per-token access pattern needed by the chunked kernel.
+        // Swap ne[1]<->ne[2] and nb[1]<->nb[2] for q, k, v to expose [S, H, T, Sq] with exact strides
+        // (zero-copy even when v is interleaved with z along dim 3).
         std::swap(src_q_mut->ne[1], src_q_mut->ne[2]);
         std::swap(src_q_mut->nb[1], src_q_mut->nb[2]);
         std::swap(src_k_mut->ne[1], src_k_mut->ne[2]);
         std::swap(src_k_mut->nb[1], src_k_mut->nb[2]);
+        std::swap(src_v_mut->ne[1], src_v_mut->ne[2]);
+        std::swap(src_v_mut->nb[1], src_v_mut->nb[2]);
 
-        // g and beta: rewrite ne/nb to am17an's [1, H, T, S] tight-contig
-        // layout. ik_llama's memory layout for both g (from build_beta_gate
-        // alpha = ggml_cont_3d [H, T, S]) and beta (= ggml_cont_4d [H, 1, T, S])
-        // is the SAME: heads at stride 1, tokens at stride H, seqs at stride H*T.
-        // The post-permute ne/nb (set in llama-delta-net.cpp build_fused_delta_net)
-        // describes a DIFFERENT shape interpretation that swaps token/head
-        // stride positions — the chunked kernel reads sb1=nb[1]/4 expecting
-        // head stride, but the post-permute beta has nb[1] = token stride.
-        // Fix: relabel as [1, H, T, S] with nb[1]=4 (head stride, 1 float)
-        // and nb[2]=4*H (token stride, H floats).
-        const int64_t S_H_v = n_heads;        // 32 for qwen3-next
-        const size_t  stride_h = sizeof(float);
-        const size_t  stride_t = S_H_v * sizeof(float);
-        const size_t  stride_s = S_H_v * n_tokens * sizeof(float);
-        src_g_mut->ne[0] = 1;     src_g_mut->ne[1] = S_H_v;  src_g_mut->ne[2] = n_tokens;  src_g_mut->ne[3] = n_seqs;
-        src_g_mut->nb[0] = 4;     src_g_mut->nb[1] = stride_h; src_g_mut->nb[2] = stride_t; src_g_mut->nb[3] = stride_s;
-        src_beta_mut->ne[0] = 1;  src_beta_mut->ne[1] = S_H_v;  src_beta_mut->ne[2] = n_tokens;  src_beta_mut->ne[3] = n_seqs;
-        src_beta_mut->nb[0] = 4;  src_beta_mut->nb[1] = stride_h; src_beta_mut->nb[2] = stride_t; src_beta_mut->nb[3] = stride_s;
-
-        // PATH D1: extract v into a tight contiguous buffer.
-        // v's physical buffer is interleaved with the SSM z gate:
-        //   saved_v_nb[3] = 2 * S_v * H_v * n_tokens * sizeof(float)
-        // After the ne[1]↔ne[2] swap, the chunked kernel would see sv2 =
-        // nb[1]/sizeof(float) = (original nb[2])/4 = S_v * H_v * 2 (2x tight).
-        // We copy v into a contiguous [S_v, H_v, n_tokens, n_seqs] buffer so
-        // the chunked kernel sees sv1=S_v, sv2=S_v*H_v, sv3=S_v*H_v*n_tokens.
-        const int64_t S_v    = head_dim;        // 128
-        const int64_t H_v    = n_heads;         // 32 for qwen3-next
-        const int64_t v_elems = S_v * H_v * n_tokens * n_seqs;
-        ggml_cuda_pool_alloc<float> v_packed(ctx.pool(), v_elems);
-
-        // Original strides in float units (before any swap).
-        // src_v_mut currently still has original ne/nb (we haven't swapped v yet).
-        const int64_t src_nb1 = (int64_t)(saved_v_nb[1] / sizeof(float)); // S_v (token stride)
-        const int64_t src_nb2 = (int64_t)(saved_v_nb[2] / sizeof(float)); // S_v * n_tokens (ik_llama layout: dim1=n_tokens)
-        const int64_t src_nb3 = (int64_t)(saved_v_nb[3] / sizeof(float)); // 2 * S_v * n_tokens * H_v (interleaved)
-        // ik_llama v shape before swap: [S_v, n_tokens, H_v, n_seqs]
-        //   ne = [S_v=128, n_tokens=2048, H_v=32, n_seqs=1]
-        //   nb = [4, S_v*4, S_v*n_tokens*4, 2*S_v*n_tokens*H_v*4]
-        //                      ↑dim1=n_tokens          ↑interleaved z
-        // After D1 tight buffer: [S_v, H_v, n_tokens, n_seqs] contiguous
-        //   nb_tight = [4, S_v*4, S_v*H_v*4, S_v*H_v*n_tokens*4]
-
-        // Launch extract kernel: one thread per output element.
-        // Grid covers all (d, h, t, s) independently.
-        // Each thread: out[s*H_v*n_tokens*S_v + t*H_v*S_v + h*S_v + d]
-        //            = in[s*src_nb3 + h*src_nb2 + t*src_nb1 + d*src_nb0]
-        // Note: in ik_llama layout dim1=n_tokens, dim2=H_v, so:
-        //   in[s*src_nb3 + h*src_nb2 + t*src_nb1 + d]
-        // where src_nb2 = S_v*n_tokens (head stride), src_nb1 = S_v (token stride).
-        {
-            const float * v_src = (const float *)saved_v_data;
-            float *       v_dst = v_packed.get();
-            // Total elements: v_elems. Use a 1D grid of 256-thread blocks.
-            const int threads = 256;
-            const int blocks  = (v_elems + threads - 1) / threads;
-            // Pass strides and dims to the kernel.
-            // Kernel reads:  v_src[seq*src_nb3 + head*src_nb2 + tok*src_nb1 + dim]
-            // Kernel writes: v_dst[seq*H_v*n_tokens*S_v + head*n_tokens*S_v + tok*S_v + dim]
-            // (tight layout: [S_v, H_v, n_tokens, n_seqs] — same as what chunked expects)
-            extract_v_interleaved<<<blocks, threads, 0, ctx.stream()>>>(
-                v_src, v_dst,
-                S_v, H_v, n_tokens, n_seqs,
-                src_nb1, src_nb2, src_nb3);
-            CUDA_CHECK(cudaGetLastError());
-        }
-
-        // Override v metadata to point at the tight buffer.
-        // After swap, chunked kernel expects v as [S_v, H_v, n_tokens, n_seqs]:
-        src_v_mut->data  = v_packed.get();
-        src_v_mut->ne[0] = S_v;               src_v_mut->nb[0] = sizeof(float);
-        src_v_mut->ne[1] = H_v;               src_v_mut->nb[1] = S_v * sizeof(float);
-        src_v_mut->ne[2] = n_tokens;           src_v_mut->nb[2] = S_v * H_v * sizeof(float);
-        src_v_mut->ne[3] = n_seqs;             src_v_mut->nb[3] = S_v * H_v * n_tokens * sizeof(float);
-
-        // Log engagement once on first chunked call (no overhead after first hit).
-        static bool _logged_once = false;
-        if (!_logged_once) {
-            fprintf(stderr, "[CHUNKED-PATH-C+D1] engaged at n_tokens=%ld, head_dim=%ld, H_v=%ld, H_k=%ld\n",
-                n_tokens, head_dim, n_heads, n_heads_kq);
-            fflush(stderr);
-            _logged_once = true;
-        }
+        // Match sequential kernel indexing for non-KDA g and beta: batch*(T*H) + t*H + h.
+        const size_t stride_h = sizeof(float);
+        const size_t stride_t = (size_t)n_heads * sizeof(float);
+        const size_t stride_s = (size_t)n_heads * (size_t)n_tokens * sizeof(float);
+        src_g_mut->ne[0] = 1;    src_g_mut->ne[1] = n_heads; src_g_mut->ne[2] = n_tokens; src_g_mut->ne[3] = n_seqs;
+        src_g_mut->nb[0] = 4;    src_g_mut->nb[1] = stride_h; src_g_mut->nb[2] = stride_t; src_g_mut->nb[3] = stride_s;
+        src_beta_mut->ne[0] = 1; src_beta_mut->ne[1] = n_heads; src_beta_mut->ne[2] = n_tokens; src_beta_mut->ne[3] = n_seqs;
+        src_beta_mut->nb[0] = 4; src_beta_mut->nb[1] = stride_h; src_beta_mut->nb[2] = stride_t; src_beta_mut->nb[3] = stride_s;
 
         delta_net_chunk(ctx, dst);
 
-        // Restore all metadata (v_packed auto-frees via RAII).
         for (int i = 0; i < 4; i++) {
             src_q_mut->ne[i]    = saved_q_ne[i]; src_q_mut->nb[i]    = saved_q_nb[i];
             src_k_mut->ne[i]    = saved_k_ne[i]; src_k_mut->nb[i]    = saved_k_nb[i];
@@ -792,7 +640,6 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             src_g_mut->ne[i]    = saved_g_ne[i]; src_g_mut->nb[i]    = saved_g_nb[i];
             src_beta_mut->ne[i] = saved_b_ne[i]; src_beta_mut->nb[i] = saved_b_nb[i];
         }
-        src_v_mut->data = saved_v_data;
         return;
     }
 
