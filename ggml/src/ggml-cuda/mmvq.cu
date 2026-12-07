@@ -341,15 +341,21 @@ void ggml_cuda_op_fused_mul_mat_vec_q_id(ggml_backend_cuda_context & ctx,
 
     const int64_t ne0 = dst->ne[0];
 
+    static const bool scalar_fused_vectors = [] {
+        const char * value = std::getenv("ESE_CUDA_FUSED_BATCH_VECTOR");
+        return value && strcmp(value, "1") == 0;
+    }();
+    const bool dense_scalar = dense_batch && (scalar_fused_vectors || !ggml_cuda_mmvq_moe_batched_supported(src0->type));
+
     ggml_cuda_op_mul_mat_vec_q_impl(ctx, src0->type,
-        ne00, ne0, dense_batch ? src1->ne[1] : dst->ne[2],
-        dense_batch ? 0 : src0->nb[2],
-        dense_batch ? ggml_row_size(GGML_TYPE_Q8_1, src1_padded_row_size) : src1->nb[2],
-        dense_batch ? dst->nb[1] : dst->nb[2],
+        ne00, ne0, dense_scalar ? src1->ne[1] : dst->ne[2],
+        dense_scalar ? 0 : src0->nb[2],
+        dense_scalar ? ggml_row_size(GGML_TYPE_Q8_1, src1_padded_row_size) : src1->nb[2],
+        dense_scalar ? dst->nb[1] : dst->nb[2],
         ids ? ids->nb[0] : 0, bias_u ? bias_u->nb[1] : 0,
         src0_dd_u, src0_dd_g, src1_ddq_i, dst_dd_i, ids ? (const char *)ids->data : nullptr,
         bias_u ? bias_u->data : nullptr, bias_g ? bias_g->data : nullptr,
-        row_low, row_high, dense_batch ? 1 : src1_ncols,
+        row_low, row_high, dense_scalar ? 1 : src1_ncols,
         src1_padded_row_size, unary_op, limit, stream);
 
     GGML_UNUSED(src1_ddf_i);

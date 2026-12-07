@@ -5299,9 +5299,9 @@ static void ggml_cuda_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor
         ggml_cuda_up_gate_nvfp4(ctx, src0_1, src0_2, src1, dst, limit);
         return;
     }
-    ggml_cuda_pool_alloc<float> dst_up(ctx.pool(), ggml_nelements(dst));
     ggml_cuda_pool_alloc<char> src1_quantized(ctx.pool());
     if (!native_up && !native_gate) src1_quantized.alloc(quantized_size);
+    ggml_cuda_pool_alloc<float> dst_up(ctx.pool());
     if (use_mmvq) {
         quantize_row_q8_1_cuda((const float *)src1->data, (void *)src1_quantized.get(), src1->ne[0], src1->ne[1], 1, ne10_padded,
                 src0_1->type, stream);
@@ -5311,10 +5311,11 @@ static void ggml_cuda_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor
             const char * value = std::getenv("ESE_CUDA_FUSED_BATCH_VECTOR");
             return value && strcmp(value, "1") == 0;
         }();
-        const bool fused_batch = fused_batch_vectors && src1->ne[1] > 1 &&
+        const bool can_dense_fused_batch = src1->ne[1] > 1 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
                 ggml_is_contiguous(src1) && src0_1->ne[2] == 1 && dst->ne[2] == 1 &&
-                !dst->src[4] && !dst->src[5];
-        if ((src1->ne[1] == 1 || fused_batch) && src0_1->type == src0_2->type) {
+                !dst->src[4] && !dst->src[5] &&
+                (fused_batch_vectors || ggml_cuda_mmvq_moe_batched_supported(src0_1->type));
+        if ((src1->ne[1] == 1 || can_dense_fused_batch) && src0_1->type == src0_2->type) {
             ggml_cuda_op_fused_mul_mat_vec_q_id(ctx, src0_1, src1, nullptr, dst,
                     dst->src[4], dst->src[5],
                     (const char *)src0_1->data, (const char *)src0_2->data, (const float *)src1->data, src1_quantized.get(),
@@ -5323,6 +5324,7 @@ static void ggml_cuda_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor
             return;
         }
 
+        dst_up.alloc(ggml_nelements(dst));
         ggml_cuda_op_mul_mat_vec_q(ctx, src0_1, src1, dst, (const char *)src0_1->data, nullptr, src1_quantized.get(), dst_up.get(),
                 0, src0_1->ne[1], src1->ne[1], ne10_padded, stream);
         CUDA_CHECK(cudaGetLastError());
@@ -5331,6 +5333,7 @@ static void ggml_cuda_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor
                 0, src0_2->ne[1], src1->ne[1], ne10_padded, stream);
         CUDA_CHECK(cudaGetLastError());
     } else {
+        dst_up.alloc(ggml_nelements(dst));
 
         if (native_pair) {
             ggml_cuda_mul_mat_nvfp4_pair(ctx, src0_1, src0_2, src1, dst_up.get(), (float *) dst->data);

@@ -108,8 +108,15 @@ static __device__ void k_mul_mat_vec_q(
     constexpr int rows_per_cuda_block = ncols_y < 4 ? 1 : 2;
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA2) && !defined(RDNA3)
 
-    const     int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
-    const     int row0 = rows_per_cuda_block*blockIdx.x;
+    const     int tid = nwarps == 1 ? threadIdx.x : WARP_SIZE*threadIdx.y + threadIdx.x;
+    const     int row0 = nwarps == 1
+        ? rows_per_cuda_block*(blockIdx.x*blockDim.y + threadIdx.y)
+        : rows_per_cuda_block*blockIdx.x;
+    if constexpr (nwarps == 1) {
+        if (row0 >= nrows_x) {
+            return;
+        }
+    }
     const     int blocks_per_row_x = ncols_x / qk;
     const     int blocks_per_col_y = nrows_y / QK8_1;
     constexpr int blocks_per_iter = vdr * nwarps*WARP_SIZE / qi;
@@ -136,7 +143,7 @@ static __device__ void k_mul_mat_vec_q(
     }
 
     float local_bias[rows_per_cuda_block]    = { 0.0f };
-    if (bias && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
+    if (bias && (nwarps == 1 || threadIdx.y == 0) && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
         local_bias[threadIdx.x] = bias[row0 + threadIdx.x];
     }
     if constexpr (nwarps > 1) {
@@ -211,8 +218,15 @@ static __device__ void k_fused_mul_mat_vec_q(
     constexpr int rows_per_cuda_block = ncols_y < 4 ? 1 : 2;
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA2) && !defined(RDNA3)
 
-    const     int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
-    const     int row0 = rows_per_cuda_block*blockIdx.x;
+    const     int tid = nwarps == 1 ? threadIdx.x : WARP_SIZE*threadIdx.y + threadIdx.x;
+    const     int row0 = nwarps == 1
+        ? rows_per_cuda_block*(blockIdx.x*blockDim.y + threadIdx.y)
+        : rows_per_cuda_block*blockIdx.x;
+    if constexpr (nwarps == 1) {
+        if (row0 >= nrows_x) {
+            return;
+        }
+    }
     const     int blocks_per_row_x = ncols_x / qk;
     const     int blocks_per_col_y = nrows_y / QK8_1;
     constexpr int blocks_per_iter = vdr * nwarps*WARP_SIZE / qi;
@@ -339,7 +353,7 @@ static __device__ void k_fused_mul_mat_vec_q(
 template <ggml_type type, int ncols_y, int nwarps>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 // tell the compiler to use as many registers as it wants, see nwarps definition below
-__launch_bounds__(nwarps*WARP_SIZE, 1)
+__launch_bounds__((nwarps == 1 ? 4 : nwarps)*WARP_SIZE, 1)
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 static __global__ void mul_mat_vec_q(
     const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
@@ -708,10 +722,19 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
 #endif
 
     const int64_t nblocks = (args.nrows_x + rows_per_cuda_block - 1) / rows_per_cuda_block;
-    const dim3 block_nums(nblocks, args.ne2, 1);
-    const dim3 block_dims(WARP_SIZE, nwarps, 1);
+    const bool is_fused = args.vx_u && args.vx_g && args.unary_op != GGML_UNARY_OP_COUNT;
+    int warps_per_block = nwarps;
+    int64_t grid_x = nblocks;
+    if constexpr (nwarps == 1) {
+        if (!is_fused) {
+            warps_per_block = nblocks >= 256 ? 4 : (nblocks >= 64 ? 2 : 1);
+            grid_x = (nblocks + warps_per_block - 1) / warps_per_block;
+        }
+    }
+    const dim3 block_nums(grid_x, args.ne2, 1);
+    const dim3 block_dims(WARP_SIZE, warps_per_block, 1);
 
-    if (args.vx_u && args.vx_g && args.unary_op != GGML_UNARY_OP_COUNT) {
+    if (is_fused) {
     switch (args.ncols_y) {
         case 1:
             fused_mul_mat_vec_q<type, 1, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vx_g, args.vy,
