@@ -1155,10 +1155,13 @@ static __global__ void flash_attn_mma_ext_f16(
 template<int D, int ncols1, int ncols2, int KQ_stride> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_mma_stream_k_fixup(
-        float * __restrict__ dst, const float2 * __restrict__ dst_fixup, const int ne01_full, const int ne02, const int ne11) {
+        float * __restrict__ dst, const float2 * __restrict__ dst_fixup, const int ne01_full, const int ne02, const int ne11,
+        const int nblocks_sk) {
     constexpr int ncols = ncols1*ncols2;
 
-    const int bidx0 = blockIdx.x;
+    const int bidx0 = gridDim.x < nblocks_sk
+        ? (int) (((int64_t(blockIdx.x) + 1) * nblocks_sk - 1) / gridDim.x)
+        : (int) blockIdx.x;
     const int j     = blockIdx.y;
     const int query_group = blockIdx.z / ncols2;
     const int c     = blockIdx.z % ncols2;
@@ -1166,18 +1169,18 @@ static __global__ void flash_attn_mma_stream_k_fixup(
     const int ne01 = gridDim.z > ncols2 ? min(ncols1, ne01_full - first_query) : ne01_full;
     if (gridDim.z > ncols2) {
         dst += int64_t(first_query)*ne02*D;
-        dst_fixup += int64_t(query_group)*gridDim.x*ncols*(2 + D/2);
+        dst_fixup += int64_t(query_group)*nblocks_sk*ncols*(2 + D/2);
     }
     const int jc    = j*ncols2 + c;
     const int tid   = threadIdx.x;
 
-    const float * dst_fixup_data = ((const float *) dst_fixup) + gridDim.x*(2*2*ncols);
+    const float * dst_fixup_data = ((const float *) dst_fixup) + nblocks_sk*(2*2*ncols);
 
     const int iter_k = ne11 / FATTN_KQ_STRIDE;
     const int iter_j = (ne01 + (ncols1 - 1)) / ncols1;
 
-    const int kbc0      = (int64_t(bidx0 + 0)*iter_k*iter_j*(ne02/ncols2)) / gridDim.x;
-    const int kbc0_stop = (int64_t(bidx0 + 1)*iter_k*iter_j*(ne02/ncols2)) / gridDim.x;
+    const int kbc0      = (int64_t(bidx0 + 0)*iter_k*iter_j*(ne02/ncols2)) / nblocks_sk;
+    const int kbc0_stop = (int64_t(bidx0 + 1)*iter_k*iter_j*(ne02/ncols2)) / nblocks_sk;
 
     const bool did_not_have_any_data   = kbc0 == kbc0_stop;
     const bool wrote_beginning_of_tile = kbc0 % iter_k == 0;
@@ -1213,7 +1216,7 @@ static __global__ void flash_attn_mma_stream_k_fixup(
     int bidx = bidx0 - 1;
     int kbc_stop = kbc0;
     while(true) {
-        const int kbc = bidx*iter_k*iter_j*(ne02/ncols2) / gridDim.x;
+        const int kbc = (int64_t(bidx)*iter_k*iter_j*(ne02/ncols2)) / nblocks_sk;
         if (kbc == kbc_stop) { // Did not have any data.
             bidx--;
             kbc_stop = kbc;
@@ -1222,7 +1225,7 @@ static __global__ void flash_attn_mma_stream_k_fixup(
 
         const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
 
-        const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
+        const float2 tmp = dst_fixup[(nblocks_sk + bidx)*ncols + jc];
 
         // Scale the current and new value accumulators depending on the max. values.
         const float max_val_new = fmaxf(max_val, tmp.x);
@@ -1507,7 +1510,10 @@ void launch_fattn_mma(
         const int tiles_nwaves = (partition_tiles + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * partition_tiles / (max_blocks*tiles_nwaves);
 
-        const int nblocks_stream_k = max_blocks;
+        // Never launch more Stream-K blocks than total KQ iterations across all tiles:
+        // excess blocks sit idle (kbc0 == kbc0_stop) while inflating metadata and fixup overhead.
+        const int64_t total_iters = int64_t(K->ne[1] / FATTN_KQ_STRIDE) * partition_tiles;
+        const int nblocks_stream_k = (int) std::min<int64_t>(max_blocks, std::max<int64_t>(partition_tiles, total_iters));
 
         //const bool use_stream_k = cc >= CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
         //  On my RTX-4080 the above is slightly slower for PP. It would be useful to try and see what happens on Blackwell
@@ -1604,12 +1610,16 @@ void launch_fattn_mma(
 
     if (stream_k) {
         if (partition_tiles % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
+            const int nblocks_sk = (int) blocks_num.x;
+            // At most one block ends each tile when partition_tiles < nblocks_sk; index directly by tile.
+            const int fixup_x = (Q->ne[3] == 1 && partition_tiles < nblocks_sk) ? partition_tiles : nblocks_sk;
+            const int fixup_y = std::min<int>(ncols1, (int) Q->ne[1]);
             const dim3 block_dim_combine(D, 1, 1);
-            const dim3 blocks_num_combine = {blocks_num.x, ncols1, ncols2*blocks_num.y};
+            const dim3 blocks_num_combine = {(unsigned int) fixup_x, (unsigned int) fixup_y, ncols2*blocks_num.y};
 
             flash_attn_mma_stream_k_fixup<D, ncols1, ncols2, KQ_stride>
                 <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
-                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], K->ne[1]);
+                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], K->ne[1], nblocks_sk);
         }
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(D, 1, 1);

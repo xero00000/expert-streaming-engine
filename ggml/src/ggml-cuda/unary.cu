@@ -1162,6 +1162,52 @@ void ggml_cuda_fused_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             (const float *)a->src[0]->data, (const float *)a->src[1]->data, (const float *)m->src[1]->data, (float *)dst->data);
 }
 
+static __global__ void k_fused_softplus_strided(
+        int ne0, int nelem, size_t nb01,
+        const char * a, const float * b, const float * c, float * dst) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= nelem) {
+        return;
+    }
+    int i1 = i / ne0;
+    int i0 = i - i1 * ne0;
+    const float av = ((const float *)(a + (size_t)i1 * nb01))[i0];
+    dst[i] = c[i0] * op_softplus(av + b[i0]);
+}
+
+bool ggml_cuda_fused_softplus_strided(ggml_backend_cuda_context & ctx, ggml_tensor * mul_dst, const ggml_tensor * strided_src) {
+    auto u = mul_dst->src[0];
+    auto a = u ? u->src[0] : nullptr;
+    if (!u || !a || mul_dst->op != GGML_OP_MUL || a->op != GGML_OP_ADD ||
+        u->op != GGML_OP_UNARY || (ggml_unary_op)u->op_params[0] != GGML_UNARY_OP_SOFTPLUS) {
+        return false;
+    }
+    if (!strided_src || strided_src->type != GGML_TYPE_F32 ||
+        a->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || mul_dst->type != GGML_TYPE_F32 ||
+        a->src[1]->type != GGML_TYPE_F32 || mul_dst->src[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (strided_src->ne[2] != 1 || strided_src->ne[3] != 1 || strided_src->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (ggml_nrows(mul_dst->src[1]) != 1 || mul_dst->src[1]->ne[0] != strided_src->ne[0] ||
+        ggml_nrows(a->src[1]) != 1 || a->src[1]->ne[0] != strided_src->ne[0] ||
+        !ggml_is_contiguous(mul_dst) || ggml_nelements(mul_dst) != ggml_nelements(strided_src)) {
+        return false;
+    }
+    constexpr int kBlockSize = 256;
+    const int nelem = (int) ggml_nelements(strided_src);
+    if (nelem == 0) {
+        return true;
+    }
+    const int nblock = (nelem + kBlockSize - 1) / kBlockSize;
+    k_fused_softplus_strided<<<nblock, kBlockSize, 0, ctx.stream()>>>(
+            (int) strided_src->ne[0], nelem, strided_src->nb[1],
+            (const char *)strided_src->data, (const float *)a->src[1]->data,
+            (const float *)mul_dst->src[1]->data, (float *)mul_dst->data);
+    return true;
+}
+
 static __global__ void k_fused_mul_exp_mul(int ne0, int nelem, const float * x, const float * y, float * dst) {
     int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= nelem) {

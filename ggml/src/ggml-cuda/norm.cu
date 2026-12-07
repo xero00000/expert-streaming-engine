@@ -152,7 +152,7 @@ static __global__ void group_norm_f32(const float * x, float * dst, const int gr
 }
 
 template <int block_size>
-static __global__ void rms_norm_f32(const float * x, float * dst, const int ncols, const float eps) {
+static __global__ void rms_norm_f32(const float * x, float * dst, const int ncols, const float eps, const float out_scale) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     const int tid = threadIdx.x;
 
@@ -178,7 +178,7 @@ static __global__ void rms_norm_f32(const float * x, float * dst, const int ncol
     }
 
     const float mean = tmp / ncols;
-    const float scale = rsqrtf(mean + eps);
+    const float scale = rsqrtf(mean + eps) * out_scale;
 
     for (int col = tid; col < ncols; col += block_size) {
         dst[row*ncols + col] = scale * x[row*ncols + col];
@@ -220,7 +220,7 @@ static __global__ void l2_norm_f32(const float * x, float * dst, const int ncols
 template <int block_size>
 static __global__ void rms_norm_f32_nc(
         const float * x, float * dst, const int ncols, const int64_t stride_row, const int64_t stride_channel,
-        const int64_t stride_sample, const float eps) {
+        const int64_t stride_sample, const float eps, const float out_scale) {
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
 
@@ -254,7 +254,7 @@ static __global__ void rms_norm_f32_nc(
     }
 
     const float mean = tmp / ncols;
-    const float scale = rsqrtf(mean + eps);
+    const float scale = rsqrtf(mean + eps) * out_scale;
 
     for (int col = tid; col < ncols; col += block_size) {
         dst[col] = scale * x[col];
@@ -497,33 +497,39 @@ static void group_norm_f32_cuda(const float * x, float * dst, const int num_grou
     }
 }
 
-static void rms_norm_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, const float eps, cudaStream_t stream) {
+static void rms_norm_f32_cuda(const float * x, float * dst, const int ncols, const int nrows, const float eps, const float out_scale, cudaStream_t stream) {
     // Why did we have this assert?
     //GGML_ASSERT(ncols % WARP_SIZE == 0);
-    constexpr int kBlockSize = 256;
-    if (ncols < 1024) {
+    if (ncols <= 128) {
+        // Threads >= 128 do 0 iterations when ncols <= 128, so 128 threads preserve exact reduction order.
+        const dim3 block_dims(128, 1, 1);
+        rms_norm_f32<128><<<nrows, block_dims, 0, stream>>>(x, dst, ncols, eps, out_scale);
+    } else if (ncols < 1024) {
+        constexpr int kBlockSize = 256;
         const dim3 block_dims(kBlockSize, 1, 1);
-        rms_norm_f32<kBlockSize><<<nrows, block_dims, 0, stream>>>(x, dst, ncols, eps);
+        rms_norm_f32<kBlockSize><<<nrows, block_dims, 0, stream>>>(x, dst, ncols, eps, out_scale);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        rms_norm_f32<1024><<<nrows, block_dims, 0, stream>>>(x, dst, ncols, eps);
+        rms_norm_f32<1024><<<nrows, block_dims, 0, stream>>>(x, dst, ncols, eps, out_scale);
     }
 }
 
 static void rms_norm_f32_nc_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
-        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, const float out_scale, cudaStream_t stream) {
     const dim3 blocks_num(nrows, nchannels, nsamples);
-    if (ncols < 1024) {
-        // Match contiguous rows: layout changes must preserve reduction order.
-        // A one-warp reduction rounded Q/K differently once a batch permuted
-        // their token/head axes, even with identical input values.
+    if (ncols <= 128) {
+        // Match contiguous rows: 128 threads preserve the exact same 4-warp reduction order as 256
+        // (warps 4..7 were idle and contributed 0.0f) while doubling active blocks/SM.
+        const dim3 block_dims(128, 1, 1);
+        rms_norm_f32_nc<128><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps, out_scale);
+    } else if (ncols < 1024) {
         constexpr int kBlockSize = 256;
         const dim3 block_dims(kBlockSize, 1, 1);
-        rms_norm_f32_nc<kBlockSize><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        rms_norm_f32_nc<kBlockSize><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps, out_scale);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        rms_norm_f32_nc<1024><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+        rms_norm_f32_nc<1024><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps, out_scale);
     }
 }
 
@@ -691,10 +697,10 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     group_norm_f32_cuda(src0_d, dst_d, num_groups * src0->ne[3], eps, group_size, ggml_nelements(src0), stream);
 }
 
-void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_dst, float out_scale) {
     const ggml_tensor * src0 = dst->src[0];
     const float * src0_d = (const float *)src0->data;
-    float * dst_d = (float *)dst->data;
+    float * dst_d = (float *)(scale_dst ? scale_dst->data : dst->data);
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
@@ -706,14 +712,14 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t ne00 = src0->ne[0];
     if (ggml_is_contiguous(src0)) {
         const int64_t nrows = ggml_nrows(src0);
-        rms_norm_f32_cuda(src0_d, dst_d, ne00, nrows, eps, stream);
+        rms_norm_f32_cuda(src0_d, dst_d, ne00, nrows, eps, out_scale, stream);
     } else {
         auto ts0 = ggml_type_size(src0->type);
         GGML_ASSERT(src0->nb[0] == ts0);
         auto s01 = src0->nb[1] / ts0;
         auto s02 = src0->nb[2] / ts0;
         auto s03 = src0->nb[3] / ts0;
-        rms_norm_f32_nc_cuda(src0_d, dst_d, ne00, src0->ne[1], src0->ne[2], src0->ne[3], s01, s02, s03, eps, stream);
+        rms_norm_f32_nc_cuda(src0_d, dst_d, ne00, src0->ne[1], src0->ne[2], src0->ne[3], s01, s02, s03, eps, out_scale, stream);
     }
 }
 

@@ -382,7 +382,6 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
     ggml_build_forward_expand(gf, beta);
-    ggml_build_forward_expand(gf, alpha);
 
     ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, ssm_dt);
     cb(alpha_biased, "alpha_biased", il);
@@ -390,6 +389,7 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
     cb(alpha_softplus, "a_softplus", il);
     ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, ssm_a);
     cb(gate, "gate", il);
+    ggml_build_forward_expand(gf, gate);
 
     return {beta, gate};
 }
@@ -458,6 +458,18 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     cb(conv_output_silu, "conv_output_silu", il);
     ggml_build_forward_expand(gf, conv_output_silu);
 
+    // Expand conv_state_cpy immediately after conv_output_silu so CUDA can fuse
+    // [SSM_CONV, VIEW, SILU, VIEW, VIEW, CPY] into a single kernel launch.
+    // Nothing downstream reads conv_states (state_dst[0..conv_state_dim-1]).
+    ggml_tensor * new_conv_states = ggml_view_2d(ctx0, conv_output_raw, ssm_d_conv - 1, conv_dim,
+            ssm_d_conv * ggml_element_size(conv_output_raw),
+            (1 + conv_dim * n_tok) * ggml_element_size(conv_output_raw));
+    ggml_tensor * conv_state_dst_2d = ggml_view_2d(ctx0, state_dst, ssm_d_conv - 1, conv_dim,
+            (ssm_d_conv - 1) * ggml_element_size(state_dst), 0);
+    auto conv_cpy = ggml_cpy(ctx0, new_conv_states, conv_state_dst_2d);
+    cb(conv_cpy, "conv_state_cpy", il);
+    ggml_build_forward_expand(gf, conv_cpy);
+
     // Calculate the total conv dimension
     int64_t qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
     int64_t nb1_qkv = ggml_row_size(conv_output_silu->type, qkv_dim);
@@ -513,12 +525,7 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     cb(output, "attn_output", il);
     cb(new_state, "new_state", il);
 
-    ggml_tensor * new_conv_states = ggml_view_2d(ctx0, conv_output_raw, ssm_d_conv - 1, conv_dim,
-            ssm_d_conv * ggml_element_size(conv_output_raw),
-            (1 + conv_dim * n_tok) * ggml_element_size(conv_output_raw));
     ggml_tensor * new_ssm_flat  = ggml_reshape_2d(ctx0, new_state, ssm_state_dim, 1);
-    ggml_tensor * conv_state_dst_2d = ggml_view_2d(ctx0, state_dst, ssm_d_conv - 1, conv_dim,
-            (ssm_d_conv - 1) * ggml_element_size(state_dst), 0);
     ggml_tensor * ssm_dst        = ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
             conv_state_dim * ggml_element_size(state_dst));
 
@@ -527,12 +534,6 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     auto ssm_cpy = ggml_cpy(ctx0, new_ssm_flat, ssm_dst);
     cb(ssm_cpy, "ssm_state_cpy", il);
     ggml_build_forward_expand(gf, ssm_cpy);
-
-    // Copy strided conv state directly into the persistent state slot instead of
-    // staging through a temporary ggml_cont buffer + D2D copy.
-    auto conv_cpy = ggml_cpy(ctx0, new_conv_states, conv_state_dst_2d);
-    cb(conv_cpy, "conv_state_cpy", il);
-    ggml_build_forward_expand(gf, conv_cpy);
 
     if (prefix_destination) {
         auto * delta_result = new_state->view_src;

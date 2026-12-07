@@ -100,6 +100,8 @@ void ggml_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_unary_op op,
 
 void ggml_cuda_fused_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+bool ggml_cuda_fused_softplus_strided(ggml_backend_cuda_context & ctx, ggml_tensor * mul_dst, const ggml_tensor * strided_src);
+
 void ggml_cuda_fused_mul_exp_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

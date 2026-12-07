@@ -3268,13 +3268,22 @@ static void launch_simple_gemm_T_ny(
         (n % vec_elems == 0) &&
         (nx == 1 || ((nb01 * sizeof(src_t)) & 15) == 0) &&
         (NY == 1 || ((nb11 * sizeof(float)) & 15) == 0);
-    if (nx >= 2 * nsm) {
+    const bool use_block_gemm =
+        (nx < 2 * nsm) ||
+        (n >= 1024 && (nx <= 256 || (nx <= 512 && nsm >= 64)));
+    if (!use_block_gemm) {
         constexpr int ROWS_PER_BLOCK = 2;
         const int blocks = (nx + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
         k_simple_gemm_T_warp<src_t, NY, ROWS_PER_BLOCK><<<blocks, ROWS_PER_BLOCK * WARP_SIZE, 0, stream>>>(
                 n, nx, aligned16, x, y, z, nb01, nb11, nbd1);
     } else {
-        const int nwarps = (nx <= 16 && n >= 1024) ? 16 : (n >= 1024 ? 4 : 2);
+        // Keep high warp occupancy across SMs for medium row counts (e.g. nx=64, 128, 256, 512)
+        // where 2-row warp-per-row launches starve 38-68 SMs (e.g. 128 blocks x 2 warps = 3.8 warps/SM on 3080).
+        const int nwarps =
+            (nx <= 16 && n >= 1024) ? 16 :
+            (nx <= nsm && n >= 1024) ? 8 :
+            (nx <= 256 && n >= 1024) ? 4 :
+            2;
         k_simple_gemm_T_block<src_t, NY><<<nx, nwarps * WARP_SIZE, 0, stream>>>(
                 n, nx, aligned16, x, y, z, nb01, nb11, nbd1);
     }
@@ -5476,6 +5485,47 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 ops_are_same_device(cgraph, i, i+2) &&
                 ggml_cuda_op_cont_scale_unary(ctx, cgraph->nodes[i+2])) {
                 i += 2;
+            } else if (fusion && !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                i + 3 < cgraph->n_nodes) {
+                int j = i + 1;
+                ggml_tensor * add_in = dst;
+                if (cgraph->nodes[j]->op == GGML_OP_RESHAPE &&
+                    cgraph->nodes[j]->src[0] == dst &&
+                    !(cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    add_in = cgraph->nodes[j];
+                    ++j;
+                }
+                bool fused_sp = false;
+                if (j + 2 < cgraph->n_nodes &&
+                    cgraph->nodes[j]->op == GGML_OP_ADD &&
+                    cgraph->nodes[j]->src[0] == add_in &&
+                    !(cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    cgraph->nodes[j+1]->op == GGML_OP_UNARY &&
+                    (ggml_unary_op)cgraph->nodes[j+1]->op_params[0] == GGML_UNARY_OP_SOFTPLUS &&
+                    cgraph->nodes[j+1]->src[0] == cgraph->nodes[j] &&
+                    !(cgraph->nodes[j+1]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    cgraph->nodes[j+2]->op == GGML_OP_MUL &&
+                    cgraph->nodes[j+2]->src[0] == cgraph->nodes[j+1] &&
+                    ops_are_same_device(cgraph, i, j + 2)) {
+                    bool reused = false;
+                    for (int k = j + 3; k < cgraph->n_nodes && !reused; ++k) {
+                        const ggml_tensor * n = cgraph->nodes[k];
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (n->src[s] == dst || n->src[s] == add_in ||
+                                n->src[s] == cgraph->nodes[j] || n->src[s] == cgraph->nodes[j+1]) {
+                                reused = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!reused && ggml_cuda_fused_softplus_strided(ctx, cgraph->nodes[j+2], dst->src[0])) {
+                        i = j + 2;
+                        fused_sp = true;
+                    }
+                }
+                if (!fused_sp) {
+                    ggml_cuda_dup(ctx, dst);
+                }
             } else {
                 ggml_cuda_dup(ctx, dst);
             }
@@ -5719,6 +5769,36 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_leaky_relu(ctx, dst);
             break;
         case GGML_OP_RMS_NORM:
+            if (fusion && i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i+1]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i+1]->src[0] == dst &&
+                !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                dst->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i+1]->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(dst, cgraph->nodes[i+1]) &&
+                ggml_is_contiguous(dst) &&
+                ggml_is_contiguous(cgraph->nodes[i+1]) &&
+                ops_are_same_device(cgraph, i, i+1)) {
+                float out_scale = 1.0f;
+                float out_bias  = 0.0f;
+                memcpy(&out_scale, (const float *) cgraph->nodes[i+1]->op_params + 0, sizeof(float));
+                memcpy(&out_bias,  (const float *) cgraph->nodes[i+1]->op_params + 1, sizeof(float));
+                bool reused = (out_bias != 0.0f);
+                for (int k = i + 2; k < cgraph->n_nodes && !reused; ++k) {
+                    const ggml_tensor * n = cgraph->nodes[k];
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (n->src[s] == dst) {
+                            reused = true;
+                            break;
+                        }
+                    }
+                }
+                if (!reused) {
+                    ggml_cuda_op_rms_norm(ctx, dst, cgraph->nodes[i+1], out_scale);
+                    ++i;
+                    break;
+                }
+            }
             ggml_cuda_op_rms_norm(ctx, dst);
             break;
         case GGML_OP_FUSED_RMS_NORM:
@@ -6045,6 +6125,89 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (dst->src[3] == nullptr) {
                 // Mamba-2 layout (Nemotron-H etc.)
                 ggml_cuda_op_ssm_conv_m2(ctx, dst);
+            } else if (fusion &&
+                dst->type == GGML_TYPE_F32 &&
+                dst->src[0]->ne[2] == 1 &&
+                dst->src[3]->ne[0] == 1 &&
+                dst->src[2]->ne[0] == 4 &&
+                !(dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                const int64_t nr  = dst->src[0]->ne[1];
+                const int64_t n_t = dst->src[1]->ne[1];
+                ggml_tensor * silu_node = nullptr;
+                ggml_tensor * state_cpy_dst = nullptr;
+                int last_idx = i;
+
+                // Match [SSM_CONV, VIEW(0..nr*n_t), UNARY(SILU)] (mirrors CPU ggml.c fusion)
+                if (i + 2 < cgraph->n_nodes &&
+                    cgraph->nodes[i+1]->op == GGML_OP_VIEW &&
+                    cgraph->nodes[i+1]->src[0] == dst &&
+                    cgraph->nodes[i+1]->view_offs == 0 &&
+                    cgraph->nodes[i+1]->type == GGML_TYPE_F32 &&
+                    !(cgraph->nodes[i+1]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    ggml_is_contiguous(cgraph->nodes[i+1]) &&
+                    ggml_nelements(cgraph->nodes[i+1]) == nr * n_t &&
+                    cgraph->nodes[i+2]->op == GGML_OP_UNARY &&
+                    cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
+                    (ggml_unary_op)cgraph->nodes[i+2]->op_params[0] == GGML_UNARY_OP_SILU &&
+                    cgraph->nodes[i+2]->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(cgraph->nodes[i+2]) &&
+                    ops_are_same_device(cgraph, i, i+2)) {
+                    const char * s_beg = (const char *) cgraph->nodes[i+2]->data;
+                    const char * s_end = s_beg + ggml_nbytes(cgraph->nodes[i+2]);
+                    auto overlaps = [&](const ggml_tensor * t) {
+                        const char * t_beg = (const char *) t->data;
+                        const char * t_end = t_beg + ggml_nbytes(t);
+                        return s_beg < t_end && t_beg < s_end;
+                    };
+                    if (!overlaps(dst->src[0]) && !overlaps(dst->src[1]) && !overlaps(dst->src[2]) &&
+                        (!dst->src[4] || !overlaps(dst->src[4]))) {
+                        silu_node = cgraph->nodes[i+2];
+                        last_idx  = i + 2;
+                    }
+                }
+
+                // Match trailing in-place conv_state_cpy when n_t <= 32 (single token block per row)
+                // and destination aliases src[0] (persistent conv_states slot).
+                if (n_t <= 32) {
+                    int k = last_idx + 1;
+                    while (k < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[k])) {
+                        ++k;
+                    }
+                    if (k < cgraph->n_nodes &&
+                        cgraph->nodes[k]->op == GGML_OP_CPY &&
+                        !(cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        ops_are_same_device(cgraph, i, k)) {
+                        const ggml_tensor * csrc = cgraph->nodes[k]->src[0];
+                        ggml_tensor * cdst = cgraph->nodes[k]->src[1];
+                        if (csrc && cdst &&
+                            csrc->op == GGML_OP_VIEW &&
+                            csrc->view_src == dst &&
+                            csrc->view_offs == (size_t)(1 + nr * n_t) * sizeof(float) &&
+                            csrc->type == GGML_TYPE_F32 &&
+                            csrc->ne[0] == 3 && csrc->ne[1] == nr &&
+                            csrc->ne[2] == 1 && csrc->ne[3] == 1 &&
+                            csrc->nb[0] == sizeof(float) &&
+                            csrc->nb[1] == 4 * sizeof(float) &&
+                            cdst->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(cdst) &&
+                            ggml_nelements(cdst) == 3 * nr &&
+                            cdst->data == dst->src[0]->data) {
+                            state_cpy_dst = cdst;
+                            last_idx = k;
+                        }
+                    }
+                }
+
+                ggml_cuda_op_ssm_conv(ctx, dst, silu_node, state_cpy_dst);
+                if (state_cpy_dst != nullptr) {
+#ifdef USE_CUDA_GRAPH
+                    // Claim the cpy-indirection entry for the skipped conv_state_cpy node.
+                    if (ctx.cur_graph && ctx.cur_graph->use_cpy_indirection) {
+                        ctx.cur_graph->graph_cpynode_index++;
+                    }
+#endif
+                }
+                i = last_idx;
             } else {
                 ggml_cuda_op_ssm_conv(ctx, dst);
             }
