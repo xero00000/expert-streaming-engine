@@ -14,7 +14,7 @@
 
 static constexpr __host__ __device__ int mmvq_rows_per_cuda_block(const ggml_type type, const int ncols_y, const int arch) {
     const bool two_rows_n1 = (arch <= CC_PASCAL || arch == CC_TURING) && type != GGML_TYPE_Q3_K;
-    return ncols_y == 1 ? (two_rows_n1 ? 2 : 1) : ncols_y < 4 ? 1 : 2;
+    return ncols_y == 1 ? (two_rows_n1 ? 2 : 1) : 2;
 }
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
@@ -53,7 +53,7 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
     }
 }
 
-static constexpr __device__ int get_vdr_mmvq(ggml_type type) {
+static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_0    : return VDR_Q4_0_Q8_1_MMVQ;
         case GGML_TYPE_Q4_1    : return VDR_Q4_1_Q8_1_MMVQ;
@@ -138,19 +138,31 @@ static __device__ void k_mul_mat_vec_q(
     if (bias && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
         local_bias[threadIdx.x] = bias[row0 + threadIdx.x];
     }
-    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
-    if (threadIdx.y > 0) {
+    if constexpr (nwarps > 1) {
+        __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.y > 0) {
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+#pragma unroll
+                for (int l = 0; l < nwarps-1; ++l) {
+                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                }
             }
         }
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) {
-        return;
     }
 
     // sum up partial sums and write back result
@@ -158,15 +170,18 @@ static __device__ void k_mul_mat_vec_q(
     for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
-#pragma unroll
-            for (int l = 0; l < nwarps-1; ++l) {
-                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
-            }
             tmp[j][i] = warp_reduce_sum(tmp[j][i]);
         }
 
         if (threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || row0 + threadIdx.x < nrows_dst)) {
-            dst[j*nrows_dst + row0 + threadIdx.x] = tmp[j][threadIdx.x] + local_bias[threadIdx.x];
+            float val = tmp[j][0];
+#pragma unroll
+            for (int i = 1; i < rows_per_cuda_block; ++i) {
+                if (threadIdx.x == i) {
+                    val = tmp[j][i];
+                }
+            }
+            dst[j*nrows_dst + row0 + threadIdx.x] = val + local_bias[threadIdx.x];
         }
     }
 }
@@ -231,21 +246,34 @@ static __device__ void k_fused_mul_mat_vec_q(
         }
     }
 
-    __shared__ float tmp_shared_u[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
-    __shared__ float tmp_shared_g[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
-    if (threadIdx.y > 0) {
+    if constexpr (nwarps > 1) {
+        __shared__ float tmp_shared_u[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
+        __shared__ float tmp_shared_g[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared_u[threadIdx.y-1][j][i][threadIdx.x] = tmp_u[j][i];
+                    tmp_shared_g[threadIdx.y-1][j][i][threadIdx.x] = tmp_g[j][i];
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.y > 0) {
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared_u[threadIdx.y-1][j][i][threadIdx.x] = tmp_u[j][i];
-                tmp_shared_g[threadIdx.y-1][j][i][threadIdx.x] = tmp_g[j][i];
+#pragma unroll
+                for (int l = 0; l < nwarps-1; ++l) {
+                    tmp_u[j][i] += tmp_shared_u[l][j][i][threadIdx.x];
+                    tmp_g[j][i] += tmp_shared_g[l][j][i][threadIdx.x];
+                }
             }
         }
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) {
-        return;
     }
 
     // sum up partial sums and write back result
@@ -253,11 +281,6 @@ static __device__ void k_fused_mul_mat_vec_q(
     for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
-#pragma unroll
-            for (int l = 0; l < nwarps-1; ++l) {
-                tmp_u[j][i] += tmp_shared_u[l][j][i][threadIdx.x];
-                tmp_g[j][i] += tmp_shared_g[l][j][i][threadIdx.x];
-            }
             tmp_u[j][i] = warp_reduce_sum(tmp_u[j][i]);
             tmp_g[j][i] = warp_reduce_sum(tmp_g[j][i]);
         }
@@ -367,6 +390,200 @@ static __global__ void fused_mul_mat_vec_q(
     const char * cy = (const char *)vy + i2*nb12;
     k_fused_mul_mat_vec_q<type, ncols_y, nwarps>(cx_u, cx_g, cx_u_b, cx_g_b, cy, (float *)cdst, ncols_x, nrows_x, nrows_y, nrows_dst,
             unary_op, limit);
+}
+
+// Single-launch multi-token MoE MMVQ:
+// Grid: (ceil(nrows_x / c_rows_per_block), n_ids, 1)
+// Block: (WARP_SIZE, n_tokens_moe, 1) - each warp independently computes one token,
+// eliminating inter-warp shared memory + __syncthreads() and sharing weights in L1/L2.
+template <ggml_type type, int c_rows_per_block>
+#if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+__launch_bounds__(MMVQ_MAX_BATCH_SIZE * WARP_SIZE, 1)
+#endif
+static __global__ void mul_mat_vec_q_moe(
+    const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
+    const char * __restrict__ ids_data, const void * __restrict__ bias,
+    const int ncols_x, const int nrows_x, const int nrows_dst,
+    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2,
+    const int64_t ids_nb0, const int64_t bias_nb1,
+    const int n_tokens_moe, const uint64_t nb1_tok, const uint64_t nb2_tok, const uint64_t ids_nb1) {
+
+    const int token_idx = threadIdx.y;
+    if (token_idx >= n_tokens_moe) {
+        return;
+    }
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
+
+    const int row0 = c_rows_per_block * blockIdx.x;
+    const int ie   = blockIdx.y;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float * cdst = (float *)((char *)dst + token_idx * nb2_tok + ie * nb2);
+    const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 < 0) {
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || row0 + threadIdx.x < nrows_dst)) {
+            cdst[row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    const char * cx = (const char *)vx + i02 * nb02;
+    const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + token_idx * nb1_tok + ie * nb12);
+    const float * b = bias ? (const float *)((const char *)bias + i02 * bias_nb1) : nullptr;
+
+    float tmp[c_rows_per_block] = {0.0f};
+    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            tmp[i] += vec_dot_q_cuda(cx, &y[kby], min(row0 + i, nrows_x - 1) * blocks_per_row_x + kbx, kqs);
+        }
+    }
+
+    float local_bias = 0.0f;
+    if (b && threadIdx.x < c_rows_per_block && row0 + threadIdx.x < nrows_dst) {
+        local_bias = b[row0 + threadIdx.x];
+    }
+
+#pragma unroll
+    for (int i = 0; i < c_rows_per_block; ++i) {
+        tmp[i] = warp_reduce_sum(tmp[i]);
+    }
+
+    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || row0 + threadIdx.x < nrows_dst)) {
+        float val = tmp[0];
+#pragma unroll
+        for (int i = 1; i < c_rows_per_block; ++i) {
+            if (threadIdx.x == i) {
+                val = tmp[i];
+            }
+        }
+        cdst[row0 + threadIdx.x] = val + local_bias;
+    }
+}
+
+template <ggml_type type, int c_rows_per_block>
+#if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+__launch_bounds__(MMVQ_MAX_BATCH_SIZE * WARP_SIZE, 1)
+#endif
+static __global__ void fused_mul_mat_vec_q_moe(
+    const void * __restrict__ vup, const void * __restrict__ vgate,
+    const void * __restrict__ vy, float * __restrict__ dst, const char * __restrict__ ids_data,
+    const void * __restrict__ bias_u, const void * __restrict__ bias_g, const uint64_t bias_nb1,
+    const int ncols_x, const int nrows_x, const int nrows_dst,
+    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0,
+    const int n_tokens_moe, const uint64_t nb1_tok, const uint64_t nb2_tok, const uint64_t ids_nb1,
+    ggml_unary_op unary_op, float limit) {
+
+    const int token_idx = threadIdx.y;
+    if (token_idx >= n_tokens_moe) {
+        return;
+    }
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
+
+    const int row0 = c_rows_per_block * blockIdx.x;
+    const int ie   = blockIdx.y;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float * cdst = (float *)((char *)dst + token_idx * nb2_tok + ie * nb2);
+    const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 < 0) {
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || row0 + threadIdx.x < nrows_dst)) {
+            cdst[row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    const char * cx_u = (const char *)vup   + i02 * nb02;
+    const char * cx_g = (const char *)vgate + i02 * nb02;
+    const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + token_idx * nb1_tok + ie * nb12);
+    const float * cx_u_b = bias_u ? (const float *)((const char *)bias_u + i02 * bias_nb1) : nullptr;
+    const float * cx_g_b = bias_g ? (const float *)((const char *)bias_g + i02 * bias_nb1) : nullptr;
+
+    float tmp_u[c_rows_per_block] = {0.0f};
+    float tmp_g[c_rows_per_block] = {0.0f};
+    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            const int row = min(row0 + i, nrows_x - 1) * blocks_per_row_x + kbx;
+            tmp_u[i] += vec_dot_q_cuda(cx_u, &y[kby], row, kqs);
+            tmp_g[i] += vec_dot_q_cuda(cx_g, &y[kby], row, kqs);
+        }
+    }
+
+    float local_bias_u = 0.0f;
+    float local_bias_g = 0.0f;
+    if (cx_u_b && threadIdx.x < c_rows_per_block && row0 + threadIdx.x < nrows_dst) {
+        local_bias_u = cx_u_b[row0 + threadIdx.x];
+    }
+    if (cx_g_b && threadIdx.x < c_rows_per_block && row0 + threadIdx.x < nrows_dst) {
+        local_bias_g = cx_g_b[row0 + threadIdx.x];
+    }
+
+#pragma unroll
+    for (int i = 0; i < c_rows_per_block; ++i) {
+        tmp_u[i] = warp_reduce_sum(tmp_u[i]);
+        tmp_g[i] = warp_reduce_sum(tmp_g[i]);
+    }
+
+    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || row0 + threadIdx.x < nrows_dst)) {
+        float u = tmp_u[0];
+        float g = tmp_g[0];
+#pragma unroll
+        for (int i = 1; i < c_rows_per_block; ++i) {
+            if (threadIdx.x == i) {
+                u = tmp_u[i];
+                g = tmp_g[i];
+            }
+        }
+        float r;
+        if (unary_op == GGML_UNARY_OP_SWIGLU_OAI && !cx_u_b) {
+            constexpr float alpha = 1.702f;
+            constexpr float oai_limit = 7.0f;
+            g = fminf(g, oai_limit);
+            u = fmaxf(fminf(u, oai_limit), -oai_limit);
+            r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+        } else {
+            switch (unary_op) {
+                case GGML_UNARY_OP_SILU: {
+                    g = g / (1.0f + expf(-g));
+                    g = min(g, limit);
+                    r = max(-limit, min(limit, u)) * g;
+                } break;
+                case GGML_UNARY_OP_RELU:
+                    r = fmaxf(g, 0.0f) * u;
+                    break;
+                case GGML_UNARY_OP_GELU: {
+                    constexpr float GELU_COEF_A    = 0.044715f;
+                    constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+                    r = 0.5f * g * u * (1.0f + tanhf(SQRT_2_OVER_PI * g * (1.0f + GELU_COEF_A * g * g)));
+                } break;
+                default: {
+                    constexpr float alpha = 1.702f;
+                    constexpr float oai_limit = 7.0f;
+                    g += local_bias_g;
+                    u += local_bias_u;
+                    g = fminf(g, oai_limit);
+                    u = fmaxf(fminf(u, oai_limit), -oai_limit);
+                    r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+                } break;
+            }
+        }
+        cdst[row0 + threadIdx.x] = r;
+    }
 }
 
 template <ggml_type type, int nwarps>
@@ -511,6 +728,35 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
 
 template <ggml_type type>
 static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
+    if (args.n_tokens_moe > 0 && args.ids_data != nullptr) {
+        GGML_ASSERT(args.ncols_x % ggml_blck_size(type) == 0);
+        GGML_ASSERT(args.n_tokens_moe <= MMVQ_MAX_BATCH_SIZE);
+        const dim3 block_dims(WARP_SIZE, args.n_tokens_moe, 1);
+        if (args.vx_u && args.vx_g && args.unary_op != GGML_UNARY_OP_COUNT) {
+            // 1 row/block keeps register pressure low (~72-89 regs vs 117-128 for 2 rows)
+            // so Turing (sm_75) and Ampere (sm_86) sustain high warp occupancy for fused up+gate.
+            constexpr int rows_per_block = 1;
+            const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
+            const dim3 block_nums(nblocks, args.ne2, 1);
+            fused_mul_mat_vec_q_moe<type, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
+                args.vx_u, args.vx_g, args.vy, args.dst, args.ids_data,
+                args.bias_u, args.bias_g, args.bias_nb1,
+                args.ncols_x, args.nrows_x, args.nrows_dst,
+                args.nb02, args.nb12, args.nb2, args.ids_nb0,
+                args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1,
+                args.unary_op, args.limit);
+        } else {
+            constexpr int rows_per_block = 2;
+            const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
+            const dim3 block_nums(nblocks, args.ne2, 1);
+            mul_mat_vec_q_moe<type, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
+                args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                args.ncols_x, args.nrows_x, args.nrows_dst,
+                args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+        }
+        return;
+    }
     int nwarps = 1;
     int id = ggml_cuda_get_device();
     // Broadcast-weight fused vectors represent independent dense tokens, not
@@ -523,6 +769,19 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
         nwarps = args.ncols_y <= 4 ? 4 : 2;
         if (args.ncols_y == 1 && ((type == GGML_TYPE_Q2_K && cc < CC_TURING) || (type == GGML_TYPE_Q3_K && cc < CC_AMPERE))) {
             nwarps = 2;
+        }
+        // Avoid launching idle warps when K fits in 1 or 2 warps (e.g. Q8_0 K=256/512).
+        constexpr int qk = ggml_cuda_type_traits<type>::qk;
+        constexpr int qi = ggml_cuda_type_traits<type>::qi;
+        constexpr int vdr = get_vdr_mmvq(type);
+        constexpr int blocks_per_iter_1warp = vdr * WARP_SIZE / qi;
+        if constexpr (blocks_per_iter_1warp > 0) {
+            const int blocks_per_row_x = args.ncols_x / qk;
+            if (blocks_per_row_x <= blocks_per_iter_1warp) {
+                nwarps = 1;
+            } else if (nwarps > 2 && blocks_per_row_x <= 2 * blocks_per_iter_1warp) {
+                nwarps = 2;
+            }
         }
     }
     switch (nwarps) {
