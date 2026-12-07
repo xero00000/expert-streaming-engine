@@ -189,12 +189,42 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_qkvz(llama_context & lc
 
     const int64_t n_tok = input->ne[1];
     const bool explicit_f32 = lctx.model.arch == LLM_ARCH_QWEN4EXP && qwen4exp_delta_net_explicit_f32();
-    auto qkv_mixed = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv, input);
+    ggml_tensor * merged_qkvz = nullptr;
+    if (wqkv != nullptr && wqkv_gate != nullptr &&
+        wqkv->view_src != nullptr &&
+        wqkv->view_src == wqkv_gate->view_src &&
+        wqkv->view_offs == 0 &&
+        wqkv_gate->view_offs == size_t(wqkv->ne[1]) * wqkv->nb[1] &&
+        wqkv->view_src->ne[0] == wqkv->ne[0] &&
+        wqkv->view_src->ne[1] == wqkv->ne[1] + wqkv_gate->ne[1]) {
+        merged_qkvz = wqkv->view_src;
+    }
+    ggml_tensor * qkv_mixed = nullptr;
+    ggml_tensor * z = nullptr;
+    if (merged_qkvz != nullptr) {
+        ggml_tensor * qkvz = llm_build_context::llm_build_lora_mm(lctx, ctx0, merged_qkvz, input);
+        if (explicit_f32 && qkvz->op == GGML_OP_MUL_MAT) {
+            ggml_mul_mat_set_prec(qkvz, GGML_PREC_F32);
+        }
+        cb(qkvz, "linear_attn_qkvz", il);
+        qkv_mixed = ggml_view_3d(ctx0, qkvz, wqkv->ne[1], n_tok, 1,
+                qkvz->nb[1], qkvz->nb[1] * n_tok, 0);
+        z = ggml_view_2d(ctx0, qkvz, wqkv_gate->ne[1], n_tok,
+                qkvz->nb[1], size_t(wqkv->ne[1]) * qkvz->nb[0]);
+        if (!ggml_is_contiguous(z)) {
+            z = ggml_cont(ctx0, z);
+        }
+        cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+        cb(z, "z", il);
+        ggml_build_forward_expand(gf, qkvz);
+        return { qkv_mixed, z };
+    }
+    qkv_mixed = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv, input);
     if (explicit_f32 && qkv_mixed->op == GGML_OP_MUL_MAT) {
         ggml_mul_mat_set_prec(qkv_mixed, GGML_PREC_F32);
     }
     cb(qkv_mixed, "qkv_mixed", il);
-    ggml_tensor * z = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv_gate, input);
+    z = llm_build_context::llm_build_lora_mm(lctx, ctx0, wqkv_gate, input);
     if (explicit_f32 && z->op == GGML_OP_MUL_MAT) {
         ggml_mul_mat_set_prec(z, GGML_PREC_F32);
     }
@@ -302,21 +332,52 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
         alpha = ggml_cont_3d(ctx0, a, num_v_heads, n_tok, 1);
     } else {
         const bool explicit_f32 = lctx.model.arch == LLM_ARCH_QWEN4EXP && qwen4exp_delta_net_explicit_f32();
-        beta = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_beta, cur);
-        if (explicit_f32 && beta->op == GGML_OP_MUL_MAT) {
-            ggml_mul_mat_set_prec(beta, GGML_PREC_F32);
+        ggml_tensor * merged_ba = nullptr;
+        if (ssm_beta != nullptr && ssm_alpha != nullptr &&
+            ssm_beta->view_src != nullptr &&
+            ssm_beta->view_src == ssm_alpha->view_src &&
+            ssm_beta->view_offs == 0 &&
+            ssm_alpha->view_offs == size_t(ssm_beta->ne[1]) * ssm_beta->nb[1] &&
+            ssm_beta->view_src->ne[0] == ssm_beta->ne[0] &&
+            ssm_beta->view_src->ne[1] == ssm_beta->ne[1] + ssm_alpha->ne[1]) {
+            merged_ba = ssm_beta->view_src;
         }
-        cb(beta, "beta", il);
-        beta = ggml_reshape_4d(ctx0, beta, num_v_heads, 1, n_tok, 1);
-        cb(beta, "beta_reshaped", il);
-        alpha = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_alpha, cur);
-        if (explicit_f32 && alpha->op == GGML_OP_MUL_MAT) {
-            // Decay coefficients magnify small alpha-projection rounding errors.
-            ggml_mul_mat_set_prec(alpha, GGML_PREC_F32);
+        if (merged_ba != nullptr) {
+            ggml_tensor * ba = llm_build_context::llm_build_lora_mm(lctx, ctx0, merged_ba, cur);
+            if (explicit_f32 && ba->op == GGML_OP_MUL_MAT) {
+                ggml_mul_mat_set_prec(ba, GGML_PREC_F32);
+            }
+            cb(ba, "linear_attn_ba_cat", il);
+            beta = ggml_view_2d(ctx0, ba, num_v_heads, n_tok, ba->nb[1], 0);
+            if (!ggml_is_contiguous(beta)) {
+                beta = ggml_cont(ctx0, beta);
+            }
+            beta = ggml_reshape_4d(ctx0, beta, num_v_heads, 1, n_tok, 1);
+            cb(beta, "beta_reshaped", il);
+            alpha = ggml_view_2d(ctx0, ba, num_v_heads, n_tok, ba->nb[1],
+                    size_t(num_v_heads) * ba->nb[0]);
+            if (!ggml_is_contiguous(alpha)) {
+                alpha = ggml_cont(ctx0, alpha);
+            }
+            alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+            cb(alpha, "alpha_reshaped", il);
+        } else {
+            beta = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_beta, cur);
+            if (explicit_f32 && beta->op == GGML_OP_MUL_MAT) {
+                ggml_mul_mat_set_prec(beta, GGML_PREC_F32);
+            }
+            cb(beta, "beta", il);
+            beta = ggml_reshape_4d(ctx0, beta, num_v_heads, 1, n_tok, 1);
+            cb(beta, "beta_reshaped", il);
+            alpha = llm_build_context::llm_build_lora_mm(lctx, ctx0, ssm_alpha, cur);
+            if (explicit_f32 && alpha->op == GGML_OP_MUL_MAT) {
+                // Decay coefficients magnify small alpha-projection rounding errors.
+                ggml_mul_mat_set_prec(alpha, GGML_PREC_F32);
+            }
+            cb(alpha, "alpha", il);
+            alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+            cb(alpha, "alpha_reshaped", il);
         }
-        cb(alpha, "alpha", il);
-        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
-        cb(alpha, "alpha_reshaped", il);
     }
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
