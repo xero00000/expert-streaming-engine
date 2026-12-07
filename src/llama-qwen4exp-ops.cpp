@@ -193,16 +193,17 @@ qwen4exp_gated_residual_result qwen4exp_build_gated_residual(
     if (merged_down_inject != nullptr) {
         ggml_tensor * lo_inject = ggml_mul_mat(ctx, merged_down_inject, normed);
         if (explicit_f32) ggml_mul_mat_set_prec(lo_inject, GGML_PREC_F32);
-        lo_inject = ggml_scale(ctx, lo_inject, 1.0f / float(stream_count));
         mix = ggml_view_2d(ctx, lo_inject, mix_down->ne[1], n_tokens, lo_inject->nb[1], 0);
         if (!ggml_is_contiguous(mix)) {
             mix = ggml_cont(ctx, mix);
         }
+        mix = ggml_scale(ctx, mix, 1.0f / float(stream_count));
         injection_weights = ggml_view_2d(ctx, lo_inject, inject->ne[1], n_tokens,
                 lo_inject->nb[1], size_t(mix_down->ne[1]) * lo_inject->nb[0]);
         if (!ggml_is_contiguous(injection_weights)) {
             injection_weights = ggml_cont(ctx, injection_weights);
         }
+        injection_weights = ggml_scale(ctx, injection_weights, 1.0f / float(stream_count));
         injection_weights = ggml_scale(ctx, ggml_sigmoid(ctx, injection_weights), 2.0f);
     } else {
         mix = ggml_mul_mat(ctx, mix_down, normed);
@@ -274,6 +275,9 @@ ggml_tensor * qwen4exp_build_stream_injection(
             }
             if (raw->op == GGML_OP_SCALE && raw->src[0] != nullptr && raw->src[0]->nb[0] == sizeof(float)) {
                 std::memcpy(&scale_in, raw->op_params, sizeof(scale_in));
+                raw = raw->src[0];
+            }
+            if (raw->op == GGML_OP_CONT && raw->src[0] != nullptr && raw->src[0]->nb[0] == sizeof(float)) {
                 raw = raw->src[0];
             }
             if (raw->type == GGML_TYPE_F32 && raw->ne[0] == stream_count && raw->ne[1] == n_tokens &&

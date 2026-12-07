@@ -468,6 +468,71 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// Subwarp MoE MMVQ for short-K projections (e.g., K=512 ffn_down_exps where 1 superblock uses 4 or 8 lanes):
+// Splits each 32-lane warp into (32 / SUBWARP_SIZE) independent rows so all 32 lanes stay active
+// and register pressure drops by computing 1 row per thread instead of looping over multiple rows.
+template <ggml_type type, int SUBWARP_SIZE>
+#if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+__launch_bounds__(MMVQ_MAX_BATCH_SIZE * WARP_SIZE, 1)
+#endif
+static __global__ void mul_mat_vec_q_moe_subwarp(
+    const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
+    const char * __restrict__ ids_data, const void * __restrict__ bias,
+    const int ncols_x, const int nrows_x, const int nrows_dst,
+    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2,
+    const int64_t ids_nb0, const int64_t bias_nb1,
+    const int n_tokens_moe, const uint64_t nb1_tok, const uint64_t nb2_tok, const uint64_t ids_nb1) {
+
+    const int token_idx = threadIdx.y;
+    if (token_idx >= n_tokens_moe) {
+        return;
+    }
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr int rows_per_warp = WARP_SIZE / SUBWARP_SIZE;
+    constexpr int threads_per_block_x = qi / vdr;
+    constexpr int blocks_per_subwarp  = SUBWARP_SIZE / threads_per_block_x;
+
+    const int subwarp_id = threadIdx.x / SUBWARP_SIZE;
+    const int sub_lane   = threadIdx.x % SUBWARP_SIZE;
+    const int row        = rows_per_warp * blockIdx.x + subwarp_id;
+    const int ie         = blockIdx.y;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float * cdst = (float *)((char *)dst + token_idx * nb2_tok + ie * nb2);
+    const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 < 0) {
+        if (sub_lane == 0 && row < nrows_dst) {
+            cdst[row] = 0.0f;
+        }
+        return;
+    }
+
+    const char * cx = (const char *)vx + i02 * nb02;
+    const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + token_idx * nb1_tok + ie * nb12);
+    const float * b = bias ? (const float *)((const char *)bias + i02 * bias_nb1) : nullptr;
+
+    const int row_clamped = min(row, nrows_x - 1);
+    float tmp = 0.0f;
+    for (int kbx = sub_lane / threads_per_block_x; kbx < blocks_per_row_x; kbx += blocks_per_subwarp) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (sub_lane % threads_per_block_x);
+        tmp += vec_dot_q_cuda(cx, &y[kby], row_clamped * blocks_per_row_x + kbx, kqs);
+    }
+
+#pragma unroll
+    for (int mask = SUBWARP_SIZE / 2; mask >= 1; mask >>= 1) {
+        tmp += __shfl_xor_sync(0xffffffff, tmp, mask, SUBWARP_SIZE);
+    }
+
+    if (sub_lane == 0 && row < nrows_dst) {
+        cdst[row] = tmp + (b ? b[row] : 0.0f);
+    }
+}
+
 template <ggml_type type, int c_rows_per_block>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 __launch_bounds__(MMVQ_MAX_BATCH_SIZE * WARP_SIZE, 1)
@@ -746,6 +811,37 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
                 args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1,
                 args.unary_op, args.limit);
         } else {
+            constexpr int qk = ggml_cuda_type_traits<type>::qk;
+            constexpr int qi = ggml_cuda_type_traits<type>::qi;
+            constexpr int vdr = get_vdr_mmvq(type);
+            constexpr int threads_per_block_x = qi / vdr;
+            const int blocks_per_row_x = args.ncols_x / qk;
+            if constexpr (threads_per_block_x > 0 && threads_per_block_x <= 8 && (8 % threads_per_block_x) == 0) {
+                if (blocks_per_row_x * threads_per_block_x <= 8) {
+                    constexpr int rows_per_block = WARP_SIZE / 8;
+                    const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
+                    const dim3 block_nums(nblocks, args.ne2, 1);
+                    mul_mat_vec_q_moe_subwarp<type, 8><<<block_nums, block_dims, 0, stream>>>(
+                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_dst,
+                        args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                        args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    return;
+                }
+            }
+            if constexpr (threads_per_block_x > 0 && threads_per_block_x <= 16 && (16 % threads_per_block_x) == 0) {
+                if (blocks_per_row_x * threads_per_block_x <= 16) {
+                    constexpr int rows_per_block = WARP_SIZE / 16;
+                    const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
+                    const dim3 block_nums(nblocks, args.ne2, 1);
+                    mul_mat_vec_q_moe_subwarp<type, 16><<<block_nums, block_dims, 0, stream>>>(
+                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_dst,
+                        args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                        args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    return;
+                }
+            }
             constexpr int rows_per_block = 2;
             const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
             const dim3 block_nums(nblocks, args.ne2, 1);

@@ -5463,6 +5463,16 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 dst->src[0]->op == GGML_OP_TRANSPOSE) {
                 ggml_cuda_op_sum_rows_nc(ctx, cgraph->nodes[i+1]);
                 i += 2;
+            } else if (fusion && i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i+1]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i+2]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i+1]->src[0] == dst &&
+                cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
+                !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                !(cgraph->nodes[i+1]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                ops_are_same_device(cgraph, i, i+2) &&
+                ggml_cuda_op_cont_scale_unary(ctx, cgraph->nodes[i+2])) {
+                i += 2;
             } else {
                 ggml_cuda_dup(ctx, dst);
             }

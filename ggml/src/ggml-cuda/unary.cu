@@ -581,6 +581,41 @@ void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     sigmoid_f32_cuda(src0_d, dst_d, ggml_nelements(src0), stream);
 }
 
+static __global__ void strided_scaled_silu_f32(
+        const float * __restrict__ src, float * __restrict__ dst,
+        const int64_t ne0, const int64_t ne1, const size_t nb01, const float scale) {
+    const int64_t idx = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
+    const int64_t total = ne0 * ne1;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t i1 = idx / ne0;
+    const int64_t i0 = idx - i1 * ne0;
+    const float x = ((const float *)((const char *)src + i1 * nb01))[i0] * scale;
+    dst[idx] = x / (1.0f + expf(-x));
+}
+
+bool ggml_cuda_op_cont_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    auto scale_node = dst->src[0];
+    if (!scale_node || scale_node->op != GGML_OP_SCALE) return false;
+    auto cont_node = scale_node->src[0];
+    if (!cont_node || cont_node->op != GGML_OP_CONT) return false;
+    auto src0 = cont_node->src[0];
+    if (!src0 || src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src0->nb[0] != sizeof(float)) return false;
+    if (!ggml_is_contiguous(dst)) return false;
+    auto op = (ggml_unary_op)dst->op_params[0];
+    if (op != GGML_UNARY_OP_SILU) return false;
+    float scale;
+    memcpy(&scale, scale_node->op_params, sizeof(scale));
+    const int64_t total = src0->ne[0] * src0->ne[1];
+    if (total == 0) return true;
+    const int blocks = (int)((total + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE);
+    strided_scaled_silu_f32<<<blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream()>>>(
+            (const float *)src0->data, (float *)dst->data, src0->ne[0], src0->ne[1], src0->nb[1], scale);
+    return true;
+}
+
 bool ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto src = dst->src[0];
     if (src->op != GGML_OP_SCALE) return false;
