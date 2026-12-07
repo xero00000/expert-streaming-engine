@@ -1831,10 +1831,11 @@ static void llama_init_qwen4exp_ple(llama_context & ctx) {
     constexpr size_t workers = 4;
     const size_t queue_depth = model.qwen4exp_ple_queue_depth;
     if (model.qwen4exp_ple_mode == LLAMA_QWEN4EXP_PLE_RAM ||
+            backend == llama_expert_cache::read_backend::mmap ||
             backend == llama_expert_cache::read_backend::io_uring) {
-        // Random PLE lookups have little 4 KiB page locality. RAM mode and
+        // Random PLE lookups have little 4 KiB page locality. RAM, OS mmap, and
         // batched io_uring therefore use the compact selected-row store:
-        // exact 90-byte reads and every cache byte available to rows.
+        // exact row reads without redundant 4 KiB software page amplification.
         ctx.qwen4exp_ple_row_store = std::make_unique<qwen4exp_ple_storage::row_store>(
             std::move(source), std::move(extents), workers, cache_bytes, queue_depth);
     } else {
@@ -3454,6 +3455,20 @@ static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache) {
 }
 
 static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache, uint32_t pad) {
+    if (cache.used > 0 && cache.used <= cache.size / 4) {
+        uint32_t seen = 0;
+        uint32_t last_used = 0;
+        for (uint32_t i = 0; i < cache.size; ++i) {
+            const llama_kv_cell & cell = cache.cells[i];
+            if (cell.pos >= 0 && !cell.is_empty()) {
+                last_used = i + 1;
+                if (++seen >= cache.used) {
+                    return last_used;
+                }
+            }
+        }
+        return last_used;
+    }
     uint32_t last = cache.size;
     for (uint32_t i = cache.size; i > 0; i -= pad) {
         const llama_kv_cell & cell = cache.cells[i - 1];
@@ -4090,13 +4105,20 @@ static bool llama_kv_cache_seq_rm(
 
     const bool has_qnext_state = llama_kv_has_qnext_state_storage(cache);
 
+    const uint32_t used_before = cache.used;
+    uint32_t seen = 0;
     for (uint32_t i = 0; i < cache.size; ++i) {
+        const bool occupied = cache.cells[i].pos >= 0 && !cache.cells[i].is_empty();
+        if (occupied) {
+            ++seen;
+        }
         if (cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             if (seq_id < 0) {
                 cache.cells[i].seq_id.clear();
             } else if (cache.cells[i].has_seq_id(seq_id)) {
                 cache.cells[i].seq_id.erase(seq_id);
             } else {
+                if (used_before > 0 && seen >= used_before) break;
                 continue;
             }
             if (cache.cells[i].is_empty()) {
@@ -4109,6 +4131,9 @@ static bool llama_kv_cache_seq_rm(
                 }
                 if (new_head == cache.size) new_head = i;
             }
+        }
+        if (used_before > 0 && seen >= used_before) {
+            break;
         }
     }
 
@@ -4307,9 +4332,19 @@ static void llama_kv_cache_seq_div(
 
 static llama_pos llama_kv_cache_seq_pos_max(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
     llama_pos result = 0;
+    const uint32_t used_before = cache.used;
+    uint32_t seen = 0;
 
     for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].has_seq_id(seq_id)) {
+        if (cache.cells[i].pos >= 0 && !cache.cells[i].is_empty()) {
+            ++seen;
+            if (cache.cells[i].has_seq_id(seq_id)) {
+                result = std::max(result, cache.cells[i].pos);
+            }
+            if (used_before > 0 && seen >= used_before) {
+                break;
+            }
+        } else if (cache.cells[i].has_seq_id(seq_id)) {
             result = std::max(result, cache.cells[i].pos);
         }
     }
@@ -7753,9 +7788,13 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         lctx.qwen4exp_ple_logical_bytes += uint64_t(rows.size()) * lctx.model.qwen4exp_ple_source.row_size;
         const auto wait_started = std::chrono::steady_clock::now();
         if (lctx.qwen4exp_ple_row_store) {
-            auto staged = lctx.qwen4exp_ple_row_store->submit(owner, rows).get();
-            staged.dequantize(
-                static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
+            if (!lctx.qwen4exp_ple_row_store->read_direct_mmap(
+                    rows.data(), rows.size(),
+                    static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values)) {
+                auto staged = lctx.qwen4exp_ple_row_store->submit(owner, rows).get();
+                staged.dequantize(
+                    static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
+            }
         } else {
             auto staged = lctx.qwen4exp_ple_store->submit(owner, rows).get();
             staged.dequantize(

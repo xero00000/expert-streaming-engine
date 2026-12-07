@@ -825,18 +825,25 @@ void dequantize_iq4_nl_leases(
 struct row_store::impl {
     using owner_vector = reader_vector<std::weak_ptr<ticket::state>>;
     impl(
-            std::shared_ptr<const llama_expert_cache::source> source,
+            std::shared_ptr<const llama_expert_cache::source> source_in,
             std::function<read_span(uint64_t)> locator,
-            size_t row_bytes,
+            size_t row_bytes_in,
             size_t worker_count,
             uint64_t row_cache_bytes,
             size_t max_source_batch_width)
-        : metadata(std::make_shared<reader_metadata>()),
-          reader(std::move(source), worker_count, row_cache_bytes, max_source_batch_width),
-          cache(row_cache_bytes, row_bytes),
+        : source(source_in),
+          row_bytes(row_bytes_in),
+          metadata(std::make_shared<reader_metadata>()),
+          reader(std::move(source_in), worker_count, row_cache_bytes, max_source_batch_width),
+          cache(row_cache_bytes, row_bytes_in),
           locate(std::move(locator)),
           owners(reader_allocator<std::pair<const uint64_t,owner_vector>>(metadata)) {}
 
+    std::shared_ptr<const llama_expert_cache::source> source;
+    size_t row_bytes = 0;
+    std::atomic<uint64_t> direct_batches{0};
+    std::atomic<uint64_t> direct_reads{0};
+    std::atomic<uint64_t> direct_bytes{0};
     std::shared_ptr<reader_metadata> metadata;
     async_reader reader;
     bounded_block_cache cache;
@@ -962,6 +969,42 @@ row_store::ticket row_store::submit(uint64_t owner, const uint64_t * data, size_
     return ticket(std::move(state));
 }
 
+bool row_store::read_direct_mmap(const uint64_t * global_rows, size_t count, float * output, size_t output_count) {
+    if (!impl_ || !impl_->source || impl_->source->backend() != llama_expert_cache::read_backend::mmap) {
+        return false;
+    }
+    if (count == 0) {
+        return output_count == 0;
+    }
+    if (global_rows == nullptr || output == nullptr || output_count == 0 || (output_count % count) != 0) {
+        throw std::invalid_argument("qwen4exp PLE direct mmap output geometry is invalid");
+    }
+    const size_t values_per_row = output_count / count;
+    uint8_t stack_buf[512];
+    std::vector<uint8_t> heap_buf;
+    uint8_t * row_buf = stack_buf;
+    if (impl_->row_bytes > sizeof(stack_buf)) {
+        heap_buf.resize(impl_->row_bytes);
+        row_buf = heap_buf.data();
+    }
+    uint64_t bytes_read = 0;
+    for (size_t index = 0; index < count; ++index) {
+        const auto extent = impl_->locate(global_rows[index]);
+        if (extent.length > sizeof(stack_buf) && extent.length > heap_buf.size()) {
+            heap_buf.resize(size_t(extent.length));
+            row_buf = heap_buf.data();
+        }
+        impl_->source->read(extent.offset, row_buf, size_t(extent.length));
+        qwen4exp_ple_dequantize_iq4_nl(
+            row_buf, size_t(extent.length), output + index * values_per_row, values_per_row);
+        bytes_read += extent.length;
+    }
+    impl_->direct_batches.fetch_add(1, std::memory_order_relaxed);
+    impl_->direct_reads.fetch_add(count, std::memory_order_relaxed);
+    impl_->direct_bytes.fetch_add(bytes_read, std::memory_order_relaxed);
+    return true;
+}
+
 size_t row_store::cancel_owner(uint64_t owner) {
     std::lock_guard<std::mutex> lock(impl_->owners_mutex);
     size_t cancelled = 0;
@@ -986,7 +1029,17 @@ bool row_store::set_metadata_allocation_budget(uint64_t bytes) {
 }
 
 row_store_stats row_store::stats() const {
-    return {impl_->reader.stats(), impl_->cache.stats(),
+    auto read_stats = impl_->reader.stats();
+    const uint64_t db = impl_->direct_batches.load(std::memory_order_relaxed);
+    const uint64_t dr = impl_->direct_reads.load(std::memory_order_relaxed);
+    const uint64_t dby = impl_->direct_bytes.load(std::memory_order_relaxed);
+    read_stats.submitted_batches += db;
+    read_stats.logical_reads += dr;
+    read_stats.logical_bytes += dby;
+    read_stats.source_reads += dr;
+    read_stats.source_bytes += dby;
+    read_stats.source_batches += db;
+    return {read_stats, impl_->cache.stats(),
             provider_metadata_snapshot(impl_->owners_mutex, impl_->owners, impl_->metadata)};
 }
 

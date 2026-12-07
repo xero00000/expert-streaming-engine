@@ -267,6 +267,10 @@ public:
 
     ticket submit(uint64_t owner, const std::vector<uint64_t> & global_rows);
     ticket submit(uint64_t owner, const uint64_t * global_rows, size_t count);
+    // Synchronous zero-overhead fast path when backed by an OS mmap source:
+    // reads exact row spans directly from the mapping and dequantizes IQ4_NL
+    // into output without 4 KiB page amplification, worker wakeups, or futures.
+    bool read_direct_mmap(const uint64_t * global_rows, size_t count, float * output, size_t output_count);
     size_t cancel_owner(uint64_t owner);
     row_store_stats stats() const;
     // Bounds tracked ticket/control, vector and registry requests for this provider.
@@ -327,6 +331,10 @@ public:
 
     ticket submit(uint64_t owner, const std::vector<uint64_t> & global_rows);
     ticket submit(uint64_t owner, const uint64_t * global_rows, size_t count);
+    // Synchronous zero-overhead fast path when backed by an OS mmap source:
+    // reads exact row spans directly from the mapping and dequantizes IQ4_NL
+    // into output without 4 KiB page amplification, worker wakeups, or futures.
+    bool read_direct_mmap(const uint64_t * global_rows, size_t count, float * output, size_t output_count);
     size_t cancel_owner(uint64_t owner);
     page_store_stats stats() const;
     // Bounds tracked ticket/control, vector and registry requests for this provider.
@@ -377,6 +385,10 @@ public:
 
     ticket submit(uint64_t owner, const std::vector<uint64_t> & global_rows);
     ticket submit(uint64_t owner, const uint64_t * global_rows, size_t count);
+    // Synchronous zero-overhead fast path when backed by an OS mmap source:
+    // reads exact row spans directly from the mapping and dequantizes IQ4_NL
+    // into output without 4 KiB page amplification, worker wakeups, or futures.
+    bool read_direct_mmap(const uint64_t * global_rows, size_t count, float * output, size_t output_count);
     size_t cancel_owner(uint64_t owner);
     two_tier_store_stats stats() const;
     // Bounds tracked ticket/control, vector and registry requests for this provider.
