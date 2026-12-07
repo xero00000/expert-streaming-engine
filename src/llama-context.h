@@ -942,6 +942,10 @@ struct llama_context {
     bool active_expert_decode = false;
     int32_t mtp_step_idx = 0;
     int32_t mtp_n_heads = 0;
+    bool mtp_argmax_only = false;
+    bool mtp_argmax_valid = false;
+    int32_t mtp_argmax_token = 0;
+    struct ggml_tensor * mtp_argmax_tensor = nullptr;
 
     void reset_scheduler();
     bool can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash);

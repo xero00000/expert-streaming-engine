@@ -1336,6 +1336,8 @@ struct llama_context::Prev {
     llama_mtp_op_type mtp_op_type;
     int32_t mtp_step_idx;
     int32_t mtp_n_heads;
+    bool    mtp_argmax_only;
+    ggml_tensor * mtp_argmax_tensor;
     enum ggml_backend_expert_hybrid_guard_status expert_hybrid_guard_status;
     ggml_cgraph * graph;
     std::vector<std::pair<llama_seq_id, bool>> recurrent_state_identity;
@@ -1427,8 +1429,12 @@ void llama_context::reset_scheduler() {
 // In particular, a one-token microbatch of a multi-token prompt is prefill.
 static void llama_set_expert_decode_policy(llama_context & ctx, bool decode) {
     if (ctx.active_expert_decode != decode) {
-        ctx.prev.reset();
-        ctx.prev_mtp.reset();
+        const bool has_offload_policy = ctx.cparams.expert_vram_cache_bytes > 0 ||
+                ctx.moe_cache != nullptr || ctx.dsv41_runtime != nullptr;
+        if (has_offload_policy) {
+            ctx.prev.reset();
+            ctx.prev_mtp.reset();
+        }
         ctx.active_expert_decode = decode;
     }
     ggml_backend_sched_set_active_expert_decode(ctx.sched, decode || bool(ctx.dsv41_runtime));
@@ -1514,6 +1520,7 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            u_batch.n_tokens == the_prev->n_tokens &&
            mtp_graph_compatible &&
            mtp_n_heads == the_prev->mtp_n_heads &&
+           mtp_argmax_only == the_prev->mtp_argmax_only &&
            ggml_backend_sched_get_expert_hybrid_guard_status(sched) ==
                    the_prev->expert_hybrid_guard_status &&
            update_cache_copies();
@@ -4384,8 +4391,10 @@ std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_la
             }
             group.key_count = reservation_rows > 0 ? reservation_rows :
                     int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(group.physical_rows.size(), padding))));
-            bool identity = reservation_rows == 0 && !group.physical_rows.empty();
-            for (size_t i = 0; identity && i < group.physical_rows.size(); ++i) {
+            bool identity = reservation_rows > 0
+                    ? (context.cparams.n_seq_max <= 1)
+                    : !group.physical_rows.empty();
+            for (size_t i = 0; identity && reservation_rows == 0 && i < group.physical_rows.size(); ++i) {
                 identity = (group.physical_rows[i] == int32_t(i));
             }
             group.identity_order = identity;
@@ -9935,6 +9944,7 @@ static int llama_decode_internal(
                         (int)u_batch.n_tokens,
                         kv_self_used.save_per_step_ssm, kv_self_used.ckpt.per_step_max_allocated, kv_self_used.ckpt.qwen4exp_prefix_offset(llama_qwen4exp_batch_seq(u_batch)),
                         cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
+                        lctx.mtp_argmax_only, lctx.mtp_argmax_tensor,
                         ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched), gf,
                         llama_recurrent_state_identity(model, u_batch),
                         0, 0, seq_fingerprint, state_hash});
@@ -9942,6 +9952,7 @@ static int llama_decode_internal(
         } else {
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
+            lctx.mtp_argmax_tensor = prev->mtp_argmax_tensor;
         }
 
         if (cparams.mtp_op_type != MTP_OP_NONE) {
@@ -9962,8 +9973,8 @@ static int llama_decode_internal(
         struct ggml_tensor * res  = gf->nodes[gf->n_nodes - 1];
         struct ggml_tensor * embd = nullptr;
 
-        // DFlash GPU argmax draft_argmax node
-        if (lctx.dflash.draft_tokens_tensor != nullptr &&
+        // DFlash / MTP GPU argmax node
+        if ((lctx.dflash.draft_tokens_tensor != nullptr || lctx.mtp_argmax_tensor != nullptr) &&
             strcmp(res->name, "result_output") != 0) {
             for (int i = gf->n_nodes - 2; i >= 0; --i) {
                 if (strcmp(gf->nodes[i]->name, "result_output") == 0) {
@@ -10146,6 +10157,19 @@ static int llama_decode_internal(
                 if (!selected.empty()) {
                     lctx.dflash.draft_tokens = std::move(selected);
                 }
+            }
+        }
+
+        lctx.mtp_argmax_valid = false;
+        if (cparams.mtp_op_type != MTP_OP_NONE && cparams.mtp_op_type != MTP_OP_WARMUP &&
+            lctx.mtp_argmax_only && lctx.mtp_argmax_tensor != nullptr && lctx.n_outputs == 1) {
+            ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
+                lctx.sched, lctx.mtp_argmax_tensor);
+            if (backend_argmax != nullptr) {
+                ggml_backend_tensor_get_async(backend_argmax, lctx.mtp_argmax_tensor,
+                        &lctx.mtp_argmax_token, 0, sizeof(int32_t));
+                lctx.mtp_argmax_valid = true;
+                res = nullptr;
             }
         }
 
@@ -18865,6 +18889,25 @@ int32_t llama_decode(
 
 void llama_set_mtp_op_type(llama_context * ctx, llama_mtp_op_type mtp_op_type) {
     ctx->set_mtp_op_type(mtp_op_type);
+}
+
+void llama_set_mtp_argmax_only(llama_context * ctx, bool enabled) {
+    if (!ctx) return;
+    if (ctx->mtp_argmax_only != enabled) {
+        ctx->mtp_argmax_only = enabled;
+        ctx->mtp_argmax_valid = false;
+        ctx->mtp_argmax_tensor = nullptr;
+        ctx->prev_mtp.reset();
+    }
+}
+
+bool llama_get_mtp_argmax_token(llama_context * ctx, llama_token * out_token) {
+    if (!ctx || !ctx->mtp_argmax_valid || !out_token) {
+        return false;
+    }
+    ggml_backend_sched_synchronize(ctx->sched);
+    *out_token = (llama_token) ctx->mtp_argmax_token;
+    return true;
 }
 
 void llama_set_mtp_step_idx(llama_context * ctx, int32_t mtp_step_idx) {

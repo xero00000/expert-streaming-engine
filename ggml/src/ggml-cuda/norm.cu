@@ -363,6 +363,55 @@ static __global__ void fused_rms_norm_f32(const src_t * x, const float * y, floa
     }
 }
 
+template <int block_size, bool strided_gate>
+static __global__ void fused_rms_norm_mul_sigmoid_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ y,
+        const char  * __restrict__ gate,
+        float       * __restrict__ dst,
+        const int    ncols,
+        const int    heads_per_tok,
+        const size_t gate_nb1,
+        const float  eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * xr = x + (size_t) row * ncols;
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = xr[col];
+        tmp += xi * xi;
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if constexpr (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        const int warp_id = tid / WARP_SIZE;
+        const int lane_id = tid % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float scale = rsqrtf(tmp / ncols + eps);
+    const float * gr;
+    if constexpr (strided_gate) {
+        const int tok  = row / heads_per_tok;
+        const int head = row - tok * heads_per_tok;
+        gr = (const float *)(gate + (size_t) tok * gate_nb1) + (size_t) head * ncols;
+    } else {
+        gr = (const float *)gate + (size_t) row * ncols;
+    }
+    float * dr = dst + (size_t) row * ncols;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float gv = gr[col];
+        dr[col] = (scale * y[col] * xr[col]) / (1.0f + expf(-gv));
+    }
+}
+
 template <int block_size, int vecs_per_thread, bool grouped>
 static __global__ void fused_rms_norm_f32_vec4(
         const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
@@ -1426,4 +1475,63 @@ void ggml_cuda_op_fused_rms_add(ggml_backend_cuda_context & ctx, ggml_tensor * a
                 (const nv_bfloat16 *)src->data, (const float *)rms->src[1]->data,
                 (const float *)add->src[1]->data, eps, ctx.stream());
     }
+}
+
+bool ggml_cuda_op_fused_rms_norm_mul_sigmoid(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * norm_node, const ggml_tensor * gate_src, ggml_tensor * dst) {
+    if (!norm_node || !gate_src || !dst) return false;
+    if (norm_node->op != GGML_OP_FUSED_RMS_NORM || norm_node->op_params[1] != 0) return false;
+    const ggml_tensor * x = norm_node->src[0];
+    const ggml_tensor * y = norm_node->src[1];
+    if (!x || !y) return false;
+    if (x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 ||
+        gate_src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || ggml_nrows(y) != 1) return false;
+    if (y->ne[0] != x->ne[0] || !ggml_are_same_shape(x, dst)) return false;
+
+    const int64_t ncols = x->ne[0];
+    const int64_t nrows = ggml_nrows(x);
+    if (ncols <= 0 || nrows <= 0 || (ncols % WARP_SIZE) != 0) return false;
+
+    float eps = 0.0f;
+    memcpy(&eps, norm_node->op_params, sizeof(float));
+
+    const bool strided = !ggml_is_contiguous(gate_src);
+    int heads_per_tok = 1;
+    size_t gate_nb1 = 0;
+    if (strided) {
+        if (gate_src->ne[2] != 1 || gate_src->ne[3] != 1 || gate_src->nb[0] != sizeof(float)) return false;
+        if ((gate_src->ne[0] % ncols) != 0 || gate_src->ne[0] * gate_src->ne[1] != ncols * nrows) return false;
+        heads_per_tok = (int)(gate_src->ne[0] / ncols);
+        gate_nb1 = gate_src->nb[1];
+    } else {
+        if (ggml_nelements(gate_src) != ncols * nrows) return false;
+    }
+
+    auto launch = [&](auto strided_tag) {
+        constexpr bool S = decltype(strided_tag)::value;
+        if (ncols == 128) {
+            fused_rms_norm_mul_sigmoid_f32<128, S><<<(unsigned int)nrows, 128, 0, ctx.stream()>>>(
+                    (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
+                    (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
+        } else if (ncols == 64) {
+            fused_rms_norm_mul_sigmoid_f32<64, S><<<(unsigned int)nrows, 64, 0, ctx.stream()>>>(
+                    (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
+                    (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
+        } else if (ncols < 1024) {
+            fused_rms_norm_mul_sigmoid_f32<256, S><<<(unsigned int)nrows, 256, 0, ctx.stream()>>>(
+                    (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
+                    (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
+        } else {
+            fused_rms_norm_mul_sigmoid_f32<1024, S><<<(unsigned int)nrows, 1024, 0, ctx.stream()>>>(
+                    (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
+                    (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
+        }
+    };
+    if (strided) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+    return true;
 }

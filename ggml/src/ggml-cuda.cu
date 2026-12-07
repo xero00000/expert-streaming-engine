@@ -5524,7 +5524,63 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     }
                 }
                 if (!fused_sp) {
-                    ggml_cuda_dup(ctx, dst);
+                    // Match DeltaNet strided z output gate:
+                    // CONT(z_view) -> RESHAPE(z_2d) -> [noop]* -> FUSED_RMS_NORM -> FUSED_MUL_UNARY(SIGMOID)
+                    bool fused_rn_sig = false;
+                    if (cgraph->nodes[i+1]->op == GGML_OP_RESHAPE &&
+                        cgraph->nodes[i+1]->src[0] == dst &&
+                        !(cgraph->nodes[i+1]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                        ggml_tensor * z_2d = cgraph->nodes[i+1];
+                        int k = i + 2;
+                        while (k < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[k])) {
+                            ++k;
+                        }
+                        if (k + 1 < cgraph->n_nodes &&
+                            cgraph->nodes[k]->op == GGML_OP_FUSED_RMS_NORM &&
+                            cgraph->nodes[k]->op_params[1] == 0 &&
+                            !(cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                            cgraph->nodes[k+1]->op == GGML_OP_FUSED_MUL_UNARY &&
+                            (ggml_unary_op)cgraph->nodes[k+1]->op_params[0] == GGML_UNARY_OP_SIGMOID &&
+                            cgraph->nodes[k+1]->src[0] == z_2d &&
+                            cgraph->nodes[k+1]->src[1] == cgraph->nodes[k] &&
+                            ops_are_same_device(cgraph, i, k + 1)) {
+                            const ggml_tensor * gate_src = dst->src[0];
+                            const ggml_tensor * norm_node = cgraph->nodes[k];
+                            ggml_tensor * mul_node = cgraph->nodes[k+1];
+                            const char * d_beg = (const char *) mul_node->data;
+                            const char * d_end = d_beg + ggml_nbytes(mul_node);
+                            const char * g_beg = (const char *) gate_src->data;
+                            const size_t g_span = gate_src->ne[1] > 0
+                                ? (size_t)(gate_src->ne[1] - 1) * gate_src->nb[1] + (size_t)gate_src->ne[0] * sizeof(float)
+                                : 0;
+                            const char * g_end = g_beg + g_span;
+                            const char * x_beg = (const char *) norm_node->src[0]->data;
+                            const char * x_end = x_beg + ggml_nbytes(norm_node->src[0]);
+                            const char * y_beg = (const char *) norm_node->src[1]->data;
+                            const char * y_end = y_beg + ggml_nbytes(norm_node->src[1]);
+                            const bool bad_overlap =
+                                (d_beg < g_end && g_beg < d_end) ||
+                                (d_beg < y_end && y_beg < d_end) ||
+                                (d_beg != x_beg && d_beg < x_end && x_beg < d_end);
+                            bool reused = bad_overlap;
+                            for (int m = k + 2; m < cgraph->n_nodes && !reused; ++m) {
+                                const ggml_tensor * n = cgraph->nodes[m];
+                                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                    if (n->src[s] == dst || n->src[s] == z_2d || n->src[s] == norm_node) {
+                                        reused = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!reused && ggml_cuda_op_fused_rms_norm_mul_sigmoid(ctx, norm_node, gate_src, mul_node)) {
+                                i = k + 1;
+                                fused_rn_sig = true;
+                            }
+                        }
+                    }
+                    if (!fused_rn_sig) {
+                        ggml_cuda_dup(ctx, dst);
+                    }
                 }
             } else {
                 ggml_cuda_dup(ctx, dst);
@@ -5615,7 +5671,60 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_fma(ctx, dst);
             break;
         case GGML_OP_FUSED_MUL_UNARY:
-            ggml_cuda_op_fused_mul_unary(ctx, dst);
+            if (fusion &&
+                (ggml_unary_op) dst->op_params[0] == GGML_UNARY_OP_SIGMOID &&
+                !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i+1]->op == GGML_OP_ADD &&
+                !(cgraph->nodes[i+1]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                (cgraph->nodes[i+1]->src[0] == dst || cgraph->nodes[i+1]->src[1] == dst)) {
+                int k = i + 2;
+                while (k < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[k])) {
+                    ++k;
+                }
+                bool fused_hc = false;
+                if (k < cgraph->n_nodes &&
+                    cgraph->nodes[k]->op == GGML_OP_HC_POST &&
+                    cgraph->nodes[k]->op_params[0] == 2 &&
+                    cgraph->nodes[k]->src[0] == cgraph->nodes[i+1] &&
+                    ops_are_same_device(cgraph, i, k)) {
+                    const ggml_tensor * add_node = cgraph->nodes[i+1];
+                    ggml_tensor * hc_node = cgraph->nodes[k];
+                    const ggml_tensor * routed = (add_node->src[0] == dst) ? add_node->src[1] : add_node->src[0];
+                    const char * d_beg = (const char *) hc_node->data;
+                    const char * d_end = d_beg + ggml_nbytes(hc_node);
+                    auto overlaps_buf = [&](const ggml_tensor * t, bool allow_exact) {
+                        const char * t_beg = (const char *) t->data;
+                        const char * t_end = t_beg + ggml_nbytes(t);
+                        if (allow_exact && t_beg == d_beg) return false;
+                        return d_beg < t_end && t_beg < d_end;
+                    };
+                    bool reused =
+                        overlaps_buf(dst->src[0], false) ||
+                        overlaps_buf(dst->src[1], false) ||
+                        overlaps_buf(routed, false) ||
+                        overlaps_buf(hc_node->src[1], false) ||
+                        overlaps_buf(hc_node->src[2], true);
+                    for (int m = k + 1; m < cgraph->n_nodes && !reused; ++m) {
+                        const ggml_tensor * n = cgraph->nodes[m];
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (n->src[s] == dst || n->src[s] == add_node) {
+                                reused = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!reused && ggml_cuda_op_hc_post_ffn_fused(ctx, dst, add_node, hc_node)) {
+                        i = k;
+                        fused_hc = true;
+                    }
+                }
+                if (!fused_hc) {
+                    ggml_cuda_op_fused_mul_unary(ctx, dst);
+                }
+            } else {
+                ggml_cuda_op_fused_mul_unary(ctx, dst);
+            }
             break;
         case GGML_OP_MULTI_ADD_UNARY:
             ggml_cuda_op_multi_add_unary(ctx, dst);
@@ -5872,6 +5981,40 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_are_same_shape(dst, cgraph->nodes[i+1]->src[1])) {
                     ggml_cuda_op_fused_rms_add(ctx, cgraph->nodes[i+1]);
                     i += 1;
+                }
+                if (fusion && inow == i && i + 1 < cgraph->n_nodes &&
+                    dst->op_params[1] == 0 &&
+                    !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    cgraph->nodes[i+1]->op == GGML_OP_FUSED_MUL_UNARY &&
+                    (ggml_unary_op)cgraph->nodes[i+1]->op_params[0] == GGML_UNARY_OP_SIGMOID &&
+                    cgraph->nodes[i+1]->src[1] == dst &&
+                    ops_are_same_device(cgraph, i, i + 1)) {
+                    ggml_tensor * mul_node = cgraph->nodes[i+1];
+                    const ggml_tensor * gate_src = mul_node->src[0];
+                    const char * d_beg = (const char *) mul_node->data;
+                    const char * d_end = d_beg + ggml_nbytes(mul_node);
+                    const char * g_beg = (const char *) gate_src->data;
+                    const char * g_end = g_beg + ggml_nbytes(gate_src);
+                    const char * x_beg = (const char *) dst->src[0]->data;
+                    const char * x_end = x_beg + ggml_nbytes(dst->src[0]);
+                    const char * y_beg = (const char *) dst->src[1]->data;
+                    const char * y_end = y_beg + ggml_nbytes(dst->src[1]);
+                    bool reused =
+                        (d_beg < g_end && g_beg < d_end) ||
+                        (d_beg < y_end && y_beg < d_end) ||
+                        (d_beg != x_beg && d_beg < x_end && x_beg < d_end);
+                    for (int m = i + 2; m < cgraph->n_nodes && !reused; ++m) {
+                        const ggml_tensor * n = cgraph->nodes[m];
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (n->src[s] == dst) {
+                                reused = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!reused && ggml_cuda_op_fused_rms_norm_mul_sigmoid(ctx, dst, gate_src, mul_node)) {
+                        i += 1;
+                    }
                 }
                 if (inow == i) {
                     ggml_cuda_op_fused_rms_norm(ctx, dst);

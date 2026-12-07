@@ -331,6 +331,84 @@ static __global__ void k_hc_post_identity(
     ((float *)((char *)dst + t * nd2 + s * nd1))[h] = rv + xv * w;
 }
 
+template <bool gated>
+static __global__ void k_hc_post_identity_vec4(
+        const int64_t H4,
+        const int     S,
+        const float * __restrict__ x,
+        const float * __restrict__ post,
+        const float * __restrict__ res,
+        float * __restrict__ dst,
+        const size_t nx1, const size_t np1,
+        const size_t nr1, const size_t nr2,
+        const size_t nd1, const size_t nd2,
+        const float gate_scale_in, const float gate_scale_out) {
+    const int64_t h4 = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (h4 >= H4) {
+        return;
+    }
+    const int64_t t = blockIdx.y;
+    const float * post_t = (const float *)((const char *)post + t * np1);
+    const float4 xv = reinterpret_cast<const float4 *>((const char *)x + t * nx1)[h4];
+    const char * res_t = (const char *)res + t * nr2;
+    char * dst_t = (char *)dst + t * nd2;
+    for (int s = 0; s < S; ++s) {
+        float w = post_t[s];
+        if constexpr (gated) {
+            w = gate_scale_out / (1.0f + expf(-(gate_scale_in * w)));
+        }
+        const float4 rv = reinterpret_cast<const float4 *>(res_t + s * nr1)[h4];
+        float4 out;
+        out.x = fmaf(xv.x, w, rv.x);
+        out.y = fmaf(xv.y, w, rv.y);
+        out.z = fmaf(xv.z, w, rv.z);
+        out.w = fmaf(xv.w, w, rv.w);
+        reinterpret_cast<float4 *>(dst_t + s * nd1)[h4] = out;
+    }
+}
+
+static __global__ void k_hc_post_identity_ffn_vec4(
+        const int64_t H4,
+        const int     S,
+        const float * __restrict__ routed,
+        const float * __restrict__ shared,
+        const float * __restrict__ shared_gate,
+        const float * __restrict__ post,
+        const float * __restrict__ res,
+        float * __restrict__ dst,
+        const size_t nro1, const size_t nsh1, const size_t np1,
+        const size_t nr1, const size_t nr2,
+        const size_t nd1, const size_t nd2,
+        const float gate_scale_in, const float gate_scale_out) {
+    const int64_t h4 = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (h4 >= H4) {
+        return;
+    }
+    const int64_t t = blockIdx.y;
+    const float sg = 1.0f / (1.0f + expf(-shared_gate[t]));
+    const float4 ro = reinterpret_cast<const float4 *>((const char *)routed + t * nro1)[h4];
+    const float4 sh = reinterpret_cast<const float4 *>((const char *)shared + t * nsh1)[h4];
+    float4 xv;
+    xv.x = fmaf(sh.x, sg, ro.x);
+    xv.y = fmaf(sh.y, sg, ro.y);
+    xv.z = fmaf(sh.z, sg, ro.z);
+    xv.w = fmaf(sh.w, sg, ro.w);
+
+    const float * post_t = (const float *)((const char *)post + t * np1);
+    const char * res_t = (const char *)res + t * nr2;
+    char * dst_t = (char *)dst + t * nd2;
+    for (int s = 0; s < S; ++s) {
+        const float w = gate_scale_out / (1.0f + expf(-(gate_scale_in * post_t[s])));
+        const float4 rv = reinterpret_cast<const float4 *>(res_t + s * nr1)[h4];
+        float4 out;
+        out.x = fmaf(xv.x, w, rv.x);
+        out.y = fmaf(xv.y, w, rv.y);
+        out.z = fmaf(xv.z, w, rv.z);
+        out.w = fmaf(xv.w, w, rv.w);
+        reinterpret_cast<float4 *>(dst_t + s * nd1)[h4] = out;
+    }
+}
+
 void ggml_cuda_op_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (dst->op_params[0] == 1) {
         const auto * x = dst->src[0], * projected = dst->src[1], * res = dst->src[2];
@@ -362,6 +440,26 @@ void ggml_cuda_op_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (gated) {
             memcpy(&gate_scale_in,  &dst->op_params[1], sizeof(gate_scale_in));
             memcpy(&gate_scale_out, &dst->op_params[2], sizeof(gate_scale_out));
+        }
+        const bool aligned16 = (H % 4 == 0) && (S <= 8) &&
+            ((((uintptr_t)x->data | (uintptr_t)res->data | (uintptr_t)dst->data |
+               x->nb[1] | nr1 | nr2 | nd1 | nd2) & 15) == 0);
+        if (aligned16) {
+            const int64_t H4 = H / 4;
+            const int kBlockSize = T <= 8 ? 32 : 256;
+            const dim3 grid((unsigned int)((H4 + kBlockSize - 1) / kBlockSize), (unsigned int)T, 1);
+            if (gated) {
+                k_hc_post_identity_vec4<true><<<grid, kBlockSize, 0, ctx.stream()>>>(
+                        H4, S, (const float *)x->data, (const float *)post->data, (const float *)res->data,
+                        (float *)dst->data, x->nb[1], post->nb[1], nr1, nr2, nd1, nd2,
+                        gate_scale_in, gate_scale_out);
+            } else {
+                k_hc_post_identity_vec4<false><<<grid, kBlockSize, 0, ctx.stream()>>>(
+                        H4, S, (const float *)x->data, (const float *)post->data, (const float *)res->data,
+                        (float *)dst->data, x->nb[1], post->nb[1], nr1, nr2, nd1, nd2,
+                        1.0f, 1.0f);
+            }
+            return;
         }
         constexpr int kBlockSize = 256;
         const dim3 grid((H + kBlockSize - 1) / kBlockSize, S, T);
@@ -419,4 +517,59 @@ void ggml_cuda_op_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         nelem, x->nb[1], post->nb[1], comb->nb[2], res->nb[1], res->nb[2], dst->nb[1], dst->nb[2]); break;
         default: GGML_ABORT("hc_post: unsupported S");
     }
+}
+
+bool ggml_cuda_op_hc_post_ffn_fused(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mul_unary, const ggml_tensor * add_node, ggml_tensor * hc_post) {
+    if (!mul_unary || !add_node || !hc_post) return false;
+    if (mul_unary->op != GGML_OP_FUSED_MUL_UNARY ||
+        (ggml_unary_op) mul_unary->op_params[0] != GGML_UNARY_OP_SIGMOID) return false;
+    if (add_node->op != GGML_OP_ADD || hc_post->op != GGML_OP_HC_POST || hc_post->op_params[0] != 2) return false;
+    if (hc_post->src[0] != add_node) return false;
+
+    const ggml_tensor * sh_gate = mul_unary->src[0];
+    const ggml_tensor * shared  = mul_unary->src[1];
+    const ggml_tensor * routed  = (add_node->src[0] == mul_unary) ? add_node->src[1]
+                                : (add_node->src[1] == mul_unary) ? add_node->src[0] : nullptr;
+    const ggml_tensor * post = hc_post->src[1];
+    const ggml_tensor * res  = hc_post->src[2];
+    if (!sh_gate || !shared || !routed || !post || !res) return false;
+    if (sh_gate->type != GGML_TYPE_F32 || shared->type != GGML_TYPE_F32 ||
+        routed->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        res->type != GGML_TYPE_F32 || hc_post->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(sh_gate) || !ggml_is_contiguous(shared) ||
+        !ggml_is_contiguous(routed) || !ggml_is_contiguous(res) || !ggml_is_contiguous(hc_post)) return false;
+    if (!ggml_are_same_shape(routed, shared) || routed->ne[2] != 1 || routed->ne[3] != 1) return false;
+    const int64_t H = routed->ne[0];
+    const int64_t T = routed->ne[1];
+    const int     S = (int) post->ne[0];
+    if (H == 0 || T == 0 || S == 0 || S > 8 || (H % 4) != 0) return false;
+    if (sh_gate->ne[0] != 1 || sh_gate->ne[1] != T || sh_gate->ne[2] != 1 || sh_gate->ne[3] != 1) return false;
+    if (post->ne[1] != T || post->nb[0] != sizeof(float)) return false;
+
+    const bool res_is_2d = res->ne[2] == 1 && res->ne[0] == H * S && res->ne[1] == T;
+    if (!res_is_2d) return false;
+    const size_t nr1 = (size_t) H * sizeof(float);
+    const size_t nr2 = res->nb[1];
+    const size_t nd1 = (size_t) H * sizeof(float);
+    const size_t nd2 = hc_post->nb[1];
+    if ((((uintptr_t)routed->data | (uintptr_t)shared->data | (uintptr_t)res->data | (uintptr_t)hc_post->data |
+          routed->nb[1] | shared->nb[1] | nr1 | nr2 | nd1 | nd2) & 15) != 0) {
+        return false;
+    }
+
+    float gate_scale_in = 1.0f, gate_scale_out = 1.0f;
+    memcpy(&gate_scale_in,  &hc_post->op_params[1], sizeof(gate_scale_in));
+    memcpy(&gate_scale_out, &hc_post->op_params[2], sizeof(gate_scale_out));
+
+    const int64_t H4 = H / 4;
+    const int kBlockSize = T <= 8 ? 32 : 256;
+    const dim3 grid((unsigned int)((H4 + kBlockSize - 1) / kBlockSize), (unsigned int)T, 1);
+    k_hc_post_identity_ffn_vec4<<<grid, kBlockSize, 0, ctx.stream()>>>(
+            H4, S, (const float *)routed->data, (const float *)shared->data,
+            (const float *)sh_gate->data, (const float *)post->data,
+            (const float *)res->data, (float *)hc_post->data,
+            routed->nb[1], shared->nb[1], post->nb[1],
+            nr1, nr2, nd1, nd2, gate_scale_in, gate_scale_out);
+    return true;
 }

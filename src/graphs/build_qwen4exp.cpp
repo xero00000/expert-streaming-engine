@@ -12,6 +12,7 @@
 
 ggml_cgraph * llm_build_context::build_qwen4exp() {
     ggml_cgraph * gf = new_graph_custom();
+    lctx.mtp_argmax_tensor = nullptr;
 
     const int64_t hidden_size = hparams.n_embd;
     const int64_t stream_count = hparams.qwen4exp_hc_count;
@@ -346,6 +347,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         hidden = qwen4exp_build_stream_injection(ctx0, ffn_gr.hyper_input,
                 block_output, ffn_gr.injection_weights, hidden_size, stream_count);
         cb(hidden, "qwen4exp_layer_output", il);
+        ggml_build_forward_expand(gf, hidden);
     }
 
     if (lctx.cparams.mtp && hparams.nextn_predict_layers > 0) {
@@ -391,6 +393,14 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
     }
     output = build_output(lctx, ctx0, output, model.output, nullptr, cb);
     cb(output, "result_output", -1);
+    if (is_mtp && lctx.mtp_argmax_only && n_outputs == 1 && output->type == GGML_TYPE_F32) {
+        ggml_tensor * argmax = ggml_argmax(ctx0, output);
+        cb(argmax, "result_mtp_argmax", -1);
+        ggml_set_output(argmax);
+        ggml_build_forward_expand(gf, argmax);
+        lctx.mtp_argmax_tensor = argmax;
+        return gf;
+    }
     ggml_build_forward_expand(gf, output);
     return gf;
 }
