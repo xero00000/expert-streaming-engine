@@ -11321,11 +11321,16 @@ struct ggml_tensor * ggml_hc_post(
             struct ggml_tensor  * post,
             struct ggml_tensor  * res,
             struct ggml_tensor  * comb) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && post->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && comb->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && post->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32);
     GGML_ASSERT(x->ne[0] == res->ne[0]);
-    GGML_ASSERT(x->ne[1] == res->ne[2] && x->ne[1] == post->ne[1] && x->ne[1] == comb->ne[2]);
-    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1 && post->ne[2] == 1 && post->ne[3] == 1 && res->ne[3] == 1 && comb->ne[3] == 1);
-    GGML_ASSERT(post->ne[0] == res->ne[1] && post->ne[0] == comb->ne[0] && post->ne[0] == comb->ne[1]);
+    GGML_ASSERT(x->ne[1] == res->ne[2] && x->ne[1] == post->ne[1]);
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1 && post->ne[2] == 1 && post->ne[3] == 1 && res->ne[3] == 1);
+    GGML_ASSERT(post->ne[0] == res->ne[1]);
+    if (comb != NULL) {
+        GGML_ASSERT(comb->type == GGML_TYPE_F32);
+        GGML_ASSERT(x->ne[1] == comb->ne[2] && comb->ne[3] == 1);
+        GGML_ASSERT(post->ne[0] == comb->ne[0] && post->ne[0] == comb->ne[1]);
+    }
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], post->ne[0], x->ne[1]);
     result->src[0] = x;
@@ -11333,6 +11338,40 @@ struct ggml_tensor * ggml_hc_post(
     result->src[2] = res;
     result->src[3] = comb;
     result->op = GGML_OP_HC_POST;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_hc_post_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * res,
+            float                 gate_scale_in,
+            float                 gate_scale_out) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && post->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1 && post->ne[2] == 1 && post->ne[3] == 1 && res->ne[3] == 1);
+    GGML_ASSERT(x->ne[1] == post->ne[1]);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && post->nb[0] == sizeof(float) && res->nb[0] == sizeof(float));
+
+    const bool res_is_2d = res->ne[2] == 1 && res->ne[0] == x->ne[0] * post->ne[0] && res->ne[1] == x->ne[1];
+    if (!res_is_2d) {
+        GGML_ASSERT(x->ne[0] == res->ne[0]);
+        GGML_ASSERT(x->ne[1] == res->ne[2]);
+        GGML_ASSERT(post->ne[0] == res->ne[1]);
+    }
+
+    struct ggml_tensor * result = res_is_2d
+        ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, res->ne[0], res->ne[1])
+        : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], post->ne[0], x->ne[1]);
+    result->op = GGML_OP_HC_POST;
+    result->op_params[0] = 2; // identity comb + gated sigmoid post
+    memcpy(&result->op_params[1], &gate_scale_in,  sizeof(gate_scale_in));
+    memcpy(&result->op_params[2], &gate_scale_out, sizeof(gate_scale_out));
+    result->src[0] = x;
+    result->src[1] = post;
+    result->src[2] = res;
+    result->src[3] = NULL;
 
     return result;
 }
@@ -26674,6 +26713,43 @@ static void ggml_compute_forward_hc_post_f32(
 
     int ith = params->ith;
     int nth = params->nth;
+
+    if (dst->op_params[0] == 2 || comb == NULL) {
+        const bool gated = dst->op_params[0] == 2;
+        float gate_scale_in = 1.0f, gate_scale_out = 1.0f;
+        if (gated) {
+            memcpy(&gate_scale_in,  &dst->op_params[1], sizeof(gate_scale_in));
+            memcpy(&gate_scale_out, &dst->op_params[2], sizeof(gate_scale_out));
+        }
+        const int64_t H = x->ne[0];
+        const int64_t S = post->ne[0];
+        const int64_t T = x->ne[1];
+        const bool res_is_2d = res->ne[2] == 1 && res->ne[0] == H * S && res->ne[1] == T;
+        const size_t nr1 = res_is_2d ? (size_t) H * sizeof(float) : res->nb[1];
+        const size_t nr2 = res_is_2d ? res->nb[1]                 : res->nb[2];
+        const size_t nd1 = res_is_2d ? (size_t) H * sizeof(float) : dst->nb[1];
+        const size_t nd2 = res_is_2d ? dst->nb[1]                 : dst->nb[2];
+        const int64_t total_rows = S * T;
+        const int64_t dr = (total_rows + nth - 1) / nth;
+        const int64_t r0 = dr * ith;
+        const int64_t r1 = MIN(r0 + dr, total_rows);
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t t = r / S;
+            const int64_t s = r - t * S;
+            const float * x_row = (const float *) ((const char *) x->data + t * x->nb[1]);
+            const float * p_row = (const float *) ((const char *) post->data + t * post->nb[1]);
+            const float * r_row = (const float *) ((const char *) res->data + s * nr1 + t * nr2);
+            float       * d_row = (float       *) ((char       *) dst->data + s * nd1 + t * nd2);
+            float w = p_row[s];
+            if (gated) {
+                w = gate_scale_out / (1.0f + expf(-(gate_scale_in * w)));
+            }
+            for (int64_t h = 0; h < H; ++h) {
+                d_row[h] = r_row[h] + x_row[h] * w;
+            }
+        }
+        return;
+    }
 
     GGML_ASSERT(x->type == GGML_TYPE_F32 && post->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && comb->type == GGML_TYPE_F32);
     GGML_ASSERT(x->ne[0] == res->ne[0]);

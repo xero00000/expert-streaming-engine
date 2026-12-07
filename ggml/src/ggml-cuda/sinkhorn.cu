@@ -304,6 +304,33 @@ static __global__ void k_hc_post_precise(
     }
 }
 
+template <bool gated>
+static __global__ void k_hc_post_identity(
+        const int64_t H,
+        const float * __restrict__ x,
+        const float * __restrict__ post,
+        const float * __restrict__ res,
+        float * __restrict__ dst,
+        const size_t nx1, const size_t np1,
+        const size_t nr1, const size_t nr2,
+        const size_t nd1, const size_t nd2,
+        const float gate_scale_in, const float gate_scale_out) {
+    const int64_t h = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= H) {
+        return;
+    }
+    const int     s = blockIdx.y;
+    const int64_t t = blockIdx.z;
+
+    float w = ((const float *)((const char *)post + t * np1))[s];
+    if constexpr (gated) {
+        w = gate_scale_out / (1.0f + expf(-(gate_scale_in * w)));
+    }
+    const float xv = ((const float *)((const char *)x + t * nx1))[h];
+    const float rv = ((const float *)((const char *)res + t * nr2 + s * nr1))[h];
+    ((float *)((char *)dst + t * nd2 + s * nd1))[h] = rv + xv * w;
+}
+
 void ggml_cuda_op_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (dst->op_params[0] == 1) {
         const auto * x = dst->src[0], * projected = dst->src[1], * res = dst->src[2];
@@ -315,6 +342,40 @@ void ggml_cuda_op_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 (const float *) dst->src[3]->data, (const float *) dst->src[4]->data, (float *) dst->data,
                 res->ne[0], int(res->ne[1]), dst->op_params[1], eps,
                 x->nb[1], projected->nb[1], res->nb[1], res->nb[2], dst->nb[1], dst->nb[2]);
+        return;
+    }
+    if (dst->op_params[0] == 2 || dst->src[3] == nullptr) {
+        const ggml_tensor * x    = dst->src[0];
+        const ggml_tensor * post = dst->src[1];
+        const ggml_tensor * res  = dst->src[2];
+        const int64_t H = x->ne[0];
+        const int     S = (int)post->ne[0];
+        const int64_t T = x->ne[1];
+        if (H == 0 || S == 0 || T == 0) return;
+        const bool res_is_2d = res->ne[2] == 1 && res->ne[0] == H * S && res->ne[1] == T;
+        const size_t nr1 = res_is_2d ? (size_t) H * sizeof(float) : res->nb[1];
+        const size_t nr2 = res_is_2d ? res->nb[1]                 : res->nb[2];
+        const size_t nd1 = res_is_2d ? (size_t) H * sizeof(float) : dst->nb[1];
+        const size_t nd2 = res_is_2d ? dst->nb[1]                 : dst->nb[2];
+        const bool gated = dst->op_params[0] == 2;
+        float gate_scale_in = 1.0f, gate_scale_out = 1.0f;
+        if (gated) {
+            memcpy(&gate_scale_in,  &dst->op_params[1], sizeof(gate_scale_in));
+            memcpy(&gate_scale_out, &dst->op_params[2], sizeof(gate_scale_out));
+        }
+        constexpr int kBlockSize = 256;
+        const dim3 grid((H + kBlockSize - 1) / kBlockSize, S, T);
+        if (gated) {
+            k_hc_post_identity<true><<<grid, kBlockSize, 0, ctx.stream()>>>(
+                    H, (const float *)x->data, (const float *)post->data, (const float *)res->data,
+                    (float *)dst->data, x->nb[1], post->nb[1], nr1, nr2, nd1, nd2,
+                    gate_scale_in, gate_scale_out);
+        } else {
+            k_hc_post_identity<false><<<grid, kBlockSize, 0, ctx.stream()>>>(
+                    H, (const float *)x->data, (const float *)post->data, (const float *)res->data,
+                    (float *)dst->data, x->nb[1], post->nb[1], nr1, nr2, nd1, nd2,
+                    1.0f, 1.0f);
+        }
         return;
     }
     const ggml_tensor * x    = dst->src[0];
