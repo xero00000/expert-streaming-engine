@@ -461,7 +461,9 @@ qwen4exp_ple_conv_result qwen4exp_build_ple_dilated_conv(
     convolution = ggml_silu(ctx, convolution);
     ggml_tensor * next_state = ggml_view_2d(ctx, history, channels, state_length,
             history->nb[1], size_t(n_tokens) * history->nb[1]);
-    next_state = ggml_cont(ctx, next_state);
+    if (!ggml_is_contiguous(next_state)) {
+        next_state = ggml_cont(ctx, next_state);
+    }
     if (prefix_states) {
         GGML_ASSERT(state_length > 0 && n_tokens > 0);
         // Use startup-initialized integer indices for all rolling windows. GGML
