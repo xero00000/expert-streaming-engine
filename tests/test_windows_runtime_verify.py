@@ -32,7 +32,7 @@ class WindowsCpuRuntimeVerificationTests(unittest.TestCase):
         (cpu / 'ese-runtime.json').write_text('{"cuda":false}')
         build = directory / 'cpu-build'
         build.mkdir()
-        (build / 'CMakeCache.txt').write_text('GGML_CUDA:BOOL=OFF\nESE_QWEN4EXP_PROBE_GATE:BOOL=OFF\n')
+        (build / 'CMakeCache.txt').write_text('GGML_CUDA:BOOL=OFF\n')
         launcher = runtime / 'ese.exe'
         launcher.touch()
         return runtime, cpu, build, launcher
@@ -71,15 +71,14 @@ class WindowsCpuRuntimeVerificationTests(unittest.TestCase):
                     VERIFY.verify_cpu_runtime(runtime, build, launcher)
                 execute.assert_not_called()
 
-    def test_cpu_pe_check_rejects_wrong_configuration_and_open_probe_gate(self):
+    def test_cpu_pe_check_rejects_wrong_configuration(self):
         with tempfile.TemporaryDirectory() as temp:
             runtime, cpu, build, launcher = self.fixture(Path(temp))
-            for cache, error in [('GGML_CUDA:BOOL=ON\n','disable CUDA'),('GGML_CUDA:BOOL=OFF\nESE_QWEN4EXP_PROBE_GATE:BOOL=ON\n','gate closed')]:
-                with self.subTest(cache=cache), mock.patch.object(VERIFY.subprocess, 'run') as execute:
-                    (build / 'CMakeCache.txt').write_text(cache)
-                    with self.assertRaisesRegex(SystemExit, error):
-                        VERIFY.verify_cpu_runtime(runtime, build, launcher)
-                    execute.assert_not_called()
+            with mock.patch.object(VERIFY.subprocess, 'run') as execute:
+                (build / 'CMakeCache.txt').write_text('GGML_CUDA:BOOL=ON\n')
+                with self.assertRaisesRegex(SystemExit, 'disable CUDA'):
+                    VERIFY.verify_cpu_runtime(runtime, build, launcher)
+                execute.assert_not_called()
 
     def test_cpu_pe_check_rejects_launcher_selecting_the_cuda_binary(self):
         with tempfile.TemporaryDirectory() as temp:

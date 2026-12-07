@@ -10,6 +10,12 @@
 #include "iqk_mmvq.cuh"
 #include "vecdotq.cuh"
 #include "mmvq-args.h"
+#include "tq.cuh"
+
+static constexpr __host__ __device__ int mmvq_rows_per_cuda_block(const ggml_type type, const int ncols_y, const int arch) {
+    const bool two_rows_n1 = (arch <= CC_PASCAL || arch == CC_TURING) && type != GGML_TYPE_Q3_K;
+    return ncols_y == 1 ? (two_rows_n1 ? 2 : 1) : ncols_y < 4 ? 1 : 2;
+}
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
@@ -21,7 +27,6 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_Q5_1   : return vec_dot_q5_1_q8_1;
         case GGML_TYPE_Q6_0   : return vec_dot_q6_0_q8_1;
         case GGML_TYPE_Q8_0   : return vec_dot_q8_0_q8_1;
-        case GGML_TYPE_Q2_0   : return vec_dot_q2_0_q8_1;
         case GGML_TYPE_TQ2_0  : return vec_dot_tq2_0_q8_1;
         case GGML_TYPE_Q2_K   : return vec_dot_q2_K_q8_1;
         case GGML_TYPE_Q3_K   : return vec_dot_q3_K_q8_1;
@@ -38,6 +43,12 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_MXFP4  : return vec_dot_mxfp4_q8_1;
         case GGML_TYPE_IQ4_XS : return vec_dot_iq4_xs_q8_1;
         case GGML_TYPE_IQ3_S  : return vec_dot_iq3_s_q8_1;
+        case GGML_TYPE_TQ2_T  : return vec_dot_tq_q8_1<GGML_TYPE_TQ2_T>;
+        case GGML_TYPE_TQK6   : return vec_dot_tq_q8_1<GGML_TYPE_TQK6>;
+        case GGML_TYPE_TQK7   : return vec_dot_tq_q8_1<GGML_TYPE_TQK7>;
+        case GGML_TYPE_TQP5   : return vec_dot_tq_q8_1<GGML_TYPE_TQP5>;
+        case GGML_TYPE_TQP6   : return vec_dot_tq_q8_1<GGML_TYPE_TQP6>;
+        case GGML_TYPE_TQP7   : return vec_dot_tq_q8_1<GGML_TYPE_TQP7>;
         default               : return nullptr;
     }
 }
@@ -50,7 +61,6 @@ static constexpr __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_Q5_1    : return VDR_Q5_1_Q8_1_MMVQ;
         case GGML_TYPE_Q6_0    : return VDR_Q6_0_Q8_1_MMVQ;
         case GGML_TYPE_Q8_0    : return VDR_Q8_0_Q8_1_MMVQ;
-        case GGML_TYPE_Q2_0    : return VDR_Q2_0_Q8_1_MMVQ;
         case GGML_TYPE_TQ2_0   : return VDR_TQ2_0_Q8_1_MMVQ;
         case GGML_TYPE_Q2_K    : return VDR_Q2_K_Q8_1_MMVQ;
         case GGML_TYPE_Q3_K    : return VDR_Q3_K_Q8_1_MMVQ;
@@ -65,6 +75,12 @@ static constexpr __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_IQ4_NL  : return VDR_IQ4_NL_Q8_1_MMVQ;
         case GGML_TYPE_MXFP4   : return VDR_MXFP4_Q8_1_MMVQ;
         case GGML_TYPE_IQ4_XS  : return VDR_IQ4_XS_Q8_1_MMVQ;
+        case GGML_TYPE_TQ2_T   : return VDR_TQ_Q8_1_MMVQ;
+        case GGML_TYPE_TQK6    : return VDR_TQ_Q8_1_MMVQ;
+        case GGML_TYPE_TQK7    : return VDR_TQ_Q8_1_MMVQ;
+        case GGML_TYPE_TQP5    : return VDR_TQ_Q8_1_MMVQ;
+        case GGML_TYPE_TQP6    : return VDR_TQ_Q8_1_MMVQ;
+        case GGML_TYPE_TQP7    : return VDR_TQ_Q8_1_MMVQ;
         default                : return 1;
     }
 }
@@ -86,6 +102,8 @@ static __device__ void k_mul_mat_vec_q(
 
 #if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && (defined(RDNA2) || defined(RDNA3))
     constexpr int rows_per_cuda_block = 1;
+#elif defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA)
+    constexpr int rows_per_cuda_block = mmvq_rows_per_cuda_block(type, ncols_y, __CUDA_ARCH__);
 #else
     constexpr int rows_per_cuda_block = ncols_y < 4 ? 1 : 2;
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA2) && !defined(RDNA3)
@@ -111,7 +129,7 @@ static __device__ void k_mul_mat_vec_q(
         for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*blocks_per_col_y + kby], (row0 + i)*blocks_per_row_x + kbx, kqs);
+                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*blocks_per_col_y + kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs);
             }
         }
     }
@@ -171,6 +189,8 @@ static __device__ void k_fused_mul_mat_vec_q(
 
 #if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && (defined(RDNA2) || defined(RDNA3))
     constexpr int rows_per_cuda_block = 1;
+#elif defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA)
+    constexpr int rows_per_cuda_block = mmvq_rows_per_cuda_block(type, ncols_y, __CUDA_ARCH__);
 #else
     constexpr int rows_per_cuda_block = ncols_y < 4 ? 1 : 2;
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA2) && !defined(RDNA3)
@@ -184,13 +204,13 @@ static __device__ void k_fused_mul_mat_vec_q(
 // partial sum for each thread
     float tmp_u[ncols_y][rows_per_cuda_block] = {0.0f};
     float tmp_g[ncols_y][rows_per_cuda_block] = {0.0f};
-    float local_bias_u[rows_per_cuda_block]    = { 0.0f };
-    float local_bias_g[rows_per_cuda_block]    = { 0.0f };
+    float local_bias_u = 0.0f;
+    float local_bias_g = 0.0f;
     if (bias_u && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
-        local_bias_u[threadIdx.x] = bias_u[row0 + threadIdx.x];
+        local_bias_u = bias_u[row0 + threadIdx.x];
     }
     if (bias_g && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
-        local_bias_g[threadIdx.x] = bias_g[row0 + threadIdx.x];
+        local_bias_g = bias_g[row0 + threadIdx.x];
     }
 
     const block_q8_1 * y = (const block_q8_1 *) vy;
@@ -205,8 +225,8 @@ static __device__ void k_fused_mul_mat_vec_q(
         for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_u[j][i] += vec_dot_q_cuda(vup  , &y[j*blocks_per_col_y + kby], (row0 + i)*blocks_per_row_x + kbx, kqs);
-                tmp_g[j][i] += vec_dot_q_cuda(vgate, &y[j*blocks_per_col_y + kby], (row0 + i)*blocks_per_row_x + kbx, kqs);
+                tmp_u[j][i] += vec_dot_q_cuda(vup  , &y[j*blocks_per_col_y + kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs);
+                tmp_g[j][i] += vec_dot_q_cuda(vgate, &y[j*blocks_per_col_y + kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs);
             }
         }
     }
@@ -243,8 +263,16 @@ static __device__ void k_fused_mul_mat_vec_q(
         }
 
         if (threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || row0 + threadIdx.x < nrows_dst)) {
-            float u = tmp_u[j][threadIdx.x];
-            float g = tmp_g[j][threadIdx.x];
+            // a select instead of tmp_u[j][threadIdx.x], which would put tmp_u/tmp_g in local memory
+            float u = tmp_u[j][0];
+            float g = tmp_g[j][0];
+#pragma unroll
+            for (int i = 1; i < rows_per_cuda_block; ++i) {
+                if (threadIdx.x == i) {
+                    u = tmp_u[j][i];
+                    g = tmp_g[j][i];
+                }
+            }
             float r;
             if (unary_op == GGML_UNARY_OP_SWIGLU_OAI && !bias_u) {
                 constexpr float alpha = 1.702f;
@@ -270,8 +298,8 @@ static __device__ void k_fused_mul_mat_vec_q(
                 default: {
                   constexpr float alpha = 1.702f;
                   constexpr float limit = 7.0f;
-                  g += local_bias_g[threadIdx.x];
-                  u += local_bias_u[threadIdx.x];
+                  g += local_bias_g;
+                  u += local_bias_u;
                   g = fminf(g, limit);
                   u = fmaxf(fminf(u, limit), -limit);
                   r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
@@ -293,6 +321,14 @@ static __global__ void mul_mat_vec_q(
     const char * __restrict__ ids_data, const void * __restrict__ bias,
     const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst,
     const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0, const int64_t bias_nb1) {
+
+#if __CUDA_ARCH__ != CC_PASCAL
+    // more than MMVQ_MAX_BATCH_SIZE columns is only used on sm_60, see ggml_cuda_mmvq_max_batch_size()
+    if constexpr (ncols_y > MMVQ_MAX_BATCH_SIZE) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // __CUDA_ARCH__ != CC_PASCAL
 
     int i2 = blockIdx.y;
     char * cdst = (char *)dst + i2*nb2;
@@ -337,12 +373,17 @@ template <ggml_type type, int nwarps>
 static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
 
     GGML_ASSERT(args.ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(args.ncols_y <= MMVQ_MAX_BATCH_SIZE);
+    constexpr int k_max_cols = ggml_cuda_has_arch(CC_PASCAL) ? MMVQ_MAX_NCOLS_PASCAL : MMVQ_MAX_BATCH_SIZE;
+    GGML_ASSERT(args.ncols_y <= k_max_cols);
 
+#ifdef GGML_USE_MUSA
+    int64_t rows_per_cuda_block = args.ncols_y < 4 ? 1 : 2;
+#else
     int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
 
-    int64_t rows_per_cuda_block = ggml_cuda_info().devices[id].cc < CC_RDNA2 ?
-        args.ncols_y < 4 ? 1 : 2 : 1;
+    int64_t rows_per_cuda_block = cc < CC_RDNA2 ? mmvq_rows_per_cuda_block(type, args.ncols_y, ggml_cuda_highest_compiled_arch(cc)) : 1;
+#endif
 
     const int64_t nblocks = (args.nrows_x + rows_per_cuda_block - 1) / rows_per_cuda_block;
     const dim3 block_nums(nblocks, args.ne2, 1);
@@ -436,6 +477,31 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
             mul_mat_vec_q<type, 8, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
                     args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
             break;
+        // 9-12 columns are only used on sm_60, so instantiate these kernels only when it is a compiled arch
+        case 9:
+            if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
+                mul_mat_vec_q<type, 9, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            }
+            break;
+        case 10:
+            if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
+                mul_mat_vec_q<type, 10, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            }
+            break;
+        case 11:
+            if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
+                mul_mat_vec_q<type, 11, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            }
+            break;
+        case 12:
+            if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
+                mul_mat_vec_q<type, 12, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            }
+            break;
         default:
             GGML_ABORT("fatal error");
             break;
@@ -452,8 +518,12 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
     const bool scalar_fused_batch = args.ne2 > 1 && args.nb02 == 0 &&
             !args.ids_data && args.vx_g && args.ncols_y == 1 &&
             args.unary_op != GGML_UNARY_OP_COUNT;
-    if ((args.ne2 < 2 || scalar_fused_batch) && ggml_cuda_info().devices[id].cc < CC_RDNA2) { // NVIDIA and AMD older than RDNA2
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if ((args.ne2 < 2 || scalar_fused_batch) && cc < CC_RDNA2) { // NVIDIA and AMD older than RDNA2
         nwarps = args.ncols_y <= 4 ? 4 : 2;
+        if (args.ncols_y == 1 && ((type == GGML_TYPE_Q2_K && cc < CC_TURING) || (type == GGML_TYPE_Q3_K && cc < CC_AMPERE))) {
+            nwarps = 2;
+        }
     }
     switch (nwarps) {
         case 1:
@@ -467,6 +537,7 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
     }
 }
 
+extern void mul_mat_vec_q2_0_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_q4_0_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_q4_1_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_q5_0_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
@@ -489,4 +560,9 @@ extern void mul_mat_vec_iq4_nl_q8_1_cuda(const mmvq_args & args, cudaStream_t st
 extern void mul_mat_vec_mxfp4_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_iq4_xs_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
 extern void mul_mat_vec_iq3_s_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
-
+extern void mul_mat_vec_tq2_t_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
+extern void mul_mat_vec_tqk6_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
+extern void mul_mat_vec_tqk7_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
+extern void mul_mat_vec_tqp5_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
+extern void mul_mat_vec_tqp6_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);
+extern void mul_mat_vec_tqp7_q8_1_cuda(const mmvq_args & args, cudaStream_t stream);

@@ -215,7 +215,9 @@ def build_hardware_profile(
 
 
 def validate_hardware_profile(profile: Mapping[str, Any]) -> None:
-    if profile.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(profile, Mapping):
+        raise HardwareProfileError("hardware profile root must be an object")
+    if type(profile.get("schema_version")) is not int or profile.get("schema_version") != SCHEMA_VERSION:
         raise HardwareProfileError(
             f"unsupported hardware profile schema {profile.get('schema_version')!r}; "
             f"expected {SCHEMA_VERSION}"
@@ -405,6 +407,8 @@ def load_hardware_profile(path: Path | None = None) -> dict[str, Any]:
         loaded = json.loads(target.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise HardwareProfileError(f"hardware profile does not exist: {target}") from exc
+    except UnicodeError as exc:
+        raise HardwareProfileError(f"could not read hardware profile {target}: {exc}") from exc
     except (OSError, json.JSONDecodeError) as exc:
         raise HardwareProfileError(f"could not read hardware profile {target}: {exc}") from exc
     if not isinstance(loaded, dict):

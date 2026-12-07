@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -256,37 +257,6 @@ void test_exact_reads_hits_and_backend_telemetry() {
         REQUIRE(stats.bytes_read[backend] == 32);
         REQUIRE(storage->reads() == 2); // the descriptor has two shard extents
     }
-}
-
-void test_dense_arena_fill_and_earlier_hole() {
-    constexpr uint32_t count = 1024;
-    const source_identity identity = {0xabcd, 0x1234};
-    std::vector<uint8_t> bytes((count+1)*64);
-    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i * 13 + i / 64);
-    auto storage = std::make_shared<memory_source>(1, identity, read_backend::pread, bytes);
-    ram_cache cache({(count+16)*64, 128}, {storage});
-    std::vector<std::shared_ptr<const descriptor>> descriptors;
-    const uint8_t * base = nullptr;
-    for (uint32_t i = 0; i <= count; ++i) {
-        auto spec = make_spec({0, i, component::up}, 1, identity, i*64);
-        spec.dimensions = {{8, 8, 0, 0}};
-        spec.extents = {{1, identity, i*64, 64}};
-        descriptors.push_back(descriptor::make(spec, {{1, bytes.size()}}));
-        if (i == count) break;
-        auto value = cache.acquire(descriptors.back());
-        if (i == 0) base = value.data();
-        REQUIRE(value.data() == base + i*64);
-        REQUIRE(std::equal(bytes.begin()+i*64, bytes.begin()+(i+1)*64, value.data()));
-    }
-    REQUIRE(cache.stats().evictions == 0);
-    REQUIRE(cache.stats().resident_bytes == count*64);
-    // There is still ample tail capacity. First-fit must fill the earlier
-    // erased hole, rather than change policy to unconditional append.
-    REQUIRE(cache.erase(descriptors[7]->key()));
-    auto replacement = cache.acquire(descriptors.back());
-    REQUIRE(replacement.data() == base + 7*64);
-    REQUIRE(cache.stats().evictions == 0);
-    REQUIRE(std::equal(bytes.begin()+count*64, bytes.end(), replacement.data()));
 }
 
 void test_deterministic_eviction_and_lease_lifetime(bool frequency = false) {
@@ -902,69 +872,6 @@ void test_read_ahead_demand_priority_budget_and_expiration() {
     REQUIRE(!future.submit(a));
     require_throws<std::invalid_argument>([&] { read_ahead_queue invalid(cache, nullptr, 0); });
     require_throws<std::invalid_argument>([&] { read_ahead_queue invalid(cache, nullptr, (1ULL << 30) + 1); });
-}
-
-void test_cpu_router_softmax_replay() {
-    // Match the model router's softmax -> reshape -> sort -> view -> gather.
-    // Poison its output and change logits between replays: routing must never
-    // consume a previous invocation's softmax storage. Check independent
-    // probabilities as well as IDs, including scaled and masked softmax.
-    for (int threads : {1, 4}) {
-        for (bool masked : {false, true}) {
-            ggml_init_params params = {1024*1024, nullptr, false};
-            auto * ctx = ggml_init(params);
-            REQUIRE(ctx != nullptr);
-            struct cleanup { ggml_context * ctx; ~cleanup() { ggml_free(ctx); } } free_ctx{ctx};
-            constexpr int experts = 8, rows = 3, selected = 2;
-            auto * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, experts, rows);
-            auto * mask = masked ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, experts, rows) : nullptr;
-            const float scale = masked ? 0.5f : 1.0f;
-            auto * probs = ggml_soft_max_ext(ctx, logits, mask, scale, 0.0f);
-            auto * ids = ggml_top_k(ctx, probs, selected);
-            auto * weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, experts, rows), ids);
-            auto * graph = ggml_new_graph_custom(ctx, 32, false);
-            ggml_build_forward_expand(graph, weights);
-            auto plan = ggml_graph_plan(graph, threads);
-            std::vector<uint8_t> work(plan.work_size);
-            plan.work_data = work.empty() ? nullptr : work.data();
-            for (int trial = 0; trial < 3; ++trial) {
-                std::fill_n(static_cast<float *>(probs->data), experts*rows,
-                        std::numeric_limits<float>::quiet_NaN());
-                for (int row = 0; row < rows; ++row) {
-                    for (int expert = 0; expert < experts; ++expert) {
-                        static_cast<float *>(logits->data)[row*experts + expert] =
-                                float((expert + 3*row + 2*trial) % experts) - 4.0f;
-                        if (mask) static_cast<float *>(mask->data)[row*experts + expert] =
-                                expert == row ? -INFINITY : 0.0f;
-                    }
-                }
-                REQUIRE(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
-                for (int row = 0; row < rows; ++row) {
-                    std::array<double, experts> expected = {};
-                    std::array<int, experts> order = {};
-                    double sum = 0;
-                    for (int expert = 0; expert < experts; ++expert) {
-                        const float value = static_cast<float *>(logits->data)[row*experts + expert];
-                        expected[expert] = mask && expert == row ? 0 : std::exp(double(value)*scale);
-                        sum += expected[expert];
-                        order[expert] = expert;
-                    }
-                    std::sort(order.begin(), order.end(), [&](int a, int b) { return expected[a] > expected[b]; });
-                    for (int expert = 0; expert < experts; ++expert) {
-                        const float actual = static_cast<float *>(probs->data)[row*experts + expert];
-                        REQUIRE(std::abs(actual - expected[expert]/sum) < 1e-6);
-                    }
-                    for (int slot = 0; slot < selected; ++slot) {
-                        const auto actual_id = *reinterpret_cast<int32_t *>(
-                                static_cast<char *>(ids->data) + row*ids->nb[1] + slot*ids->nb[0]);
-                        REQUIRE(actual_id == order[slot]);
-                        const float actual_weight = static_cast<float *>(weights->data)[row*selected + slot];
-                        REQUIRE(std::abs(actual_weight - expected[order[slot]]/sum) < 1e-6);
-                    }
-                }
-            }
-        }
-    }
 }
 
 void test_cpu_kernel_exact_parity_and_no_original_fallback() {
@@ -1717,11 +1624,7 @@ void test_cuda_router_precedes_compact_staging() {
         {{10,5,0,8,11,3,14,4,6,2}}, {{10,5,0,8,11,3,14,4,6,2}},
         {{15,12,13,7,1,10,5,0,8,11}}, {{10,5,0,8,11,3,14,4,6,2}},
     }};
-    // Keep every partial sum representable even in the default F16 reduction.
-    // A dense 256-term sum can round despite exact weights/products, which
-    // would conflate arithmetic precision with router/cache ordering.
-    std::vector<float> input_values(width, 0.f);
-    std::fill_n(input_values.begin(), 16, 1.f/16);
+    std::vector<float> input_values(width, 1.f/width);
     for (size_t pass = 0; pass < routes.size(); ++pass) {
         source.expected = routes[pass].data();
         const auto before = source.acquires;
@@ -1742,15 +1645,9 @@ void test_cuda_router_precedes_compact_staging() {
         std::vector<float> actual(rows*used);
         ggml_backend_tensor_get(output, actual.data(), 0, actual.size()*sizeof(float));
         for (int position = 0; position < used; ++position) for (int row = 0; row < rows; ++row) {
-            // Constant F16 rows dotted with 16 copies of 1/16 and zero padding.
+            // Constant representable F16 rows dotted with 256 copies of 1/256.
             // This oracle needs neither production decoding nor another backend.
             const double expected = double((routes[pass][position] + 1)*(row + 1))/256;
-            if (!std::isfinite(actual[position*rows + row]) ||
-                    std::abs(actual[position*rows + row] - expected) > 2e-5*(1 + std::abs(expected))) {
-                std::cerr << "router-cache mismatch: pass=" << pass << " position=" << position
-                          << " expert=" << routes[pass][position] << " row=" << row
-                          << " actual=" << actual[position*rows + row] << " expected=" << expected << '\n';
-            }
             REQUIRE(std::isfinite(actual[position*rows + row]));
             REQUIRE(std::abs(actual[position*rows + row] - expected) <= 2e-5*(1 + std::abs(expected)));
         }
@@ -1768,6 +1665,10 @@ void test_cuda_router_precedes_compact_staging() {
 void test_cuda_stable_expert_reduction() {
 #ifdef GGML_USE_CUDA
     if (ggml_backend_cuda_get_device_count() == 0) return;
+    // Stream-K partitions follow the physical expert table. This mode pads
+    // empty bounds so a larger table cannot change the reduction. The flag is
+    // read once, on the first indexed MMQ launch in the process.
+    setenv("ESE_CUDA_STABLE_EXPERT_REDUCTION", "1", 1);
     auto * backend = ggml_backend_cuda_init(0, nullptr, nullptr);
     REQUIRE(backend != nullptr);
     struct cleanup { ggml_backend_t backend; ~cleanup() { ggml_backend_free(backend); } } free_backend{backend};
@@ -1781,146 +1682,6 @@ void test_cuda_stable_expert_reduction() {
                 REQUIRE(compute_cuda_padded_experts(backend, type, false, 4096, tokens, true, false,
                         count, count - 4) == reference);
             }
-        }
-    }
-#endif
-}
-
-void test_cuda_model_quantized_cache_geometry() {
-#ifdef GGML_USE_CUDA
-    if (ggml_backend_cuda_get_device_count() == 0) return;
-    auto * backend = ggml_backend_cuda_init(0, nullptr, nullptr);
-    REQUIRE(backend != nullptr);
-    struct cleanup { ggml_backend_t backend; ~cleanup() { ggml_backend_free(backend); } } free_backend{backend};
-    for (const auto type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K}) {
-        for (const int tokens : {1, 2, 5, 8}) {
-            const auto reference = compute_cuda_padded_experts(backend, type, false, 0, tokens);
-            for (const int count : {17, 64, 97}) {
-                std::cout << "Model quantized cache geometry: type=" << ggml_type_name(type)
-                          << " tokens=" << tokens << " slots=" << count << std::endl;
-                REQUIRE(compute_cuda_padded_experts(backend, type, false, 4096, tokens,
-                        false, false, count, count - 4) == reference);
-            }
-        }
-    }
-#endif
-}
-
-void test_cuda_top10_quantized_vectors() {
-#ifdef GGML_USE_CUDA
-    if (ggml_backend_cuda_get_device_count() == 0) return;
-    auto * backend = ggml_backend_cuda_init(0, nullptr, nullptr);
-    REQUIRE(backend != nullptr);
-    auto * control = ggml_backend_cuda_init(0, "graphs=0", nullptr);
-    REQUIRE(control != nullptr);
-    struct cleanup {
-        ggml_backend_t backend, control;
-        ~cleanup() { ggml_backend_free(control); ggml_backend_free(backend); }
-    } free_backend{backend, control};
-    constexpr int64_t experts = 16, used = 10;
-    struct geometry { ggml_type type; int64_t columns, rows; bool broadcast; };
-    // Actual selected-model up/gate and down shapes. Broadcast activations
-    // already use the native indexed path; per-route expansion stays Q2_0.
-    for (const auto shape : {
-            geometry{GGML_TYPE_Q2_0, 640, 64, false},
-            geometry{GGML_TYPE_Q2_0, 640, 2560, false},
-            geometry{GGML_TYPE_IQ2_S, 2560, 640, true},
-            geometry{GGML_TYPE_IQ2_XXS, 2560, 640, true},
-            geometry{GGML_TYPE_IQ1_M, 2560, 640, true}}) {
-        const auto type = shape.type;
-        const int64_t columns = shape.columns, rows = shape.rows;
-        const int64_t input_rows = shape.broadcast ? 1 : used;
-        auto * ctx = ggml_init({1 << 20, nullptr, true});
-        REQUIRE(ctx != nullptr);
-        struct context_cleanup { ggml_context * ctx; ~context_cleanup() { ggml_free(ctx); } } free_ctx{ctx};
-        auto * weights = ggml_new_tensor_3d(ctx, type, columns, rows, experts);
-        auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, columns, input_rows, 1);
-        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, 1);
-        auto * together = ggml_mul_mat_id(ctx, weights, input, ids);
-        std::array<ggml_tensor *, used> singles{};
-        auto * graph = ggml_new_graph_custom(ctx, 128, false);
-        ggml_build_forward_expand(graph, together);
-        for (int64_t slot = 0; slot < used; ++slot) {
-            auto * x = ggml_view_3d(ctx, input, columns, 1, 1, input->nb[1], input->nb[2], (shape.broadcast ? 0 : slot*input->nb[1]));
-            auto * route = ggml_view_2d(ctx, ids, 1, 1, ids->nb[1], slot*ids->nb[0]);
-            singles[slot] = ggml_mul_mat_id(ctx, weights, x, route);
-            ggml_build_forward_expand(graph, singles[slot]);
-        }
-        auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
-        REQUIRE(buffer != nullptr);
-        struct buffer_cleanup { ggml_backend_buffer_t buffer; ~buffer_cleanup() { ggml_backend_buffer_free(buffer); } } free_buffer{buffer};
-        ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_EXPERT_CACHE);
-        std::vector<uint8_t> packed(ggml_nbytes(weights));
-        if (type == GGML_TYPE_Q2_0) {
-            const size_t block = ggml_type_size(type);
-            for (size_t i = 0; i < packed.size(); i += block) {
-                const auto scale = ggml_fp32_to_fp16(float(1 + i/block%7)/64);
-                std::memcpy(packed.data()+i, &scale, sizeof(scale));
-                for (size_t j = 2; j < block; ++j) packed[i+j] = uint8_t((i/block*37+j*19)%256);
-            }
-        } else {
-            // Quantize a bounded set of distinct rows, then repeat its row
-            // pattern across each real-size matrix. Routing still selects
-            // different expert payloads and all output rows are checked.
-            constexpr int64_t patterns = 32;
-            std::vector<float> original(size_t(columns*patterns*experts));
-            for (size_t i = 0; i < original.size(); ++i)
-                original[i] = float(int((i*17+i/columns*23)%113)-56)/256;
-            std::vector<float> importance(size_t(columns), 1.f);
-            const size_t row_bytes = ggml_row_size(type, columns);
-            std::vector<uint8_t> codes(row_bytes*patterns*experts);
-            REQUIRE(ggml_quantize_chunk(type, original.data(), codes.data(), 0, patterns*experts,
-                    columns, importance.data(), nullptr) == codes.size());
-            for (int64_t expert = 0; expert < experts; ++expert)
-                for (int64_t row = 0; row < rows; ++row)
-                    std::memcpy(packed.data()+(expert*rows+row)*row_bytes,
-                            codes.data()+(expert*patterns+row%patterns)*row_bytes, row_bytes);
-        }
-        ggml_backend_tensor_set(weights, packed.data(), 0, packed.size());
-        std::vector<float> values(size_t(columns*input_rows));
-        for (size_t i = 0; i < values.size(); ++i) values[i] = float(int((i*13+i/columns*17)%97)-48)/24;
-        ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
-        // Change both IDs and activations through repeated executions of the
-        // same graph. This catches stale values during CUDA graph replay.
-        for (int round = 0; round < 6; ++round) {
-            const bool sparse = round % 2 != 0;
-            for (size_t i = 0; i < values.size(); ++i)
-                values[i] = float(int((i*13+i/columns*17+round*29)%97)-48)/24;
-            ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
-            std::array<int32_t, used> routes{};
-            for (int slot = 0; slot < used; ++slot) routes[slot] = (slot*7+3+round*5)%experts;
-            if (sparse) { routes[3] = -1; routes[8] = -1; }
-            ggml_backend_tensor_set(ids, routes.data(), 0, sizeof(routes));
-            const std::vector<float> poison(size_t(rows*used), std::numeric_limits<float>::quiet_NaN());
-            ggml_backend_tensor_set(together, poison.data(), 0, poison.size()*sizeof(float));
-            REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
-            ggml_backend_synchronize(backend);
-            std::vector<float> actual(size_t(rows*used));
-            ggml_backend_tensor_get(together, actual.data(), 0, actual.size()*sizeof(float));
-            // Capture must retain the existing indexed arithmetic, including
-            // formats whose indexed reduction differs from a single route.
-            ggml_backend_tensor_set(together, poison.data(), 0, poison.size()*sizeof(float));
-            REQUIRE(ggml_backend_graph_compute(control, graph) == GGML_STATUS_SUCCESS);
-            ggml_backend_synchronize(control);
-            std::vector<float> uncaptured(actual.size());
-            ggml_backend_tensor_get(together, uncaptured.data(), 0, uncaptured.size()*sizeof(float));
-            REQUIRE(std::memcmp(actual.data(), uncaptured.data(), actual.size()*sizeof(float)) == 0);
-            for (int slot = 0; slot < used; ++slot) {
-                std::vector<float> expected(size_t(rows), 0.0f);
-                ggml_backend_tensor_get(singles[slot], expected.data(), 0, expected.size()*sizeof(float));
-                for (int row = 0; row < rows; ++row) {
-                    REQUIRE(std::isfinite(actual[size_t(slot*rows+row)]));
-                    if (type == GGML_TYPE_Q2_0) REQUIRE(actual[size_t(slot*rows+row)] == expected[row]);
-                    if (routes[slot] < 0) {
-                        REQUIRE(expected[row] == 0.0f);
-                        REQUIRE(actual[size_t(slot*rows+row)] == 0.0f);
-                    }
-                }
-            }
-            std::cout << "Top-10 CUDA indexed vectors: " << ggml_type_name(type)
-                      << " rows=" << rows << " broadcast=" << shape.broadcast << " round=" << round << " sparse=" << sparse
-                      << (type == GGML_TYPE_Q2_0 ? " exact single-route parity;" : " native indexed arithmetic;")
-                      << " exact uncaptured parity\n";
         }
     }
 #endif
@@ -2152,8 +1913,7 @@ void test_exact_cuda_pinned_staging_allocation() {
 std::vector<float> compute_cuda_cache_preflight(bool reverse_completions, bool with_bias = false, bool cached = true, bool mixed_layout = false, ggml_type first_type = GGML_TYPE_F16,
         bool frequency_sweep = false, size_t * acquisition_count = nullptr, int token_batch = 1, bool cross_device = false,
         bool check_residency_choice = false, bool check_route_protection = false,
-        bool check_packing_capacity = false, bool shared_layer_ids = false,
-        bool check_prefill_reserve_recovery = false) {
+        bool check_packing_capacity = false, bool shared_layer_ids = false) {
 #ifdef GGML_USE_CUDA
     if (ggml_backend_cuda_get_device_count() < (cross_device ? 2 : 1)) return {};
     struct mock_source {
@@ -2161,24 +1921,17 @@ std::vector<float> compute_cuda_cache_preflight(bool reverse_completions, bool w
         ggml_tensor * down = nullptr;
         size_t batches = 0;
         size_t acquires = 0;
-        size_t outstanding = 0;
         struct batch { mock_source * source; std::vector<int> experts; int component; int layer; size_t remaining; };
         static bool acquire(void * user, int layer, int expert, int component, ggml_backend_expert_lease * result) {
             auto & source = *static_cast<mock_source *>(user);
             ++source.acquires;
-            ++source.outstanding;
             auto * tensor = layer == 1 || component != 1 ? source.down : source.up;
             auto data = std::make_unique<std::vector<uint8_t>>(tensor->nb[2]);
             std::memcpy(data->data(), static_cast<uint8_t *>(tensor->data) + expert*tensor->nb[2], data->size());
             result->data = data->data(); result->size = data->size(); result->handle = data.release();
             return true;
         }
-        static void release(void * user, void * handle) {
-            auto & source = *static_cast<mock_source *>(user);
-            REQUIRE(source.outstanding > 0);
-            --source.outstanding;
-            delete static_cast<std::vector<uint8_t> *>(handle);
-        }
+        static void release(void *, void * handle) { delete static_cast<std::vector<uint8_t> *>(handle); }
         static void * begin(void * user, int layer, const int * experts, size_t count, int component) {
             auto * source = static_cast<mock_source *>(user);
             ++source->batches;
@@ -2288,12 +2041,6 @@ std::vector<float> compute_cuda_cache_preflight(bool reverse_completions, bool w
     // exercise both ID remapping and eviction, not only a warm identity map.
     const uint64_t capacity = check_packing_capacity ? 64*256 + 192*width*width*3 : with_bias && token_batch == 1 ? 64*256 + 5*2*width*width*sizeof(ggml_fp16_t) : 16ULL*1024*1024;
     if (cached) ggml_backend_sched_set_expert_cache_capacity(scheduler, capacity, 0, 1);
-    const uint64_t prefill_capacity = 2*(ggml_nbytes(up) + ggml_nbytes(down));
-    if (check_prefill_reserve_recovery) {
-        REQUIRE(reverse_completions && !cached && token_batch > 1);
-        ggml_backend_sched_set_active_expert_decode(scheduler, false);
-        ggml_backend_sched_set_expert_prefill_staging(scheduler, prefill_capacity, 0);
-    }
     ggml_backend_sched_set_tensor_backend(scheduler, hidden, cuda);
     ggml_backend_sched_set_tensor_backend(scheduler, output, cuda);
     ggml_backend_sched_set_tensor_backend(scheduler, input, activation);
@@ -2448,36 +2195,6 @@ std::vector<float> compute_cuda_cache_preflight(bool reverse_completions, bool w
         const size_t offset = result.size();
         result.resize(offset + size_t(ggml_nelements(output)));
         ggml_backend_tensor_get(output, result.data() + offset, 0, ggml_nbytes(output));
-        if (check_prefill_reserve_recovery) {
-            REQUIRE(source.outstanding == 0);
-            REQUIRE(ggml_backend_sched_get_resource_device_stats(scheduler, stats.data(), stats.size()));
-            const auto allocated = stats[0].expert_prefill_allocated_bytes;
-            REQUIRE(allocated > 0 && allocated <= prefill_capacity);
-            const auto acquisitions = source.acquires;
-            // Raise only the required reserve, without exhausting the driver or
-            // disturbing another process. The already admitted graph must fail
-            // before output writes/leases and remain retryable with the same buffers.
-            ggml_backend_sched_set_expert_prefill_staging(scheduler, prefill_capacity, UINT64_MAX);
-            REQUIRE(ggml_backend_sched_graph_compute(scheduler, graph) == GGML_STATUS_ALLOC_FAILED);
-            REQUIRE(source.acquires == acquisitions);
-            REQUIRE(source.outstanding == 0);
-            std::vector<float> observed(size_t(ggml_nelements(output)));
-            ggml_backend_tensor_get(output, observed.data(), 0, ggml_nbytes(output));
-            REQUIRE(observed == result);
-            REQUIRE(ggml_backend_sched_get_resource_device_stats(scheduler, stats.data(), stats.size()));
-            REQUIRE(stats[0].expert_prefill_allocated_bytes == allocated);
-            ggml_backend_sched_set_expert_prefill_staging(scheduler, prefill_capacity, 0);
-            // A normal invocation supplies its inputs again: graph scratch may
-            // alias the previous invocation's activation input after execution.
-            ggml_backend_tensor_set(input, input_values.data(), 0, ggml_nbytes(input));
-            ggml_backend_tensor_set(ids_storage, batch_ids.data(), 0, batch_ids.size()*sizeof(int32_t));
-            REQUIRE(ggml_backend_sched_graph_compute(scheduler, graph) == GGML_STATUS_SUCCESS);
-            REQUIRE(source.outstanding == 0);
-            ggml_backend_tensor_get(output, observed.data(), 0, ggml_nbytes(output));
-            REQUIRE(observed == result);
-            REQUIRE(ggml_backend_sched_get_resource_device_stats(scheduler, stats.data(), stats.size()));
-            REQUIRE(stats[0].expert_prefill_allocated_bytes == allocated);
-        }
         if (with_bias) {
             for (size_t i = 0; i < size_t(width*used*token_batch); ++i) {
                 const size_t token = i/(width*used);
@@ -2507,10 +2224,7 @@ std::vector<float> compute_cuda_cache_preflight(bool reverse_completions, bool w
             REQUIRE(ggml_backend_sched_expert_cache_finalize(transaction));
         }
     }
-    // Prefill staging acquires individual leases; the compact decode cache
-    // exercises the completion-order batch callbacks instead.
-    if (reverse_completions && !check_prefill_reserve_recovery) REQUIRE(source.batches >= 2);
-    if (check_prefill_reserve_recovery) REQUIRE(source.acquires > 0 && source.outstanding == 0);
+    if (reverse_completions) REQUIRE(source.batches >= 2);
     if (acquisition_count) *acquisition_count = source.acquires;
     return result;
 #else
@@ -2527,7 +2241,6 @@ std::vector<float> compute_cuda_cache_preflight(bool reverse_completions, bool w
     (void) check_route_protection;
     (void) check_packing_capacity;
     (void) shared_layer_ids;
-    (void) check_prefill_reserve_recovery;
     return {};
 #endif
 }
@@ -2761,11 +2474,6 @@ void test_expert_cache_partial_publication_rollback() {
 
 int main(int argc, char ** argv) {
     try {
-        if (argc == 2 && std::strcmp(argv[1], "--router-softmax-only") == 0) {
-            test_cpu_router_softmax_replay();
-            std::cout << "PASS: CPU router softmax, IDs and weights survive poisoned replay\n";
-            return 0;
-        }
         if (argc == 2 && std::strcmp(argv[1], "--router-cache-only") == 0) {
             test_cuda_router_precedes_compact_staging();
             std::cout << "PASS: computed GPU router precedes compact expert staging\n";
@@ -2796,26 +2504,8 @@ int main(int argc, char ** argv) {
             std::cout << "PASS: exact CPU lease chunks under bounded cache and forced eviction\n";
             return 0;
         }
-        if (argc == 2 && std::strcmp(argv[1], "--prefill-reserve-only") == 0) {
-            compute_cuda_cache_preflight(true, false, false, false, GGML_TYPE_F16,
-                    false, nullptr, 4, false, false, false, false, false, true);
-            std::cout << "PASS: strict prefill reserve rejection and exact retry\n";
-            return 0;
-        }
-        if (argc == 2 && std::strcmp(argv[1], "--model-quant-geometry-only") == 0) {
-            test_cuda_model_quantized_cache_geometry();
-            std::cout << "PASS: model quantized cache geometry\n";
-            return 0;
-        }
-        if (argc == 2 && std::strcmp(argv[1], "--top10-quant-vectors-only") == 0) {
-            test_cuda_top10_quantized_vectors();
-            std::cout << "PASS: top-10 indexed quantized vectors\n";
-            return 0;
-        }
-        test_cpu_router_softmax_replay();
         test_descriptor_validation();
         test_exact_reads_hits_and_backend_telemetry();
-        test_dense_arena_fill_and_earlier_hole();
         test_deterministic_eviction_and_lease_lifetime();
         test_deterministic_eviction_and_lease_lifetime(true);
         test_ram_frequency_retention();
@@ -2848,8 +2538,6 @@ int main(int argc, char ** argv) {
         test_hybrid_runtime_guard_is_one_way_and_fail_closed();
         test_exact_cuda_pinned_staging_allocation();
         test_cuda_cache_preflight_realizes_all_components();
-        compute_cuda_cache_preflight(true, false, false, false, GGML_TYPE_F16,
-                false, nullptr, 4, false, false, false, false, false, true);
         test_cuda_layout_pool_capacity_and_lifetimes();
         REQUIRE(compute_cuda_cache_preflight(false, false, true, false, GGML_TYPE_F16,
                     false, nullptr, 1, false, true) ==

@@ -246,6 +246,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '-s', '-ser', '-sm', '-spf', '-sps',
     '-t', '-tb', '-tbd', '-td', '-tm',
     '-to', '-ts', '-ub', '-wgt',
+    '--cache-type-k', '--cache-type-v', '--cpu-mask', '--cpu-range', '--ctx-checkpoints-live-n', '--ctx-checkpoints-spill-dir', '--ctx-ckpt-live-n', '--ctx-ckpt-spill-dir', '--dsv41-replay-keep', '--fp8-precision', '--indexer-cache-type-k', '--moe-cache-cpu-share', '--moe-cache-mib', '--moe-cache-policy', '--ngram-file', '--nvfp4-precision', '--ple', '-cm', '-cr', '-ctk', '-ctv', '-ictk', '-prexp-t',
 })
 
 
@@ -1838,6 +1839,8 @@ def _validated_cpu_calibration_drift(
 def _completion_result(
     port: int, prompt: str, tokens: int, seed: int, timeout: float
 ) -> tuple[str, float]:
+    from fractions import Fraction
+
     response = _http_json(
         port,
         "/completion",
@@ -1851,6 +1854,8 @@ def _completion_result(
         },
         timeout,
     )
+    if not isinstance(response, dict):
+        raise ESEError("completion response must be an object")
     content = response.get("content")
     timings = response.get("timings")
     if not isinstance(content, str) or not isinstance(timings, dict):
@@ -1865,15 +1870,27 @@ def _completion_result(
             or response.get("truncated") is not False):
         raise ESEError("completion prompt counts are inconsistent or truncated")
     predicted_ms = timings.get("predicted_ms")
-    if (isinstance(predicted_ms, bool) or not isinstance(predicted_ms, (int, float))
-            or not math.isfinite(predicted_ms) or predicted_ms <= 0):
+    if (type(predicted_ms) not in (int, float)
+            or (type(predicted_ms) is float and not math.isfinite(predicted_ms))
+            or predicted_ms <= 0):
         raise ESEError("completion response omitted valid decode duration")
-    speed = tokens * 1000.0 / predicted_ms
-    reported_speed = timings.get("predicted_per_second", speed)
-    if (isinstance(reported_speed, bool) or not isinstance(reported_speed, (int, float))
-            or not math.isfinite(reported_speed) or reported_speed <= 0
-            or not math.isclose(reported_speed, speed, rel_tol=0.001, abs_tol=0.001)):
-        raise ESEError("completion decode throughput contradicts its counts and duration")
+    try:
+        speed = float(Fraction(tokens) * 1000 / Fraction(predicted_ms))
+    except (ValueError, OverflowError, ZeroDivisionError) as exc:
+        raise ESEError("completion throughput is unrepresentable") from exc
+    if not math.isfinite(speed) or speed <= 0:
+        raise ESEError("completion throughput must be finite and positive")
+    reported_speed = timings.get("predicted_per_second")
+    if reported_speed is not None:
+        if isinstance(reported_speed, bool) or not isinstance(reported_speed, (int, float)):
+            raise ESEError("completion decode throughput contradicts its counts and duration")
+        try:
+            reported_value = float(reported_speed)
+        except (ValueError, OverflowError) as exc:
+            raise ESEError("completion decode throughput contradicts its counts and duration") from exc
+        if (not math.isfinite(reported_value) or reported_value <= 0
+                or not math.isclose(reported_value, speed, rel_tol=0.001, abs_tol=0.001)):
+            raise ESEError("completion decode throughput contradicts its counts and duration")
     return hashlib.sha256(content.encode("utf-8")).hexdigest(), speed
 
 
@@ -2524,7 +2541,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 0.2.1")
+    parser.add_argument("--version", action="version", version="ese 0.3.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

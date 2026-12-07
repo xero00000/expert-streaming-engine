@@ -19,6 +19,8 @@
 #include "resource-planner.h"
 #include <memory>
 #include <algorithm>
+#include <charconv>
+#include <cerrno>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -30,6 +32,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -53,8 +56,12 @@
 #include <io.h>
 #else
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
 #endif
 #if defined(LLAMA_USE_CURL)
 #include <curl/curl.h>
@@ -96,6 +103,14 @@ common_time_meas::~common_time_meas() {
     if (t_start_us >= 0) {
         t_acc += ggml_time_us() - t_start_us;
     }
+}
+
+bool common_speculative_type_is_dflash_family(enum common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DFLASH || type == COMMON_SPECULATIVE_TYPE_DSPARK;
+}
+
+bool common_speculative_type_uses_target_features(enum common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_MTP || common_speculative_type_is_dflash_family(type);
 }
 
 bool common_speculative_type_is_self_spec(enum common_speculative_type type) {
@@ -162,9 +177,6 @@ common_params_speculative common_params_speculative::with_stage_overrides(const 
     if (stage.has_mtp_heads_override()) {
         result.mtp_heads = stage.mtp_heads;
     }
-    if (stage.has_dflash_cross_ctx_override()) {
-        result.dflash_cross_ctx = stage.dflash_cross_ctx;
-    }
     if (stage.has_ngram_size_n_override()) {
         result.ngram_size_n = stage.ngram_size_n;
         result.ngram_mod.reset();
@@ -204,6 +216,20 @@ bool common_params_speculative::has_stage_type(common_speculative_type stage_typ
     });
 }
 
+bool common_params_speculative::has_dflash_family_stage() const {
+    const auto resolved = get_resolved_stages();
+    return std::any_of(resolved.begin(), resolved.end(), [](const common_speculative_stage_params & stage) {
+        return common_speculative_type_is_dflash_family(stage.type);
+    });
+}
+
+bool common_params_speculative::uses_target_features() const {
+    const auto resolved = get_resolved_stages();
+    return std::any_of(resolved.begin(), resolved.end(), [](const common_speculative_stage_params & stage) {
+        return common_speculative_type_uses_target_features(stage.type);
+    });
+}
+
 void common_params_speculative::remove_stage_type(common_speculative_type stage_type) {
     stages.erase(std::remove_if(stages.begin(), stages.end(), [stage_type](const common_speculative_stage_params & stage) {
         return stage.type == stage_type;
@@ -221,7 +247,7 @@ bool common_params_speculative::has_composite_stage_chain() const {
 
 bool common_params_speculative::needs_dft_model() const {
     return has_stage_type(COMMON_SPECULATIVE_TYPE_DRAFT) ||
-        has_stage_type(COMMON_SPECULATIVE_TYPE_DFLASH) ||
+        has_dflash_family_stage() ||
         (has_stage_type(COMMON_SPECULATIVE_TYPE_MTP) && has_dft());
 }
 
@@ -297,13 +323,10 @@ bool common_speculative_validate_chain(const common_params_speculative & params,
             return fail("speculative stage has n_min greater than n_max");
         }
 
-        if ((stage.type == COMMON_SPECULATIVE_TYPE_DRAFT || stage.type == COMMON_SPECULATIVE_TYPE_DFLASH) && !params.has_dft()) {
-            return fail(common_speculative_type_to_str(stage.type) + " speculative stage requires a draft model or draft params");
+        if ((stage.type == COMMON_SPECULATIVE_TYPE_DRAFT || common_speculative_type_is_dflash_family(stage.type)) && !params.has_dft()) {
+            return fail(common_speculative_type_to_str(stage.type) + " speculative stage requires a draft model (-md/--model-draft)");
         }
 
-        if (stage.type == COMMON_SPECULATIVE_TYPE_DFLASH && stage_params.dflash_cross_ctx < 1) {
-            return fail("dflash speculative stage requires cross_ctx >= 1");
-        }
     }
 
     if (resolved.size() == 2) {
@@ -377,19 +400,28 @@ get_env(std::string name, T & target) {
 // CPU utils
 //
 
+#ifdef __linux__
+static std::string cpu_physical_core_key(int cpu) {
+    std::ifstream thread_siblings("/sys/devices/system/cpu/cpu"
+        + std::to_string(cpu) + "/topology/thread_siblings_list");
+    std::string line;
+    if (!std::getline(thread_siblings, line)) {
+        return {};
+    }
+    return line;
+}
+#endif
+
 int32_t cpu_get_num_physical_cores() {
 #ifdef __linux__
     // enumerate the set of thread siblings, num entries is num cores
     std::unordered_set<std::string> siblings;
-    for (uint32_t cpu=0; cpu < UINT32_MAX; ++cpu) {
-        std::ifstream thread_siblings("/sys/devices/system/cpu/cpu"
-            + std::to_string(cpu) + "/topology/thread_siblings");
-        if (!thread_siblings.is_open()) {
-            break; // no more cpus
-        }
-        std::string line;
-        if (std::getline(thread_siblings, line)) {
-            siblings.insert(line);
+    const long n_cpu_conf = sysconf(_SC_NPROCESSORS_CONF);
+    const int  n_cpu      = n_cpu_conf > 0 ? (int) std::min((long) CPU_SETSIZE, n_cpu_conf) : (int) CPU_SETSIZE;
+    for (int cpu = 0; cpu < n_cpu; ++cpu) {
+        const std::string key = cpu_physical_core_key(cpu);
+        if (!key.empty()) { // skip cpus with no topology (offline / holes)
+            siblings.insert(key);
         }
     }
     if (!siblings.empty()) {
@@ -446,21 +478,114 @@ static bool is_running_on_efficiency_core(void) {
     return core_type == intel_atom;
 }
 
-static int cpu_count_math_cpus(int n_cpu) {
-    int result = 0;
+struct cpu_affinity_restore {
+    cpu_set_t prev;
+    bool      active = false;
+
+    ~cpu_affinity_restore() {
+        if (active) {
+            pthread_setaffinity_np(pthread_self(), sizeof(prev), &prev);
+        }
+    }
+};
+
+// cores of one class (P/E): primaries, then SMT siblings
+static std::vector<int32_t> cpu_detect_cores(bool with_siblings, bool efficiency) {
+    std::vector<int32_t> primaries;
+    std::vector<int32_t> extra;
+
+    int n_cpu = sysconf(_SC_NPROCESSORS_CONF); // covers holes from offline cpus
+    if (n_cpu < 1 || !is_hybrid_cpu()) {
+        return primaries;
+    }
+    n_cpu = std::min(n_cpu, (int) CPU_SETSIZE);
+
+    cpu_affinity_restore restore;
+    if (pthread_getaffinity_np(pthread_self(), sizeof(restore.prev), &restore.prev)) {
+        return primaries;
+    }
+    restore.active = true;
+
+    const cpu_set_t & affinity = restore.prev;
+
+    std::unordered_set<std::string> seen;
     for (int cpu = 0; cpu < n_cpu; ++cpu) {
+        if (!CPU_ISSET(cpu, &affinity)) { // stay within the affinity we were started with
+            continue;
+        }
         if (pin_cpu(cpu)) {
-            return -1;
+            primaries.clear();
+            extra.clear();
+            break;
         }
-        if (is_running_on_efficiency_core()) {
-            continue; // efficiency cores harm lockstep threading
+        if (is_running_on_efficiency_core() != efficiency) {
+            // E-cores harm lockstep threading
+            continue;
         }
-        ++cpu; // hyperthreading isn't useful for linear algebra
-        ++result;
+
+        const std::string key = cpu_physical_core_key(cpu);
+        if (key.empty()) {
+            continue; // cannot tell siblings apart, better skip than double count
+        }
+        if (seen.insert(key).second) {
+            primaries.push_back(cpu);
+        } else if (with_siblings) {
+            extra.push_back(cpu);
+        }
+    }
+
+    primaries.insert(primaries.end(), extra.begin(), extra.end());
+    return primaries;
+}
+
+std::vector<int32_t> cpu_get_math_cpus() {
+    static const std::vector<int32_t> cpus = cpu_detect_cores(false, false);
+    return cpus;
+}
+
+std::vector<int32_t> cpu_get_efficiency_cpus() {
+    static const std::vector<int32_t> cpus = cpu_detect_cores(false, true);
+    return cpus;
+}
+
+static std::vector<int32_t> cpu_affinity_auto_cpus() {
+    static const std::vector<int32_t> cpus = cpu_detect_cores(true, false);
+    return cpus;
+}
+
+static std::vector<int32_t> cpu_affinity_auto_cpus_draft() {
+    static const std::vector<int32_t> cpus = cpu_detect_cores(true, true);
+    return cpus;
+}
+
+// drop CPUs outside the process affinity (taskset/cgroup)
+static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpus) {
+    if (cpus.empty()) {
+        return cpus;
+    }
+
+    cpu_set_t affinity;
+    if (pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
+        return cpus;
+    }
+
+    std::vector<int32_t> result;
+    for (const int32_t cpu : cpus) {
+        if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(cpu, &affinity)) {
+            result.push_back(cpu);
+        } else {
+            fprintf(stderr, "warning: CPU %d is outside the process affinity, ignored\n", cpu);
+        }
     }
     return result;
 }
 
+#else
+std::vector<int32_t> cpu_get_math_cpus()       { return {}; }
+std::vector<int32_t> cpu_get_efficiency_cpus() { return {}; }
+static std::vector<int32_t> cpu_affinity_auto_cpus()       { return {}; }
+static std::vector<int32_t> cpu_affinity_auto_cpus_draft() { return {}; }
+static std::vector<int32_t> cpu_affinity_filter(const std::vector<int32_t> & cpus) { return cpus; }
 #endif // __x86_64__ && __linux__
 
 /**
@@ -468,22 +593,107 @@ static int cpu_count_math_cpus(int n_cpu) {
  */
 int32_t cpu_get_num_math() {
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
-    int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n_cpu < 1) {
-        return cpu_get_num_physical_cores();
-    }
-    if (is_hybrid_cpu()) {
-        cpu_set_t affinity;
-        if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
-            int result = cpu_count_math_cpus(n_cpu);
-            pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
-            if (result > 0) {
-                return result;
-            }
-        }
+    const std::vector<int32_t> cpus = cpu_get_math_cpus();
+    if (!cpus.empty()) {
+        return (int32_t) cpus.size();
     }
 #endif
     return cpu_get_num_physical_cores();
+}
+
+static std::vector<int32_t> cpu_affinity_resolve_impl(
+        const std::vector<int32_t> & cpus, bool auto_detect, const std::vector<int32_t> & auto_cpus) {
+    const std::vector<int32_t> resolved = (!cpus.empty() || !auto_detect) ? cpus : auto_cpus;
+    return cpu_affinity_filter(resolved);
+}
+
+std::vector<int32_t> cpu_affinity_resolve(const std::vector<int32_t> & cpus, bool auto_detect) {
+    return cpu_affinity_resolve_impl(cpus, auto_detect, cpu_affinity_auto_cpus());
+}
+
+std::vector<int32_t> cpu_affinity_resolve_draft(const std::vector<int32_t> & cpus, bool auto_detect) {
+    return cpu_affinity_resolve_impl(cpus, auto_detect, cpu_affinity_auto_cpus_draft());
+}
+
+// Parse a CPU bitmask ("0x55", "85") into a list of logical CPU ids.
+bool cpu_affinity_parse_mask(const std::string & value, std::vector<int32_t> & cpus) {
+    if (value.find('-') != std::string::npos) {
+        return false; // strtoull would wrap a negative value to ULLONG_MAX
+    }
+
+    errno = 0;
+    char * end = nullptr;
+    const unsigned long long mask = strtoull(value.c_str(), &end, 0);
+    if (errno == ERANGE || end == value.c_str() || *end != '\0') {
+        return false; // malformed or does not fit 64 CPUs
+    }
+
+    cpus.clear();
+    for (int i = 0; i < 64; ++i) {
+        if (mask & (1ull << i)) {
+            cpus.push_back(i);
+        }
+    }
+    return !cpus.empty();
+}
+
+// parse a non-negative decimal CPU id, without throwing
+static bool cpu_affinity_parse_id(const std::string & str, int & cpu) {
+    if (str.empty()) {
+        return false;
+    }
+
+    errno = 0;
+    char * end = nullptr;
+    const long value = strtol(str.c_str(), &end, 10);
+    if (errno != 0 || end == str.c_str() || *end != '\0' || value < 0 || value > INT_MAX) {
+        return false;
+    }
+
+    cpu = (int) value;
+    return true;
+}
+
+// Parse a CPU list ("0-3,8,10-11") into a list of logical CPU ids.
+bool cpu_affinity_parse_range(const std::string & value, std::vector<int32_t> & cpus) {
+    // bound to what the backend supports (also avoids absurd ranges)
+    const int max_cpu = GGML_MAX_CPU_AFFINITY;
+
+    std::vector<int32_t> result;
+    std::stringstream ss(value);
+    std::string item;
+
+    while (std::getline(ss, item, ',')) {
+        if (item.empty()) {
+            return false;
+        }
+
+        const size_t dash = item.find('-');
+        if (dash == std::string::npos) {
+            int cpu;
+            if (!cpu_affinity_parse_id(item, cpu) || cpu >= max_cpu) {
+                return false;
+            }
+            result.push_back(cpu);
+        } else {
+            int lo, hi;
+            if (!cpu_affinity_parse_id(item.substr(0, dash), lo) ||
+                !cpu_affinity_parse_id(item.substr(dash + 1), hi) ||
+                hi < lo || hi >= max_cpu) {
+                return false;
+            }
+            for (int cpu = lo; cpu <= hi; ++cpu) {
+                result.push_back(cpu);
+            }
+        }
+    }
+
+    if (result.empty()) {
+        return false;
+    }
+
+    cpus = std::move(result);
+    return true;
 }
 
 //
@@ -677,6 +887,13 @@ static bool is_autoy(const std::string & value) {
 static void common_speculative_finalize_stages(gpt_params & params) {
     auto & spec = params.speculative;
 
+    if (!params.lookup_cache_static.empty()) {
+        spec.lookup_cache_static = params.lookup_cache_static;
+    }
+    if (!params.lookup_cache_dynamic.empty()) {
+        spec.lookup_cache_dynamic = params.lookup_cache_dynamic;
+    }
+
     if (!spec.stages.empty()) {
         const auto resolved = spec.get_resolved_stages();
         if (resolved.size() != spec.stages.size()) {
@@ -696,6 +913,20 @@ static void common_speculative_finalize_stages(gpt_params & params) {
 
     spec.type = spec.stages.empty() ? COMMON_SPECULATIVE_TYPE_NONE : spec.stages.front().type;
     params.has_mtp = spec.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
+}
+
+void gpt_params_terminate_lists(gpt_params & params) {
+    if (!params.kv_overrides.empty()) {
+        params.kv_overrides.emplace_back();
+        params.kv_overrides.back().key[0] = 0;
+    }
+    if (!params.tensor_buft_overrides.empty()) {
+        params.tensor_buft_overrides.push_back({nullptr, nullptr});
+    }
+    if (!params.fit_margin_array.empty()) {
+        params.fit_margin_array.push_back(-1);
+        params.fit_margin_array.push_back(0);
+    }
 }
 
 bool gpt_params_parse_ex(int argc, char ** argv, gpt_params & params) {
@@ -751,17 +982,7 @@ bool gpt_params_parse_ex(int argc, char ** argv, gpt_params & params) {
         string_process_escapes(rep.second);
     }
 
-    if (!params.kv_overrides.empty()) {
-        params.kv_overrides.emplace_back();
-        params.kv_overrides.back().key[0] = 0;
-    }
-    if (!params.tensor_buft_overrides.empty()) {
-        params.tensor_buft_overrides.push_back({nullptr, nullptr});
-    }
-    if (!params.fit_margin_array.empty()) {
-        params.fit_margin_array.push_back(-1);
-        params.fit_margin_array.push_back(0);
-    }
+    gpt_params_terminate_lists(params);
 
     if (!params.chat_template.empty() && !common_chat_verify_template(params.chat_template, params.use_jinja)) {
         throw std::runtime_error(string_format(
@@ -798,6 +1019,7 @@ void gpt_params_parse_from_env(gpt_params & params) {
     get_env("LLAMA_ARG_CHAT_TEMPLATE",    params.chat_template);
     get_env("LLAMA_ARG_N_PREDICT",        params.n_predict);
     get_env("LLAMA_ARG_ENDPOINT_METRICS", params.endpoint_metrics);
+    get_env("LLAMA_ARG_ENDPOINT_MEMORY",  params.endpoint_memory);
     get_env("LLAMA_ARG_ENDPOINT_SLOTS",   params.endpoint_slots);
     get_env("LLAMA_ARG_EMBEDDINGS",       params.embedding);
     get_env("LLAMA_ARG_FLASH_ATTN",       params.flash_attn);
@@ -828,6 +1050,9 @@ bool gpt_params_parse(int argc, char ** argv, gpt_params & params) {
         params = params_org;
         return false;
     }
+
+    // resolve the CPU affinity once, so the list stays alive until the context is created
+    params.cpu_affinity = cpu_affinity_resolve(params.cpu_affinity, params.cpu_affinity_auto);
 
     return true;
 }
@@ -943,13 +1168,6 @@ static void common_speculative_stage_apply_kv(
         stage.mtp_heads = std::stoi(value_raw);
         if (stage.mtp_heads < 0) {
             throw std::invalid_argument("speculative stage mtp_heads must be >= 0");
-        }
-        return;
-    }
-    if (key == "cross_ctx" || key == "dflash_cross_ctx") {
-        stage.dflash_cross_ctx = std::stoi(value_raw);
-        if (stage.dflash_cross_ctx < 1) {
-            throw std::invalid_argument("speculative stage dflash cross_ctx must be at least 1");
         }
         return;
     }
@@ -1243,6 +1461,7 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     if (arg == "--top-k") {
         CHECK_ARG
         sparams.top_k = std::stoi(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TOP_K;
         return true;
     }
     if (arg == "-c" || arg == "--ctx-size") {
@@ -1347,31 +1566,45 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.nrep = std::stoi(argv[i]);
         return true;
     }
+    if (params.sweep_bench && arg == "--sweep-stride") {
+        CHECK_ARG
+        params.sweep_stride = std::stoi(argv[i]);
+        return true;
+    }
+    if (params.sweep_bench && arg == "--sweep-memory") {
+        params.sweep_memory = true;
+        return true;
+    }
     if (arg == "--samplers") {
         CHECK_ARG
         const auto sampler_names = string_split(argv[i], ";");
         sparams.samplers_sequence = llama_sampling_types_from_names(sampler_names, true);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS;
         return true;
     }
     if (arg == "--sampling-seq") {
         CHECK_ARG
         sparams.samplers_sequence = llama_sampling_types_from_chars(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS;
         return true;
     }
     if (arg == "--top-p") {
         CHECK_ARG
         sparams.top_p = std::stof(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TOP_P;
         return true;
     }
     if (arg == "--min-p") {
         CHECK_ARG
         sparams.min_p = std::stof(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_MIN_P;
         return true;
     }
     if (arg == "--temp") {
         CHECK_ARG
         sparams.temp = std::stof(argv[i]);
         sparams.temp = std::max(sparams.temp, 0.0f);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
         return true;
     }
     if (arg == "--tfs") {
@@ -1388,11 +1621,13 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         CHECK_ARG
         sparams.penalty_last_n = std::stoi(argv[i]);
         sparams.n_prev = std::max(sparams.n_prev, sparams.penalty_last_n);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_LAST_N;
         return true;
     }
     if (arg == "--repeat-penalty") {
         CHECK_ARG
         sparams.penalty_repeat = std::stof(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT;
         return true;
     }
     if (arg == "--frequency-penalty") {
@@ -1418,26 +1653,31 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     if (arg == "--mirostat") {
         CHECK_ARG
         sparams.mirostat = std::stoi(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT;
         return true;
     }
     if (arg == "--mirostat-lr") {
         CHECK_ARG
         sparams.mirostat_eta = std::stof(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA;
         return true;
     }
     if (arg == "--mirostat-ent") {
         CHECK_ARG
         sparams.mirostat_tau = std::stof(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_TAU;
         return true;
     }
     if (arg == "--xtc-probability") {
         CHECK_ARG
         sparams.xtc_probability = std::stof(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_XTC_PROBABILITY;
         return true;
     }
     if (arg == "--xtc-threshold") {
         CHECK_ARG
         sparams.xtc_threshold = std::stof(argv[i]);
+        sparams.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_XTC_THRESHOLD;
         return true;
     }
     if (arg == "--top-n-sigma") {
@@ -1887,17 +2127,18 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         return true;
     }
     if (arg == "-ctk" || arg == "--cache-type-k") {
-        params.cache_type_k = argv[++i];
+        CHECK_ARG
+        params.cache_type_k = argv[i];
         return true;
     }
     if (arg == "-ctv" || arg == "--cache-type-v") {
-        params.cache_type_v = argv[++i];
+        CHECK_ARG
+        params.cache_type_v = argv[i];
         return true;
     }
     if (arg == "-ictk" || arg == "--indexer-cache-type-k") {
-        LLAMA_LOG_WARN("================== Quantized indexer cache has been disabled for now => argument '%s' ignored\n", arg.c_str());
-        ++i;
-        //params.indexer_cache_type_k = argv[++i];
+        CHECK_ARG
+        params.indexer_cache_type_k = argv[i];
         return true;
     }
     if (arg == "-ctk-first" || arg == "--cache-type-k-first") {
@@ -1973,6 +2214,24 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.cont_batching = false;
         return true;
     }
+    if (arg == "--fp8-precision") {
+        CHECK_ARG
+        const std::string value = argv[i];
+        if (value == "auto") params.fp8_precision = LLAMA_FP8_PRECISION_AUTO;
+        else if (value == "w8a16") params.fp8_precision = LLAMA_FP8_PRECISION_W8A16;
+        else if (value == "w8a8") params.fp8_precision = LLAMA_FP8_PRECISION_W8A8;
+        else invalid_param = true;
+        return true;
+    }
+    if (arg == "--nvfp4-precision") {
+        CHECK_ARG
+        const std::string value = argv[i];
+        if (value == "auto") params.nvfp4_precision = LLAMA_NVFP4_PRECISION_AUTO;
+        else if (value == "w4a4") params.nvfp4_precision = LLAMA_NVFP4_PRECISION_W4A4;
+        else if (value == "int8") params.nvfp4_precision = LLAMA_NVFP4_PRECISION_INT8;
+        else invalid_param = true;
+        return true;
+    }
     if (arg == "-no-fa" || arg == "--no-flash-attn") {
         params.flash_attn = false;
         return true;
@@ -2004,6 +2263,27 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     }
     if (arg == "-fidx" || arg == "--fused-indexer-topk") {
         params.fused_idx_topk = true;
+        return true;
+    }
+    if (arg == "-no-fidx" || arg == "--no-fused-indexer-topk") {
+        params.fused_idx_topk = false;
+        return true;
+    }
+    if (arg == "--swa-compress") {
+        params.swa_compress = true;
+        return true;
+    }
+    if (arg == "-feod" || arg == "--force-expert-offload-device") {
+        params.feod = true;
+        return true;
+    }
+    if (arg == "--dsv41-replay-keep") {
+        CHECK_ARG
+        params.dsv41_replay_keep = std::max(0, std::stoi(argv[i]));
+        return true;
+    }
+    if (arg == "-dsv4ls" || arg == "--dsv4-legacy-state") {
+        params.dsv4_legacy_state = true;
         return true;
     }
     if (arg == "-dsatk" || arg == "--dsa-top-k") {
@@ -2111,7 +2391,7 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
             params.split_mode = LLAMA_SPLIT_MODE_LAYER;
         }
         else if (arg_next == "attn") {
-            params.split_mode = LLAMA_SPLIT_MODE_ATTN;
+            LLAMA_LOG_WARN("XXXXXXXXXXXXXXXXXXXXXXXXXXXX Split mode 'attn' has been deprecated\n");
         }
         else if (arg_next == "graph") {
             params.split_mode = LLAMA_SPLIT_MODE_GRAPH;
@@ -2234,13 +2514,62 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         //}
         return true;
     }
+    if (arg == "--moe-cache-mib") {
+        CHECK_ARG
+        uint64_t mib = 0;
+        const char * value = argv[i];
+        const char * end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, mib);
+        if (parsed.ec != std::errc() || parsed.ptr != end || value[0] == '-' ||
+                mib > std::numeric_limits<size_t>::max() / (1024*1024)) {
+            fprintf(stderr, "error: Invalid value for --moe-cache-mib: %s (must be non-negative and fit in MiB)\n", argv[i]);
+            invalid_param = true;
+            return true;
+        }
+        params.moe_cache_size = (size_t) mib * 1024 * 1024;
+        return true;
+    }
+    if (arg == "--moe-cache-policy") {
+        CHECK_ARG
+        if (std::strcmp(argv[i], "lru") == 0) {
+            params.moe_cache_policy = LLAMA_MOE_CACHE_POLICY_LRU;
+        } else if (std::strcmp(argv[i], "classlru") == 0) {
+            params.moe_cache_policy = LLAMA_MOE_CACHE_POLICY_CLASSLRU;
+        } else {
+            fprintf(stderr, "error: Invalid value for --moe-cache-policy: %s (expected lru or classlru)\n", argv[i]);
+            invalid_param = true;
+        }
+        return true;
+    }
+    if (arg == "--moe-cache-cpu-share") {
+        CHECK_ARG
+        const char * value = argv[i];
+        char * end = nullptr;
+        const double share = std::strtod(value, &end);
+        if (end == value || *end != '\0' || !std::isfinite(share) || share < 0.0 || share > 1.0) {
+            fprintf(stderr, "error: Invalid value for --moe-cache-cpu-share: %s (expected finite value in [0,1])\n", value);
+            invalid_param = true;
+            return true;
+        }
+        params.moe_cache_cpu_share = share;
+        return true;
+    }
     if (arg == "--fit") {
         params.fit = true;
         return true;
     }
-    if (arg == "--defer-experts") {
+    if (arg == "-dexp" || arg == "--defer-experts") {
         params.defer_experts = true;
         params.warmup = false;
+        return true;
+    }
+    if (arg == "--defer-ple") {
+        params.defer_ple = true;
+        return true;
+    }
+    if (arg == "--ngram-file" || arg == "--ple") {
+        CHECK_ARG;
+        params.ngram_file = argv[i];
         return true;
     }
     if (arg == "--expert-ram-cache-mib") {
@@ -2383,11 +2712,39 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--cpu-mask" || arg == "-cm") {
+        CHECK_ARG;
+        if (!cpu_affinity_parse_mask(argv[i], params.cpu_affinity)) {
+            fprintf(stderr, "error: invalid CPU mask '%s' for %s\n", argv[i], arg.c_str());
+            invalid_param = true;
+            return true;
+        }
+        params.cpu_affinity_auto = false;
+        params.cpu_affinity_configured = true;
+        return true;
+    }
+    if (arg == "--cpu-range" || arg == "-cr") {
+        CHECK_ARG;
+        if (!cpu_affinity_parse_range(argv[i], params.cpu_affinity)) {
+            fprintf(stderr, "error: invalid CPU range '%s' for %s\n", argv[i], arg.c_str());
+            invalid_param = true;
+            return true;
+        }
+        params.cpu_affinity_auto = false;
+        params.cpu_affinity_configured = true;
+        return true;
+    }
+    if (arg == "--cpu-affinity") {
+        params.cpu_affinity.clear();
+        params.cpu_affinity_auto = true;
+        params.cpu_affinity_configured = true;
+        return true;
+    }
     if (arg == "--prefetch-experts") {
         params.prefetch_experts = true;
         return true;
     }
-    if (arg == "--prefetch-experts-threads") {
+    if (arg == "-prexp-t" || arg == "--prefetch-experts-threads") {
         CHECK_ARG;
         params.prefetch_experts_threads = std::stoi(argv[i]);
         return true;
@@ -2408,7 +2765,7 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.worst_graph_tokens = std::stoi(argv[i]);
         return true;
     }
-    if (arg == "--no-mmap") {
+    if (arg == "-nmm" || arg == "--no-mmap") {
         params.use_mmap = false;
         return true;
     }
@@ -2851,6 +3208,10 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.endpoint_metrics = true;
         return true;
     }
+    if (arg == "--memory") {
+        params.endpoint_memory = true;
+        return true;
+    }
     if (arg == "--slot-save-path") {
         CHECK_ARG
         params.slot_save_path = argv[i];
@@ -3048,6 +3409,16 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     if (arg == "-ctx-ckpt-t" || arg == "--ctx-checkpoints-tolerance") {
         CHECK_ARG
         params.ctx_checkpoints_tolerance = std::stoi(argv[i]);
+        return true;
+    }
+    if (arg == "--ctx-ckpt-spill-dir" || arg == "--ctx-checkpoints-spill-dir") {
+        CHECK_ARG
+        params.ctx_checkpoint_spill_dir = argv[i];
+        return true;
+    }
+    if (arg == "--ctx-ckpt-live-n" || arg == "--ctx-checkpoints-live-n") {
+        CHECK_ARG
+        params.ctx_checkpoint_ram_live = std::stoi(argv[i]);
         return true;
     }
     if (arg == "-ctx-ckpt-e" || arg == "--ctx-checkpoints-eviction") {
@@ -3261,25 +3632,34 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "path to dynamic lookup cache to use for lookup decoding (updated by generation)" });
 
     options.push_back({ "*",           "-c,    --ctx-size N",           "size of the prompt context (default: %d, 0 = loaded from model)", params.n_ctx });
-    options.push_back({ "*",           "-cd,   --ctx-size-draft N",     "size of the prompt context for the draft model (default: %d, 0 = loaded from model)", params.speculative.n_ctx });
+    options.push_back({ "*",           "-cd,   --ctx-size-draft N",     "size of the prompt context for the draft model (default: %d, 0 = inherits target context for DFlash/DSpark, otherwise loaded from model)", params.speculative.n_ctx });
 
     options.push_back({ "*",           "-ctx-ckpt N, --ctx-checkpoints N",           "max number of context checkpoints to create per slot (default: %d)",params.ctx_checkpoints_n});
+    options.push_back({ "*",           "--ctx-ckpt-spill-dir DIR, --ctx-checkpoints-spill-dir DIR",           "spill evicted checkpoints to DIR (NVMe) instead of dropping them; empty disables"});
+    options.push_back({ "*",           "--ctx-ckpt-live-n N, --ctx-checkpoints-live-n N",           "max checkpoints with resident data when spill is on (default: %d)",params.ctx_checkpoint_ram_live});
     options.push_back({ "*",           "-ctx-ckpt-i N, --ctx-checkpoints-interval N",  "minimum number of tokens between each context checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_interval});
     options.push_back({ "*",           "-ctx-ckpt-t N, --ctx-checkpoints-tolerance N", "the number of tokens before the full prompt to create the checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_tolerance});
     options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoint. Accepts fifo, variance and auto. Auto defaults to variance. Variance preserves coverage and maintains uniform interval.  (default: variance)" });
     options.push_back({ "*",           "-cram, --cache-ram N",          "set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)",params.cache_ram_mib });
-    options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "max of similarity of prompt tokens to cache tokens that triggers prompt cache (default: %.2f).",params.cache_ram_similarity });
+    options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable (default: %.2f).",params.cache_ram_similarity });
     options.push_back({ "*",           "-cram-n-min N, --cache-ram-n-min N",           "minimum number of the cached tokens that triggers prompt cache (default: %d).", params.cache_ram_n_min });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
     options.push_back({ "*",           "-ub,   --ubatch-size N",        "physical maximum batch size (default: %d)", params.n_ubatch });
     options.push_back({ "*",           "       --keep N",               "number of tokens to keep from the initial prompt (default: %d, -1 = all)", params.n_keep });
     options.push_back({ "*",           "       --chunks N",             "max number of chunks to process (default: %d, -1 = all)", params.n_chunks });
+    options.push_back({ "*", "--fp8-precision (auto|w8a16|w8a8)", "FP8 prefill precision (default: auto = w8a8 if the file declares 8-bit activations or has FP8 input scales, else w8a16). w8a8: dynamic E4M3 activations on CUDA Ada and Blackwell, lower accuracy." });
+    options.push_back({ "*", "--nvfp4-precision (auto|w4a4|int8)", "NVFP4 matmul precision on Blackwell (default: auto). w4a4: 4-bit activations, fastest, lower accuracy. int8: 8-bit activations, more accurate. auto: w4a4 when the model has input scales, unless it is marked W4A16 or has imatrix data; older ggml-org/llama.cpp W4A16 conversions may need int8." });
     options.push_back({ "*",           "-no-fa, --no-flash-attn",       "disable Flash Attention (default: %s)", params.flash_attn ? "enabled" : "disabled" });
     options.push_back({ "*",           "-fa, --flash-attn (auto|on|off|0|1)", "set Flash Attention (default: %s)", params.flash_attn ? "on" : "off" });
     options.push_back({ "*",           "-mla,  --mla-use",              "enable MLA (default: %d)", params.mla_attn });
-    options.push_back({ "*",           "-dsa,  --dsa",                  "enable GLM DSA sparse attention (GLM-DSA arch only; default: %s)", params.dsa ? "enabled" : "disabled" });
+    options.push_back({ "*",           "-dsa,  --dsa",                  "enable sparse attention (GLM-DSA; MiniMax-M3 on the CPU backend; default: %s)", params.dsa ? "enabled" : "disabled" });
     options.push_back({ "*",           "-fidx,  --fused-indexer-topk",  "enable the fused indexer topk op (DSA only; default: %s)", params.fused_idx_topk ? "enabled" : "disabled" });
+    options.push_back({ "*",           "-no-fidx, --no-fused-indexer-topk", "disable the fused indexer topk op (DSA only; default: %s)", params.fused_idx_topk ? "enabled" : "disabled" });
+    options.push_back({ "*",           "        --swa-compress",         "allocate sliding-window layers at window size instead of n_ctx (default: %s)", params.swa_compress ? "enabled" : "disabled" });
+    options.push_back({ "*",           "-feod, --force-expert-offload-device", "force offload of experts left in RAM to the default layer device (default: %s)", params.feod ? "enabled" : "disabled" });
+    options.push_back({ "*",           "        --dsv41-replay-keep N", "DeepSeek-V4.1 prefill: run the decoder layers on the last N prompt tokens only; requires --swa-compress (default: %d, 0 = off)", params.dsv41_replay_keep });
+    options.push_back({ "*",           "-dsv4ls, --dsv4-legacy-state",   "write DeepSeek-V4 state in the legacy full-slice layout, byte-identical to main (default: %d)", params.dsv4_legacy_state });
     options.push_back({ "*",           "-dsatk, --dsa-top-k",           "DSA top-k override; <0 uses the model's configured indexer_top_k (default: %d)", params.dsa_top_k });
     options.push_back({ "*",           "-amb,  --attention-max-batch",  "max batch size for attention computations (default: %d)", params.attn_max_batch});
     options.push_back({ "*",           "-no-fmoe, --no-fused-moe",      "disable fused MoE (default: %s)", params.fused_moe_up_gate ? "enabled" : "disabled" });
@@ -3505,20 +3885,25 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --no-context-shift",     "disable context-shift." });
     options.push_back({ "*",           "--context-shift (auto|on|off|0|1)", "set context-shift (default: %s)", params.ctx_shift ? "on" : "off" });
     options.push_back({ "backend" });
-    options.push_back({ "*",           "       --rpc SERVERS",          "comma separated list of RPC servers" });
-    options.push_back({ "*",           "-cuda, --cuda-params",          "comma separate list of cuda parameters" });
-    options.push_back({ "*",           "-draft, --draft-params",        "comma separate list of draft model parameters" });
+    options.push_back({ "*",           "       --rpc SERVERS",          "comma-separated list of RPC servers" });
+    options.push_back({ "*",           "-cuda, --cuda-params",          "comma-separated list of cuda parameters" });
+    options.push_back({ "*",           "-draft, --draft-params",        "comma-separated list of draft model parameters (--cpu-affinity pins the draft to E-cores on Intel hybrid CPUs, -cr LIST picks CPUs)" });
     if (llama_supports_mlock()) {
         options.push_back({ "*",           "       --mlock",                "force system to keep model in RAM rather than swapping or compressing" });
     }
     if (llama_supports_mmap()) {
-        options.push_back({ "*",           "       --no-mmap",              "do not memory-map model (slower load but may reduce pageouts if not using mlock)" });
+        options.push_back({ "*",       "-nmm,   --no-mmap",               "do not memory-map model (slower load but may reduce pageouts if not using mlock)" });
     }
     options.push_back({ "*",           "-rtr,   --run-time-repack",      "repack tensors if interleaved variant is available"});
     options.push_back({ "*",           "-cmoe,  --cpu-moe",              "keep all MoE weights in CPU memory"});
     options.push_back({ "*",           "-ncmoe, --n-cpu-moe N",          "keep MoE weights of the first N layers in CPU memory"});
+    options.push_back({ "*",           "       --moe-cache-mib N",       "Total GPU cache budget in MiB for CPU-resident MoE experts, split across GPUs (default: 0, disabled)"});
+    options.push_back({ "*",           "       --moe-cache-policy NAME", "MoE cache replacement policy: lru (default) or classlru"});
+    options.push_back({ "*",           "       --moe-cache-cpu-share N", "fixed fraction of unique MoE cache misses assigned to CPU (default: 0, range: 0..1)"});
     options.push_back({ "*",           "-thp,   --transparent-huge-pages", "use transparent huge pages on Linux"});
     options.push_back({ "*",           "       --defer-experts",        "defer expert mmap residency on Linux to reduce model load time"});
+    options.push_back({ "*",           "       --defer-ple",            "defer per-layer token embedding (PLE/Engram) mmap residency where supported"});
+    options.push_back({ "*",           "       --ngram-file, --ple FNAME", "separate GGUF file holding the per-layer n-gram/Engram embedding table"});
     options.push_back({ "*",           "       --expert-load-workers N", "GPU-route load workers, 0..8 (default: 0, synchronous); shares the RAM staging budget"});
     options.push_back({ "*",           "       --expert-ram-cache-mib N", "bounded native RAM expert cache capacity in MiB (default: disabled)"});
     options.push_back({ "*",           "       --expert-ram-staging-mib N", "bounded miss-staging capacity in MiB (default: max(largest expert component, min(cache, 64)))"});
@@ -3539,6 +3924,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --prefetch-experts",     "stream mmap'd MoE expert weights into the page cache on Linux"});
     options.push_back({ "*",           "       --prefetch-experts-threads N",
                                                                         "number of expert prefetch workers, tune to drive speed/type (default: auto)"});
+    options.push_back({ "*",           "       --cpu-affinity",          "pin CPU workers to the physical P-cores (hybrid CPUs only)"});
+    options.push_back({ "*",           "-cm,   --cpu-mask MASK",         "pin CPU workers to the logical CPUs set in MASK (hex or decimal bitmask, e.g. 0x55; 64 CPUs max, use --cpu-range for more)"});
+    options.push_back({ "*",           "-cr,   --cpu-range LIST",        "pin CPU workers to the given logical CPUs (e.g. 0-3,8,10-11)"});
     options.push_back({ "*",           "       --fit-margin N",         "safety margin in MiB when auto-fitting model offloading"});
     options.push_back({ "*",           "-gfm,  --gpu-fit-margin N",     "per-layer GPU fit margin as layer_id,margin pairs, comma-separated" });
     options.push_back({ "*",           "-wgt, --worst-graph-tokens N",  "number of tokens to use for worst-case graph"});
@@ -3598,6 +3986,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-hfr,  --hf-repo REPO",         "Hugging Face model repository (default: unused)" });
     options.push_back({ "*",           "-hff,  --hf-file FILE",         "Hugging Face model file (default: unused)" });
     options.push_back({ "*",           "-hft,  --hf-token TOKEN",       "Hugging Face access token (default: value from HF_TOKEN environment variable)" });
+    options.push_back({ "*",           "-a,    --alias STRING",         "model alias (default: unknown)" });
     options.push_back({ "*", "--spec-ckpt-mode MODE",         "checkpoint strategy for speculative decoding\n"
                                                               "  auto         auto-select: per-step if CUDA full-GPU, gpu-fallback otherwise (default)\n"
                                                               "  per-step     save architecture state per draft step; no re-decode on rejection\n"
@@ -3605,13 +3994,13 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                               "  cpu          serialise architecture state via host storage; re-decode on rejection\n"
                                                               "  --recurrent-ckpt-mode remains as a deprecated alias" });
     options.push_back({ "*", "--spec-type SPEC[:k=v,...]",      "canonical speculative stage entry; repeat for a supported two-stage chain.\n"
-                                                              "types: none, draft, dflash, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix\n"
-                                                              "canonical keys: n_max,n_min,p_min,heads,cross_ctx,ngram_size_n,ngram_size_m,ngram_min_hits,suffix_min_match_len,suffix_max_depth,suffix_corpus\n"
+                                                              "types: none, draft, dflash, dspark, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix\n"
+                                                              "canonical keys: n_max,n_min,p_min,heads,ngram_size_n,ngram_size_m,ngram_min_hits,suffix_min_match_len,suffix_max_depth,suffix_corpus\n"
                                                               "MTP heads: heads=1 is the default; heads>1 and heads=0 (all model heads) are experimental\n"
                                                               "for comma-bearing string values, quote the value inside the stage payload for normal shell use\n"
                                                               "if argv is passed directly without shell unescaping, the parser also accepts escaped commas as \\,\n"
                                                               "examples: --spec-type mtp:n_max=1,p_min=0.0\n"
-                                                              "          --model-draft draft.gguf --spec-type dflash:n_max=4,cross_ctx=512\n"
+                                                              "          --model-draft draft.gguf --spec-type dflash:n_max=4\n"
                                                               "          --spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0\n"
                                                               "          --spec-type \"suffix:n_max=16,n_min=2,suffix_min_match_len=5,suffix_max_depth=64,suffix_corpus='/tmp/spec,type-corpus.json'\"\n"
                                                               "legacy --spec-stage, --draft-*, --spec-ngram-*, --suffix-* and -mtp flags are rejected" });
@@ -3643,6 +4032,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "bench",       "-ntg n0,n1,...",                "number of text generation tokens" });
     options.push_back({ "bench",       "-npl n0,n1,...",                "number of parallel prompts" });
     options.push_back({ "bench",       "-nrep,  --n-repetitions N",     "number of repetitions (default: %d)", params.nrep });
+    if (params.sweep_bench) {
+        options.push_back({ "bench",   "        --sweep-stride N",       "measure every Nth sweep row (default: %d)", params.sweep_stride });
+        options.push_back({ "bench",   "        --sweep-memory",         "report RSS high-water and sampled VRAM delta" });
+    }
     options.push_back({ "bench",       "-wb,    --warmup-batch",         "run a warmup batch before measurement" });
     options.push_back({ "bench",       "       --output-format FORMAT",  "output format: table, jsonl, or csv (default: table)" });
 
@@ -3669,6 +4062,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "server",      "       --log-format {text,json}",
                                                                         "log output format: json or text (default: text)" });
     options.push_back({ "server",      "       --metrics",              "enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled" });
+    options.push_back({ "server",      "       --memory",               "enable the /memory endpoint reporting per-device memory use (default: %s)", params.endpoint_memory ? "enabled" : "disabled" });
     options.push_back({ "server",      "       --no-slots",             "disables slots monitoring endpoint (default: %s)", params.endpoint_slots ? "enabled" : "disabled" });
     options.push_back({ "server",      "       --slot-save-path PATH",  "path to save slot kv cache (default: disabled)" });
     options.push_back({ "server",      "       --chat-template JINJA_TEMPLATE",
@@ -4046,6 +4440,15 @@ bool string_is_found(const std::string& window, const std::string& str, size_t& 
     }
     pos = window.find(str);
     return pos != std::string::npos;
+}
+
+void string_assign_append(std::string& dst, const std::string_view& sv, const std::string& str, const int32_t pos) {
+    const int32_t margin = SSIZE(sv) - pos;
+    if (margin > 0) {
+        dst.assign(sv, pos).append(str);
+    } else {
+        dst.assign(str, -margin);
+    }
 }
 
 //
@@ -4545,6 +4948,68 @@ static bool common_prepare_native_resource_plan(gpt_params & params, common_reso
     return true;
 }
 
+// apply "general.sampling.*" GGUF metadata as defaults for sampling params the
+// user did not explicitly set on the command line (same behavior as mainline)
+static void llama_init_sampler_from_model(const llama_model * model, common_params_sampling & sparams) {
+    const uint64_t config = sparams.user_sampling_config;
+
+    auto get_int32 = [&](const char * key, int32_t & dst, uint64_t user_config) {
+        if (config & user_config) {
+            return;
+        }
+        char buf[64] = {0};
+        if (llama_model_meta_val_str(model, key, buf, sizeof(buf)) > 0) {
+            char * end = nullptr;
+            int32_t v = strtol(buf, &end, 10);
+            if (end && end != buf) {
+                dst = v;
+            }
+        }
+    };
+
+    auto get_float = [&](const char * key, float & dst, uint64_t user_config) {
+        if (config & user_config) {
+            return;
+        }
+        char buf[128] = {0};
+        if (llama_model_meta_val_str(model, key, buf, sizeof(buf)) > 0) {
+            char * end = nullptr;
+            float v = strtof(buf, &end);
+            if (end && end != buf) {
+                dst = v;
+            }
+        }
+    };
+
+    if (!(config & COMMON_PARAMS_SAMPLING_CONFIG_SAMPLERS)) {
+        char buf[512] = {0};
+        if (llama_model_meta_val_str(model, "general.sampling.sequence", buf, sizeof(buf)) > 0) {
+            const auto sampler_names = string_split(std::string(buf), ";");
+            if (!sampler_names.empty()) {
+                sparams.samplers_sequence = llama_sampling_types_from_names(sampler_names, true);
+            }
+        }
+    }
+
+    get_int32("general.sampling.top_k",            sparams.top_k,           COMMON_PARAMS_SAMPLING_CONFIG_TOP_K);
+    get_float("general.sampling.top_p",            sparams.top_p,           COMMON_PARAMS_SAMPLING_CONFIG_TOP_P);
+    get_float("general.sampling.min_p",            sparams.min_p,           COMMON_PARAMS_SAMPLING_CONFIG_MIN_P);
+    get_float("general.sampling.xtc_probability",  sparams.xtc_probability, COMMON_PARAMS_SAMPLING_CONFIG_XTC_PROBABILITY);
+    get_float("general.sampling.xtc_threshold",    sparams.xtc_threshold,   COMMON_PARAMS_SAMPLING_CONFIG_XTC_THRESHOLD);
+    get_float("general.sampling.temp",             sparams.temp,            COMMON_PARAMS_SAMPLING_CONFIG_TEMP);
+    get_int32("general.sampling.penalty_last_n",   sparams.penalty_last_n,  COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_LAST_N);
+    get_float("general.sampling.penalty_repeat",   sparams.penalty_repeat,  COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT);
+    get_int32("general.sampling.mirostat",         sparams.mirostat,        COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT);
+    get_float("general.sampling.mirostat_tau",     sparams.mirostat_tau,    COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_TAU);
+    get_float("general.sampling.mirostat_eta",     sparams.mirostat_eta,    COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA);
+}
+
+void fp8_auto_warning(const llama_model * model, llama_fp8_precision precision) {
+    if (precision == LLAMA_FP8_PRECISION_AUTO && llama_model_fp8_w8a8(model)) {
+        fprintf(stderr, "warning: --fp8-precision auto: this file declares 8-bit activations or has FP8 input scales, so its FP8 tensors use W8A8 where a fast path exists. Use --fp8-precision w8a16 for exact-mode results\n");
+    }
+}
+
 struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     llama_init_result iparams;
     common_resource_plan resource_plan;
@@ -4555,6 +5020,9 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
             fprintf(stderr, "%s: error: resource planning failed: %s\n", __func__, error.c_str());
             return iparams;
         }
+        const std::string json_plan = common_resource_plan_json(resource_plan);
+        params.resolved_resource_plan_json = json_plan;
+        fprintf(stderr, "resource_plan: %s\n", json_plan.c_str());
     }
 
     auto mparams = common_model_params_to_llama(params);
@@ -4562,6 +5030,16 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
 
     if (model == NULL) {
         fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, params.model.c_str());
+        return iparams;
+    }
+
+    llama_init_sampler_from_model(model, params.sparams);
+
+    // a predictor-only MTP GGUF has no main blocks, so it cannot be the target model
+    if (llama_model_mtp_package(model) == LLAMA_MTP_PACKAGE_COMPANION) {
+        fprintf(stderr, "%s: error: '%s' is an MTP companion, pass it with -md instead\n",
+                __func__, params.model.c_str());
+        llama_free_model(model);
         return iparams;
     }
 
@@ -4599,24 +5077,28 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
         limits->fixed_reservation_bytes = plan.host_graph_metadata_bytes + plan.host_context_metadata_bytes;
         limits->ple_cache_reservation_bytes = plan.qwen4exp_ple_ram_bytes;
         limits->other_reservation_bytes = plan.expert_ram_bytes + plan.aux_ram_bytes + plan.io_staging_bytes;
-        limits->weights_reservation_bytes = plan.ram_planned_bytes-limits->fixed_reservation_bytes-
-            limits->ple_cache_reservation_bytes-limits->other_reservation_bytes-plan.host_graph_workspace_bytes;
-        state.params.cache_ram_mib = int32_t(plan.aux_ram_bytes/(1024ULL*1024ULL));
+        limits->weights_reservation_bytes = plan.ram_planned_bytes - limits->fixed_reservation_bytes -
+            limits->ple_cache_reservation_bytes - limits->other_reservation_bytes - plan.host_graph_workspace_bytes;
+        state.params.cache_ram_mib = int32_t(plan.aux_ram_bytes / (1024ULL * 1024ULL));
         return true;
     };
     llama_context * lctx = host_limits.capacity_bytes
         ? llama_init_from_model_with_host_planner(model, cparams, &host_limits, finalize_host_plan, &host_plan)
         : llama_init_from_model(model, cparams);
+    if (!host_plan.error.empty()) fprintf(stderr, "%s: error: %s\n", __func__, host_plan.error.c_str());
     if (lctx == NULL) {
-        if (!host_plan.error.empty()) fprintf(stderr, "resource planning failed: %s\n", host_plan.error.c_str());
         fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, params.model.c_str());
         llama_free_model(model);
         return iparams;
     }
 
-    if (!params.memory_policy.empty()) {
-        params.resolved_resource_plan_json = common_resource_plan_json(resource_plan);
-        fprintf(stderr, "resource_plan: %s\n", params.resolved_resource_plan_json.c_str());
+    // the affinity itself is applied at context creation
+    if (!params.cpu_affinity.empty()) {
+        std::string cpus;
+        for (size_t i = 0; i < params.cpu_affinity.size(); ++i) {
+            cpus += (i == 0 ? "" : ",") + std::to_string(params.cpu_affinity[i]);
+        }
+        LOG_INF("%s: pinning CPU worker threads to logical CPUs: %s\n", __func__, cpus.c_str());
     }
 
     for (auto [op, on_off] : params.offload_policy) {
@@ -4676,6 +5158,7 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
 
     if (params.warmup) {
         LOG("warming up the model with an empty run\n");
+
         llama_set_warmup(lctx, true);
 
         std::vector<llama_token> tmp;
@@ -4684,11 +5167,9 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
         // some models (e.g. T5) don't have a BOS token
         if (bos != -1) {
             tmp.push_back(bos);
+        } else {
+            tmp.push_back(eos);
         }
-	else
-	{
-	    tmp.push_back(eos);
-	}
         if (llama_model_has_encoder(model)) {
             llama_encode(lctx, llama_batch_get_one(tmp.data(), tmp.size(), 0, 0));
             llama_token decoder_start_token_id = llama_model_decoder_start_token(model);
@@ -4701,10 +5182,10 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
         if (llama_model_has_decoder(model)) {
             llama_decode(lctx, llama_batch_get_one(tmp.data(), std::min(tmp.size(), (size_t) params.n_batch), 0, 0));
         }
-        llama_set_warmup(lctx, false);
         llama_kv_cache_clear(lctx);
         llama_synchronize(lctx);
         llama_reset_timings(lctx);
+        llama_set_warmup(lctx, false);
     }
 
     iparams.model   = model;
@@ -4789,6 +5270,9 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     }
     mparams.mla             = params.mla_attn;
     mparams.dry_run         = params.dry_run;
+    // the cache-size fit is computed while loading, so the model must see the same
+    // --swa-compress value the context will use (llama.cpp rejects a mismatch)
+    mparams.swa_compress    = params.swa_compress;
     mparams.rpc_servers     = params.rpc_servers.c_str();
     mparams.main_gpu        = params.main_gpu;
     mparams.max_gpu         = params.max_gpu;
@@ -4826,9 +5310,14 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.validate_quants = params.validate_quants;
     mparams.merge_qkv       = params.merge_qkv;
     mparams.merge_up_gate_exps = params.merge_up_gate_exps;
-    mparams.mtp             = params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
+    mparams.mtp             = params.has_mtp || params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
+    mparams.dsa             = params.dsa;
+    mparams.nvfp4_precision = params.nvfp4_precision;
+    mparams.fp8_precision = params.fp8_precision;
     mparams.flash_attn      = params.flash_attn;
     mparams.defer_experts   = params.defer_experts;
+    mparams.defer_ple       = params.defer_ple;
+    mparams.ngram_file      = params.ngram_file.empty() ? nullptr : params.ngram_file.c_str();
     constexpr uint64_t mib = 1024ULL*1024ULL;
     if (uint64_t(params.expert_ram_cache_mib) > UINT64_MAX/mib ||
             uint64_t(params.expert_ram_staging_mib) > UINT64_MAX/mib ||
@@ -4898,17 +5387,33 @@ static ggml_type ggml_type_from_str(const std::string & s) {
     throw std::runtime_error("Invalid graph reduce type: " + s);
 }
 
+void common_check_v_cache_types(const llama_context_params & cparams) {
+    if (cparams.flash_attn) {
+        return;
+    }
+    if (ggml_is_quantized(cparams.type_v) ||
+        (ggml_is_quantized(cparams.type_v_first) && cparams.n_v_first > 0) ||
+        (ggml_is_quantized(cparams.type_v_last)  && cparams.n_v_last  > 0)) {
+        throw std::runtime_error("Quantized V cache cannot be used without flash attention");
+    }
+}
+
 struct llama_context_params common_context_params_to_llama(const gpt_params & params) {
     auto cparams = llama_context_default_params();
 
     auto [n_batch, n_ubatch] = get_batch_ubatch(params);
 
     cparams.n_ctx             = params.n_ctx;
+    cparams.moe_cache_size    = params.moe_cache_size;
+    cparams.moe_cache_policy  = params.moe_cache_policy;
+    cparams.moe_cache_cpu_share = (float) params.moe_cache_cpu_share;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_batch           = n_batch;
     cparams.n_ubatch          = n_ubatch;
     cparams.n_threads         = params.n_threads;
     cparams.n_threads_batch   = params.n_threads_batch == -1 ? params.n_threads : params.n_threads_batch;
+    cparams.cpu_affinity      = params.cpu_affinity.empty() ? nullptr : params.cpu_affinity.data();
+    cparams.n_cpu_affinity    = (int32_t) params.cpu_affinity.size();
     cparams.seed              = params.seed;
     cparams.logits_all        = params.logits_all;
     cparams.embeddings        = params.embedding;
@@ -4938,6 +5443,10 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.graph_reuse       = params.graph_reuse;
     cparams.dsa               = params.dsa;
     cparams.fused_idx_topk    = params.fused_idx_topk;
+    cparams.swa_compress      = params.swa_compress;
+    cparams.force_experts_offload_device = params.feod;
+    cparams.dsv41_replay_keep = params.dsv41_replay_keep;
+    cparams.dsv4_legacy_state = params.dsv4_legacy_state;
     cparams.dsa_top_k         = params.dsa_top_k;
     cparams.k_cache_hadamard  = params.k_cache_hadamard;
     cparams.v_cache_hadamard  = params.v_cache_hadamard;
@@ -4977,9 +5486,6 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.idx_type_k = kv_cache_type_from_str(params.indexer_cache_type_k);
     cparams.type_reduce = ggml_type_from_str(params.reduce_type);
     cparams.type_graph_attn = ggml_type_from_str(params.graph_attn_precision);
-    if (!cparams.flash_attn && ggml_is_quantized(cparams.type_v)) {
-        throw std::runtime_error("Quantized V cache cannot be used without flash attention");
-    }
     cparams.type_k_first    = kv_cache_type_from_str(params.type_k_first);
     cparams.type_k_last     = kv_cache_type_from_str(params.type_k_last );
     cparams.type_v_first    = kv_cache_type_from_str(params.type_v_first);
@@ -4988,12 +5494,7 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.n_k_last        = params.n_k_last;
     cparams.n_v_first       = params.n_v_first;
     cparams.n_v_last        = params.n_v_last;
-    if (!cparams.flash_attn && ggml_is_quantized(cparams.type_v_first) && cparams.n_v_first > 0) {
-        throw std::runtime_error("Quantized V cache cannot be used without flash attention");
-    }
-    if (!cparams.flash_attn && ggml_is_quantized(cparams.type_v_last) && cparams.n_v_last > 0) {
-        throw std::runtime_error("Quantized V cache cannot be used without flash attention");
-    }
+    common_check_v_cache_types(cparams);
 
     if (!params.offload_policy.empty()) cparams.offload_policy = (void *)&params.offload_policy;
     if (!params.cuda_params.empty()) cparams.cuda_params = (void *)params.cuda_params.data();
@@ -5775,6 +6276,57 @@ llama_control_vector_data llama_control_vector_load(const std::vector<llama_cont
 }
 
 //
+// Memory utils
+//
+
+double common_rss_hwm_mib() {
+#ifdef _WIN32
+    return -1.0;
+#else
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0) {
+        return -1.0;
+    }
+#ifdef __APPLE__
+    return usage.ru_maxrss / (1024.0 * 1024.0);
+#else
+    return usage.ru_maxrss / 1024.0;
+#endif
+#endif
+}
+
+void common_vram_tracker::start() {
+#ifdef GGML_USE_CUDA
+    const int count = ggml_backend_cuda_get_device_count();
+    baseline.resize(count);
+    for (int device = 0; device < count; ++device) {
+        size_t free;
+        size_t total;
+        ggml_backend_cuda_get_device_memory(device, &free, &total);
+        baseline[device] = free;
+    }
+#endif
+}
+
+double common_vram_tracker::sample() const {
+#ifdef GGML_USE_CUDA
+    if (baseline.empty()) {
+        return -1.0;
+    }
+    size_t used = 0;
+    for (int device = 0; device < (int) baseline.size(); ++device) {
+        size_t free;
+        size_t total;
+        ggml_backend_cuda_get_device_memory(device, &free, &total);
+        used += baseline[device] > free ? baseline[device] - free : 0;
+    }
+    return used / (1024.0 * 1024.0);
+#else
+    return -1.0;
+#endif
+}
+
+//
 // YAML utils
 //
 
@@ -5965,6 +6517,8 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "merge_qkv: %s # default: false\n", params.merge_qkv ? "true" : "false");
     fprintf(stream, "merge_up_gate_exps: %s # default: false\n", params.merge_up_gate_exps ? "true" : "false");
     fprintf(stream, "defer_experts: %s # default: false\n", params.defer_experts ? "true" : "false");
+    fprintf(stream, "defer_ple: %s # default: false\n", params.defer_ple ? "true" : "false");
+    fprintf(stream, "ngram_file: %s # default:\n", params.ngram_file.c_str());
     fprintf(stream, "prefetch_experts: %s # default: false\n", params.prefetch_experts ? "true" : "false");
     fprintf(stream, "prefetch_experts_threads: %d # default: 0 (auto)\n", params.prefetch_experts_threads);
     fprintf(stream, "expert_load_workers: %u # default: 0 (synchronous)\n", params.expert_load_workers);
@@ -6143,7 +6697,7 @@ void argparse_expiring_logit_bias(const std::string& content, common_params_samp
             static const std::vector<std::string> names = { X_COMMON_PARAMS_SAMPLING };
 
             std::vector<float> addsubs(names.size(), 0.0f);
-            bool is_sb = false;
+            bool is_epb = false;
 
             // (... : SPARAM ...)
             const auto window = line.substr(last_qq_pos + 1);
@@ -6159,7 +6713,7 @@ void argparse_expiring_logit_bias(const std::string& content, common_params_samp
                     auto sub = string_strip(window.substr(pos, next_pos - pos));
                     if (sub[0] == '~') {
                         addsubs[j] += std::stof(sub.substr(1));
-                        is_sb = true;
+                        is_epb = true;
                         LLAMA_LOG_DEBUG("%s: line %zu: bias = %f\n", __func__, i, addsubs[j]);
                     }
                 }
@@ -6167,18 +6721,19 @@ void argparse_expiring_logit_bias(const std::string& content, common_params_samp
 
             auto& phrases = extracts;
             if (phrases.empty()) {
-                if (is_sb) {
+                if (is_epb) {
                     phrases.push_back("");
                 } else {
                     continue;   // next line
                 }
             }
 
+            int32_t max_keyword_len = 0;
             const auto n_phrase = phrases.size();
             std::vector<float> biases;
             bool is_range = false;
 
-            if (!is_sb) {
+            if (!is_epb) {
                 // (... : BIAS ...)
                 const auto cln_rpos = line.rfind(':');
                 auto sub = line.substr(cln_rpos + 1, n_char - cln_rpos - 2);
@@ -6202,20 +6757,19 @@ void argparse_expiring_logit_bias(const std::string& content, common_params_samp
                 if (biases.empty()) {
                     continue;   // next line
                 }
+            } else {
+                for (const auto& keyword: phrases) {
+                    LLAMA_LOG_DEBUG("%s: line %zu: keyword = \"%s\"\n", __func__, i, keyword.c_str());
+                    max_keyword_len = std::max(SSIZE(keyword), max_keyword_len);
+                }
+                LLAMA_LOG_DEBUG("%s: line %zu: max_keyword_len = %d\n", __func__, i, max_keyword_len);
             }
-
-            size_t max_phrase_len = 0;
-            for (const auto& phrase: phrases) {
-                LLAMA_LOG_DEBUG("%s: line %zu: phrase = \"%s\"\n", __func__, i, phrase.c_str());
-                max_phrase_len = std::max(phrase.length(), max_phrase_len);
-            }
-            LLAMA_LOG_DEBUG("%s: line %zu: max_phrase_len = %zu\n", __func__, i, max_phrase_len);
 
             common_params_sampling::elb_param::elb_entry entry = {
-                std::vector<size_t>(n_phrase, 0),
+                max_keyword_len,
+                std::vector<int32_t>(n_phrase, 0),
                 std::move(addsubs),
                 std::vector<bool>(n_phrase, false),
-                max_phrase_len,
                 std::move(phrases),
                 std::move(biases),
                 duration,

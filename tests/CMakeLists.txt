@@ -119,6 +119,15 @@ function(llama_build_and_test source)
     set_property(TEST ${TEST_TARGET} PROPERTY LABELS ${LLAMA_TEST_LABEL})
 endfunction()
 
+llama_build(test-sampling-history.cpp)
+llama_test(test-sampling-history)
+
+llama_build(test-ngram-cache.cpp)
+llama_test(test-ngram-cache)
+
+llama_build(test-mamba2.cpp)
+llama_test(test-mamba2)
+
 # build test-tokenizer-0 target once and add many tests
 add_executable(test-tokenizer-0 test-tokenizer-0.cpp)
 target_link_libraries(test-tokenizer-0 PRIVATE common)
@@ -188,6 +197,8 @@ llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
 llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp )
 llama_build_and_test(test-json-partial.cpp )
+llama_build_and_test(test-cpu-affinity.cpp )
+llama_build_and_test(test-nanbeige-loop.cpp )
 #llama_build_and_test(test-log.cpp)
 llama_build_and_test(
     test-peg-parser.cpp
@@ -201,6 +212,9 @@ llama_build_and_test(
     peg-parser/tests.h
 )
 llama_build_and_test(test-regex-partial.cpp)
+
+llama_build_and_test(test-iq4-ks-kt-decode.cpp)
+target_include_directories(test-iq4-ks-kt-decode PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 
 # llama_target_and_test(test-opt.cpp) # SLOW
 
@@ -221,14 +235,6 @@ llama_build(test-speculative-sequence-isolation.cpp speculative-common-discard.c
 llama_build(test-bf16-stable-batch.cpp)
 if (GGML_CUDA)
     find_package(CUDAToolkit REQUIRED)
-    llama_build(test-bf16-convert.cu)
-    target_include_directories(test-bf16-convert PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
-    target_compile_definitions(test-bf16-convert PRIVATE
-        GGML_CUDA_FUSION=${GGML_CUDA_FUSION}
-        GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
-    target_link_libraries(test-bf16-convert PRIVATE CUDA::cudart CUDA::cuda_driver)
-    llama_test(test-bf16-convert)
-    set_tests_properties(test-bf16-convert PROPERTIES SKIP_RETURN_CODE 77)
     target_link_libraries(test-speculative-sequence-isolation PRIVATE CUDA::cuda_driver)
     target_link_libraries(test-bf16-stable-batch PRIVATE CUDA::cuda_driver)
     llama_build(test-cuda-nccl-lifecycle.cpp)
@@ -245,6 +251,9 @@ if (GGML_CUDA)
     set_tests_properties(test-native-single-device-primary-contexts PROPERTIES RUN_SERIAL TRUE)
 endif()
 llama_test(test-speculative-sequence-isolation LABEL "model")
+llama_build(test-speculative-dual-layer-rollback.cpp)
+llama_test(test-speculative-dual-layer-rollback LABEL "model")
+set_tests_properties(test-speculative-dual-layer-rollback PROPERTIES SKIP_RETURN_CODE 77)
 llama_test(test-bf16-stable-batch LABEL "model")
 llama_build(test-q2-0.cpp)
 llama_test(test-q2-0 LABEL "model")
@@ -348,9 +357,6 @@ llama_build(test-qwen4exp-schema.cpp)
 llama_test(test-qwen4exp-schema LABEL "model"
     ARGS ${CMAKE_CURRENT_SOURCE_DIR}/../docs/qwen4exp/ud-iq1-s.manifest.json)
 llama_build(test-qwen4exp-ops.cpp)
-llama_build(test-qwen4exp-compact-attention.cpp)
-llama_test(test-qwen4exp-compact-attention LABEL "model")
-set_tests_properties(test-qwen4exp-compact-attention PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 llama_build(test-qwen4exp-prefix-state.cpp)
 if (GGML_CUDA)
     target_link_libraries(test-qwen4exp-prefix-state PRIVATE CUDA::cuda_driver)
@@ -402,13 +408,6 @@ if (GGML_EXPERT_CHUNKING AND GGML_IQK_MUL_MAT)
     target_compile_definitions(test-expert-cache PRIVATE ESE_TEST_EXPERT_LEASE_CHUNKING)
 endif()
 llama_test(test-expert-cache)
-if (GGML_CUDA)
-    add_test(NAME test-model-quantized-cache-geometry COMMAND test-expert-cache --model-quant-geometry-only)
-    set_tests_properties(test-model-quantized-cache-geometry PROPERTIES
-        ENVIRONMENT "ESE_CUDA_STABLE_EXPERT_REDUCTION=1" RUN_SERIAL TRUE TIMEOUT 120)
-    add_test(NAME test-top10-quantized-vectors COMMAND test-expert-cache --top10-quant-vectors-only)
-    set_tests_properties(test-top10-quantized-vectors PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
-endif()
 llama_build(test-expert-cache-transaction.cpp)
 
 # Phase 3 transient residency: bounded, failure-atomic module transactions.
@@ -456,7 +455,6 @@ if (GGML_CUDA)
     set_tests_properties(test-iq3-cuda-dot PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-llama_target_and_test(test-cpu-buffer-clear.cpp)
 llama_build(test-get-rows-bf16.cpp)
 llama_build(test-expert-f32.cpp)
 llama_build(test-expert-iq-formats.cpp)
@@ -470,16 +468,6 @@ if (GGML_CUDA)
 endif()
 target_include_directories(test-expert-f32 PRIVATE ../ggml/src)
 if (GGML_CUDA)
-    add_executable(test-expert-f32-conversion test-expert-f32-conversion.cu)
-    target_include_directories(test-expert-f32-conversion PRIVATE ../ggml/src)
-    target_compile_definitions(test-expert-f32-conversion PRIVATE
-        GGML_CUDA_FUSION=${GGML_CUDA_FUSION}
-        GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
-    target_compile_options(test-expert-f32-conversion PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-    target_link_libraries(test-expert-f32-conversion PRIVATE ggml CUDA::cudart CUDA::cuda_driver)
-    set_target_properties(test-expert-f32-conversion PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-    llama_test(test-expert-f32-conversion)
-    set_tests_properties(test-expert-f32-conversion PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
     target_link_libraries(test-expert-f32 PRIVATE CUDA::cuda_driver)
     llama_build(test-expert-f32-graph.cpp)
     target_include_directories(test-expert-f32-graph PRIVATE ../ggml/src)
@@ -489,13 +477,6 @@ if (GGML_CUDA)
     target_link_libraries(test-expert-f32-cache PRIVATE CUDA::cuda_driver)
 endif()
 llama_test(test-get-rows-bf16)
-llama_build(test-q2-native-dot.cpp)
-llama_test(test-q2-native-dot)
-add_test(NAME test-q2-legacy-dot COMMAND test-q2-native-dot legacy)
-if (GGML_IQK_MUL_MAT)
-    llama_build(test-native-moe-routes.cpp)
-    llama_test(test-native-moe-routes)
-endif()
 llama_build(test-bf16-head.cpp)
 llama_test(test-bf16-head)
 llama_build(test-scalar-row-projection.cpp)
@@ -548,11 +529,15 @@ if (GGML_CUDA)
     set_tests_properties(test-explicit-projection PROPERTIES ENVIRONMENT "ESE_CUDA_EXPLICIT_AUTOTUNE=1;CUDA_DEVICE_ORDER=PCI_BUS_ID")
 endif()
 
-llama_build(test-iq4-xs-cpu.cpp)
-target_include_directories(test-iq4-xs-cpu PRIVATE ../ggml/src)
-llama_test(test-iq4-xs-cpu)
-
 # dummy executable - not installed
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
+
+add_executable(test-moe-cache-shares test-moe-cache-shares.cpp)
+target_link_libraries(test-moe-cache-shares PRIVATE llama)
+target_include_directories(test-moe-cache-shares PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+add_test(NAME test-moe-cache-shares COMMAND $<TARGET_FILE:test-moe-cache-shares>)

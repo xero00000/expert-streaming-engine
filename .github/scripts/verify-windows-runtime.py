@@ -59,8 +59,6 @@ def verify_cpu_runtime(runtime_root: Path, build_root: Path, launcher: Path) -> 
     cache = require_file(build_root / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
     if not re.search(r"^GGML_CUDA:BOOL=OFF\s*$", cache, re.MULTILINE):
         raise SystemExit("CPU fallback build must disable CUDA")
-    if not re.search(r"^ESE_QWEN4EXP_PROBE_GATE:BOOL=OFF\s*$", cache, re.MULTILINE):
-        raise SystemExit("CPU fallback must keep the normal Qwen loader gate closed")
     for path in cpu_bin.iterdir():
         if path.suffix.lower() in (".exe", ".dll"):
             cuda = sorted(dep for dep in pe_imports(path, include_delay=True)

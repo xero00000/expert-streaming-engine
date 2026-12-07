@@ -472,22 +472,25 @@ int main(int argc, char ** argv) {
         }
         std::puts("invalid RMS epsilon rejected: 5; valid epsilon/minimal-history controls: 2");
 
-        // ---- the production gate stays closed on the same fixture ----
-        if (std::getenv("ESE_QWEN4EXP_PROBE_GATE") == nullptr) {
+        // ---- the production loader admits qwen4exp by default (ESE >= 0.3.0) ----
+        {
             std::string logs;
             llama_log_set(capture_log, &logs);
             llama_model * loaded = llama_model_load_from_file(
                     (dir.path / "qwen4exp-fixture.gguf").string().c_str(),
                     llama_model_default_params());
             llama_log_set(nullptr, nullptr);
-            check(loaded == nullptr, "production loader accepted the qwen4exp fixture");
-            check(logs.find("unsupported architecture: qwen4exp") != std::string::npos,
-                    "production loader did not report the qwen4exp rejection: " + logs);
-            std::printf("production loader still rejects the fixture (gate closed)\n");
+            if (loaded != nullptr) {
+                llama_free_model(loaded);
+            }
+            check(logs.find("unsupported architecture: qwen4exp") == std::string::npos,
+                    "production loader unexpectedly rejected qwen4exp: " + logs);
+            check(logs.find("unknown model architecture") == std::string::npos,
+                    "production loader reported qwen4exp as unknown: " + logs);
+            std::printf("production loader admits qwen4exp architecture by default\n");
         }
 
-        std::printf("PASS: synthetic qwen4exp fixture loads via the metadata path without the "
-                "58 GiB quant and without opening the production gate\n");
+        std::printf("PASS: synthetic qwen4exp fixture loads and passes production architecture admission\n");
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

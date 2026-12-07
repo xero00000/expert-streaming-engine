@@ -801,6 +801,25 @@ bool set_provider_metadata_budget(const std::shared_ptr<reader_metadata> & metad
     metadata->memory.budget = bytes;
     return true;
 }
+
+void dequantize_iq4_nl_leases(
+        const detail::tracked_vector<bounded_block_cache::lease> & leases,
+        float * output,
+        size_t output_count,
+        const char * error_message) {
+    if (output == nullptr || (leases.empty() && output_count != 0) ||
+            (!leases.empty() && (output_count == 0 || output_count % leases.size() != 0))) {
+        throw std::invalid_argument(error_message);
+    }
+    if (leases.empty()) {
+        return;
+    }
+    const size_t values_per_row = output_count / leases.size();
+    for (size_t index = 0; index < leases.size(); ++index) {
+        qwen4exp_ple_dequantize_iq4_nl(
+            leases[index].data(), leases[index].size(), output + index * values_per_row, values_per_row);
+    }
+}
 } // namespace
 
 struct row_store::impl {
@@ -879,15 +898,7 @@ void row_store::ticket::cancel() const {
 }
 
 void row_store::staged_batch::dequantize(float * output, size_t output_count) const {
-    constexpr size_t values_per_row = 160;
-    if (output == nullptr || rows_.size() > std::numeric_limits<size_t>::max() / values_per_row ||
-            output_count != rows_.size() * values_per_row) {
-        throw std::invalid_argument("qwen4exp PLE staged output geometry is invalid");
-    }
-    for (size_t index = 0; index < rows_.size(); ++index) {
-        qwen4exp_ple_dequantize_iq4_nl(
-            rows_[index].data(), rows_[index].size(), output + index * values_per_row, values_per_row);
-    }
+    dequantize_iq4_nl_leases(rows_, output, output_count, "qwen4exp PLE staged output geometry is invalid");
 }
 
 row_store::row_store(
@@ -900,7 +911,7 @@ row_store::row_store(
         std::move(source), [extents](uint64_t row) {
             const auto extent = extents.locate_global(row);
             return read_span{extent.offset, extent.length};
-        }, 90, worker_count, row_cache_bytes, max_source_batch_width)) {}
+        }, size_t(extents.row_size()), worker_count, row_cache_bytes, max_source_batch_width)) {}
 
 row_store::row_store(
         std::shared_ptr<const llama_expert_cache::source> source,
@@ -1093,18 +1104,26 @@ void page_store::staged_batch::copy_quantized(
 }
 
 void page_store::staged_batch::dequantize(float * output, size_t output_count) const {
-    if (output == nullptr || rows_.size() > std::numeric_limits<size_t>::max() / ple_values_per_row ||
-            output_count != rows_.size() * ple_values_per_row) {
+    if (output == nullptr || (rows_.empty() && output_count != 0) ||
+            (!rows_.empty() && (output_count == 0 || output_count % rows_.size() != 0))) {
         throw std::invalid_argument("qwen4exp PLE page staged output geometry is invalid");
     }
-    std::array<uint8_t, ple_quantized_row_size> row = {};
+    if (rows_.empty()) {
+        return;
+    }
+    const size_t values_per_row = output_count / rows_.size();
+    if (values_per_row == 0 || values_per_row % 32 != 0) {
+        throw std::invalid_argument("qwen4exp PLE page staged output geometry is invalid");
+    }
+    const size_t expected_row_size = ggml_row_size(GGML_TYPE_IQ4_NL, values_per_row);
+    std::vector<uint8_t> row(expected_row_size);
     for (size_t index = 0; index < rows_.size(); ++index) {
         if (rows_[index].length != row.size()) {
-            throw std::runtime_error("qwen4exp PLE page store requires 90-byte IQ4_NL rows");
+            throw std::runtime_error("qwen4exp PLE page store row size does not match requested output width");
         }
         copy_quantized(index, row.data(), row.size());
         qwen4exp_ple_dequantize_iq4_nl(
-            row.data(), row.size(), output + index * ple_values_per_row, ple_values_per_row);
+            row.data(), row.size(), output + index * values_per_row, values_per_row);
     }
 }
 
@@ -1133,9 +1152,10 @@ page_store::ticket page_store::submit(uint64_t owner, const uint64_t * data, siz
     reader_map<uint64_t, size_t> page_positions{
             reader_allocator<std::pair<const uint64_t, size_t>>(impl_->metadata)};
     reader_vector<read_span> spans{reader_allocator<read_span>(impl_->metadata)};
+    const uint64_t expected_row_size = impl_->extents.row_size();
     for (uint64_t global_row : global_rows) {
         const qwen4exp_ple_extent extent = impl_->extents.locate_global(global_row);
-        if (extent.length != ple_quantized_row_size || extent.last_page < extent.first_page ||
+        if (extent.length != expected_row_size || extent.last_page < extent.first_page ||
                 extent.last_page - extent.first_page > 1) {
             throw std::runtime_error("qwen4exp PLE row has unsupported page geometry");
         }
@@ -1216,11 +1236,13 @@ struct two_tier_store::impl {
             uint64_t page_cache_bytes,
             uint64_t row_cache_bytes,
             size_t max_source_batch_width)
-        : metadata(std::make_shared<reader_metadata>()),
+        : row_bytes(size_t(extents.row_size())),
+          metadata(std::make_shared<reader_metadata>()),
           pages(std::move(source), std::move(extents), worker_count, page_cache_bytes, max_source_batch_width),
-          rows(row_cache_bytes, ple_quantized_row_size),
+          rows(row_cache_bytes, row_bytes),
           owners(reader_allocator<std::pair<const uint64_t,owner_vector>>(metadata)) {}
 
+    size_t row_bytes = 0;
     std::shared_ptr<reader_metadata> metadata;
     page_store pages;
     bounded_block_cache rows;
@@ -1262,7 +1284,7 @@ two_tier_store::staged_batch two_tier_store::ticket::get() const {
         if (loaded.size() != state_->miss_positions.size()) {
             throw std::runtime_error("qwen4exp PLE two-tier page batch has the wrong row count");
         }
-        std::array<uint8_t, ple_quantized_row_size> row = {};
+        std::vector<uint8_t> row(state_->store->row_bytes);
         for (size_t index = 0; index < loaded.size(); ++index) {
             if (state_->cancelled.load(std::memory_order_acquire)) {
                 throw std::runtime_error("qwen4exp PLE two-tier ticket was cancelled");
@@ -1283,15 +1305,7 @@ void two_tier_store::ticket::cancel() const {
 }
 
 void two_tier_store::staged_batch::dequantize(float * output, size_t output_count) const {
-    if (output == nullptr || rows_.size() > std::numeric_limits<size_t>::max() / ple_values_per_row ||
-            output_count != rows_.size() * ple_values_per_row) {
-        throw std::invalid_argument("qwen4exp PLE two-tier staged output geometry is invalid");
-    }
-    for (size_t index = 0; index < rows_.size(); ++index) {
-        qwen4exp_ple_dequantize_iq4_nl(
-            rows_[index].data(), rows_[index].size(),
-            output + index * ple_values_per_row, ple_values_per_row);
-    }
+    dequantize_iq4_nl_leases(rows_, output, output_count, "qwen4exp PLE two-tier staged output geometry is invalid");
 }
 
 two_tier_store::two_tier_store(

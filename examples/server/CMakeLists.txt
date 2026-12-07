@@ -20,6 +20,8 @@ set(TARGET_SRCS
     server-queue.h
     server-common.cpp
     server-common.h
+    server-decision.cpp
+    server-decision.h
     server-context.cpp
     server-context.h
 )
@@ -109,6 +111,7 @@ if (LLAMA_BUILD_TESTS)
         server-chat.cpp
         server-task.cpp
         server-queue.cpp
+        server-decision.cpp
         server-context.cpp
     )
     target_include_directories(test-server-decode-recovery PRIVATE

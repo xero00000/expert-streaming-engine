@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <set>
 #include <memory>
@@ -356,6 +357,8 @@ public:
     // storage error is returned in error, with an empty payload.
     bool next(completion & result, bool wait);
     queue_stats stats() const;
+    using idle_notifier = std::function<void()>;
+    void add_idle_notifier(std::weak_ptr<const idle_notifier> notifier);
 
 private:
     enum class phase { free, queued, running, ready };
@@ -368,6 +371,7 @@ private:
     };
     void worker();
     void stop();
+    std::vector<std::shared_ptr<const idle_notifier>> take_idle_notifiers_locked();
 
     ram_cache & cache_;
     mutable std::mutex mutex_;
@@ -375,6 +379,7 @@ private:
     std::condition_variable completion_changed_;
     std::vector<slot> slots_;
     std::vector<std::thread> workers_;
+    std::vector<std::weak_ptr<const idle_notifier>> idle_notifiers_;
     queue_stats stats_;
     bool stopping_ = false;
 };
@@ -412,6 +417,7 @@ private:
     uint32_t layer_ = 0;
     bool stopping_ = false;
     queue_stats stats_;
+    std::shared_ptr<const load_queue::idle_notifier> idle_notifier_;
     std::thread worker_;
 };
 

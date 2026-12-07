@@ -1353,8 +1353,8 @@ int main(int argc, char ** argv) {
     test_tracked_device_memory_preparation();
     test_tracked_host_memory_preparation();
     test_native_kv_preparation_receipt();
-    test_host_graph_metadata_reservation();
     test_native_host_context_reservation();
+    test_host_graph_metadata_reservation();
     std::puts("PASS: resource planning including fixed/stepped native cache forecasts");
     return 0;
     } catch (const std::exception & error) {

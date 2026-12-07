@@ -161,12 +161,52 @@ static void server_send_transient_rpc_error(
     result.data = {{"message", message}};
     responses.send(std::move(result));
 }
+#include <unordered_map>
 
-static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, llama_context * ctx, int id, int64_t n_tokens, llama_pos pos_min, llama_pos pos_max, int32_t offset) {
+// DFlash/DSpark (draft model family) and MTP stages work with multimodal
+static bool server_speculative_multimodal_supported(const common_params_speculative & params) {
+    const auto stages = params.get_resolved_stages();
+    if (stages.empty()) {
+        return true;
+    }
+    for (const auto & stage : stages) {
+        if (stage.type != COMMON_SPECULATIVE_TYPE_MTP &&
+                !common_speculative_type_is_dflash_family(stage.type)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- context-checkpoint disk spill (NVMe offload for checkpoint RAM) ----
+// A spilled entry keeps positions + spill_path with empty data; restore
+// reloads from disk (slot-checkpoint file format), failures fall back to
+// full reprocessing (status quo). Spill victims are picked by the same
+// variance-eviction rule create_checkpoint uses for cap eviction.
+#include <cstdio>
+#include <filesystem>
+
+static std::list<server_prompt_checkpoint>::iterator drop_checkpoint_entry(
+        std::list<server_prompt_checkpoint> & ckpts,
+        std::list<server_prompt_checkpoint>::iterator it) {
+    if (!it->spill_path.empty()) {
+        remove(it->spill_path.c_str());
+    }
+    return ckpts.erase(it);
+}
+
+static void clear_checkpoints_and_spill(std::list<server_prompt_checkpoint> & ckpts) {
+    for (auto & c : ckpts) {
+        if (!c.spill_path.empty()) {
+            remove(c.spill_path.c_str());
+        }
+    }
+    ckpts.clear();
+}
+
+static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, llama_context * ctx, int id, int64_t n_tokens, llama_pos pos_min, llama_pos pos_max) {
     ckpt.pos_min = pos_min;
     ckpt.pos_max = pos_max;
-    ckpt.pos_max_prompt = pos_max + offset;
-    ckpt.pos_min_prompt = pos_min + offset;
     ckpt.n_tokens = n_tokens;
 
     const size_t checkpoint_size = llama_state_seq_get_size(ctx, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -217,8 +257,7 @@ static bool server_response_needs_chat_parse(oaicompat_type oaicompat) {
 }
 
 static bool server_speculative_uses_target_features(const common_params_speculative & spec) {
-    return spec.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP) ||
-           spec.has_stage_type(COMMON_SPECULATIVE_TYPE_DFLASH);
+    return spec.uses_target_features();
 }
 
 static bool server_speculative_requires_single_slot(const common_params_speculative & spec) {
@@ -361,6 +400,13 @@ bool server_context::load_model(const gpt_params& params_) {
         return false;
     }
 
+    try {
+        decision.init(model);
+    } catch (const std::exception & e) {
+        SRV_ERR("failed to init decision model: %s\n", e.what());
+        return false;
+    }
+
     n_ctx = llama_n_ctx(ctx);
     n_ctx_max = n_ctx;
     n_ctx_published.store(n_ctx, std::memory_order_release);
@@ -368,11 +414,14 @@ bool server_context::load_model(const gpt_params& params_) {
     add_bos_token = llama_should_add_bos_token(model);
     has_eos_token = llama_add_eos_token(model) != 1;
 
-    common_speculative_prepare_startup(params_base, false);
+    if (!common_speculative_prepare_startup(params_base, false)) {
+        return false;
+    }
 
     if (server_speculative_requires_single_slot(params_base.speculative) && params_base.n_parallel > 1) {
-        LOG_ERROR("Speculative decoding is currently limited to a single server slot (-np 1).\n", {
+        LOG_ERROR("Speculative decoding is currently limited to a single server slot: restart with -np 1, or drop the --spec-type stage(s) to keep parallel slots.\n", {
             {"n_parallel", params_base.n_parallel},
+            {"stage_chain", common_speculative_stage_chain_to_str(params_base.speculative)},
         });
         return false;
     }
@@ -389,11 +438,17 @@ bool server_context::load_model(const gpt_params& params_) {
         mctx_params.verbosity = params_base.verbosity > 0 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
         mctx_params.image_min_tokens = params_base.image_min_tokens;
         mctx_params.image_max_tokens = params_base.image_max_tokens;
+        mctx_params.media_marker = get_media_marker();
         if (params_base.transient_vram_budget_mib == 0) {
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mctx_params);
             if (mctx == nullptr) {
                 LOG_ERROR("failed to load multimodal model, %s\n", mmproj_path.c_str());
                 return false;
+            }
+            // non-causal: whole image must fit in one ubatch
+            if (mtmd_decode_use_non_causal(mctx) && mtmd_get_image_max_tokens(mctx) > params_base.n_ubatch) {
+                SRV_WRN("%s\n", "capping image tokens to n_ubatch for non-causal projector");
+                mtmd_set_image_max_tokens(mctx, params_base.n_ubatch);
             }
             LOG_INFO("loaded multimodal model, %s\n", mmproj_path.c_str());
         }
@@ -404,14 +459,10 @@ bool server_context::load_model(const gpt_params& params_) {
         //}
 
         if (has_draft_model) {
-            LOG_ERROR("%s\n", "err: speculative decode is not supported by multimodal");
-            return false;
+            SRV_WRN("%s\n", "draft-model speculative decode requested with multimodal; validated below");
         }
 
-        const auto spec_stages = params_base.speculative.get_resolved_stages();
-        const bool multimodal_spec_supported = spec_stages.empty() ||
-            (spec_stages.size() == 1 && spec_stages.front().type == COMMON_SPECULATIVE_TYPE_MTP);
-        if (!multimodal_spec_supported) {
+        if (!server_speculative_multimodal_supported(params_base.speculative)) {
             params_base.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
             params_base.speculative.stages.clear();
             params_base.has_mtp = false;
@@ -441,6 +492,13 @@ std::pair<int32_t, std::string> server_context::published_resource_state() const
 
 void server_context::init() {
     const int32_t n_ctx_slot = n_ctx / params_base.n_parallel;
+
+    const char * model_arch = llama_model_arch_string(model);
+    if (!params_base.use_jinja && model_arch != nullptr &&
+            (std::string(model_arch) == "lfm2" || std::string(model_arch) == "lfm2moe")) {
+        params_base.use_jinja = true;
+        SRV_WRN("%s\n", "LFM2 model detected: enabling Jinja chat templates automatically");
+    }
 
     if (!system_prompt.empty() &&
         (llama_model_is_deepseek4(model) || llama_model_is_openpangu(model))) {
@@ -485,8 +543,15 @@ void server_context::init() {
             {"n_ctx_slot", slot.n_ctx}
             });
 
-        const int ga_n = params_base.grp_attn_n;
-        const int ga_w = params_base.grp_attn_w;
+        int ga_n = params_base.grp_attn_n;
+        int ga_w = params_base.grp_attn_w;
+
+        if (ga_n != 1 && !llama_supports_ctx_shift(slot.ctx)) {
+            // self-extend re-positions cached rows, which a compacted layer cannot represent
+            LOG_WARNING("%s\n", "self-extend is not supported by this context's KV cache, it will be disabled");
+            ga_n = 1;
+            ga_w = 512;
+        }
 
         if (ga_n != 1) {
             GGML_ASSERT(ga_n > 0 && "ga_n must be positive");                       // NOLINT
@@ -511,7 +576,7 @@ void server_context::init() {
         if (can_spec && requested_spec) {
             switch (common_speculative_try_init(params_base.speculative, slot.ctx, &slot.spec)) {
             case COMMON_SPECULATIVE_INIT_READY:
-                if (mctx && !slot.uses_mtp()) {
+                if (mctx && !server_speculative_multimodal_supported(slot.params.speculative)) {
                     SRV_ERR("%s\n", "speculative decoding is not supported with multimodal");
                     return;
                 }
@@ -573,6 +638,10 @@ void server_context::init() {
                 (void) common_speculative_resume_mtp(slot.spec);
             }
             throw std::runtime_error("failed to load multimodal model for transient residency");
+        }
+        if (mtmd_decode_use_non_causal(mctx) && mtmd_get_image_max_tokens(mctx) > params_base.n_ubatch) {
+            SRV_WRN("%s\n", "capping image tokens to n_ubatch for non-causal projector");
+            mtmd_set_image_max_tokens(mctx, params_base.n_ubatch);
         }
         for (auto & slot : slots) {
             slot.mctx = mctx;
@@ -866,6 +935,20 @@ void server_context::init() {
         }
     }
 
+    if (!params_base.ctx_checkpoint_spill_dir.empty()) {
+        // checkpoint spill: fresh session owns the dir; drop stale files
+        // from crashed runs so orphans can never accumulate
+        fs_create_directory_with_parents(params_base.ctx_checkpoint_spill_dir);
+        int wiped = 0;
+        for (const auto & entry : std::filesystem::directory_iterator(params_base.ctx_checkpoint_spill_dir)) {
+            if (entry.path().filename().string().rfind("ckpt-s", 0) == 0 && std::filesystem::remove(entry.path())) {
+                wiped++;
+            }
+        }
+        LLAMA_LOG_INFO("checkpoint spill dir %s ready (%d stale files wiped)\n",
+            params_base.ctx_checkpoint_spill_dir.c_str(), wiped);
+    }
+
     // populate chat template params
     {
         common_chat_templates_ptr chat_templates;
@@ -1072,7 +1155,7 @@ void server_slot::prompt_load(server_prompt_cache& prompt_cache, const server_to
 
 void server_slot::reset() {
     n_prompt_tokens = 0;
-    last_gentxt_size = 0;
+    last_gentxt_len = 0;
     generated_text = "";
     truncated = false;
     stopped_eos = false;
@@ -1087,6 +1170,7 @@ void server_slot::reset() {
     prompt_batch_i1 = -1;
     n_sent_text = 0;
     drafted.clear();
+    draft_proposal_dists.clear();
     spec_target_only = false;
     i_batch_dft.clear();
     spec_prompt_warmup_failed = false;
@@ -1095,7 +1179,7 @@ void server_slot::reset() {
     ga_i = 0;
     n_past_se = 0;
     chat_format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
-
+    llama_spec_ckpt_discard_seq(ctx, id);
     logit_bias.clear();
     token_buffer.clear();
     rewind_count = 0;
@@ -1106,10 +1190,10 @@ void server_slot::reset() {
     checkpoint_pos = -1;
     image_just_processed = false;
     do_checkpoint = false;
+    do_rewind_chekpoint = false;
     if (spec != nullptr) {
         common_speculative_clear_sequence(spec, id);
     }
-
     positional_bans.clear();
     ban_phrases.clear();
     ban_regex.clear();
@@ -1144,7 +1228,24 @@ void server_slot::reset() {
 }
 
 bool server_slot::need_embd() const {
-    return embedding || uses_mtp();
+    if (embedding) {
+        return true;
+    }
+    // stateless MTP assistants only need the last prompt hidden row; architectures
+    // whose graphs always emit full result_mtp_embd independent of batch.logits
+    // do not need per-token logits enabled during prompt prefill.
+    if (uses_mtp() && common_speculative_needs_all_target_hidden(spec)) {
+        const char * arch = ctx ? llama_model_arch_string(llama_get_model(ctx)) : nullptr;
+        if (arch && (std::strcmp(arch, "qwen4exp") == 0 ||
+                     std::strcmp(arch, "qwen35") == 0 ||
+                     std::strcmp(arch, "qwen35moe") == 0 ||
+                     std::strcmp(arch, "glm5next") == 0 ||
+                     std::strcmp(arch, "raon1") == 0)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 bool server_slot::uses_mtp() const {
@@ -1336,15 +1437,34 @@ result_timings server_slot::get_timings() const {
 const common_chat_msg& server_slot::update_chat_msg(bool is_partial, std::vector<common_chat_msg_diff>& diffs,
     bool filter_tool_calls) {
     auto msg_prv_copy = chat_msg;
-    auto new_msg = common_chat_parse(
-        generated_text,
-        /* is_partial= */ stop != STOP_TYPE_EOS,
-        params.chat_parser_params);
+    common_chat_msg new_msg;
+    try {
+        // text held back as a possible stop string is parsed only after the stop check releases it
+        new_msg = common_chat_parse(
+            is_partial ? generated_text.substr(0, n_sent_text) : generated_text,
+            /* is_partial= */ is_partial,
+            params.chat_parser_params);
+    } catch (const std::exception & e) {
+        // An output the chat parser rejects must not kill the server. Surface it as content so
+        // the request still completes with what the model generated.
+        LOG_ERROR("chat parse failed, returning raw text", {
+            {"id_slot", id},
+            {"error",   e.what()},
+        });
+        new_msg.role    = "assistant";
+        new_msg.content = generated_text;
+    }
     if (!new_msg.empty()) {
         //new_msg.ensure_tool_call_ids_set(generated_tool_call_ids, gen_tool_call_id);
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
         chat_msg = new_msg;
-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
+        std::vector<common_chat_msg_diff> all_diffs;
+        try {
+            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
+        } catch (const std::exception & e) {
+            // compute_diffs() rejects non-append-only messages; don't terminate the server.
+            LOG_WRN("%s: failed to compute chat message diffs: %s\n", __func__, e.what());
+        }
 
         if (!filter_tool_calls) {
             diffs = std::move(all_diffs);
@@ -1728,6 +1848,11 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
 
     // Sampling parameter defaults are loaded from the global server context (but individual requests can still override them)
     common_params_sampling default_sparams = params_base.sparams;
+    // start each request from the defaults so per-request state that is only
+    // conditionally overwritten below (logit_bias, elb_params,
+    // dry_sequence_breakers, preserved_tokens, ...) cannot leak in from a
+    // previous request served on this slot
+    slot.sparams = default_sparams;
     auto& data = task.data;
     const llama_vocab* vocab = llama_model_get_vocab(model);
     if (data.count("__oaicompat") != 0) {
@@ -1752,7 +1877,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     auto stream_opt = json_value(data, "stream_options", json::object());
     slot.params.include_usage = json_value(stream_opt, "include_usage", false);
     slot.params.cache_prompt = json_value(data, "cache_prompt", true);
-    slot.params.n_predict = json_value(data, "n_predict", json_value(data, "max_tokens", defaults.n_predict));
+    slot.params.n_predict = json_value(data, "n_predict", json_value(data, "max_tokens", json_value(data, "max_completion_tokens", defaults.n_predict)));
     slot.saturate_predict = json_value(data, "saturate_predict", false);
     slot.sparams.top_k = json_value(data, "top_k", default_sparams.top_k);
     slot.sparams.top_p = json_value(data, "top_p", default_sparams.top_p);
@@ -2275,7 +2400,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
                         slot.ban_phrases.push_back(val);
                     }
                 }
-                params_base.n_buffer = slot.n_buffer + 1; // buffer is longest string + 1
+                params_base.n_buffer = slot.n_buffer;
             } else {
                 slot.ban_phrases = params_base.ban_phrases;
                 slot.n_buffer = params_base.n_buffer;
@@ -2327,14 +2452,20 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
                 }
             }
         }
-        if (banned_regex_ci != data.end() || banned_regex != data.end() || banned_strings != data.end()) {
+        const bool has_effective_bans = !slot.ban_regex_ci.empty() || !slot.ban_regex.empty() || !slot.ban_phrases.empty();
+        if (has_effective_bans && params_base.can_ban_phrases &&
+                llama_model_has_recurrent(model) && params_base.n_parallel > 1) {
+            send_error(task, "recurrent ban rewind requires --parallel 1", ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+        if (has_effective_bans) {
             if (banbuffer_size > 0) {
                 slot.n_buffer = banbuffer_size;
             } else {
                 slot.n_buffer = slot.n_buffer + 1; // buffer is longest string/regex + 1
             }
         }
-		slot.logit_bias = slot.sparams.logit_bias; // keep a copy to restore
+        slot.logit_bias = slot.sparams.logit_bias; // keep a copy to restore
         slot.ban_phrases_bias = json_value(data, "banned_bias", params_base.ban_phrases_bias);
         slot.banned_n = json_value(data, "banned_n", params_base.banned_n);
     }
@@ -2438,22 +2569,17 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     } while (false);
     slot.allow_rules_prev = slot.allow_rules;
 
-    if (llama_model_has_recurrent(llama_get_model(slot.ctx)) ||
-        llama_model_is_openpangu(llama_get_model(slot.ctx)) ||
-        llama_model_is_deepseek4(llama_get_model(slot.ctx))) {
-        params_base.can_ban_phrases = false;
-        bool do_checkpoint = params_base.ctx_checkpoints_n > 0;
-        // make checkpoints only for completion tasks
-        do_checkpoint = do_checkpoint && task.type == SERVER_TASK_TYPE_COMPLETION;
-        // make a checkpoint of the parts of the memory that cannot be rolled back.
-        // checkpoints are created only if:
-        // - the model architecture is marked as recurrent or hybrid, or has private per-position state (DSV4)
-        //
-        // TODO: try to make this conditional on the context or the memory module, instead of the model type
-        params_base.do_checkpoint = do_checkpoint;
-        if (slot.n_buffer != 0) {
-            LLAMA_LOG_WARN("banned strings is not supported by recurrent model, it will be disabled.\n");
-        }
+    bool do_checkpoint = params_base.ctx_checkpoints_n > 0;
+    // make checkpoints only for completion tasks
+    do_checkpoint = do_checkpoint && task.type == SERVER_TASK_TYPE_COMPLETION;
+    // make a checkpoint of the parts of the memory that cannot be rolled back.
+    // checkpoints are created only if:
+    // - the model architecture is marked as recurrent or hybrid, or has private per-position state (DSV4)
+    params_base.do_checkpoint = do_checkpoint &&
+        (llama_model_has_recurrent(llama_get_model(slot.ctx)) ||
+         llama_kv_cache_is_compacted(slot.ctx));
+
+    if (llama_model_has_recurrent(llama_get_model(slot.ctx))) {
         if (params_base.ctx_shift) {
             params_base.ctx_shift = false;
             LOG_WARNING("%s\n", "ctx_shift is not supported by recurrent model, it will be disabled");
@@ -2465,10 +2591,10 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
             LOG_WARNING("%s\n", "ctx_shift is not implemented for split mode graph, it will be disabled");
         }
     }
-    if (!llama_model_supports_ctx_shift(llama_get_model(slot.ctx))) {
+    if (!llama_supports_ctx_shift(slot.ctx)) {
         if (params_base.ctx_shift) {
             params_base.ctx_shift = false;
-            LOG_WARNING("%s\n", "ctx_shift is not supported by this model's KV cache, it will be disabled");
+            LOG_WARNING("%s\n", "ctx_shift is not supported by this context's KV cache, it will be disabled");
         }
     }
     {
@@ -2574,7 +2700,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
                 }
             }
 
-            slot.ctx_sampling->elb_states.push_back({ { }, { }, exitword, 0, 0, 0, "", 0, exitword.length() });
+            slot.ctx_sampling->elb_states.push_back({ { }, { }, exitword, 0, 0, 0, "", 0, SSIZE(exitword), 0 });
 
             auto& first_tokens = slot.ctx_sampling->elb_states.back().first_tokens;
             auto& other_tokens = slot.ctx_sampling->elb_states.back().other_tokens;
@@ -2634,7 +2760,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
                         }
                         other_tokens.push_back({ ids[j], biases[j], size_t(duration + m * j), cond });
                     }
-                    max_cond_len = std::max(int32_t(cond.length()), max_cond_len);
+                    max_cond_len = std::max(SSIZE(cond), max_cond_len);
                 }
             }
         }
@@ -2705,7 +2831,6 @@ void server_context::invalidate_failed_decode_context() {
         slot.cache_tokens.clear();
         slot.n_past = 0;
         slot.n_past_prompt = 0;
-        slot.n_past_offset = 0;
         slot.n_past_se = 0;
         slot.n_discarded_prompt = 0;
         slot.n_kept_prompt = 0;
@@ -2800,13 +2925,13 @@ bool server_context::system_prompt_set(const std::string& sys_prompt) {
         slot.cache_tokens.clear();
         slot.n_past = 0;
         slot.n_past_prompt = 0;
-        slot.n_past_offset = 0;
         slot.n_discarded_prompt = 0;
         slot.n_kept_prompt = 0;
         slot.n_prompt_tokens_cache = 0;
-        slot.server_cached_prompt.checkpoints.clear();
+        clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
         slot.checkpoint_pos = -1;
         slot.do_checkpoint = false;
+        slot.do_rewind_chekpoint = false;
         if (slot.ctx_sampling != nullptr) {
             common_sampler_reset(slot.ctx_sampling);
         }
@@ -2842,13 +2967,16 @@ bool server_context::has_next_token(const completion_token_output& result,  serv
 }
 
 
-bool server_context::process_token(completion_token_output& result, server_slot& slot) {
+bool server_context::process_token(completion_token_output& result, server_slot& slot, bool last) {
     // remember which tokens were sampled - used for repetition penalties during sampling
-    const std::string token_str = result.text_to_send;
+    const bool is_eog = llama_token_is_eog(model, result.tok);
+    // EOG is a control token, not content; keep it out even with --special.
+    const std::string token_str = is_eog ? "" : result.text_to_send;
     slot.sampled = result.tok;
 
     // search stop word and delete it
-    slot.last_gentxt_size = slot.generated_text.size();
+    slot.last_gentxt_len = slot.generated_text.size();
+    const std::string piece = slot.generated_text.substr(validate_utf8(slot.generated_text)) + token_str;
     slot.generated_text += token_str;
     slot.has_next_token = true;
 
@@ -2858,7 +2986,8 @@ bool server_context::process_token(completion_token_output& result, server_slot&
     }
 
     // check if there is incomplete UTF-8 character at the end
-    bool incomplete = validate_utf8(slot.generated_text) < slot.generated_text.size();
+    const size_t n_valid = validate_utf8(slot.generated_text);
+    bool incomplete = n_valid < slot.generated_text.size();
 
     if (!incomplete) {
         size_t pos = std::min(slot.n_sent_text, slot.generated_text.size());
@@ -2873,7 +3002,7 @@ bool server_context::process_token(completion_token_output& result, server_slot&
                 slot.generated_text.end());
             pos = std::min(slot.n_sent_text, slot.generated_text.size());
         }
-        else if (slot.has_next_token && !llama_token_is_eog(model, result.tok)) {
+        else if (slot.has_next_token && !is_eog) {
             stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
             send_text = stop_pos == std::string::npos;
         }
@@ -2889,10 +3018,9 @@ bool server_context::process_token(completion_token_output& result, server_slot&
             result.text_to_send = "";
         }
 
-        slot.add_token_string(result);
-        if (slot.params.stream) {
-            send_partial_response(slot, result);
-        }
+        completion_token_output sampled = result;
+        sampled.text_to_send = piece;
+        slot.add_token_string(sampled);
     }
 
     if (incomplete) {
@@ -2912,9 +3040,10 @@ bool server_context::process_token(completion_token_output& result, server_slot&
             });
     }
 
-    if (llama_token_is_eog(model, result.tok)) {
+    if (is_eog) {
         slot.stopped_eos = true;
         slot.has_next_token = false;
+        result.text_to_send.clear();
 
         LOG_VERBOSE("eos token found", {});
     }
@@ -2940,6 +3069,29 @@ bool server_context::process_token(completion_token_output& result, server_slot&
         slot.has_next_token = false; // stop prediction
     }
     log_text(params_base, "token:"+result.text_to_send);
+    size_t n_end = incomplete ? n_valid : slot.generated_text.size();
+    if (incomplete && last && !slot.has_next_token) {
+        // the complete text before the incomplete character has not been checked for a stop string
+        const std::string str_test = slot.generated_text.substr(slot.n_sent_text, n_end - slot.n_sent_text);
+        const size_t stop_pos = slot.find_stopping_strings(str_test, str_test.size(), true);
+        if (stop_pos != std::string::npos) {
+            n_end = slot.n_sent_text + stop_pos;
+            slot.generated_text.erase(n_end);
+        }
+    }
+    const bool release = last && !slot.has_next_token && slot.n_sent_text < n_end;
+    if (slot.params.stream && (!incomplete || release)) {
+        if (incomplete) {
+            result.text_to_send.clear();
+        }
+        if (release) {
+            // the generation ended without completing the stop string: send the text held back for it
+            result.text_to_send += slot.generated_text.substr(slot.n_sent_text, n_end - slot.n_sent_text);
+            slot.n_sent_text = n_end;
+        }
+        send_partial_response(slot, result);
+    }
+
     LOG_VERBOSE("next token", {
         {"id_slot",        slot.id},
         {"id_task",        slot.id_task},
@@ -2999,6 +3151,44 @@ void server_context::populate_token_probs(const server_slot& slot, completion_to
                 });
         }
     }
+}
+
+json server_context::get_memory_data() const {
+    std::vector<llama_memory_buft> mmproj;
+    if (mctx) {
+        mmproj.resize(mtmd_get_memory_usage(mctx, nullptr, 0));
+        mtmd_get_memory_usage(mctx, mmproj.data(), (int32_t) mmproj.size());
+    }
+
+    // the target context, then the draft contexts of every slot
+    std::vector<const llama_context *> ctxs = { ctx };
+    for (const server_slot & slot : slots) {
+        for (const llama_context * ctx_dft : common_speculative_get_draft_contexts(slot.spec)) {
+            ctxs.push_back(ctx_dft);
+        }
+    }
+
+    std::vector<llama_memory_row> rows(llama_memory_breakdown(ctxs.data(), (int32_t) ctxs.size(), mmproj.data(), (int32_t) mmproj.size(), nullptr, 0));
+    llama_memory_breakdown(ctxs.data(), (int32_t) ctxs.size(), mmproj.data(), (int32_t) mmproj.size(), rows.data(), (int32_t) rows.size());
+
+    json memory_data = json::array();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        json entry = {
+            { "name",    rows[i].name    },
+            { "model",   rows[i].model   },
+            { "context", rows[i].context },
+            { "compute", rows[i].compute },
+        };
+        if (mctx) {
+            entry["mmproj"] = rows[i].mmproj;
+        }
+        if (rows[i].is_device) {
+            entry["total"] = rows[i].total;
+            entry["free"]  = rows[i].free;
+        }
+        memory_data.push_back(entry);
+    }
+    return memory_data;
 }
 
 json server_context::get_formatted_generation(const server_slot& slot) const {
@@ -3085,10 +3275,10 @@ void server_context::send_error(const server_task& task, const std::string& erro
 }
 
 void server_context::send_error(const server_slot& slot, const std::string& error, const enum error_type type) {
-    send_error(slot.id_task, slot.id_multi, error, type);
+    send_error(slot.id_task, slot.id_multi, error, type, slot.n_prompt_tokens, slot.n_ctx);
 }
 
-void server_context::send_error(const int id_task, const int id_multi, const std::string& error, const enum error_type type ) {
+void server_context::send_error(const int id_task, const int id_multi, const std::string& error, const enum error_type type, const int32_t n_prompt_tokens, const int32_t n_ctx) {
     LOG_ERROR("task error", {
         {"id_multi", id_multi},
         {"id_task", id_task},
@@ -3098,10 +3288,11 @@ void server_context::send_error(const int id_task, const int id_multi, const std
     auto res = std::make_unique<server_task_result_error>();
     res->id = id_task;
     res->id_multi = id_multi;
-    res->stop = false;
     res->error = true;
     res->err_type = type;
     res->err_msg = error;
+    res->n_prompt_tokens = n_prompt_tokens;
+    res->n_ctx = n_ctx;
     queue_results.send(std::move(res));
 }
 
@@ -3125,7 +3316,6 @@ void server_context::send_partial_response(server_slot& slot, completion_token_o
     res->id_multi = slot.id_multi;
     res->index = slot.task->index;
     res->error = false;
-    res->stop = false;
     res->stream = slot.params.stream;
     res->content = tkn.text_to_send;
     res->post_sampling_probs = slot.params.post_sampling_probs;
@@ -3176,7 +3366,10 @@ void server_context::send_partial_response(server_slot& slot, completion_token_o
 
     // populate res->probs_output
     if (slot.sparams.n_probs > 0) {
-        res->probs_output = { tkn }; // copy the token probs
+        if (!server_response_needs_chat_parse(slot.params.oaicompat) || !res->oaicompat_msg_diffs.empty() || slot.n_decoded == 1) {
+            res->probs_output.assign(slot.generated_token_probs.begin() + slot.n_sent_token_probs, slot.generated_token_probs.end());
+            slot.n_sent_token_probs = slot.generated_token_probs.size();
+        }
         res->data["completion_probabilities"] = probs_vector_to_json(ctx, res->probs_output);
     }
 
@@ -3303,6 +3496,25 @@ void server_context::send_embedding(const server_slot& slot, const llama_batch& 
     queue_results.send(std::move(res));
 }
 
+void server_context::send_decision(const server_slot& slot, int32_t i_batch) {
+    auto res = std::make_unique<server_task_result_decision>();
+    res->id = slot.task->id;
+    res->index = slot.task->index;
+    res->n_tokens = slot.n_prompt_tokens;
+
+    const float * logits = llama_get_logits_ith(ctx, i_batch);
+    if (logits == nullptr) {
+        send_error(slot, "failed to get logits", ERROR_TYPE_SERVER);
+        return;
+    }
+    const int32_t n_vocab = llama_n_vocab(model);
+    for (const llama_token label : slot.task->decision.labels) {
+        GGML_ASSERT(label >= 0 && label < n_vocab);
+        res->scores.push_back(logits[label]);
+    }
+    queue_results.send(std::move(res));
+}
+
 void server_context::apply_server_biases(server_slot& slot) {
     auto& server_biases = slot.ctx_sampling->server_biases;
 
@@ -3405,8 +3617,7 @@ static size_t save_checkpoints_to_file(const std::string & filename, const std::
     for (const auto & checkpoint : checkpoints) {
         file.write(reinterpret_cast<const char *>(&checkpoint.pos_min), sizeof(checkpoint.pos_min));
         file.write(reinterpret_cast<const char *>(&checkpoint.pos_max), sizeof(checkpoint.pos_max));
-        file.write(reinterpret_cast<const char *>(&checkpoint.pos_min_prompt), sizeof(checkpoint.pos_min_prompt));
-        file.write(reinterpret_cast<const char *>(&checkpoint.pos_max_prompt), sizeof(checkpoint.pos_max_prompt));
+        file.write(reinterpret_cast<const char *>(&checkpoint.n_tokens), sizeof(checkpoint.n_tokens));
         size_t data_len = checkpoint.data.size();
         file.write(reinterpret_cast<const char *>(&data_len), sizeof(data_len));
         if (data_len > 0) {
@@ -3423,7 +3634,7 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
     if (!file.is_open()) {
         return 0;
     }
-    checkpoints.clear();
+    clear_checkpoints_and_spill(checkpoints);
     // version checks
     {
         uint32_t magic;
@@ -3445,8 +3656,10 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
             server_prompt_checkpoint checkpoint;
             file.read(reinterpret_cast<char *>(&checkpoint.pos_min), sizeof(checkpoint.pos_min));
             file.read(reinterpret_cast<char *>(&checkpoint.pos_max), sizeof(checkpoint.pos_max));
-            file.read(reinterpret_cast<char *>(&checkpoint.pos_min_prompt), sizeof(checkpoint.pos_min_prompt));
-            file.read(reinterpret_cast<char *>(&checkpoint.pos_max_prompt), sizeof(checkpoint.pos_max_prompt));
+            // n_tokens occupies the same 8-byte slot as the old-format legacy
+            // pos_min_prompt/pos_max_prompt pair; files saved before this change
+            // read back n_tokens = 0
+            file.read(reinterpret_cast<char *>(&checkpoint.n_tokens), sizeof(checkpoint.n_tokens));
 
             size_t data_len;
             file.read(reinterpret_cast<char *>(&data_len), sizeof(data_len));
@@ -3460,6 +3673,57 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
     size_t pos = file.tellg();
     file.close();
     return pos;
+}
+
+// spill one checkpoint's blob to disk as a single-checkpoint slot-file;
+// the entry keeps positions and an empty data vector afterwards.
+static std::string ckpt_spill_path(int slot_id, const server_prompt_checkpoint & ckpt, const std::string & dir) {
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s/ckpt-s%d-p%d-n%lld.bin", dir.c_str(), slot_id, (int) ckpt.pos_max, (long long) ckpt.n_tokens);
+    return std::string(buf);
+}
+
+static bool spill_checkpoint(int slot_id, server_prompt_checkpoint & ckpt, const std::string & dir) {
+    if (ckpt.data.empty() || dir.empty()) {
+        return !ckpt.data.empty();
+    }
+    const std::string path = ckpt_spill_path(slot_id, ckpt, dir);
+    std::list<server_prompt_checkpoint> out;
+    out.push_back(std::move(ckpt)); // data moves into the record, positions stay
+    save_checkpoints_to_file(path, out);
+    // read back with the shared loader (validates magic/version/records);
+    // a corrupt blob falls back to full reprocessing right away, not on restore
+    std::list<server_prompt_checkpoint> loaded;
+    load_checkpoints_from_file(path, loaded);
+    bool ok = loaded.size() == 1 && !loaded.front().data.empty()
+        && loaded.front().pos_min == ckpt.pos_min && loaded.front().pos_max == ckpt.pos_max;
+    if (!ok) {
+        remove(path.c_str());
+        return false;
+    }
+    ckpt.spill_path = path;
+    return true;
+}
+
+static bool load_spilled_checkpoint(server_prompt_checkpoint & ckpt) {
+    if (!ckpt.data.empty()) {
+        return true;
+    }
+    if (ckpt.spill_path.empty()) {
+        return false;
+    }
+    std::list<server_prompt_checkpoint> loaded;
+    load_checkpoints_from_file(ckpt.spill_path, loaded);
+    if (loaded.size() != 1) {
+        return false;
+    }
+    const auto & e = loaded.front();
+    if (e.pos_min != ckpt.pos_min || e.pos_max != ckpt.pos_max || e.data.empty()) {
+        remove(ckpt.spill_path.c_str()); // stale or corrupt blob
+        return false;
+    }
+    ckpt.data = std::move(e.data); // n_tokens/positions stay from the in-memory entry
+    return true;
 }
 
 static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens) {
@@ -3505,6 +3769,7 @@ void server_context::process_single_task(server_task&& task) {
     case SERVER_TASK_TYPE_INFILL:
     case SERVER_TASK_TYPE_EMBEDDING:
     case SERVER_TASK_TYPE_RERANK:
+    case SERVER_TASK_TYPE_DECISION:
     {
         const int id_slot = json_value(task.data, "id_slot", -1);
 
@@ -3787,7 +4052,6 @@ void server_context::process_single_task(server_task&& task) {
         server_task_result res;
         res.id = task.id;
         res.id_multi = task.id_multi;
-        res.stop = true;
         res.error = false;
         res.data = {
             { "idle",                            n_idle_slots       },
@@ -3963,6 +4227,11 @@ void server_context::process_single_task(server_task&& task) {
                 {"devices", std::move(transient_devices)},
                 {"modules", std::move(modules)},
             };
+        }
+
+        if (task.metrics_memory) {
+            res.data["n_layer"] = llama_n_layer(model);
+            res.data["memory"]  = get_memory_data();
         }
 
         if (json_value(task.data, "reset_bucket", false)) {
@@ -4385,17 +4654,13 @@ void server_context::process_single_task(server_task&& task) {
             break;
         }
 
-        if (llama_model_is_openpangu(model)) {
-            send_error(task, "slot save is unsupported for openPangu because per-sequence file state is not implemented", ERROR_TYPE_NOT_SUPPORTED);
-            break;
-        }
-
         const size_t token_count = slot->cache_tokens.size();
         const int64_t t_start = ggml_time_us();
 
         std::string filename = task.data.at("filename");
         std::string filepath = task.data.at("filepath");
         save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens);
+        create_checkpoint(*slot);
         size_t saved = save_checkpoints_to_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
         const size_t nwrite = llama_state_seq_save_file(ctx, filepath.c_str(), slot->id, slot->cache_tokens.data(), token_count);
@@ -4405,7 +4670,6 @@ void server_context::process_single_task(server_task&& task) {
 
         server_task_result result;
         result.id = task.id;
-        result.stop = true;
         result.error = false;
         result.data = json{
             { "id_slot",   id_slot },
@@ -4453,7 +4717,6 @@ void server_context::process_single_task(server_task&& task) {
 
         server_task_result result;
         result.id = task.id;
-        result.stop = true;
         result.error = false;
         result.data = json{
             { "id_slot",    id_slot },
@@ -4485,11 +4748,10 @@ void server_context::process_single_task(server_task&& task) {
         llama_kv_cache_seq_rm(ctx, slot->id, -1, -1);
         slot->cache_tokens.keep_first(0);
         //slot->cache_tokens.clear();
-        slot->server_cached_prompt.checkpoints.clear();
+        clear_checkpoints_and_spill(slot->server_cached_prompt.checkpoints);
         slot->server_cached_prompt.data.clear();
         server_task_result result;
         result.id = task.id;
-        result.stop = true;
         result.error = false;
         result.data = json{
             { "id_slot",  id_slot },
@@ -4502,7 +4764,6 @@ void server_context::process_single_task(server_task&& task) {
         llama_lora_adapters_apply(ctx, lora_adapters);
         server_task_result result;
         result.id = task.id;
-        result.stop = true;
         result.error = false;
         result.data = json{ { "success", true } };
         queue_results.send(result);
@@ -4710,7 +4971,6 @@ void server_context::on_finish_multitask(const server_task_multi& multitask) {
     // all subtasks done == multitask is done
     server_task_result result;
     result.id = multitask.id;
-    result.stop = true;
     result.error = false;
 
     // collect json results into one json result
@@ -4747,9 +5007,7 @@ void server_context::discard_n_kv_and_cache_tokens(llama_context* ctx, server_sl
     if (slot.spec) {
         common_speculative_context_shift(slot.spec, slot.id, kv_keep, kv_discard, kv_past);
     }
-    if (slot.params.cache_prompt) {
-        slot.cache_tokens.discard_n_tokens(n_keep, n_discard);
-    }
+    slot.cache_tokens.discard_n_tokens(n_keep, n_discard);
 }
 
 
@@ -4900,7 +5158,7 @@ void server_context::context_shift() {
                     // we should never get here, because generation should already stopped in process_token()
                     slot.print_timings();
                     slot.release();
-                    send_error(slot, "context_length_exceeded: the request exceeds the available context size; context shift is disabled", ERROR_TYPE_SERVER);
+                    send_error(slot, "context_length_exceeded: the request exceeds the available context size; context shift is disabled", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                     continue;
                 }
                 // Shift context
@@ -4954,15 +5212,17 @@ void server_context::add_sampled_tokens() {
         //       perform the speculative drafting for all sequences at the same time in a single batch
         const int n_draft_max_pre = slot.get_n_draft_max();
         if (n_draft_max_pre > 0) {
-            if (mctx && !slot.uses_mtp()) {
-                // we should never reach this, as speculative is automatically disabled if mmproj is loaded
+            if (mctx && !server_speculative_multimodal_supported(slot.params.speculative)) {
                 GGML_ABORT("not supported by multimodal");
             }
 
             static const llama_tokens empty_prompt;
-            const llama_tokens & cached_text_tokens = slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
+            // DFlash/DSpark drafts ignore the text stream, so skip it when mtmd is loaded
+            const llama_tokens & cached_text_tokens = slot.params.speculative.has_dflash_family_stage()
                 ? empty_prompt
-                : slot.cache_tokens.get_text_tokens();
+                : slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
+                    ? empty_prompt
+                    : slot.cache_tokens.get_text_tokens();
 
             auto & params_spec = slot.params.speculative;
             const llama_pos draft_base_pos = slot.uses_mtp() ? slot.cache_tokens.pos_next() : -1;
@@ -4973,8 +5233,10 @@ void server_context::add_sampled_tokens() {
                 cached_text_tokens,
                 slot.sampled,
                 draft_base_pos,
-                slot.id);
+                slot.id,
+                &slot.sparams);
             llama_tokens & draft = draft_result.tokens;
+            auto & proposal_dists = draft_result.proposal_dists;
             slot.spec_target_only = draft_result.target_only;
 
             const int n_draft_max = slot.get_n_draft_max();
@@ -4987,6 +5249,15 @@ void server_context::add_sampled_tokens() {
                     SLT_WRN(slot, "draft size %d exceeds max %d, truncating\n", (int)draft.size(), n_draft_max);
                 }
                 draft.resize(n_draft_max);
+                if (!proposal_dists.empty()) {
+                    proposal_dists.resize(n_draft_max);
+                }
+            }
+
+            if (!proposal_dists.empty() && proposal_dists.size() != draft.size()) {
+                SLT_WRN(slot, "discarding mismatched DFlash2 proposal distributions (%d != %d)\n",
+                        (int) proposal_dists.size(), (int) draft.size());
+                proposal_dists.clear();
             }
 
             // add the sampled token to the batch
@@ -5000,6 +5271,7 @@ void server_context::add_sampled_tokens() {
                 // fallback to normal decoding
                 slot.i_batch = slot.i_batch_dft[0];
                 slot.drafted.clear();
+                slot.draft_proposal_dists.clear();
                 slot.i_batch_dft.clear();
             } else {
                 if (slot.spec_target_only) {
@@ -5021,6 +5293,7 @@ void server_context::add_sampled_tokens() {
                     slot.cache_tokens.push_back(draft[i]);
                 }
                 slot.drafted = std::move(draft);
+                slot.draft_proposal_dists = std::move(proposal_dists);
             }
         }
         else {
@@ -5062,48 +5335,81 @@ void server_context::create_checkpoint_at_interval(server_slot & slot) {
     if (this->params_base.ctx_checkpoints_interval <= 0) {
         return;
     }
+    // a token is given the next position of cache_tokens when it is cached (after the system prompt's,
+    // if there is one), so the cache holds no position past pos_last: while pos_last is short of the
+    // next checkpoint none can be due, and the scan of the cache is skipped
+    const llama_pos pos_last = (llama_pos)system_tokens.size() + slot.cache_tokens.pos_next() - 1;
+    if (pos_last < slot.checkpoint_pos + this->params_base.ctx_checkpoints_interval) {
+        return;
+    }
     auto pos = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
     if (slot.checkpoint_pos + this->params_base.ctx_checkpoints_interval <= pos) {
-        bool created = create_checkpoint(slot);
-        if (created) {
-            slot.checkpoint_pos = pos;
-        }
+        create_checkpoint(slot);
     }
 }
 
 void server_context::apply_checkpoint(server_slot & slot) {
     llama_pos pos_next = slot.cache_tokens.pos_next(slot.n_past);
-    const auto pos_min_thold = std::max(0, pos_next - 1);
-    const bool is_dsv4 = llama_model_is_deepseek4(model);
+    const bool has_new_tokens = (slot.n_past < slot.prompt_tokens.size());
+    const auto pos_min_thold = std::max(0, pos_next - (has_new_tokens ? 0 : 1) - llama_kv_cache_n_swa(ctx));
     const bool is_openpangu = llama_model_is_openpangu(model);
     if (slot.n_past > 0 && slot.n_past < slot.cache_tokens.n_tokens()) {
         int32_t pos_min = llama_kv_cache_seq_pos_min(slot.ctx, slot.id);
-
-        // DSV4 and openPangu have pos_min=0 (no eviction) so the guard always blocks them
-        if (pos_min >= pos_min_thold || is_dsv4 || is_openpangu) {
+        if (pos_min >= pos_min_thold) {
             SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", slot.n_past, (int)slot.cache_tokens.size(), slot.id, pos_min);
+            // Drop checkpoints invalidated by the rewind.
+            for (auto ck = slot.server_cached_prompt.checkpoints.begin(); ck != slot.server_cached_prompt.checkpoints.end();) {
+                bool drop = ck->pos_max > pos_next || !(ck->pos_min < pos_min_thold || ck->pos_min == 0);
+                if (!drop && llama_model_has_recurrent(model)) {
+                    // Recurrent state cannot be rewound: keep aligned checkpoints only.
+                    const llama_pos pos_c = std::min(pos_next, std::max(ck->pos_min + 1, ck->pos_max));
+                    const int32_t n_c = slot.cache_tokens.size_up_to_pos(pos_c);
+                    const auto pfx = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, n_c, true);
+                    drop = (int32_t) pfx.first != n_c;
+                }
+                if (drop) {
+                    SLT_WRN(slot, "dropping invalid context checkpoint (pos_min = %d, pos_max = %d)\n", ck->pos_min, ck->pos_max);
+                    ck = drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, ck);
+                } else {
+                    ++ck;
+                }
+            }
 
-            // search for a context checkpoint
             const auto it = std::find_if(
                 slot.server_cached_prompt.checkpoints.rbegin(),
                 slot.server_cached_prompt.checkpoints.rend(),
                 [&](const auto & cur) {
-                    return cur.pos_max < (is_dsv4 || is_openpangu ? pos_next : pos_min_thold);
+                    return cur.pos_max <= pos_next && (cur.pos_min < pos_min_thold || cur.pos_min == 0);
                 }
             );
 
             bool do_reset = it == slot.server_cached_prompt.checkpoints.rend();
 
+            if (!do_reset && it->data.empty()) {
+                // spilled entry: reload from disk, else fall back to full reprocessing
+                const int64_t t_load = ggml_time_us();
+                if (!load_spilled_checkpoint(*it)) {
+                    do_reset = true;
+                } else {
+                    SLT_WRN(slot, "restored context checkpoint from spill disk took %.2f ms (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ")\n",
+                        (ggml_time_us() - t_load) / 1000.0, it->pos_min, it->pos_max, it->n_tokens);
+                }
+            }
+
             if (!do_reset) {
                 // restore the context checkpoint
                 const int64_t t_start = ggml_time_us();
                 const size_t checkpoint_size = it->data.size();
-                if (is_openpangu) {
+                const bool rewound = !is_openpangu ||
                     llama_kv_cache_seq_rm(slot.ctx, slot.id, it->pos_max + 1, -1);
-                }
-                const size_t n = llama_state_seq_set_data(ctx, it->data.data(), checkpoint_size, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                const size_t n = rewound
+                    ? llama_state_seq_set_data(ctx, it->data.data(), checkpoint_size, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+                    : 0;
 
-                if (n != checkpoint_size) {
+                if (!rewound) {
+                    SLT_ERR(slot, "checkpoint rewind to %d was refused; reprocessing from scratch\n", it->pos_max + 1);
+                    do_reset = true;
+                } else if (n != checkpoint_size) {
                     SLT_ERR(slot, "failed to restore context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, (float)checkpoint_size / 1024 / 1024);
                     do_reset = true;
                     //printf("[DEBUG] `do_reset` was set to `true` after failing to restore a checkpoint");
@@ -5112,38 +5418,39 @@ void server_context::apply_checkpoint(server_slot & slot) {
                 }
 
                 if (!do_reset) {
-                    if (is_dsv4 || is_openpangu) {
-                        pos_next = std::min(pos_next, it->pos_max + 1);
-                    } else {
-                        pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
-                    }
+                    pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                     slot.n_past = slot.cache_tokens.size_up_to_pos(pos_next);
+                    auto prefix = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, slot.n_past, true);
+                    slot.n_past_prompt = prefix.second;
 
-                    {
-                        const llama_pos pos_next_prompt = std::min(
-                            slot.prompt_tokens.pos_next(slot.n_past_prompt),
-                            it->pos_max_prompt + 1);
-                        slot.n_past_prompt = slot.prompt_tokens.size_up_to_pos(pos_next_prompt);
+                    if ((int32_t) prefix.first != slot.n_past) {
+                        if (llama_model_has_recurrent(model)) {
+                            SLT_ERR(slot, "checkpoint boundary mismatch (n_past = %d, matched = %d); reprocessing from scratch\n",
+                                slot.n_past, (int) prefix.first);
+                            do_reset = true;
+                        } else {
+                            SLT_WRN(slot, "checkpoint boundary mismatch, rewinding n_past from %d to %d\n",
+                                slot.n_past, (int) prefix.first);
+                            slot.n_past = (int32_t) prefix.first;
+                            slot.checkpoint_pos = slot.n_past;
+                            pos_next = slot.cache_tokens.pos_next(slot.n_past);
+                        }
+                    } else {
+                        slot.checkpoint_pos = it->pos_max;
+                        pos_next = slot.cache_tokens.pos_next(slot.n_past);
+
+                        SLT_WRN(slot, "restored context checkpoint took  %.2f ms (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", (ggml_time_us() - t_start) / 1000.0, it->pos_min, it->pos_max, it->n_tokens, slot.n_past, (float)checkpoint_size / 1024 / 1024);
                     }
-
-                    slot.checkpoint_pos = it->pos_max;
-
-                    SLT_WRN(slot, "restored context checkpoint took  %.2f ms (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", (ggml_time_us() - t_start) / 1000.0, it->pos_min, it->pos_max, it->n_tokens, slot.n_past, (float)checkpoint_size / 1024 / 1024);
                 }
             }
 
             if (do_reset) {
                 if (is_openpangu) {
                     common_speculative_clear_sequence_kv(slot.spec, ctx, slot.id);
-                    slot.server_cached_prompt.checkpoints.clear();
-                    slot.checkpoint_pos = -1;
                 }
-                if (is_dsv4 || is_openpangu) {
-                    SLT_WRN(slot, "%s", "no checkpoint before divergence point - reprocessing from scratch\n");
-                } else {
-                    SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA, see %s)\n",
-                        "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
-                }
+                clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+                slot.checkpoint_pos = -1;
+                SLT_WRN(slot, "forcing full prompt re-processing due to lack of cache data.%s\n","");
                 slot.n_past = 0;
                 slot.n_past_prompt = 0;
                 slot.n_past_se = 0;
@@ -5156,12 +5463,11 @@ void server_context::apply_checkpoint(server_slot & slot) {
     }
 
     {
-        // erase checkpoints whose data extends at or past the next write position
+        // Never spill invalidated checkpoints.
         for (auto it = slot.server_cached_prompt.checkpoints.begin(); it != slot.server_cached_prompt.checkpoints.end();) {
-            const auto & cur = *it;
-            if (cur.pos_max > pos_min_thold) {
-                SLT_WRN(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, (float)cur.data.size() / 1024 / 1024);
-                it = slot.server_cached_prompt.checkpoints.erase(it);
+            if (it->pos_max >= pos_next) {
+                SLT_WRN(slot, "dropping invalidated context checkpoint (pos_min = %d, pos_max = %d)\n", it->pos_min, it->pos_max);
+                it = drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
             } else {
                 ++it;
             }
@@ -5179,7 +5485,11 @@ static std::list<server_prompt_checkpoint>::iterator evict_checkpoint_by_varianc
     }
     std::vector<int64_t> tokens;
     tokens.reserve(ckpts.size());
+    size_t pinned = ckpts.size();
     for (const auto & ckpt : ckpts) {
+        if (ckpt.prompt_end) {
+            pinned = tokens.size();
+        }
         tokens.push_back(int64_t(ckpt.pos_max));
     }
     // Remove the checkpoint that makes the distribution most even after removal.
@@ -5198,12 +5508,13 @@ static std::list<server_prompt_checkpoint>::iterator evict_checkpoint_by_varianc
     // Variance of the gap after removing i_th checkpoint is:
     // x1^2+..+(x_n-1)^2+2*x_i*x_(i+1) - average^2
     // Find the minimum variance is finding min { x_i*x_(i+1) }
-    double diff = (tokens[start] - tokens[start - 1]);
-    double diff2 = (tokens[start + 1] - tokens[start]);
-    double best_variance = diff * (diff2 / max_pos); 
-    for (size_t i = start+1; i < end; i++) {
-        diff = tokens[i] - tokens[i - 1];
-        diff2 = tokens[i + 1] - tokens[i];
+    double best_variance = INFINITY;
+    for (size_t i = start; i < end; i++) {
+        if (i == pinned) {
+            continue;
+        }
+        double diff = tokens[i] - tokens[i - 1];
+        double diff2 = tokens[i + 1] - tokens[i];
         double variance = diff  * (diff2 / max_pos);
         if (variance < best_variance) {
             best_variance = variance;
@@ -5214,11 +5525,65 @@ static std::list<server_prompt_checkpoint>::iterator evict_checkpoint_by_varianc
     return it;
 }
 
-bool server_context::create_checkpoint(server_slot & slot) {
+// FIFO and lists under four entries: keep the prompt-end checkpoint while another entry exists
+static std::list<server_prompt_checkpoint>::iterator skip_prompt_end(
+        std::list<server_prompt_checkpoint> & ckpts,
+        std::list<server_prompt_checkpoint>::iterator it) {
+    if (it->prompt_end && std::next(it) != ckpts.end()) {
+        ++it;
+    }
+    return it;
+}
+
+static size_t count_resident_ckpts(const std::list<server_prompt_checkpoint> & ckpts) {
+    size_t n = 0;
+    for (const auto & c : ckpts) {
+        if (!c.data.empty()) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// enforce: total entries <= cap_total; resident entries <= ram_live.
+// victim choice uses the same variance-eviction rule as cap eviction;
+// with spill disabled this reduces to today's total-cap eviction.
+static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram_live,
+        const std::string & dir, common_checkpoint_eviction eviction) {
+    auto & ckpts = slot.server_cached_prompt.checkpoints;
+    const bool use_variance = eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
+                              eviction == COMMON_CHECKPOINT_EVICTION_AUTO;
+    if (!dir.empty() && ram_live >= 0) {
+        while ((int) count_resident_ckpts(ckpts) > ram_live && !ckpts.empty()) {
+            auto it = ckpts.begin();
+            if (use_variance) {
+                it = evict_checkpoint_by_variance(slot, ckpts);
+            }
+            it = skip_prompt_end(ckpts, it);
+            if (it->data.empty()) {
+                // already spilled; nothing to offload, drop it to make progress
+                it = drop_checkpoint_entry(ckpts, it);
+                continue;
+            }
+            spill_checkpoint(slot.id, *it, dir);
+            if (!it->data.empty()) {
+                break; // spill write failed; do not loop on the same entry
+            }
+        }
+    }
+    while ((int) ckpts.size() > cap_total && cap_total >= 0 && !ckpts.empty()) {
+        auto it = ckpts.begin();
+        if (use_variance) {
+            it = evict_checkpoint_by_variance(slot, ckpts);
+        }
+        it = drop_checkpoint_entry(ckpts, skip_prompt_end(ckpts, it));
+    }
+}
+
+bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     bool do_checkpoint = !slot.image_just_processed;
     int32_t pos_min = llama_kv_cache_seq_pos_min(slot.ctx, slot.id);
     const auto pos_max = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
-    const auto checkpoint_pos_min = llama_model_is_openpangu(model) ? pos_max : pos_min;
 
     // no need for empty or small checkpoints
     do_checkpoint = do_checkpoint && (pos_min >= 0 && slot.cache_tokens.n_tokens() >= 64);
@@ -5228,25 +5593,36 @@ bool server_context::create_checkpoint(server_slot & slot) {
 
     if (do_checkpoint) {
         const int64_t t_start = ggml_time_us();
+        if (prompt_end) {
+            for (auto & ckpt : slot.server_cached_prompt.checkpoints) {
+                ckpt.prompt_end = false;
+            }
+        }
         while (slot.server_cached_prompt.checkpoints.size() >= (size_t)params_base.ctx_checkpoints_n) {
             // make room for the new checkpoint, if needed
             auto it = slot.server_cached_prompt.checkpoints.begin();
             if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
                 params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO) {
                 it = evict_checkpoint_by_variance(slot, slot.server_cached_prompt.checkpoints);
-            } 
+            }
+            it = skip_prompt_end(slot.server_cached_prompt.checkpoints, it);
             const auto & cur = *it;
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024);
-            slot.server_cached_prompt.checkpoints.erase(it);
+            drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
         }
 
         auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
-        server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), checkpoint_pos_min, pos_max, slot.n_past_offset);
+        server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
+        cur.prompt_end = prompt_end;
+        slot.checkpoint_pos = pos_max;
 
         SLT_WRN(slot, "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, took %.2f ms)\n",
             (int)slot.server_cached_prompt.checkpoints.size(), params_base.ctx_checkpoints_n, cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
             (ggml_time_us() - t_start) / 1000.0);
+        enforce_checkpoint_memory(slot, params_base.ctx_checkpoints_n,
+            params_base.ctx_checkpoint_ram_live, params_base.ctx_checkpoint_spill_dir,
+            params_base.ctx_checkpoint_eviction);
     }
     return do_checkpoint;
 }
@@ -5350,7 +5726,10 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         // context shift for prompt processing
                         if (slot.ga_n == 1 && slot.n_prompt_tokens >= slot.n_ctx) {
                             if (!params_base.ctx_shift) {
-                                send_error(slot, "the request exceeds the available context size, try increasing it", ERROR_TYPE_SERVER);
+                                send_error(slot,
+                                        string_format("request (%d tokens) exceeds the available context size (%d tokens), try increasing it",
+                                            slot.n_prompt_tokens, slot.n_ctx),
+                                        ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                 slot.release();
                                 continue;
                             }
@@ -5397,7 +5776,6 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                             int32_t size_threshold = 20;
                             slot.n_past = prefix.first;
                             slot.n_past_prompt = prefix.second;
-                            slot.n_past_offset = slot.n_past_prompt - slot.n_past;
                             if (!llama_model_supports_partial_kv_reuse(model) &&
                                 slot.n_past < (int32_t) slot.cache_tokens.size()) {
                                 // the cache diverges from the new prompt mid-sequence; this
@@ -5407,7 +5785,6 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                                         __func__, (int) slot.n_past, (int) slot.cache_tokens.size());
                                 slot.n_past = 0;
                                 slot.n_past_prompt = 0;
-                                slot.n_past_offset = 0;
                             }
 
                             if (slot.n_past > 0 && slot.spec != nullptr &&
@@ -5419,7 +5796,6 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                                         __func__);
                                 slot.n_past = 0;
                                 slot.n_past_prompt = 0;
-                                slot.n_past_offset = 0;
                             }
 
                             if ((slot.n_past + size_threshold < slot.cache_tokens.size()))
@@ -5445,6 +5821,13 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
 
                         slot.n_past_prompt--;
                         slot.n_past--;
+                        if (slot.n_buffer != 0 && params_base.can_ban_phrases && llama_model_has_recurrent(llama_get_model(slot.ctx))) {
+                            //banned strings need to evaluate at p-2 and save checkpoint at p-1
+                            if (slot.n_past_prompt > 0 && slot.n_past > 0) {
+                                slot.n_past_prompt--;
+                                slot.n_past--;
+                            }
+                        }
                         if (slot.ga_i > 0) {
                             slot.n_past_se--;
                         }
@@ -5494,13 +5877,12 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     slot.cache_tokens.clear();
                     slot.n_past = 0;
                     slot.n_past_prompt = 0;
-                    slot.n_past_offset = 0;
                     slot.n_discarded_prompt = 0;
                     slot.n_kept_prompt = 0;
                     slot.n_past_se = 0;
                     slot.n_prompt_tokens_cache = 0;
                     slot.ga_i = 0;
-                    slot.server_cached_prompt.checkpoints.clear();
+                    clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
                     // TODO: is the system prompt ever in the sampling context?
                     common_sampler_reset(slot.ctx_sampling);
                 }
@@ -5516,7 +5898,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     && slot.prompt_tokens[slot.n_past_prompt] == LLAMA_TOKEN_NULL) {
                     // process the image
                     size_t n_tokens_out = 0;
-                    llama_pos p1 = slot.cache_tokens.pos_next() + slot.n_past_prompt - slot.n_past; // add offset to prompt
+                    llama_pos p1 = slot.cache_tokens.pos_next();
                     server_mtp_warmup mtp_media_warmup {
                         ctx,
                         slot.uses_mtp() && slot.spec && slot.can_speculate() ? &slot : nullptr,
@@ -5584,9 +5966,15 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     slot.image_just_processed = false;
                     if (params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
                         slot.do_checkpoint = true;
+                    }
+                    if (slot.n_prompt_tokens - slot.n_past_prompt == 1) {
+                        if (slot.n_buffer != 0 && params_base.can_ban_phrases && llama_model_has_recurrent(llama_get_model(slot.ctx))) {
+                            slot.do_rewind_chekpoint = true;
+                        }
+                    }
+                    if (slot.do_checkpoint || slot.do_rewind_chekpoint) {
                         break;
                     }
-
                 }
                 slot.prompt_batch_i0 = prompt_batch_i0;
                 slot.prompt_batch_i1 = batch.n_tokens;
@@ -5612,6 +6000,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                             common_sampler_accept(slot.ctx_sampling, ctx, id, false);
                         }
                     }
+                    slot.ctx_sampling->is_decoding = true;
 
                     // extract the logits only for the last token
                     batch.logits[batch.n_tokens - 1] = true;
@@ -5666,6 +6055,20 @@ void server_context::extend_context(const int32_t n_tokens) {
     }
 }
 
+static inline void create_rewind_checkpoint(server_slot & slot) {
+    if (llama_model_has_recurrent(llama_get_model(slot.ctx))) {
+        const int32_t max_pos = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
+        if (!llama_spec_ckpt_save(slot.ctx, slot.id)) {
+            LOG_ERROR("request-time ban rewind checkpoint save failed", {
+                {"id_slot", slot.id},
+                {"id_task", slot.id_task},
+                {"pos", max_pos},
+                {"buffer", slot.n_buffer},
+            });
+        }
+    }
+}
+
 void server_context::speculative_decoding_accept() {
     for (auto& slot : slots) {
         if (slot.state != SLOT_STATE_PROCESSING || slot.i_batch_dft.empty()) {
@@ -5675,19 +6078,37 @@ void server_context::speculative_decoding_accept() {
         const llama_token sampled_before = slot.sampled;
         size_t n_draft = slot.drafted.size();
 
-        slot.ctx_sampling->to_generated_text = &slot.generated_text;
-        if (n_draft > 0) {
-            (void) populate_vocab_pieces();     // max_piece_len
-            slot.ctx_sampling->drafted_text.reserve(max_piece_len * n_draft);
-            slot.ctx_sampling->drafted_text.clear();
-        }
-
         apply_server_biases(slot);
+
+        slot.ctx_sampling->generated_text = slot.generated_text;
+        slot.ctx_sampling->playing_text.clear();
+        for (const auto& token: slot.token_buffer) {
+            slot.ctx_sampling->playing_text.append(token.text_to_send);
+        }
 
         // the accepted tokens from the speculation
         std::vector<llama_token> ids;
+        // RESTORE AND APPLY POSITIONAL BANS
+        std::unordered_map<int32_t, std::set<llama_token>> sampling_logit_bias;
+        positional_ban_set *  ban_set_ptr = nullptr;
+        positional_ban_set  ban_set;
+
+        bool ban_phrases = slot.n_buffer != 0 && params_base.can_ban_phrases;
+        if (ban_phrases) {
+            for (const auto & [key, value] : slot.positional_bans) {
+                auto offset = key - slot.n_past + (int32_t)n_draft;
+                if (offset >= 0) {
+                    sampling_logit_bias[offset] = value;  // copies the set
+                }
+            }
+            ban_set = {sampling_logit_bias, slot.ban_phrases_bias};
+            ban_set_ptr = &ban_set;
+        }
+
         try {
-            ids = common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted);
+            ids = slot.draft_proposal_dists.empty()
+                ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, false, ban_set_ptr)
+                : common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, slot.draft_proposal_dists, false, ban_set_ptr);
         } catch (const std::exception & e) {
             LOG_ERROR("speculative sampling failed, releasing slot", {
                 {"id_slot", slot.id},
@@ -5699,6 +6120,7 @@ void server_context::speculative_decoding_accept() {
             slot.i_batch = -1;
             slot.i_batch_dft.clear();
             slot.drafted.clear();
+            slot.draft_proposal_dists.clear();
             continue;
         }
 
@@ -5711,9 +6133,8 @@ void server_context::speculative_decoding_accept() {
 
         slot.i_batch_dft.clear();
         slot.drafted.clear();
-
+        slot.draft_proposal_dists.clear();
         slot.n_past += ids.size();
-        slot.n_decoded += ids.size();
         const int64_t t_current = ggml_time_us();
         slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
 
@@ -5730,12 +6151,6 @@ void server_context::speculative_decoding_accept() {
         // rollback to the state before sampling the draft tokens
         slot.cache_tokens.keep_first(slot.cache_tokens.n_tokens() - n_draft);
         const llama_pos spec_pos_base = slot.cache_tokens.pos_next();
-
-        // add accepted tokens to the prompt
-        for (auto it = ids.begin(); it != ids.end() - 1; ++it) {
-            slot.cache_tokens.push_back(*it);
-        }
-        slot.sampled = ids.back(); // last accepted token
         slot.n_past = slot.cache_tokens.n_tokens();
 
         if (!common_speculative_commit(
@@ -5757,20 +6172,32 @@ void server_context::speculative_decoding_accept() {
             slot.i_batch = -1;
             slot.i_batch_dft.clear();
             slot.drafted.clear();
+            slot.draft_proposal_dists.clear();
             continue;
         }
         slot.spec_target_only = false;
 
+        bool rewind_failed = false;
         for (size_t i = 0; i < ids.size(); ++i) {
             completion_token_output result;
+
+            slot.n_decoded += 1;
 
             result.tok = ids[i];
             result.text_to_send = common_token_to_piece(ctx, result.tok, accept_special_token(slot, result.tok));
             result.prob = 1.0f; // set later
-
+            if (i > 0) {
+                // buffer_and_check_string_ban needs to have cache_tokens and n_past updated as more token is processed
+                // does not work if they are added all at once
+                slot.cache_tokens.push_back(ids[i - 1]);
+                slot.n_past++;
+            }
             if (slot.sparams.n_probs > 0) {
                 populate_token_probs(slot, result, slot.params.post_sampling_probs, params_base.special, i);
             }
+
+            slot.ctx_sampling->n_rewind = 0;
+            slot.ctx_sampling->rewinded_text.clear();
 
             if (slot.n_buffer == 0 || !params_base.can_ban_phrases) {
                 if (!process_token(result, slot)) {
@@ -5780,7 +6207,10 @@ void server_context::speculative_decoding_accept() {
                     break;
                 }
             } else {
-                buffer_and_check_string_ban(slot, result);
+                if (!buffer_and_check_string_ban(slot, result)) {
+                    rewind_failed = true;
+                    break;
+                }
                 if (slot.task == nullptr) {
                     break;
                 }
@@ -5789,6 +6219,14 @@ void server_context::speculative_decoding_accept() {
             common_sampler_review(slot.ctx_sampling, slot.token_buffer.size(), slot.rewind_status);
 
             update_allowlist_state(slot);
+
+            if (slot.ctx_sampling->n_rewind > 0) {
+                break;
+            }
+
+        }
+        if (rewind_failed) {
+            continue;
         }
         SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int)ids.size() - 1, (int)slot.drafted.size(), slot.n_past);
         LOG_VERBOSE("speculative decoding result", {
@@ -5822,7 +6260,7 @@ void server_context::send_token_results(completion_token_outputs& results, serve
     int32_t start_pos = slot.n_past - (int32_t)slot.token_buffer.size() + 1;
 
     for (auto& it : results) {
-        bool has_next = process_token(it, slot);
+        bool has_next = process_token(it, slot, &it == &results.back());
 
         // Clean up positional bans for the token we just confirmed/sent
         slot.positional_bans.erase(start_pos + count);
@@ -5930,30 +6368,11 @@ inline int32_t check_ban_phrase(server_slot& slot) {
     return -1;
 }
 
-inline void rewind_context(server_slot& slot, int32_t ban_pos) {
-    slot.rewind_count++;
 
+bool server_context::rewind_context(server_slot& slot, int32_t ban_pos) {
     int32_t buffer_start_pos = slot.n_past - (int32_t)slot.token_buffer.size() + 1;
     int32_t n_keep_buffer = ban_pos - buffer_start_pos;
     if (n_keep_buffer < 0) n_keep_buffer = 0;
-
-    if (slot.banned_n != 0) {
-        int32_t n = 0;
-        for (auto result = slot.token_buffer.begin() + n_keep_buffer; result != slot.token_buffer.end(); result++) {
-            llama_token banned_tok = result->tok;
-
-            if (n == 0) {
-                LLAMA_LOG_DEBUG("Banned pattern detected at pos %d. Banning token %d ('%s') and rewinding.\n",
-                    ban_pos, banned_tok, result->text_to_send.c_str());
-            }
-
-            slot.positional_bans[ban_pos].insert(banned_tok);
-            n++;
-            if (slot.banned_n > 0 && n == slot.banned_n) {
-                break;
-            }
-        }
-    }
 
     int32_t n_rewind_total = (slot.n_past + 1) - ban_pos;
 
@@ -5965,7 +6384,50 @@ inline void rewind_context(server_slot& slot, int32_t ban_pos) {
     if (n_keep_cache > slot.cache_tokens.size()) {
         n_keep_cache = slot.cache_tokens.size();
     }
+    const bool recurrent = llama_model_has_recurrent(llama_get_model(slot.ctx));
+    const auto reset_failed_rewind = [&]() {
+        llama_kv_cache_seq_rm(slot.ctx, slot.id, 0, -1);
+        llama_spec_ckpt_discard_seq(slot.ctx, slot.id);
+        if (slot.spec != nullptr) {
+            common_speculative_clear_sequence(slot.spec, slot.id);
+        }
+    };
+    if (recurrent) {
+        const llama_pos n_past = slot.cache_tokens.pos_next(n_keep_cache);
+        if (!llama_spec_ckpt_restore(slot.ctx, slot.id, n_past, 0)) {
+            LOG_ERROR("request-time ban rewind failed: checkpoint restore failed", {
+                {"id_slot", slot.id},
+                {"id_task", slot.id_task},
+                {"ban_pos", ban_pos},
+                {"checkpoint_pos", n_past - 1},
+            });
+            reset_failed_rewind();
+            return false;
+        }
+        llama_spec_ckpt_discard_seq(slot.ctx, slot.id);
+    }
 
+    slot.rewind_count++;
+    slot.ctx_sampling->n_rewind += slot.token_buffer.size() - n_keep_buffer;
+    LLAMA_LOG_DEBUG("%s[%d]: n_rewind = %d\n", __func__, __LINE__, slot.ctx_sampling->n_rewind);
+    for (int32_t j = n_keep_buffer; j < slot.token_buffer.size(); ++j) {
+        slot.ctx_sampling->rewinded_text.append(slot.token_buffer[j].text_to_send);
+    }
+    if (slot.banned_n != 0) {
+        int32_t n = 0;
+        for (auto result = slot.token_buffer.begin() + n_keep_buffer; result != slot.token_buffer.end(); result++) {
+            llama_token banned_tok = result->tok;
+            if (n == 0) {
+                LLAMA_LOG_DEBUG("Banned pattern detected at pos %d. Banning token %d ('%s') and rewinding.\n",
+                    ban_pos, banned_tok, result->text_to_send.c_str());
+            }
+            slot.positional_bans[ban_pos].insert(banned_tok);
+            n++;
+            if (slot.banned_n > 0 && n == slot.banned_n) {
+                break;
+            }
+        }
+    }
     if (n_keep_cache < slot.cache_tokens.size()) {
         slot.sampled = slot.cache_tokens[n_keep_cache];
     } else {
@@ -5976,8 +6438,10 @@ inline void rewind_context(server_slot& slot, int32_t ban_pos) {
     slot.cache_tokens.keep_first(n_keep_cache);
     slot.n_past = slot.cache_tokens.n_tokens();
 
-    // Remove from KV cache
-    llama_kv_cache_seq_rm(slot.ctx, slot.id, slot.cache_tokens.pos_next(slot.n_past), -1);
+    if (!recurrent) {
+        // Remove from KV cache
+        llama_kv_cache_seq_rm(slot.ctx, slot.id, slot.cache_tokens.pos_next(slot.n_past), -1);
+    }
 
     // Truncate buffer
     slot.token_buffer.resize(n_keep_buffer);
@@ -5987,9 +6451,10 @@ inline void rewind_context(server_slot& slot, int32_t ban_pos) {
         slot.n_decoded -= n_rewind_total;
         if (slot.n_decoded < 0) slot.n_decoded = 0;
     }
+    return true;
 }
 
-void server_context::buffer_and_check_string_ban(server_slot & slot, completion_token_output & result) {
+bool server_context::buffer_and_check_string_ban(server_slot & slot, completion_token_output & result) {
     slot.token_buffer.push_back(result);
 
     bool next_token = has_next_token(result, slot);
@@ -6007,7 +6472,6 @@ void server_context::buffer_and_check_string_ban(server_slot & slot, completion_
     }
 
     bool allow_rewind = true;
-
     if (ban_pos >= 0) {
         if (slot.rewind_count_max == -1) {
             // Automatic / Heuristic logic
@@ -6028,9 +6492,33 @@ void server_context::buffer_and_check_string_ban(server_slot & slot, completion_
         }
         // If slot.rewind_count_max == 0, allow_rewind remains true (Infinite)
     }
-
     if (ban_pos >= 0 && allow_rewind) {
-        rewind_context(slot, ban_pos);
+        if (!rewind_context(slot, ban_pos)) {
+            send_error(slot, "request-time ban rewind failed, request aborted", ERROR_TYPE_SERVER);
+            slot.cache_tokens.clear();
+            slot.n_past = 0;
+            slot.n_past_prompt = 0;
+            slot.n_prompt_tokens_cache = 0;
+            slot.n_prompt_tokens_processed = 0;
+            clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+            slot.server_cached_prompt.tokens.clear();
+            slot.server_cached_prompt.data.clear();
+            slot.token_buffer.clear();
+            slot.positional_bans.clear();
+            slot.n_buffer = 0;
+            slot.rewind_count = 0;
+            slot.rewind_status = false;
+            if (slot.ctx_sampling != nullptr) {
+                slot.ctx_sampling->n_rewind = 0;
+                slot.ctx_sampling->rewinded_text.clear();
+            }
+            slot.release();
+            slot.i_batch = -1;
+            slot.i_batch_dft.clear();
+            slot.drafted.clear();
+            slot.draft_proposal_dists.clear();
+            return false;
+        }
         slot.rewind_status = true;
     }
     else if (buffer_full || !next_token) {
@@ -6050,6 +6538,7 @@ void server_context::buffer_and_check_string_ban(server_slot & slot, completion_
         // buffer the result, wait for more tokens to validate string
         slot.sampled = result.tok;
     }
+    return true;
 }
 
 void server_context::update_allowlist_state(server_slot& slot) {
@@ -6061,7 +6550,7 @@ void server_context::update_allowlist_state(server_slot& slot) {
 
     // search for keyword
     auto kw = kws[idx];
-    auto pos = slot.generated_text.find(kw, std::max(0, slot.last_gentxt_size - (int32_t)kw.length() + 1));
+    auto pos = slot.generated_text.find(kw, std::max(0, slot.last_gentxt_len - (int32_t)kw.length() + 1));
     while (pos != std::string::npos) {
         if (++idx >= kws.size()) {
             break;
@@ -6070,6 +6559,7 @@ void server_context::update_allowlist_state(server_slot& slot) {
         pos = slot.generated_text.find(kw, pos + 1);
     }
 }
+
 
 void server_context::process_batch_tokens(int32_t & n_batch) {
     for (int32_t i = 0; i < batch.n_tokens; i += n_batch) {
@@ -6088,13 +6578,25 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             0, 0, 0, // unused
         };
 
+        // token index -> output-row index (differs once non-output rows are pruned)
+        auto batch_out_index = [&](int32_t tok) -> int32_t {
+            if (batch.logits == nullptr) {
+                return tok - i;
+            }
+            int32_t n = 0;
+            for (int32_t t = i; t < tok; ++t) {
+                n += batch.logits[t] != 0;
+            }
+            return n;
+        };
+
         const int ret = server_decode(ctx, batch_view);
         if (ret != 0) {
             if (n_batch == 1 || ret != 1) {
                 const int user_cancel = -3;
                 std::string decode_error;
                 if (ret == user_cancel) {
-                    LLAMA_LOG_INFO("Decode process is cancelled by user.\n");
+                    LLAMA_LOG_INFO("Decode process is canceled by user.\n");
                 }
                 else {
                     if (ret == 1) decode_error = "KV cache is full. Please try increasing the context size.";
@@ -6159,6 +6661,11 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 continue;
             }
 
+            // stateless MTP: hidden is captured from the output index at sampling time
+            if (!common_speculative_needs_all_target_hidden(slot.spec)) {
+                continue;
+            }
+
             if (!server_slot_prompt_batch_overlaps(slot, i, i + n_tokens)) {
                 continue;
             }
@@ -6180,9 +6687,14 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 // save checkpoint during prompt processing
                 if (slot.command == SLOT_COMMAND_LOAD_PROMPT) {
                     if (slot.do_checkpoint) {
-                        create_checkpoint(slot);
+                        create_checkpoint(slot, true);
+                        slot.do_checkpoint = false;
                     } else {
                         create_checkpoint_at_interval(slot);
+                    }
+                    if (slot.do_rewind_chekpoint) {
+                        create_rewind_checkpoint(slot);
+                        slot.do_rewind_chekpoint = false;
                     }
                 }
                 continue; // continue loop of slots
@@ -6196,11 +6708,21 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 continue; // continue loop of slots
             }
 
+            if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
+                send_decision(slot, slot.i_batch - i);
+                slot.release();
+                slot.i_batch = -1;
+                continue; // continue loop of slots
+            }
+
             if (slot.n_decoded == 0 && slot.can_speculate()) {
                 static const llama_tokens empty_prompt;
-                const llama_tokens & spec_prompt = slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
+                // DFlash/DSpark drafts ignore the text stream, so skip it when mtmd is loaded
+                const llama_tokens & spec_prompt = slot.params.speculative.has_dflash_family_stage()
                     ? empty_prompt
-                    : slot.cache_tokens.get_text_tokens();
+                    : slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
+                        ? empty_prompt
+                        : slot.cache_tokens.get_text_tokens();
                 common_speculative_begin(slot.spec, spec_prompt);
             }
 
@@ -6217,16 +6739,22 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 }
             }
 
-            slot.ctx_sampling->to_generated_text = &slot.generated_text;
-
             completion_token_output result;
+            // logits/sampling use a token index; hidden capture uses an output-row index
             const int tok_idx = slot.i_batch - i;
 
             if (slot.uses_mtp() && slot.n_decoded == 0) {
-                (void) common_speculative_capture_output_hidden(slot.spec, ctx, tok_idx, slot.id, slot.n_past);
+                const int out_idx = batch_out_index(slot.i_batch);
+                (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
             }
 
             apply_server_biases(slot);
+
+            slot.ctx_sampling->generated_text = slot.generated_text;
+            slot.ctx_sampling->playing_text.clear();
+            for (const auto& token: slot.token_buffer) {
+                slot.ctx_sampling->playing_text.append(token.text_to_send);
+            }
 
             llama_token id;
             try {
@@ -6253,13 +6781,23 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 metrics.on_prompt_eval(slot);
                 // create checkpoint after prompt processing ends
                 if (params_base.ctx_checkpoints_tolerance<=0 && params_base.do_checkpoint) {
-                    create_checkpoint(slot);
+                    create_checkpoint(slot, true);
+                }
+                if (slot.n_buffer != 0 && params_base.can_ban_phrases) {
+                    create_rewind_checkpoint(slot);
                 }
             }
 
             // create checkpoint during generation
             if (slot.n_decoded > 1) {
                 create_checkpoint_at_interval(slot);
+                if (slot.n_buffer != 0 && params_base.can_ban_phrases) {
+                    if (llama_model_has_recurrent(llama_get_model(slot.ctx))) {
+                        int32_t n = slot.n_past - 1 * (int32_t)slot.n_buffer - 3;
+                        llama_spec_ckpt_discard_seq(slot.ctx, slot.id);
+                    }
+                    create_rewind_checkpoint(slot);
+                }
             }
 
             slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
@@ -6271,6 +6809,9 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 populate_token_probs(slot, result, slot.params.post_sampling_probs, params_base.special, tok_idx);
             }
 
+            slot.ctx_sampling->n_rewind = 0;
+            slot.ctx_sampling->rewinded_text.clear();
+
             // no ban string for recurrent/hybrid model
             if (slot.n_buffer == 0 || !params_base.can_ban_phrases) {
                 slot.token_buffer = { result };
@@ -6278,7 +6819,9 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             } else {
                 // buffer the result and check string ban.
                 // if ban, we need to go back, apply logit bias and regenerate
-                buffer_and_check_string_ban(slot, result);
+                if (!buffer_and_check_string_ban(slot, result)) {
+                    continue;
+                }
             }
 
             common_sampler_review(slot.ctx_sampling, slot.token_buffer.size(), slot.rewind_status);
@@ -6408,6 +6951,7 @@ void server_context::update_slots() {
             }
             slot.cache_tokens.keep_first(slot.cache_tokens.n_tokens() - (int32_t) slot.drafted.size());
             slot.drafted.clear();
+            slot.draft_proposal_dists.clear();
             slot.i_batch_dft.clear();
             slot.n_past = slot.cache_tokens.n_tokens();
             slot.spec_target_only = false;
@@ -6421,6 +6965,11 @@ void server_context::update_slots() {
             const int32_t n_pre_spec_tokens = slot.cache_tokens.n_tokens() - (int32_t) (slot.drafted.size() + 1);
             const llama_pos n_past_pre_spec = slot.cache_tokens.pos_next(n_pre_spec_tokens);
             const int max_tokens = (int) slot.drafted.size() + 1;
+            if (slot.n_buffer != 0 && params_base.can_ban_phrases && llama_model_has_recurrent(llama_get_model(slot.ctx))) {
+                int32_t n = n_past_pre_spec - 1 * (int32_t)slot.n_buffer - 3;
+                llama_spec_ckpt_discard_seq(slot.ctx, slot.id);
+                create_rewind_checkpoint(slot); // snapshot before speculative decoding
+            }
             if (common_speculative_before_draft(
                     slot.spec,
                     model,

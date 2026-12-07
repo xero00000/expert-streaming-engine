@@ -40,7 +40,7 @@ static void check_hc_normalization_order(ggml_backend_t backend, bool cpu) {
             auto * mixes = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, tokens);
             auto * scale = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 3);
             auto * base = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
-            auto * coefficients = ggml_hc_pre(ctx.get(), mixes, scale, base, streams, iterations, eps);
+            auto * coefficients = ggml_hc_pre(ctx.get(), mixes, scale, base, streams, iterations, eps, 0.0f);
             auto * graph = ggml_new_graph_custom(ctx.get(), 8, false);
             ggml_build_forward_expand(graph, coefficients);
             require(ggml_backend_supports_op(backend, coefficients), "HC normalization backend unsupported");

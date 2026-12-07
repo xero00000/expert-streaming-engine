@@ -6,6 +6,45 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- Merge upstream `ik_llama.cpp` improvements (`3ed960ed3b`), including Nemotron-H
+  / Mamba-2, Raon-1, Gemma 4, fused multi-add/scale CUDA ops, and FlashAttention
+  quantized KV decode improvements.
+- Enable Qwen4Exp (`qwen4exp`) inference by default in release builds, including
+  PLE/Engram (`--ple`), multimodal vision (`--mmproj`), QSA sparse attention,
+  and multi-token prediction (`--spec-type mtp`).
+- Add `falcon_h1` and `inkling2_loop` model graph support and Studio sweep
+  balanced/latency/max-safe-context objective scoring.
+
+### Performance
+
+- Accelerate Qwen4-35B-A3B GSQ IQ3_XXS 64K decode by ~4× (`18.4` → `74.8 tok/s`
+  with MTP, `65.1 tok/s` without MTP) and 4.6K prefill by ~2× (`600` → `1,217
+  tok/s`) on a heterogeneous 3-GPU Turing + Ampere rig:
+  - Rewrite CUDA `delta_net_recurrent_f32` as a coalesced warp-per-row kernel
+    with warp-shuffle reductions (~4.7× faster) and fix the `delta_net_tiled_f32`
+    prefill→decode state layout mismatch via a coalesced 32×32 shared-memory
+    transpose.
+  - Wire Qwen4Exp per-step prefix journals directly into `ggml_delta_net` /
+    `ggml_ssm_conv`, enable MTP CUDA graph reuse across draft/update steps,
+    eliminate duplicate PCIe D2H logits copies, and skip redundant 65.8 MiB/step
+    D2D base-state checkpoints on committed-seed MTP verify.
+  - Add packed `k_get_rows_dim1_small` for narrow row gathers (QSA block map),
+    zero-copy identity-order KV/indexer views, Turing BF16 FP16-Tensor-Core
+    routing, and small-batch `k_simple_gemm_T` dispatch.
+
+### Fixed
+
+- Fix DeltaNet prefill→decode `[value, key]` vs `[key, value]` state transpose
+  corruption on GPU, improving Qwen4Exp MTP draft acceptance rates.
+- Fix upstream merge regressions across `ggml_type` enum IDs, KV cache
+  allocation, `default_layer_device` selection, `mtmd` double initialization,
+  speculative sequence-scoped checkpoint discard, and no-MTP `n_outputs == 0`
+  prompt chunk evaluation.
+
 ## [0.2.1] - 2026-10-22
 
 ### Improved

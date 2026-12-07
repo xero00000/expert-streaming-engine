@@ -28,16 +28,20 @@ int main() {
     std::filesystem::remove(path, remove_error);
 
     if (model != nullptr) {
-        std::fprintf(stderr, "qwen4exp fixture unexpectedly loaded\n");
+        std::fprintf(stderr, "empty qwen4exp stub fixture unexpectedly loaded\n");
         llama_free_model(model);
         return 1;
     }
-    if (logs.find("unsupported architecture: qwen4exp") == std::string::npos) {
-        std::fprintf(stderr, "missing qwen4exp support diagnostic; logs:\n%s", logs.c_str());
+    if (logs.find("unsupported architecture: qwen4exp") != std::string::npos) {
+        std::fprintf(stderr, "qwen4exp was unexpectedly rejected as unsupported; logs:\n%s", logs.c_str());
         return 1;
     }
     if (logs.find("unknown model architecture") != std::string::npos) {
         std::fprintf(stderr, "qwen4exp was reported as unknown; logs:\n%s", logs.c_str());
+        return 1;
+    }
+    if (logs.find("qwen4exp.") == std::string::npos) {
+        std::fprintf(stderr, "qwen4exp stub did not reach qwen4exp hparam validation; logs:\n%s", logs.c_str());
         return 1;
     }
 

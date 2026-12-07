@@ -74,6 +74,8 @@ add_library(llama
             llama-load-tensors.cpp
             llama-build-context.h
             llama-build-context.cpp
+            llama-moe-cache.h
+            llama-moe-cache.cpp
             llama-model.h
             llama-model.cpp
             llama-reload-info.h
@@ -85,6 +87,8 @@ add_library(llama
             llama-hparams.cpp
             llama-delta-net.h
             llama-delta-net.cpp
+            llama-kda.h
+            llama-kda.cpp
             llama-memory-accounting.h
             llama-qwen4exp-ple.h
             llama-qwen4exp-ple.cpp
@@ -98,6 +102,8 @@ add_library(llama
             unicode-script-data.cpp
             # graphs
             graphs/build_llama.cpp
+            graphs/build_muse_glimmer.cpp
+            graphs/build_ricursive.cpp
             graphs/build_mistral3.cpp
             graphs/build_deci.cpp
             graphs/build_baichuan.cpp
@@ -114,6 +120,8 @@ add_library(llama
             graphs/build_stablelm.cpp
             graphs/build_seedoss.cpp
             graphs/build_laguna.cpp
+            graphs/build_k2horizon.cpp
+            graphs/build_step5.cpp
             graphs/build_step35.cpp
             graphs/build_qwen.cpp
             graphs/build_qwen2.cpp
@@ -121,6 +129,8 @@ add_library(llama
             graphs/build_mellum.cpp
             graphs/build_maple.cpp
             graphs/build_qwen3next.cpp
+            graphs/build_lfm2.cpp
+            graphs/build_lfm3.cpp
             graphs/build_qwen4exp.cpp
             graphs/build_qwen35.cpp
             graphs/build_kimi_linear.cpp
@@ -138,6 +148,9 @@ add_library(llama
             graphs/build_gemma4.cpp
             graphs/build_dflash.cpp
             graphs/build_mamba.cpp
+            graphs/build_nemotron_h.cpp
+            graphs/build_falcon_h1.cpp
+            graphs/build_inkling2_loop.cpp
             graphs/build_command_r.cpp
             graphs/build_olmo.cpp
             graphs/build_openelm.cpp
@@ -157,11 +170,17 @@ add_library(llama
             graphs/build_ernie45.cpp
             graphs/build_hunyuan.cpp
             graphs/build_mimo2.cpp
+            graphs/build_flint.cpp
             graphs/build_openai.cpp
             graphs/build_bailingmoe2.cpp
+            graphs/build_bailingmoe3.cpp
+            graphs/build_glm5next.cpp
+            graphs/build_raon1.cpp
+            graphs/build_xing4.cpp
             graphs/build_minimaxm2.cpp
             graphs/build_minimaxm3.cpp
             graphs/build_smollm3.cpp
+            graphs/build_spark2_5.cpp
             )
 
 target_include_directories(llama PUBLIC . ../include)
@@ -175,19 +194,13 @@ if (BUILD_SHARED_LIBS)
     target_compile_definitions(llama PRIVATE LLAMA_SHARED LLAMA_BUILD)
 endif()
 
-if (ESE_QWEN4EXP_PROBE_GATE)
-    # Private to the llama target: only dedicated probe builds may combine
-    # this with the per-run ESE_QWEN4EXP_PROBE_GATE=1 opt-in (see
-    # llm_load_arch in llama.cpp). Default builds keep the hard rejection.
-    target_compile_definitions(llama PRIVATE ESE_QWEN4EXP_PROBE_GATE)
-    message(WARNING "ESE_QWEN4EXP_PROBE_GATE=ON: this build can load qwen4exp "
-            "only when a run also sets ESE_QWEN4EXP_PROBE_GATE=1; never package "
-            "or ship this configuration")
-endif()
-
 if (GGML_MAX_CONTEXTS)
     add_compile_definitions(GGML_MAX_CONTEXTS=${GGML_MAX_CONTEXTS})
 endif()
 if (GGML_MAX_SRC)
   add_compile_definitions(GGML_MAX_SRC=${GGML_MAX_SRC})
+endif()
+if (WIN32 AND DEFINED GGML_WIN_VER)
+    # llama needs this too (ggml/src has it) or the _WIN32_WINNT>=0x602 gate kills prefetch.
+    target_compile_definitions(llama PRIVATE _WIN32_WINNT=${GGML_WIN_VER})
 endif()

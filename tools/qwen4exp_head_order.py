@@ -21,8 +21,10 @@ from gguf import GGUFReader, dequantize
 
 
 def compare_head_order(source: np.ndarray, stored: np.ndarray, key_heads: int, heads: int, width: int, role: str) -> dict:
-    if key_heads <= 0 or heads <= 0 or heads % key_heads or width <= 0:
+    if any(type(x) is not int for x in (key_heads, heads, width)) or key_heads <= 0 or heads <= 0 or heads % key_heads or width <= 0:
         raise ValueError("invalid grouped-head geometry")
+    if any(not isinstance(x, np.ndarray) or x.ndim == 0 or x.size == 0 or x.dtype.kind not in "iuf" for x in (source, stored)):
+        raise ValueError("expected nonempty real numeric arrays")
     if source.shape != stored.shape or not np.isfinite(source).all() or not np.isfinite(stored).all():
         raise ValueError("tensor shape/non-finite mismatch")
     order = np.arange(heads).reshape(key_heads, heads // key_heads).T.ravel()
@@ -39,8 +41,15 @@ def compare_head_order(source: np.ndarray, stored: np.ndarray, key_heads: int, h
         predicted = source
     else:
         raise ValueError("unknown tensor role")
-    return {"identity_max_error": float(np.max(np.abs(source - stored))),
-            "cyclic_max_error": float(np.max(np.abs(predicted - stored))),
+    integer_pair = source.dtype.kind in "iu" and stored.dtype.kind in "iu"
+    metric_type = object if integer_pair else np.float64
+    with np.errstate(over="ignore", invalid="ignore"):
+        identity = float(np.max(np.abs(source.astype(metric_type) - stored.astype(metric_type))))
+        cyclic = float(np.max(np.abs(predicted.astype(metric_type) - stored.astype(metric_type))))
+    if not np.isfinite(identity) or not np.isfinite(cyclic):
+        raise ValueError("unrepresentable error metric")
+    return {"identity_max_error": identity,
+            "cyclic_max_error": cyclic,
             "cyclic_exact": bool(np.array_equal(predicted, stored)),
             "source_head_indices": order.tolist()}
 

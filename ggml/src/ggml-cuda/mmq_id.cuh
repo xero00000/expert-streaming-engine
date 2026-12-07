@@ -11,3 +11,5 @@ void compute_row_ids(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst,
         bool write_inverse, cudaStream_t stream);
 
 bool ggml_cuda_can_use_mmq_id(enum ggml_type type, int cc, int64_t ne11);
+
+bool ggml_cuda_can_compute_row_ids(int device, int n_tokens);

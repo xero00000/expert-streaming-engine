@@ -29,7 +29,7 @@ class PackageTest(unittest.TestCase):
             digest,payload=file_hashes(path)
             self.assertEqual(digest,package.sha(path))
             self.assertEqual(payload,hashlib.sha256(path.read_bytes()[header[3]:]).hexdigest())
-            with self.assertRaises(AssertionError):patch_tensor(path,len(before)-4,replacement)
+            with self.assertRaises(ValueError):patch_tensor(path,len(before)-4,replacement)
 
     def test_reheader_preserves_tensor_body_and_types(self):
         with tempfile.TemporaryDirectory() as root:

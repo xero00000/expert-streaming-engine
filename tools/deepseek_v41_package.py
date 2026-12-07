@@ -45,27 +45,79 @@ def header_parts(path):
     return records,data[tensors_start:r.offset],count,offset,meta,tensors,data[:offset]
 
 def tensor_bytes(tensor):
-    block,size=gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(tensor['type_id'])]
-    count=int(np.prod(tensor['shape'],dtype=object))
-    assert tensor['shape'][0]%block==0
-    return count//block*size
+    from collections.abc import Mapping
+    if not isinstance(tensor, Mapping):
+        raise ValueError("expected a tensor record")
+    shape, kind = tensor.get('shape'), tensor.get('type_id')
+    if isinstance(kind, (bool, np.bool_)) or not isinstance(kind, (int, np.integer)):
+        raise ValueError("invalid tensor type ID")
+    if not isinstance(shape, (list, tuple, np.ndarray)) or isinstance(shape, np.ndarray) and shape.ndim != 1:
+        raise ValueError("invalid tensor shape")
+    if not 1 <= len(shape) <= 4:
+        raise ValueError("invalid tensor rank")
+    dimensions = []
+    for value in shape:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value <= 0:
+            raise ValueError("invalid tensor dimension")
+        dimensions.append(int(value))
+    try:
+        block, size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(int(kind))]
+    except (ValueError, KeyError) as error:
+        raise ValueError("unknown tensor type") from error
+    if dimensions[0] % block:
+        raise ValueError("quantized row is not block divisible")
+    count = 1
+    for value in dimensions:
+        count *= value
+    return count // block * size
 
 def canonical_header(path,extra):
-    records,_,count,offset,meta,tensors,raw=header_parts(path)
-    records={k:v for k,v in records.items() if not k.startswith('deepseek4.')}
+    from collections.abc import Mapping
+    records, _, count, offset, meta, tensors, raw = header_parts(path)
+    def integer(value):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 0:
+            raise ValueError("invalid source geometry")
+        return int(value)
+    offset = integer(offset)
+    if offset > Path(path).stat().st_size or len(raw) != offset:
+        raise ValueError("incomplete source header")
+    alignment = meta.get('general.alignment',32)
+    alignment = integer(alignment)
+    if not 0 < alignment <= 1 << 20 or alignment & (alignment-1):
+        raise ValueError("invalid alignment")
+    if not isinstance(extra, Mapping) or any(not isinstance(k,str) or not isinstance(v,bytes) for k,v in extra.items()):
+        raise ValueError("invalid extra metadata")
+    size = Path(path).stat().st_size
+    names = set()
+    ordered = []
+    for tensor in tensors:
+        name = tensor['name']
+        start, length = integer(tensor['relative_offset']), tensor_bytes(tensor)
+        if name in names or offset + start + length > size:
+            raise ValueError("duplicate or out-of-file tensor")
+        names.add(name)
+        ordered.append((start, length, tensor))
+    ordered.sort(key=lambda entry:entry[0])
+    cursor = 0
+    for start, length, tensor in ordered:
+        if start < cursor:
+            raise ValueError("overlapping source tensors")
+        cursor = start + length
+    records = {k:v for k,v in records.items() if not k.startswith('deepseek4.')}
     records.update(extra)
-    alignment=meta.get('general.alignment',32)
-    cursor=0;offsets={}
-    for t in sorted(tensors,key=lambda x:x['relative_offset']):
-        cursor+=(-cursor)%alignment;offsets[t['name']]=cursor;cursor+=tensor_bytes(t)
-    tensor_info=b''
-    for t in tensors:
-        tensor_info+=string(t['name'])+struct.pack('<I',len(t['shape']))
-        tensor_info+=b''.join(struct.pack('<Q',d) for d in t['shape'])
-        tensor_info+=struct.pack('<IQ',t['type_id'],offsets[t['name']])
-    header=b'GGUF'+struct.pack('<IQQ',3,count,len(records))+b''.join(records.values())+tensor_info
-    header+=b'\0'*((-len(header))%alignment)
-    return header,offset,raw,tensors
+    cursor, offsets = 0, {}
+    for start, length, tensor in ordered:
+        cursor += -cursor % alignment
+        offsets[tensor['name']] = cursor
+        cursor += length
+    info = b''
+    for tensor in tensors:
+        info += string(tensor['name']) + struct.pack('<I',len(tensor['shape']))
+        info += b''.join(struct.pack('<Q',int(d)) for d in tensor['shape'])
+        info += struct.pack('<IQ',int(tensor['type_id']),offsets[tensor['name']])
+    header = b'GGUF' + struct.pack('<IQQ',3,count,len(records)) + b''.join(records.values()) + info
+    header += b'\0' * (-len(header) % alignment)
+    return header, offset, raw, tensors
 
 def sha(path):
     with Path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
@@ -127,15 +179,78 @@ def copy_backbone(source,destination,extra,expected_sha):
 
 def safetensor_header(path):
     with Path(path).open('rb') as f:
-        size=struct.unpack('<Q',f.read(8))[0];assert size<32<<20
-        return json.loads(f.read(size)),size+8
+        prefix=f.read(8)
+        if len(prefix)!=8:
+            raise ValueError('truncated safetensors header prefix')
+        size=struct.unpack('<Q',prefix)[0]
+        if not 0<size<32<<20:
+            raise ValueError('invalid safetensors header length')
+        body=f.read(size)
+        if len(body)!=size:
+            raise ValueError('truncated safetensors header body')
+        try:
+            header=json.loads(body,object_pairs_hook=lambda pairs:dict(pairs) if len({k for k,_ in pairs})==len(pairs) else (_ for _ in ()).throw(ValueError('duplicate key in safetensors header')))
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError('invalid safetensors header JSON') from error
+        if not isinstance(header,dict):
+            raise ValueError('safetensors header must be a JSON object')
+        return header,size+8
 
 def pack_rows(fd,base,header,stem,start,count):
-    output=np.empty((count,80),np.uint8)
+    from collections.abc import Mapping
+    if not isinstance(header, Mapping):
+        raise ValueError("header must be a mapping")
+    for name,value in (('base',base),('start',start),('count',count)):
+        if isinstance(value,(bool,np.bool_)) or not isinstance(value,(int,np.integer)) or value<0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    base,start,count=int(base),int(start),int(count)
+    if count>1<<20:
+        raise ValueError("count exceeds 1<<20")
+    entries={}
     for suffix,width,destination in [('weight',64,0),('scales',8,64),('biases',8,72)]:
-        entry=header[stem+'.'+suffix]
-        data=os.pread(fd,count*width,base+entry['data_offsets'][0]+start*width)
-        assert len(data)==count*width,'truncated row source'
+        entry=header.get(stem+'.'+suffix)
+        if not isinstance(entry, Mapping):
+            raise ValueError("plane entry must be a mapping")
+        offsets=entry.get('data_offsets')
+        if isinstance(offsets,np.ndarray):
+            if offsets.ndim!=1 or offsets.shape[0]!=2:
+                raise ValueError("data_offsets must have two elements")
+            offsets=list(offsets)
+        if not isinstance(offsets,(list,tuple)) or len(offsets)!=2:
+            raise ValueError("data_offsets must be a two-element list or tuple")
+        begin,end=offsets
+        for value in (begin,end):
+            if isinstance(value,(bool,np.bool_)) or not isinstance(value,(int,np.integer)) or value<0:
+                raise ValueError("data_offsets must be nonnegative integers")
+        begin,end=int(begin),int(end)
+        if begin>=end or (end-begin)%width:
+            raise ValueError("invalid plane extent")
+        entries[suffix]=(begin,end,width,destination)
+    rows=(entries['weight'][1]-entries['weight'][0])//entries['weight'][2]
+    for begin,end,width,destination in entries.values():
+        if (end-begin)//width!=rows:
+            raise ValueError("plane row counts differ")
+    if start+count>rows:
+        raise ValueError("selection exceeds plane row count")
+    extents=sorted((begin,end) for begin,end,_,_ in entries.values())
+    for (a0,a1),(b0,b1) in zip(extents,extents[1:]):
+        if a1>b0:
+            raise ValueError("plane extents overlap")
+    size=os.fstat(fd).st_size
+    for begin,end,_,_ in entries.values():
+        if base+end>size:
+            raise ValueError("plane extent exceeds file size")
+    output=np.empty((count,80),np.uint8)
+    for begin,end,width,destination in entries.values():
+        needed=count*width
+        data=b''
+        while len(data)<needed:
+            chunk=os.pread(fd,needed-len(data),base+begin+start*width+len(data))
+            if not chunk:
+                raise OSError("unexpected EOF reading plane data")
+            data+=chunk
         output[:,destination:destination+width]=np.frombuffer(data,np.uint8).reshape(count,width)
     return output
 

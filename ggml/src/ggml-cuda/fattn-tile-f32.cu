@@ -93,7 +93,7 @@ static __global__ void flash_attn_tile_ext_f32(
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float2 * Q_f2  = (const float2 *) (Q    + nb02* blockIdx.y              + nb01*ic0);
     const half2  * K_h2  = (const half2  *) (K    + nb12*(blockIdx.y / gqa_ratio));
-    const half2  * V_h2  = (const half2  *) (V    + nb12*(blockIdx.y / gqa_ratio)); // K and V have same shape
+    const half2  * V_h2  = (const half2  *) (V    + nb22*(blockIdx.y / gqa_ratio)); // K and V may have independent strides
     // Mask row stride must come from the mask tensor (nb31), not ne11 (= K->ne[1]). For SWA models the
     // fattn.cu n_swa windowing re-points K/V/mask to the last nton tokens (ne11 = nton) while the mask keeps
     // its original row stride, so indexing the mask by ne11 reads garbage and yields NaN on the tile kernels.
@@ -102,6 +102,7 @@ static __global__ void flash_attn_tile_ext_f32(
     const float  * sinksf = (const float  *)  sinks;
 
     const int stride_KV2 = nb11 / sizeof(half2);
+    const int stride_V2  = nb21 / sizeof(half2);
 
     const float slope = get_alibi_slope(max_bias, blockIdx.y, n_head_log2, m0, m1);
     static_assert(D % (2 * WARP_SIZE) == 0, "D not divisible by 2*WARP_SIZE == 64.");
@@ -256,7 +257,7 @@ static __global__ void flash_attn_tile_ext_f32(
             for (int i0 = 0; i0 < D/2; i0 += WARP_SIZE) {
                 const int i = i0 + threadIdx.x;
 
-                KV_tmp[k][i] = V_h2[(k_VKQ_0 + k)*stride_KV2 + i];
+                KV_tmp[k][i] = V_h2[(k_VKQ_0 + k)*stride_V2 + i];
             }
         }
 
@@ -353,7 +354,7 @@ static __global__ void flash_attn_tile_ext_f32(
 }
 
 template <int cols_per_block, int parallel_blocks, bool use_softcap>
-void launch_fattn_tile_f32_64_128(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void launch_fattn_tile_f32_64_128_256(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     switch (Q->ne[0]) {
         case  64: {
@@ -368,8 +369,19 @@ void launch_fattn_tile_f32_64_128(ggml_backend_cuda_context & ctx, ggml_tensor *
             fattn_kernel_t fattn_kernel = flash_attn_tile_ext_f32<D, cols_per_block, nwarps, parallel_blocks, use_softcap>;
             launch_fattn<D, D, parallel_blocks>(ctx, dst, fattn_kernel, nwarps, cols_per_block, true, true);
         } break;
+        case 256: {
+            // 32 columns would need 53376 B of shared memory, more than the 48 KiB per-block limit.
+            if constexpr (cols_per_block <= 16) {
+                constexpr int      D = 256;
+                constexpr int nwarps = 8;
+                fattn_kernel_t fattn_kernel = flash_attn_tile_ext_f32<D, cols_per_block, nwarps, parallel_blocks, use_softcap>;
+                launch_fattn<D, D, parallel_blocks>(ctx, dst, fattn_kernel, nwarps, cols_per_block, true, true);
+            } else {
+                GGML_ABORT("tile_f32 D == 256 requires cols_per_block <= 16 (shared-memory budget).");
+            }
+        } break;
         default: {
-            GGML_ABORT("FlashAttention without tensor cores only supports head sizes 64 and 128.");
+            GGML_ABORT("FlashAttention without tensor cores only supports head sizes 64, 128 and 256.");
         } break;
     }
 }
@@ -384,9 +396,20 @@ void ggml_cuda_flash_attn_ext_tile_f32(ggml_backend_cuda_context & ctx, ggml_ten
         constexpr int cols_per_block = 16;
         constexpr int parallel_blocks = 4;
         if (softcap == 0.0f) {
-            launch_fattn_tile_f32_64_128<cols_per_block, parallel_blocks, false>(ctx, dst);
+            launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, false>(ctx, dst);
         } else {
-            launch_fattn_tile_f32_64_128<cols_per_block, parallel_blocks, true>(ctx, dst);
+            launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, true>(ctx, dst);
+        }
+        return;
+    }
+
+    if (Q->ne[0] == 256) {
+        constexpr int cols_per_block = 16;
+        constexpr int parallel_blocks = 1;
+        if (softcap == 0.0f) {
+            launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, false>(ctx, dst);
+        } else {
+            launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, true>(ctx, dst);
         }
         return;
     }
@@ -395,9 +418,9 @@ void ggml_cuda_flash_attn_ext_tile_f32(ggml_backend_cuda_context & ctx, ggml_ten
         constexpr int cols_per_block = 32;
         constexpr int parallel_blocks = 4;
         if (softcap == 0.0f) {
-            launch_fattn_tile_f32_64_128<cols_per_block, parallel_blocks, false>(ctx, dst);
+            launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, false>(ctx, dst);
         } else {
-            launch_fattn_tile_f32_64_128<cols_per_block, parallel_blocks, true>(ctx, dst);
+            launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, true>(ctx, dst);
         }
         return;
     }
@@ -405,9 +428,9 @@ void ggml_cuda_flash_attn_ext_tile_f32(ggml_backend_cuda_context & ctx, ggml_ten
     constexpr int cols_per_block = 32;
     constexpr int parallel_blocks = 1;
     if (softcap == 0.0f) {
-        launch_fattn_tile_f32_64_128<cols_per_block, parallel_blocks, false>(ctx, dst);
+        launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, false>(ctx, dst);
     } else {
-        launch_fattn_tile_f32_64_128<cols_per_block, parallel_blocks, true>(ctx, dst);
+        launch_fattn_tile_f32_64_128_256<cols_per_block, parallel_blocks, true>(ctx, dst);
     }
 }
 
@@ -415,5 +438,5 @@ bool ggml_cuda_fattn_tile_f32_is_supported([[maybe_unused]] ggml_backend_cuda_co
     auto K = dst->src[1];
     auto V = dst->src[2];
     if (K->ne[0] != V->ne[0]) return false;
-    return K->ne[0] == 64 || K->ne[0] == 128;
+    return K->ne[0] == 64 || K->ne[0] == 128 || K->ne[0] == 256;
 }

@@ -73,7 +73,7 @@ int main() {
     bool passed = check_type(path, GGML_TYPE_F32, true);
     // Removed legacy formats and an unassigned modern format ID.
     passed = check_type(path, GGML_TYPE_Q2_0, true) && passed;
-    for (uint32_t type : {4u, 5u, 40u}) passed = check_type(path, type, false) && passed;
+    for (uint32_t type : {4u, 5u, 37u}) passed = check_type(path, type, false) && passed;
     // Total elements fit Q4_0 blocks, but each 48-element row does not. Reject
     // consistently before ggml_new_tensor/ggml_row_size can assert.
     for (bool create_tensors : {false, true}) {

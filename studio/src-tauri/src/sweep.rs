@@ -395,12 +395,27 @@ fn kv_memory_rank(kv_type: &str) -> u8 {
     }
 }
 
+fn balanced_score(result: &TrialResult) -> f64 {
+    let tps = result.tokens_per_second.unwrap_or(0.0).max(0.0);
+    // Discount higher-VRAM KV caches so heavy modes must earn their footprint with real speedups,
+    // and gently prefer shorter trial wall-clock latency when throughput is similar.
+    let vram_factor = match kv_memory_rank(&result.kv_type) {
+        0 => 1.0,
+        1 => 0.95,
+        2 => 0.80,
+        _ => 0.75,
+    };
+    let latency_factor = 1.0 / (1.0 + result.elapsed_seconds.max(0.0) / 60.0);
+    tps * vram_factor * (0.85 + 0.15 * latency_factor)
+}
+
 fn candidate_is_better(status: &SweepStatus, candidate: &TrialResult) -> bool {
     if !candidate.stable {
         return false;
     }
     let current = status.results.iter().find(|result| {
         result.stable
+            && result.phase == candidate.phase
             && status.best_kv_type.as_deref() == Some(result.kv_type.as_str())
             && status.best_batch_size == Some(result.batch_size)
             && status.best_slots == Some(result.slots)
@@ -408,24 +423,68 @@ fn candidate_is_better(status: &SweepStatus, candidate: &TrialResult) -> bool {
     let Some(current) = current else {
         return true;
     };
+    let cand_tps = candidate.tokens_per_second.unwrap_or(f64::NEG_INFINITY);
+    let curr_tps = current.tokens_per_second.unwrap_or(f64::NEG_INFINITY);
     match status.request.objective.as_str() {
         "max-concurrency" => {
             (
                 candidate.slots,
-                candidate.tokens_per_second.unwrap_or(f64::NEG_INFINITY),
+                cand_tps,
+                std::cmp::Reverse(kv_memory_rank(&candidate.kv_type)),
             ) > (
                 current.slots,
-                current.tokens_per_second.unwrap_or(f64::NEG_INFINITY),
+                curr_tps,
+                std::cmp::Reverse(kv_memory_rank(&current.kv_type)),
             )
         }
         "minimum-vram" => {
-            (kv_memory_rank(&candidate.kv_type), candidate.batch_size)
-                < (kv_memory_rank(&current.kv_type), current.batch_size)
+            let cand_rank = (kv_memory_rank(&candidate.kv_type), candidate.batch_size);
+            let curr_rank = (kv_memory_rank(&current.kv_type), current.batch_size);
+            if cand_rank != curr_rank {
+                cand_rank < curr_rank
+            } else {
+                cand_tps > curr_tps
+            }
         }
-        "lowest-latency" => candidate.elapsed_seconds < current.elapsed_seconds,
+        "lowest-latency" => {
+            if (candidate.elapsed_seconds - current.elapsed_seconds).abs() > f64::EPSILON {
+                candidate.elapsed_seconds < current.elapsed_seconds
+            } else {
+                cand_tps > curr_tps
+            }
+        }
+        "max-safe-context" => {
+            if candidate.context != current.context {
+                candidate.context > current.context
+            } else {
+                let cand_headroom = std::cmp::Reverse(kv_memory_rank(&candidate.kv_type));
+                let curr_headroom = std::cmp::Reverse(kv_memory_rank(&current.kv_type));
+                if cand_headroom != curr_headroom {
+                    cand_headroom > curr_headroom
+                } else {
+                    cand_tps > curr_tps
+                }
+            }
+        }
+        "balanced" => {
+            if candidate.context != current.context {
+                candidate.context > current.context
+            } else {
+                let cand_score = balanced_score(candidate);
+                let curr_score = balanced_score(current);
+                if (cand_score - curr_score).abs() > 1e-9 {
+                    cand_score > curr_score
+                } else {
+                    cand_tps > curr_tps
+                }
+            }
+        }
         _ => {
-            candidate.tokens_per_second.unwrap_or(f64::NEG_INFINITY)
-                > current.tokens_per_second.unwrap_or(f64::NEG_INFINITY)
+            if (cand_tps - curr_tps).abs() > 1e-9 {
+                cand_tps > curr_tps
+            } else {
+                candidate.elapsed_seconds < current.elapsed_seconds
+            }
         }
     }
 }
@@ -946,6 +1005,82 @@ mod tests {
     fn minimum_vram_prefers_quantized_kv_and_smaller_batches() {
         assert!(kv_memory_rank("q4_0") < kv_memory_rank("q8_0"));
         assert!(kv_memory_rank("q8_0") < kv_memory_rank("f16"));
+    }
+
+    fn make_trial(
+        phase: &str,
+        context: u64,
+        kv_type: &str,
+        batch_size: u32,
+        tps: Option<f64>,
+        elapsed: f64,
+    ) -> TrialResult {
+        TrialResult {
+            phase: phase.into(),
+            context,
+            kv_type: kv_type.into(),
+            batch_size,
+            tensor_split: None,
+            slots: 1,
+            stable: true,
+            tokens_per_second: tps,
+            elapsed_seconds: elapsed,
+            error: None,
+            log_path: PathBuf::from("trial.log"),
+        }
+    }
+
+    fn make_status(objective: &str, current: TrialResult) -> SweepStatus {
+        let mut req = request("standard");
+        req.objective = objective.into();
+        SweepStatus {
+            id: "sweep-test".into(),
+            state: "running".into(),
+            phase: "tuning".into(),
+            request: req,
+            completed_trials: 1,
+            total_trials: 2,
+            current_label: String::new(),
+            verified_max_context: Some(65536),
+            promoted_context: Some(58880),
+            best_kv_type: Some(current.kv_type.clone()),
+            best_batch_size: Some(current.batch_size),
+            best_slots: Some(current.slots),
+            best_tokens_per_second: current.tokens_per_second,
+            results: vec![current],
+            error: None,
+            checkpoint_path: PathBuf::from("sweep.json"),
+        }
+    }
+
+    #[test]
+    fn balanced_objective_trades_off_throughput_vram_and_latency() {
+        let q8 = make_trial("tuning", 58880, "q8_0", 512, Some(118.0), 10.0);
+        let f16_tiny_gain = make_trial("tuning", 58880, "f16", 512, Some(119.0), 10.0);
+        let f16_huge_gain = make_trial("tuning", 58880, "f16", 512, Some(160.0), 10.0);
+        let status = make_status("balanced", q8.clone());
+        assert!(!candidate_is_better(&status, &f16_tiny_gain));
+        assert!(candidate_is_better(&status, &f16_huge_gain));
+
+        let q8_slower_wall = make_trial("tuning", 58880, "q8_0", 256, Some(118.0), 25.0);
+        let status_slow = make_status("balanced", q8_slower_wall);
+        assert!(candidate_is_better(&status_slow, &q8));
+    }
+
+    #[test]
+    fn max_safe_context_prefers_larger_context_then_lower_kv_memory_and_ignores_capacity_phase() {
+        let cap_q8 = make_trial("capacity", 65536, "q8_0", 512, None, 4.0);
+        let mut status = make_status(
+            "max-safe-context",
+            make_trial("tuning", 58880, "q8_0", 512, Some(110.0), 12.0),
+        );
+        status.results.insert(0, cap_q8);
+        let q4_safer = make_trial("tuning", 58880, "q4_0", 512, Some(108.0), 12.0);
+        let f16_heavier = make_trial("tuning", 58880, "f16", 512, Some(120.0), 12.0);
+        assert!(candidate_is_better(&status, &q4_safer));
+        assert!(!candidate_is_better(&status, &f16_heavier));
+        let higher_ctx = make_trial("tuning", 65536, "f16", 512, Some(90.0), 12.0);
+        assert!(candidate_is_better(&status, &higher_ctx));
     }
 
     #[test]

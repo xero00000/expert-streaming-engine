@@ -34,7 +34,6 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DGGML_CUDA=OFF
           -DGGML_NATIVE=OFF
-          -DESE_QWEN4EXP_PROBE_GATE=OFF
           -DLLAMA_BUILD_TESTS=ON
           -DLLAMA_BUILD_SERVER=ON
 
@@ -128,7 +127,7 @@ jobs:
           fi
           cmake -S . -B "$ESE_RUNTIME_BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
-            -DGGML_CUDA="$CUDA_ENABLED" -DESE_QWEN4EXP_PROBE_GATE=OFF \
+            -DGGML_CUDA="$CUDA_ENABLED" \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON "${cuda_args[@]}"
           if [ "$ESE_PACKAGE_VARIANT" = cuda ]; then
             grep -q '^NCCL_LIBRARIES:FILEPATH=.*libnccl' "$ESE_RUNTIME_BUILD_DIR/CMakeCache.txt"
@@ -203,7 +202,7 @@ jobs:
         id: windows-cuda-key
         shell: pwsh
         env:
-          ESE_NATIVE_CACHE_KEY: ese-windows-cuda-v2-${{ runner.os }}-cuda12.4-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'ggml/**', 'include/**', 'src/**', 'common/**', 'examples/CMakeLists.txt', 'examples/server/**', 'vendor/**', '.github/scripts/setup-cuda-windows.ps1', '.github/scripts/prepare-restored-build.py') }}
+          ESE_NATIVE_CACHE_KEY: ese-windows-cuda-v3-${{ runner.os }}-cuda12.8-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'ggml/**', 'include/**', 'src/**', 'common/**', 'examples/CMakeLists.txt', 'examples/server/**', 'vendor/**', '.github/scripts/setup-cuda-windows.ps1', '.github/scripts/prepare-restored-build.py') }}
         run: Add-Content -Path $env:GITHUB_OUTPUT -Value "key=$env:ESE_NATIVE_CACHE_KEY"
 
       - name: Restore exact Windows CUDA runtime build
@@ -213,8 +212,7 @@ jobs:
           path: build-package
           key: ${{ steps.windows-cuda-key.outputs.key }}
           restore-keys: |
-            ese-windows-cuda-v2-${{ runner.os }}-cuda12.4-
-            ese-windows-cuda-v1-${{ runner.os }}-cuda12.4-
+            ese-windows-cuda-v3-${{ runner.os }}-cuda12.8-
 
       - name: Install CUDA toolkit
         shell: pwsh
@@ -240,18 +238,18 @@ jobs:
         if: steps.windows-cuda-cache.outputs.cache-hit != 'true'
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-          cmake -S . -B build-package -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DESE_QWEN4EXP_PROBE_GATE=OFF "-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;86-virtual" "-DCMAKE_CUDA_FLAGS=--threads=2" -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
-          cmake --build build-package --config Release --target llama-server -j 2
-          python .github\scripts\prepare-restored-build.py --build-root build-package --record
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake -S . -B build-package -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_NATIVE=OFF "-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;86-virtual" "-DCMAKE_CUDA_FLAGS=--threads=2" -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON || exit /b 1
+          cmake --build build-package --config Release --target llama-server -j 2 || exit /b 1
+          python .github\scripts\prepare-restored-build.py --build-root build-package --record || exit /b 1
 
       - name: Build separate driver-independent Windows CPU runtime
         working-directory: .
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-          cmake -S . -B build-package-cpu -G "Visual Studio 17 2022" -A x64 -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DESE_QWEN4EXP_PROBE_GATE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
-          cmake --build build-package-cpu --config Release --target llama-server --parallel 2
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake -S . -B build-package-cpu -G "Visual Studio 17 2022" -A x64 -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON || exit /b 1
+          cmake --build build-package-cpu --config Release --target llama-server --parallel 2 || exit /b 1
 
       - name: Build standalone Windows ESE launcher
         shell: pwsh

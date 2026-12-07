@@ -179,7 +179,6 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DGGML_CUDA=OFF
           -DGGML_NATIVE=OFF
-          -DESE_QWEN4EXP_PROBE_GATE=OFF
           -DLLAMA_BUILD_TESTS=ON
           -DLLAMA_BUILD_SERVER=ON
 

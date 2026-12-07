@@ -516,7 +516,7 @@ class NativeSurfaceTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         cuda = (root / "ggml" / "src" / "ggml-cuda.cu").read_text(encoding="utf-8")
         self.assertIn(
-            "final_dst_contiguous.alloc(ggml_nbytes(next))",
+            "final_dst_contiguous.alloc(sizeof(float)*next->ne[0]*max_rows)",
             cuda,
         )
         self.assertNotIn(

@@ -145,7 +145,7 @@ void check_type(
 } // namespace
 
 static_assert(GGML_TYPE_TURBO2_0 == 45, "Turbo2 GGML/GGUF numeric ID changed");
-static_assert(GGML_TYPE_TURBO3_0 == 43, "Turbo3 GGML/GGUF numeric ID changed");
+static_assert(GGML_TYPE_TURBO3_0 == 49, "Turbo3 internal GGML numeric ID changed");
 static_assert(GGML_TYPE_TURBO4_0 == 44, "Turbo4 GGML/GGUF numeric ID changed");
 static_assert(GGML_TYPE_TURBO8_0 == 48, "Turbo8 GGML/GGUF numeric ID changed");
 static_assert(GGML_TYPE_TURBO3_TCQ == 46, "Turbo3-TCQ GGML/GGUF numeric ID changed");

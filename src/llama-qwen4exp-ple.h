@@ -55,6 +55,7 @@ public:
 
     qwen4exp_ple_extent locate(uint32_t head, uint64_t row) const;
     qwen4exp_ple_extent locate_global(uint64_t global_row) const;
+    uint64_t row_size() const { return row_size_; }
 
 private:
     qwen4exp_ple_hash_config config_;
@@ -104,7 +105,7 @@ public:
     bool set_memory_budget(uint64_t bytes);
 
 
-    std::array<uint64_t, 16> accept(int32_t seq_id, int64_t position, uint32_t token_id);
+    std::array<uint64_t, 16> accept(int32_t seq_id, int64_t position, uint32_t token_id, bool allow_coincident = false);
     void remove(int32_t seq_id, int64_t p0, int64_t p1);
     void copy(int32_t src_seq_id, int32_t dst_seq_id, int64_t p0, int64_t p1);
     void add(int32_t seq_id, int64_t p0, int64_t p1, int64_t delta);

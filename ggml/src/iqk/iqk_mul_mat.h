@@ -34,9 +34,16 @@ IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int un
         int typeA, const void * Aup, const void * Agate, long strideA,
         int typeB, const void * B, long strideB,
         const char * up_b, const char * gate_b,
-        float * C, long nb1, long nb2, const void * vrow_mapping, float limit, int ith, int nth);
+        float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
+        float situ_beta, float situ_beta_linear, int ith, int nth);
 
 IQK_API int iqk_dequant_type(int type, int Ny);
+
+IQK_API void iqk_vec_dot_f8_e4m3_ks(int n, float * s, size_t bs, const void * x, size_t bx,
+        const void * y, size_t by, int nrc);
+IQK_API void iqk_vec_dot_f8_e4m3_b128(int n, float * s, size_t bs, const void * x, size_t bx,
+        const void * y, size_t by, int nrc);
+
 
 struct ggml_tensor;
 

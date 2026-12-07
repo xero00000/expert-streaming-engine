@@ -19,33 +19,94 @@ from deepseek_v41_preflight import read_range
 
 
 def atomic(path, value):
-    tmp=path.with_suffix(path.suffix+'.tmp')
-    tmp.write_text(json.dumps(value,indent=2)+'\n');tmp.replace(path)
+    import tempfile
+    path = Path(path)
+    payload = json.dumps(value, indent=2) + '\n'
+    fd, temporary = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def patch_tensor(path, offset, payload):
     """Write and reread only the declared tensor extent; replay is idempotent."""
-    assert offset>=0 and offset+len(payload)<=path.stat().st_size
+    if isinstance(offset, bool) or not isinstance(offset, (int, np.integer)):
+        raise ValueError('offset must be a nonnegative integer')
+    offset = int(offset)
+    if offset < 0:
+        raise ValueError('offset must be a nonnegative integer')
+    try:
+        raw = memoryview(payload).tobytes()
+    except TypeError:
+        raise ValueError('payload must be a contiguous buffer')
+    if not memoryview(payload).c_contiguous:
+        raise ValueError('payload must be C-contiguous')
+    size = path.stat().st_size
+    if offset + len(raw) > size:
+        raise ValueError('extent exceeds file size')
     with path.open('r+b') as f:
-        f.seek(offset);assert f.write(payload)==len(payload);f.flush();os.fsync(f.fileno())
+        f.seek(offset)
+        written_total = 0
+        while written_total < len(raw):
+            written = f.write(raw[written_total:])
+            if written is None or not isinstance(written, int) or written < 0 or written > len(raw) - written_total:
+                raise OSError('invalid write progress')
+            if written == 0:
+                raise OSError('write made no progress')
+            written_total += written
+        f.flush()
+        os.fsync(f.fileno())
     with path.open('rb') as f:
-        f.seek(offset);actual=f.read(len(payload))
-    assert actual==payload,'dense tensor write verification failed'
+        f.seek(offset)
+        actual = f.read(len(raw))
+    if actual != raw:
+        raise OSError('dense tensor write verification failed')
 
 
 def file_hashes(path):
-    h=header_parts(path);all_hash=hashlib.sha256();payload=hashlib.sha256()
-    with path.open('rb') as f:
-        all_hash.update(f.read(h[3]));position=0
-        for t in sorted(h[5],key=lambda t:t['relative_offset']):
-            gap=t['relative_offset']-position;assert gap>=0
-            all_hash.update(f.read(gap))
-            remaining=tensor_bytes(t);position=t['relative_offset']+remaining
-            while remaining:
-                n=min(remaining,32<<20);chunk=f.read(n);assert len(chunk)==n
-                all_hash.update(chunk);payload.update(chunk);remaining-=n
-        while chunk:=f.read(32<<20):all_hash.update(chunk)
-    return all_hash.hexdigest(),payload.hexdigest()
+    h = header_parts(path)
+    def index(value):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 0:
+            raise ValueError("invalid file extent")
+        return int(value)
+    base = index(h[3])
+    size = path.stat().st_size
+    if base > size:
+        raise ValueError("header outside file")
+    extents = sorted((index(t['relative_offset']), tensor_bytes(t)) for t in h[5])
+    cursor = 0
+    for start, length in extents:
+        if start < cursor or base + start + length > size:
+            raise ValueError("overlap or out-of-file tensor")
+        cursor = start + length
+    all_hash, payload = hashlib.sha256(), hashlib.sha256()
+    with path.open('rb') as stream:
+        def consume(count, tensor=False):
+            while count:
+                n = min(count, 32 << 20)
+                chunk = stream.read(n)
+                if not chunk or len(chunk) > n:
+                    raise OSError("short file during hashing")
+                all_hash.update(chunk)
+                if tensor:
+                    payload.update(chunk)
+                count -= len(chunk)
+        consume(base)
+        cursor = 0
+        for start, length in extents:
+            consume(start - cursor)
+            consume(length, True)
+            cursor = start + length
+        consume(size - base - cursor)
+    return all_hash.hexdigest(), payload.hexdigest()
 
 
 def main():

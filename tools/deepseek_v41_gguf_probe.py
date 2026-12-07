@@ -63,11 +63,15 @@ def parse_header(data):
     if tensor_count > 1000000 or metadata_count > 100000:
         raise ValueError("oversized GGUF header counts")
     metadata = {}
+    alignment_kind = None
     for _ in range(metadata_count):
         key = reader.string()
         if key in metadata:
             raise ValueError("duplicate GGUF metadata key")
-        metadata[key] = reader.value(reader.scalar(4), not key.startswith("tokenizer."))
+        kind = reader.scalar(4)
+        if key == "general.alignment":
+            alignment_kind = kind
+        metadata[key] = reader.value(kind, not key.startswith("tokenizer."))
     tensors = []
     names = set()
     for _ in range(tensor_count):
@@ -80,7 +84,9 @@ def parse_header(data):
             raise ValueError("empty GGUF tensor dimension")
         tensors.append({"name": name, "shape": shape, "type_id": reader.scalar(4), "relative_offset": reader.scalar(10)})
     alignment = metadata.get("general.alignment", 32)
-    if not isinstance(alignment, int) or alignment <= 0 or alignment & (alignment - 1):
+    if alignment_kind is not None and alignment_kind != 4:
+        raise ValueError("invalid GGUF alignment")
+    if not isinstance(alignment, int) or isinstance(alignment, bool) or alignment <= 0 or alignment & (alignment - 1):
         raise ValueError("invalid GGUF alignment")
     return metadata, tensors, (reader.offset + alignment - 1) // alignment * alignment
 

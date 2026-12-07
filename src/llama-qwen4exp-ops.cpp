@@ -1,6 +1,13 @@
 #include "llama-qwen4exp-ops.h"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+static bool qwen4exp_explicit_f32_enabled() {
+    const char * value = std::getenv("ESE_QWEN4EXP_EXPERT_F32");
+    return value && std::strcmp(value, "1") == 0;
+}
 
 bool qwen4exp_cache_type_supported(ggml_type type) {
     switch (type) {
@@ -44,41 +51,6 @@ ggml_tensor * qwen4exp_build_cache_rows(
     // become F32; the persistent cache remains in its original representation.
     const bool same_type = cache->type == GGML_TYPE_F16 || cache->type == GGML_TYPE_F32;
     return ggml_get_rows_ext(ctx, cache, row_ids, same_type, false);
-}
-
-ggml_tensor * qwen4exp_build_compact_attention_indices(
-        ggml_context * ctx, ggml_tensor * sparse_mask, int64_t capacity) {
-    GGML_ASSERT(ctx && sparse_mask && sparse_mask->type == GGML_TYPE_F32);
-    GGML_ASSERT(capacity > 0 && capacity <= sparse_mask->ne[0]);
-    GGML_ASSERT(sparse_mask->ne[0] <= (1 << 24));
-    // Masks contain only zero and -infinity. Distinct negative integer ranks
-    // break visible-row ties without changing the mask used by attention.
-    // This preserves key order even on backends with an unstable argsort.
-    auto * rank = ggml_arange(ctx, 0, float(sparse_mask->ne[0]), 1);
-    auto * scores = ggml_add(ctx, sparse_mask, ggml_scale(ctx, rank, -1));
-    return ggml_cont(ctx, ggml_top_k(ctx, scores, capacity));
-}
-
-qwen4exp_compact_attention_rows qwen4exp_build_compact_attention_rows(
-        ggml_context * ctx, ggml_tensor * physical_rows, ggml_tensor * sparse_mask,
-        ggml_tensor * selected_rows, int64_t query) {
-    GGML_ASSERT(ctx && physical_rows && sparse_mask && selected_rows);
-    GGML_ASSERT(physical_rows->type == GGML_TYPE_I32 && selected_rows->type == GGML_TYPE_I32);
-    GGML_ASSERT(sparse_mask->type == GGML_TYPE_F32);
-    GGML_ASSERT(physical_rows->ne[0] == sparse_mask->ne[0]);
-    GGML_ASSERT(query >= 0 && query < selected_rows->ne[1] && query < sparse_mask->ne[1]);
-    const int64_t kept = selected_rows->ne[0];
-    auto * logical = ggml_view_2d(ctx, selected_rows, kept, 1,
-            selected_rows->nb[1], query * selected_rows->nb[1]);
-    auto * per_head = ggml_repeat_4d(ctx, logical, kept, physical_rows->ne[1], 1, 1);
-    auto * rows = ggml_get_rows_ext(ctx, physical_rows, per_head, true, true);
-    auto * query_mask = ggml_view_2d(ctx, sparse_mask, sparse_mask->ne[0], 1,
-            sparse_mask->nb[1], query * sparse_mask->nb[1]);
-    auto * mask_rows = ggml_cont(ctx, ggml_transpose(ctx, query_mask));
-    auto * mask = ggml_reshape_2d(ctx, ggml_get_rows(ctx, mask_rows, logical), kept, 1);
-    mask = ggml_pad(ctx, mask, 0, GGML_KQ_MASK_PAD - 1, 0, 0);
-    mask = ggml_cast(ctx, mask, GGML_TYPE_F16);
-    return {rows, mask};
 }
 
 ggml_tensor * qwen4exp_build_recurrent_output_gate(
@@ -132,6 +104,35 @@ static ggml_tensor * qwen4exp_grouped_rms_norm(
     return ggml_mul(ctx, flattened, weight);
 }
 
+ggml_tensor * qwen4exp_build_mtp_features(
+        ggml_context * ctx,
+        ggml_tensor  * hidden_states,
+        ggml_tensor  * token_embeddings,
+        ggml_tensor  * hnorm,
+        ggml_tensor  * enorm,
+        int64_t        hidden_size,
+        int64_t        stream_count,
+        float          rms_eps) {
+    GGML_ASSERT(ctx && hidden_states && token_embeddings && hnorm && enorm);
+    GGML_ASSERT(hidden_size > 0 && stream_count > 0);
+    const int64_t hyper_size = hidden_size * stream_count;
+    const int64_t n_tokens = hidden_states->ne[1];
+    GGML_ASSERT(hidden_states->ne[0] == hyper_size);
+    GGML_ASSERT(token_embeddings->ne[0] == hidden_size && token_embeddings->ne[1] == n_tokens);
+    GGML_ASSERT(ggml_nelements(enorm) == hidden_size);
+
+    ggml_tensor * h_normed = qwen4exp_grouped_rms_norm(
+            ctx, hidden_states, hnorm, hidden_size, stream_count, rms_eps);
+    h_normed = ggml_reshape_3d(ctx, h_normed, hidden_size, stream_count, n_tokens);
+
+    ggml_tensor * e_normed = ggml_mul(ctx, ggml_rms_norm(ctx, token_embeddings, rms_eps), enorm);
+    e_normed = ggml_reshape_3d(ctx, e_normed, hidden_size, 1, n_tokens);
+    e_normed = ggml_repeat_4d(ctx, e_normed, hidden_size, stream_count, n_tokens, 1);
+
+    ggml_tensor * combined = ggml_concat(ctx, e_normed, h_normed, 0);
+    return ggml_reshape_2d(ctx, combined, 2 * hidden_size, stream_count * n_tokens);
+}
+
 qwen4exp_gated_residual_result qwen4exp_build_gated_residual(
         ggml_context * ctx,
         ggml_tensor  * hyper_input,
@@ -166,11 +167,12 @@ qwen4exp_gated_residual_result qwen4exp_build_gated_residual(
     ggml_tensor * normed_3d = ggml_reshape_3d(ctx, normed, hidden_size, stream_count, n_tokens);
 
     // silu(down(normed) / stream_count) -> sigmoid(up(...)).
+    const bool explicit_f32 = qwen4exp_explicit_f32_enabled();
     ggml_tensor * mix = ggml_mul_mat(ctx, mix_down, normed);
-    ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
+    if (explicit_f32) ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
     mix = ggml_silu(ctx, ggml_scale(ctx, mix, 1.0f / float(stream_count)));
     mix = ggml_mul_mat(ctx, mix_up, mix);
-    ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
+    if (explicit_f32) ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
     mix = ggml_sigmoid(ctx, mix);
     mix = ggml_reshape_3d(ctx, mix, hidden_size, stream_count, n_tokens);
 
@@ -182,7 +184,7 @@ qwen4exp_gated_residual_result qwen4exp_build_gated_residual(
     ggml_tensor * injection_weights = nullptr;
     if (inject != nullptr) {
         injection_weights = ggml_mul_mat(ctx, inject, normed);
-        ggml_mul_mat_set_prec(injection_weights, GGML_PREC_F32);
+        if (explicit_f32) ggml_mul_mat_set_prec(injection_weights, GGML_PREC_F32);
         injection_weights = ggml_scale(ctx, injection_weights, 1.0f / float(stream_count));
         injection_weights = ggml_scale(ctx, ggml_sigmoid(ctx, injection_weights), 2.0f);
     }
@@ -209,9 +211,8 @@ ggml_tensor * qwen4exp_build_stream_injection(
     ggml_tensor * output_3d = ggml_reshape_3d(ctx, block_output, hidden_size, 1, n_tokens);
     ggml_tensor * weights_3d = ggml_reshape_3d(ctx, injection_weights, 1, stream_count, n_tokens);
     output_3d = ggml_repeat_4d(ctx, output_3d, hidden_size, stream_count, n_tokens, 1);
-    weights_3d = ggml_repeat_4d(ctx, weights_3d, hidden_size, stream_count, n_tokens, 1);
     ggml_tensor * injected = ggml_mul(ctx, output_3d, weights_3d);
-    injected = ggml_reshape_2d(ctx, ggml_cont(ctx, injected), hidden_size * stream_count, n_tokens);
+    injected = ggml_reshape_2d(ctx, injected, hidden_size * stream_count, n_tokens);
     return ggml_add(ctx, hyper_input, injected);
 }
 
@@ -275,9 +276,8 @@ qwen4exp_ple_gate_result qwen4exp_build_ple_gate(
     ggml_tensor * value = value_projected;
     value = ggml_reshape_3d(ctx, value, hidden_size, 1, n_tokens);
     value = ggml_repeat_4d(ctx, value, hidden_size, stream_count, n_tokens, 1);
-    gate = ggml_repeat_4d(ctx, gate, hidden_size, stream_count, n_tokens, 1);
-    ggml_tensor * gated = ggml_mul(ctx, gate, value);
-    gated = ggml_reshape_2d(ctx, ggml_cont(ctx, gated), hyper_size, n_tokens);
+    ggml_tensor * gated = ggml_mul(ctx, value, gate);
+    gated = ggml_reshape_2d(ctx, gated, hyper_size, n_tokens);
     ggml_tensor * normalized = qwen4exp_grouped_rms_norm(ctx, gated, conv_norm_weight,
             hidden_size, stream_count, rms_eps);
     if (trace) {
@@ -471,13 +471,26 @@ qwen4exp_qsa_selection_result qwen4exp_build_qsa_top_blocks(
     GGML_ASSERT(selected_blocks > 0 && selected_blocks <= n_blocks);
 
     ggml_tensor * query_2d = ggml_reshape_2d(ctx, query, head_dim, n_heads * n_queries);
-    ggml_tensor * scores = ggml_mul_mat(ctx, block_keys, query_2d);
-    scores = ggml_relu(ctx, scores);
-    scores = ggml_reshape_3d(ctx, scores, n_blocks, n_heads, n_queries);
-    scores = ggml_cont(ctx, ggml_permute(ctx, scores, 1, 0, 2, 3));
-    scores = ggml_sum_rows(ctx, scores);
-    scores = ggml_reshape_2d(ctx, scores, n_blocks, n_queries);
-    scores = ggml_scale(ctx, scores, 1.0f / std::sqrt(float(head_dim)));
+    ggml_tensor * scores = nullptr;
+    if (n_heads * n_queries > 8) {
+        // Compute [n_heads * n_queries, n_blocks] so heads occupy dim 0 and
+        // ggml_sum_rows reduces directly without a [n_heads, n_blocks, n_queries] permute+cont copy.
+        ggml_tensor * scores_t = ggml_mul_mat(ctx, query_2d, block_keys);
+        scores_t = ggml_relu(ctx, scores_t);
+        scores_t = ggml_reshape_3d(ctx, scores_t, n_heads, n_queries, n_blocks);
+        scores_t = ggml_sum_rows(ctx, scores_t);
+        scores_t = ggml_scale(ctx, scores_t, 1.0f / std::sqrt(float(head_dim)));
+        scores_t = ggml_reshape_2d(ctx, scores_t, n_queries, n_blocks);
+        scores = ggml_cont(ctx, ggml_transpose(ctx, scores_t));
+    } else {
+        scores = ggml_mul_mat(ctx, block_keys, query_2d);
+        scores = ggml_relu(ctx, scores);
+        scores = ggml_reshape_3d(ctx, scores, n_blocks, n_heads, n_queries);
+        scores = ggml_cont(ctx, ggml_permute(ctx, scores, 1, 0, 2, 3));
+        scores = ggml_sum_rows(ctx, scores);
+        scores = ggml_reshape_2d(ctx, scores, n_blocks, n_queries);
+        scores = ggml_scale(ctx, scores, 1.0f / std::sqrt(float(head_dim)));
+    }
     scores = ggml_add(ctx, scores, block_mask);
     ggml_tensor * top_blocks = ggml_cont(ctx, ggml_top_k(ctx, scores, selected_blocks));
     return { scores, top_blocks };
@@ -507,13 +520,17 @@ ggml_tensor * qwen4exp_build_qsa_block_token_indices(
     GGML_ASSERT(ctx && top_blocks && block_token_map);
     GGML_ASSERT(top_blocks->type == GGML_TYPE_I32);
     GGML_ASSERT(block_token_map->type == GGML_TYPE_I32);
+    GGML_ASSERT(block_token_map->ne[2] == 1 && block_token_map->ne[3] == 1);
+    GGML_ASSERT(top_blocks->ne[2] == 1 && top_blocks->ne[3] == 1);
     const int64_t selected_blocks = top_blocks->ne[0];
     const int64_t n_queries = top_blocks->ne[1];
     const int64_t compress_ratio = block_token_map->ne[0];
 
-    ggml_tensor * batched_map = ggml_repeat_4d(ctx, block_token_map,
-            compress_ratio, block_token_map->ne[1], n_queries, 1);
-    ggml_tensor * selected = ggml_get_rows(ctx, batched_map, top_blocks);
+    if (!ggml_is_contiguous(top_blocks)) {
+        top_blocks = ggml_cont(ctx, top_blocks);
+    }
+    ggml_tensor * flat_blocks = ggml_reshape_1d(ctx, top_blocks, selected_blocks * n_queries);
+    ggml_tensor * selected = ggml_get_rows(ctx, block_token_map, flat_blocks);
     return ggml_reshape_2d(ctx, selected, compress_ratio * selected_blocks, n_queries);
 }
 
@@ -542,9 +559,7 @@ ggml_tensor * qwen4exp_build_qsa_mask_union(
     if (tail_mask->type  != GGML_TYPE_F32) tail_mask  = ggml_cast(ctx, tail_mask,  GGML_TYPE_F32);
     ggml_tensor * block_selected = ggml_exp(ctx, block_mask);
     ggml_tensor * tail_selected  = ggml_exp(ctx, tail_mask);
-    ggml_tensor * enabled = ggml_repeat_4d(ctx, tail_enabled,
-            tail_mask->ne[0], tail_mask->ne[1], tail_mask->ne[2], tail_mask->ne[3]);
-    tail_selected = ggml_mul(ctx, tail_selected, enabled);
+    tail_selected = ggml_mul(ctx, tail_selected, tail_enabled);
     ggml_tensor * selected = ggml_clamp(ctx,
             ggml_add(ctx, block_selected, tail_selected), 0.0f, 1.0f);
     return ggml_log(ctx, selected);

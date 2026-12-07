@@ -49,8 +49,41 @@ def canonical_hash(value: dict[str, Any]) -> str:
 
 
 def load_spec(path: Path) -> dict[str, Any]:
-    spec = json.loads(path.read_text(encoding="utf-8"))
+    with path.open("rb") as handle:
+        raw = handle.read((1 << 20) + 1)
+    if len(raw) > (1 << 20):
+        raise ValueError(f"workload spec exceeds 1 MiB: {path}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"workload spec is not valid UTF-8: {path}") from error
+
+    def _reject_constant(name: str) -> Any:
+        raise ValueError(f"non-finite JSON number {name} is not allowed")
+
+    def _finite_float(value: str) -> float:
+        number = float(value)
+        if number != number or number in (float('inf'), float('-inf')):
+            raise ValueError(f"non-finite JSON number: {value}")
+        return number
+
+    def _reject_duplicate(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        seen: set[str] = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise ValueError(f"duplicate JSON member: {key}")
+            seen.add(key)
+        return dict(pairs)
+
+    try:
+        spec = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float, object_pairs_hook=_reject_duplicate)
+    except ValueError as error:
+        raise ValueError(f"invalid workload spec JSON: {error}") from error
+    if not isinstance(spec, dict):
+        raise ValueError("workload spec top level must be a JSON object")
     expected = spec.get("workload_sha256")
+    if not isinstance(expected, str) or len(expected) != 64 or expected != expected.lower() or any(c not in "0123456789abcdef" for c in expected):
+        raise ValueError("workload_sha256 must be a lowercase 64-hex string")
     payload = {key: value for key, value in spec.items() if key != "workload_sha256"}
     actual = canonical_hash(payload)
     if expected != actual:
@@ -156,11 +189,63 @@ def build_strata_plan(spec: dict[str, Any], *, phase: str, kv_policy: str, mtp: 
 
 def strata_engine_config(plan: dict[str, Any], *, log_path: Path | None = None) -> dict[str, Any]:
     """The exact config the benchmark hands to serve/server.py for this toggle set."""
-    config = dict(plan["config_template"])
-    config["args"] = list(plan["engine_args"])
-    config["port"] = plan["runtime"]["port"]
+    import copy
+    import math
+    if not isinstance(plan, dict):
+        raise ValueError("plan must be a dict")
+    template = plan.get("config_template")
+    if not isinstance(template, dict):
+        raise ValueError("config_template must be a dict")
+    runtime = plan.get("runtime")
+    if not isinstance(runtime, dict):
+        raise ValueError("runtime must be a dict")
+    engine_args = plan.get("engine_args")
+    if not isinstance(engine_args, (list, tuple)):
+        raise ValueError("engine_args must be a list or tuple of strings")
+    for arg in engine_args:
+        if not isinstance(arg, str) or "\0" in arg:
+            raise ValueError("engine_args entries must be strings without NUL")
+    port = runtime.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError("runtime.port must be an integer in 1..65535")
+
+    def _validate_json_tree(node: Any, seen: set[int]) -> None:
+        if isinstance(node, dict):
+            if id(node) in seen:
+                raise ValueError("config_template contains a cycle")
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    raise ValueError("config_template dict keys must be strings")
+                _validate_json_tree(value, seen | {id(node)})
+        elif isinstance(node, list):
+            if id(node) in seen:
+                raise ValueError("config_template contains a cycle")
+            for item in node:
+                _validate_json_tree(item, seen | {id(node)})
+        elif node is None or isinstance(node, (bool, int, str)):
+            pass
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                raise ValueError("config_template floats must be finite")
+        else:
+            raise ValueError("config_template contains a non-JSON type")
+
+    _validate_json_tree(template, set())
+
+    config = copy.deepcopy(template)
+    config["args"] = list(engine_args)
+    config["port"] = port
     if log_path is not None:
-        config["log"] = str(log_path)
+        if isinstance(log_path, (str, os.PathLike)):
+            try:
+                text = os.fspath(log_path)
+            except TypeError as error:
+                raise ValueError("log_path must yield a string") from error
+            if not isinstance(text, str) or "\0" in text:
+                raise ValueError("log_path must be a str or PathLike without NUL")
+            config["log"] = text
+        else:
+            raise ValueError("log_path must be a str or PathLike")
     return config
 
 
@@ -390,10 +475,51 @@ def parse_strata_metrics(payload: str | None) -> dict[str, Any]:
         body = json.loads(payload)
     except ValueError:
         return {}
+    if not isinstance(body, dict):
+        return {}
+    if body.get("error") is not None:
+        return {}
+
+    def _is_count(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    def _is_measurement(value: Any) -> bool:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            number = float(value)
+        except OverflowError:
+            return False
+        return number >= 0.0 and number == number and number not in (float('inf'), float('-inf'))
+
     metrics: dict[str, Any] = {}
-    for key in ("usage", "timings"):
-        if isinstance(body.get(key), dict):
-            metrics[key] = body[key]
+    usage = body.get("usage")
+    if isinstance(usage, dict):
+        valid = True
+        for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            if field in usage and not _is_count(usage[field]):
+                valid = False
+                break
+        if valid and all(field in usage for field in ("prompt_tokens", "completion_tokens", "total_tokens")):
+            if usage["prompt_tokens"] + usage["completion_tokens"] != usage["total_tokens"]:
+                valid = False
+        if valid:
+            metrics["usage"] = usage
+    timings = body.get("timings")
+    if isinstance(timings, dict):
+        valid = True
+        for field in ("prompt_n", "predicted_n", "cache_n"):
+            if field in timings and not _is_count(timings[field]):
+                valid = False
+                break
+        if valid:
+            for field in ("prompt_ms", "predicted_ms", "prompt_per_token_ms", "prompt_per_second",
+                          "predicted_per_token_ms", "predicted_per_second"):
+                if field in timings and not _is_measurement(timings[field]):
+                    valid = False
+                    break
+        if valid:
+            metrics["timings"] = timings
     return metrics
 
 
