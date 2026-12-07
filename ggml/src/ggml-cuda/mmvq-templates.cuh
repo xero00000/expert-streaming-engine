@@ -484,6 +484,18 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
     const int n_tokens_moe, const uint64_t nb1_tok, const uint64_t nb2_tok, const uint64_t ids_nb1) {
 
     const int token_idx = threadIdx.y;
+    constexpr bool use_smem_grid = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
+    constexpr int smem_grid_n = type == GGML_TYPE_IQ3_XXS ? 256 : (type == GGML_TYPE_IQ3_S ? 512 : 1);
+    __shared__ uint32_t s_grid[smem_grid_n];
+    if constexpr (use_smem_grid) {
+        const int flat_tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        const int flat_nth = blockDim.y * WARP_SIZE;
+        const uint32_t * g_src = type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+        for (int idx = flat_tid; idx < smem_grid_n; idx += flat_nth) {
+            s_grid[idx] = g_src[idx];
+        }
+        __syncthreads();
+    }
     if (token_idx >= n_tokens_moe) {
         return;
     }
@@ -520,7 +532,13 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
     for (int kbx = sub_lane / threads_per_block_x; kbx < blocks_per_row_x; kbx += blocks_per_subwarp) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (sub_lane % threads_per_block_x);
-        tmp += vec_dot_q_cuda(cx, &y[kby], row_clamped * blocks_per_row_x + kbx, kqs);
+        if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            tmp += vec_dot_iq3_xxs_q8_1_grid(cx, &y[kby], row_clamped * blocks_per_row_x + kbx, kqs, s_grid);
+        } else if constexpr (type == GGML_TYPE_IQ3_S) {
+            tmp += vec_dot_iq3_s_q8_1_grid(cx, &y[kby], row_clamped * blocks_per_row_x + kbx, kqs, s_grid);
+        } else {
+            tmp += vec_dot_q_cuda(cx, &y[kby], row_clamped * blocks_per_row_x + kbx, kqs);
+        }
     }
 
 #pragma unroll
@@ -547,6 +565,18 @@ static __global__ void fused_mul_mat_vec_q_moe(
     ggml_unary_op unary_op, float limit) {
 
     const int token_idx = threadIdx.y;
+    constexpr bool use_smem_grid = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
+    constexpr int smem_grid_n = type == GGML_TYPE_IQ3_XXS ? 256 : (type == GGML_TYPE_IQ3_S ? 512 : 1);
+    __shared__ uint32_t s_grid[smem_grid_n];
+    if constexpr (use_smem_grid) {
+        const int flat_tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        const int flat_nth = blockDim.y * WARP_SIZE;
+        const uint32_t * g_src = type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+        for (int idx = flat_tid; idx < smem_grid_n; idx += flat_nth) {
+            s_grid[idx] = g_src[idx];
+        }
+        __syncthreads();
+    }
     if (token_idx >= n_tokens_moe) {
         return;
     }
@@ -584,8 +614,16 @@ static __global__ void fused_mul_mat_vec_q_moe(
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
             const int row = min(row0 + i, nrows_x - 1) * blocks_per_row_x + kbx;
-            tmp_u[i] += vec_dot_q_cuda(cx_u, &y[kby], row, kqs);
-            tmp_g[i] += vec_dot_q_cuda(cx_g, &y[kby], row, kqs);
+            if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                tmp_u[i] += vec_dot_iq3_xxs_q8_1_grid(cx_u, &y[kby], row, kqs, s_grid);
+                tmp_g[i] += vec_dot_iq3_xxs_q8_1_grid(cx_g, &y[kby], row, kqs, s_grid);
+            } else if constexpr (type == GGML_TYPE_IQ3_S) {
+                tmp_u[i] += vec_dot_iq3_s_q8_1_grid(cx_u, &y[kby], row, kqs, s_grid);
+                tmp_g[i] += vec_dot_iq3_s_q8_1_grid(cx_g, &y[kby], row, kqs, s_grid);
+            } else {
+                tmp_u[i] += vec_dot_q_cuda(cx_u, &y[kby], row, kqs);
+                tmp_g[i] += vec_dot_q_cuda(cx_g, &y[kby], row, kqs);
+            }
         }
     }
 
