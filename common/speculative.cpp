@@ -2242,6 +2242,11 @@ bool common_speculative_prepare_mtp_runtime(
     params.cparams_dft.mtp         = true;
     params.cparams_dft.mtp_op_type = MTP_OP_WARMUP;
     params.cparams_dft.embeddings  = true;
+    // MTP requests logits for at most one token per sequence (never the full ubatch),
+    // so capping worst_case_tokens avoids reserving a full-ubatch vocab logits arena in VRAM.
+    if (params.cparams_dft.worst_case_tokens <= 0) {
+        params.cparams_dft.worst_case_tokens = std::max<int32_t>(1, (int32_t) params.cparams_dft.n_seq_max);
+    }
 
     return true;
 }

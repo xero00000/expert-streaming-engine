@@ -126,10 +126,11 @@ static __device__ void k_mul_mat_vec_q(
         const int kqs = vdr * (tid % (qi/vdr));
 
 #pragma unroll
-        for (int j = 0; j < ncols_y; ++j) {
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            const int row_kbx = min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*blocks_per_col_y + kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs);
+            for (int j = 0; j < ncols_y; ++j) {
+                tmp[j][i] += vec_dot_q_cuda(vx, &y[j*blocks_per_col_y + kby], row_kbx, kqs);
             }
         }
     }
@@ -237,11 +238,12 @@ static __device__ void k_fused_mul_mat_vec_q(
         const int kqs = vdr * (tid % (qi/vdr));
 
 #pragma unroll
-        for (int j = 0; j < ncols_y; ++j) {
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            const int row_kbx = min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_u[j][i] += vec_dot_q_cuda(vup  , &y[j*blocks_per_col_y + kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs);
-                tmp_g[j][i] += vec_dot_q_cuda(vgate, &y[j*blocks_per_col_y + kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs);
+            for (int j = 0; j < ncols_y; ++j) {
+                tmp_u[j][i] += vec_dot_q_cuda(vup  , &y[j*blocks_per_col_y + kby], row_kbx, kqs);
+                tmp_g[j][i] += vec_dot_q_cuda(vgate, &y[j*blocks_per_col_y + kby], row_kbx, kqs);
             }
         }
     }
