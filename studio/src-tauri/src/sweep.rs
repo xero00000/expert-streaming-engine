@@ -1007,7 +1007,14 @@ mod tests {
         assert!(kv_memory_rank("q8_0") < kv_memory_rank("f16"));
     }
 
-    fn make_trial(phase: &str, context: u64, kv_type: &str, batch_size: u32, tps: Option<f64>, elapsed: f64) -> TrialResult {
+    fn make_trial(
+        phase: &str,
+        context: u64,
+        kv_type: &str,
+        batch_size: u32,
+        tps: Option<f64>,
+        elapsed: f64,
+    ) -> TrialResult {
         TrialResult {
             phase: phase.into(),
             context,
@@ -1063,7 +1070,10 @@ mod tests {
     #[test]
     fn max_safe_context_prefers_larger_context_then_lower_kv_memory_and_ignores_capacity_phase() {
         let cap_q8 = make_trial("capacity", 65536, "q8_0", 512, None, 4.0);
-        let mut status = make_status("max-safe-context", make_trial("tuning", 58880, "q8_0", 512, Some(110.0), 12.0));
+        let mut status = make_status(
+            "max-safe-context",
+            make_trial("tuning", 58880, "q8_0", 512, Some(110.0), 12.0),
+        );
         status.results.insert(0, cap_q8);
         let q4_safer = make_trial("tuning", 58880, "q4_0", 512, Some(108.0), 12.0);
         let f16_heavier = make_trial("tuning", 58880, "f16", 512, Some(120.0), 12.0);

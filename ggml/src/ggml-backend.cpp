@@ -487,10 +487,10 @@ GGML_CALL static ggml_backend_t ggml_backend_reg_cpu_init(const char * params, v
 
 #ifdef GGML_USE_CUDA
 extern "C" GGML_CALL void ggml_backend_cuda_reg_devices(void);
-extern "C" GGML_CALL bool ggml_backend_is_cuda(ggml_backend_t backend);
-extern "C" GGML_CALL int ggml_backend_cuda_get_device(ggml_backend_t backend);
-extern "C" GGML_CALL ggml_backend_t ggml_backend_cuda_init(int device, const void * params, const void * model);
-extern "C" GGML_CALL void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
+extern "C" GGML_API GGML_CALL bool ggml_backend_is_cuda(ggml_backend_t backend);
+extern "C" GGML_API GGML_CALL int ggml_backend_cuda_get_device(ggml_backend_t backend);
+extern "C" GGML_API GGML_CALL ggml_backend_t ggml_backend_cuda_init(int device, const void * params, const void * model);
+extern "C" GGML_API GGML_CALL void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
 #endif
 #ifdef GGML_USE_SYCL
 extern "C" void ggml_backend_sycl_reg_devices(void);
