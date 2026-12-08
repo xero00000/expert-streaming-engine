@@ -17,7 +17,8 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
     ggml_tensor * Q = dst->src[0];
     ggml_tensor * K = dst->src[1];
     ggml_tensor * V = dst->src[2];
-    if (Q->ne[0] == 512 && V->ne[0] == 512 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
+    if (Q->ne[0] == 512 && V->ne[0] == 512 && K->type == V->type &&
+            (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0)) {
         ggml_cuda_flash_attn_ext_vec_f32_512(ctx, dst);
         return;
     }
@@ -73,6 +74,7 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
     FATTN_VEC_F32_CASE(128, GGML_TYPE_F16,  GGML_TYPE_F16)
 
     FATTN_VEC_F32_CASE(256, GGML_TYPE_F16, GGML_TYPE_F16)
+    FATTN_VEC_F32_CASE(256, GGML_TYPE_Q4_0,GGML_TYPE_Q4_0)
     FATTN_VEC_F32_CASE(256, GGML_TYPE_Q8_0,GGML_TYPE_Q8_0)
 
     FATTN_VEC_F32_CASE(128, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL)
@@ -94,6 +96,7 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
     FATTN_VEC_F32_CASE( 64, GGML_TYPE_F16, GGML_TYPE_F16)
     FATTN_VEC_F32_CASE(128, GGML_TYPE_F16, GGML_TYPE_F16)
     FATTN_VEC_F32_CASE(256, GGML_TYPE_F16, GGML_TYPE_F16)
+    FATTN_VEC_F32_CASE(256, GGML_TYPE_Q4_0,GGML_TYPE_Q4_0)
     FATTN_VEC_F32_CASE(256, GGML_TYPE_Q8_0,GGML_TYPE_Q8_0)
 
     FATTN_VEC_F32_CASE(128, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL)
@@ -120,7 +123,8 @@ bool ggml_cuda_fattn_vec_f32_is_supported([[maybe_unused]] ggml_backend_cuda_con
     if (softcap != 0.f && K->ne[0] != 128 && K->ne[0] != 256 &&
             !(K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16)) return false;
     if (K->ne[0] == 512 && V->ne[0] == 512) {
-        return K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+        return K->type == V->type &&
+              (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0);
     }
     if (K->ne[0] != V->ne[0]) {
         const bool is_192_128 = K->ne[0] == 192 && V->ne[0] == 128;
@@ -143,7 +147,7 @@ bool ggml_cuda_fattn_vec_f32_is_supported([[maybe_unused]] ggml_backend_cuda_con
                V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1 || V->type == GGML_TYPE_Q8_0);
     }
     if (K->ne[0] == 256) {
-        return K->type == V->type && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0);
+        return K->type == V->type && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0);
     }
     if (K->ne[0] != 128 || V->ne[0] != 128) return false;
     if ((K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1 || K->type == GGML_TYPE_Q5_0 || K->type == GGML_TYPE_Q5_1 ||
@@ -170,7 +174,7 @@ bool ggml_cuda_fattn_vec_f32_is_supported([[maybe_unused]] ggml_backend_cuda_con
         return K->type == GGML_TYPE_F16;
     }
     if (K->ne[0] == 256) {
-        return K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0;
+        return K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0;
     }
     return false;
 #endif

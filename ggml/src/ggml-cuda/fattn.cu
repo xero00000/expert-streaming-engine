@@ -249,6 +249,20 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     int gqa_ratio = Q->ne[2] / K->ne[2];
 
+    static const bool disable_vec_qkv_fa = []() {
+        const char * e = std::getenv("ESE_CUDA_DISABLE_VEC_QKV_FA");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+
+    const bool qkv_vec_eligible = !disable_vec_qkv_fa && Q->ne[1] == 1 &&
+        K->type == V->type && ggml_is_quantized(K->type) &&
+        K->ne[0] == V->ne[0] && ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
+    if (qkv_vec_eligible && K->ne[0] == 512 &&
+            (ggml_nrows(K) < 2048 || !cp_async_available(cc))) {
+        ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
+        return;
+    }
+
     if (!ggml_cuda_fattn_stable_batch_enabled() &&
             new_mma_available(cc) && K->ne[0] == 128 && V->ne[0] == 128 && Q->ne[0] == 128 && Q->ne[1] == 1 &&
             (gqa_ratio == 12 || gqa_ratio == 6 || gqa_ratio == 10 || gqa_ratio == 5)) {
@@ -273,7 +287,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     //const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && cc < CC_ADA_LOVELACE && !mma_needs_data_conversion;
     const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && !(Q->ne[1] == 1 && n_swa > 0 && K->ne[0] == V->ne[0]);
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && K->ne[0] == V->ne[0] && Q->ne[0] % (2*WARP_SIZE) == 0;
-    if (Q->ne[1] == 1 && can_use_vector_kernel && !mma_faster_for_bs1 && !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+    if (Q->ne[1] == 1 && can_use_vector_kernel && !mma_faster_for_bs1 &&
+            ((!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) || qkv_vec_eligible)) {
         ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         return;
     }
