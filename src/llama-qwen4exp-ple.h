@@ -106,6 +106,13 @@ public:
 
 
     std::array<uint64_t, 16> accept(int32_t seq_id, int64_t position, uint32_t token_id, bool allow_coincident = false);
+    // In-place transactional staging for decode batches: avoids O(N) deep-copy
+    // of the entire token map on every decode step while preserving exact
+    // rollback semantics when llama_set_inputs or llama_graph_compute fails.
+    void stage_begin(size_t expected_tokens = 0);
+    std::array<uint64_t, 16> stage_accept(int32_t seq_id, int64_t position, uint32_t token_id, bool allow_coincident = false);
+    void stage_commit() noexcept;
+    void stage_abort() noexcept;
     void remove(int32_t seq_id, int64_t p0, int64_t p1);
     void copy(int32_t src_seq_id, int32_t dst_seq_id, int64_t p0, int64_t p1);
     void add(int32_t seq_id, int64_t p0, int64_t p1, int64_t delta);
@@ -131,9 +138,19 @@ private:
                 llama_memory::metadata_allocator<std::pair<const int64_t, token_entry>>> tokens;
         qwen4exp_ple_hasher hasher;
         int64_t max_position = -1;
+        bool monotonic_positions = true;
+    };
+
+    struct staged_sequence_undo {
+        int32_t seq_id = 0;
+        bool created = false;
+        qwen4exp_ple_hasher prev_hasher;
+        int64_t prev_max_position = -1;
+        bool prev_monotonic_positions = true;
     };
 
     qwen4exp_ple_sequence_state(const qwen4exp_ple_sequence_state & other, uint64_t budget);
+    void rebuild_hasher(sequence & state);
     void rebuild(sequence & state);
     void swap(qwen4exp_ple_sequence_state & other) noexcept;
 
@@ -141,4 +158,6 @@ private:
     std::shared_ptr<llama_memory::allocation_state> memory_;
     std::unordered_map<int32_t, sequence, std::hash<int32_t>, std::equal_to<int32_t>,
             llama_memory::metadata_allocator<std::pair<const int32_t, sequence>>> sequences_;
+    std::vector<staged_sequence_undo> staged_sequences_;
+    std::vector<std::pair<int32_t, int64_t>> staged_tokens_;
 };

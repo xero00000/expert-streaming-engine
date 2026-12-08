@@ -139,6 +139,7 @@ public:
     virtual read_backend backend() const = 0;
     virtual void read(uint64_t offset, void * destination, size_t length) const = 0;
     virtual void read_many(const std::vector<read_request> & requests) const;
+    virtual void read_many_small(const read_request * requests, size_t count) const;
     // Best-effort storage advice, with no payload allocation or cache admission.
     virtual bool advise_will_need(uint64_t, uint64_t) const { return false; }
 };
@@ -159,6 +160,7 @@ public:
     read_backend backend() const override;
     void read(uint64_t offset, void * destination, size_t length) const override;
     void read_many(const std::vector<read_request> & requests) const override;
+    void read_many_small(const read_request * requests, size_t count) const override;
     bool advise_will_need(uint64_t offset, uint64_t length) const override;
     // Best-effort Linux page-cache control for reproducible cold benchmarks.
     // Throws if the requested range is invalid or the kernel rejects the hint.

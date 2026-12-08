@@ -348,6 +348,50 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 block_output, ffn_gr.injection_weights, hidden_size, stream_count);
         cb(hidden, "qwen4exp_layer_output", il);
         ggml_build_forward_expand(gf, hidden);
+
+        if (!is_mtp && il + 1 < il_end &&
+            lctx.cparams.cb_eval == nullptr &&
+            hidden->type == GGML_TYPE_F32 &&
+            layer.qwen4exp_hc_ffn_norm != nullptr &&
+            model.layers[il + 1].qwen4exp_hc_attn_norm != nullptr &&
+            layer.qwen4exp_hc_ffn_norm->buffer != nullptr &&
+            model.layers[il + 1].qwen4exp_hc_attn_norm->buffer != nullptr) {
+            const char * explicit_env = std::getenv("ESE_QWEN4EXP_EXPERT_F32");
+            const bool explicit_f32 = explicit_env && std::strcmp(explicit_env, "1") == 0;
+            const char * wire_env = std::getenv("ESE_QWEN4EXP_WIRE");
+            // Compress inter-GPU hidden activations with Q8_0 during large prefills
+            // (n_tokens >= 128) to cut PCIe host-bounce traffic ~3.7x while keeping
+            // short prompts and decode (n_tokens < 128) bit-exact F32 by default.
+            ggml_type wire_type = (!explicit_f32 && n_tokens >= 128) ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
+            if (!explicit_f32 && wire_env) {
+                if (std::strcmp(wire_env, "off") == 0 || std::strcmp(wire_env, "f32") == 0 || std::strcmp(wire_env, "0") == 0) {
+                    wire_type = GGML_TYPE_F32;
+                } else if (std::strcmp(wire_env, "q8_0") == 0) {
+                    wire_type = GGML_TYPE_Q8_0;
+                } else if (std::strcmp(wire_env, "f16") == 0) {
+                    wire_type = GGML_TYPE_F16;
+                } else if (std::strcmp(wire_env, "bf16") == 0) {
+                    wire_type = GGML_TYPE_BF16;
+                }
+            }
+            if (wire_type != GGML_TYPE_F32) {
+                const int b_src_idx = ggml_backend_sched_get_backend_idx(lctx.sched, layer.qwen4exp_hc_ffn_norm->buffer);
+                const int b_dst_idx = ggml_backend_sched_get_backend_idx(lctx.sched, model.layers[il + 1].qwen4exp_hc_attn_norm->buffer);
+                if (b_src_idx >= 0 && b_dst_idx >= 0 && b_src_idx != b_dst_idx) {
+                    ggml_backend_t b_src = ggml_backend_sched_get_backend(lctx.sched, b_src_idx);
+                    ggml_backend_t b_dst = ggml_backend_sched_get_backend(lctx.sched, b_dst_idx);
+                    if (b_src && b_dst && !ggml_backend_is_cpu(b_src) && !ggml_backend_is_cpu(b_dst)) {
+                        ggml_tensor * wire = ggml_cast(ctx0, hidden, wire_type);
+                        ggml_backend_sched_set_tensor_backend(lctx.sched, wire, b_src);
+                        ggml_build_forward_expand(gf, wire);
+                        ggml_tensor * unpacked = ggml_cast(ctx0, wire, GGML_TYPE_F32);
+                        ggml_backend_sched_set_tensor_backend(lctx.sched, unpacked, b_dst);
+                        ggml_build_forward_expand(gf, unpacked);
+                        hidden = unpacked;
+                    }
+                }
+            }
+        }
     }
 
     if (lctx.cparams.mtp && hparams.nextn_predict_layers > 0) {

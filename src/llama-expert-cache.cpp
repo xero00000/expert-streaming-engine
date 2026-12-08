@@ -114,6 +114,12 @@ void source::read_many(const std::vector<read_request> & requests) const {
     }
 }
 
+void source::read_many_small(const read_request * requests, size_t count) const {
+    for (size_t i = 0; i < count; ++i) {
+        read(requests[i].offset, requests[i].destination, requests[i].length);
+    }
+}
+
 descriptor::descriptor(descriptor_spec spec, uint64_t bytes) :
     key_(spec.key),
     ggml_type_(spec.ggml_type),
@@ -331,7 +337,32 @@ struct file_source::impl {
     }
 
     void read_many(const std::vector<source::read_request> & requests) const {
-        for (const source::read_request & request : requests) {
+        read_many_ptr(requests.data(), requests.size(), false);
+    }
+
+    void read_many_small(const source::read_request * requests, size_t count) const {
+        read_many_ptr(requests, count, true);
+    }
+
+    void read_exact_pread(uint64_t offset, void * destination, size_t length) const {
+#if defined(__linux__)
+        size_t completed = 0;
+        while (completed < length) {
+            const size_t chunk = std::min(length - completed, size_t(SSIZE_MAX));
+            const ssize_t result = ::pread(fd, static_cast<uint8_t *>(destination) + completed, chunk,
+                    off_t(offset + completed));
+            if (result < 0 && errno == EINTR) continue;
+            if (result <= 0) throw std::runtime_error("pread failed for expert source: " + std::string(std::strerror(errno)));
+            completed += size_t(result);
+        }
+#else
+        read_exact(offset, destination, length);
+#endif
+    }
+
+    void read_many_ptr(const source::read_request * requests, size_t total, bool avoid_mmap_faults) const {
+        for (size_t i = 0; i < total; ++i) {
+            const source::read_request & request = requests[i];
             uint64_t end = 0;
             if (!checked_add_u64(request.offset, request.length, end) || end > source_size) {
                 throw std::out_of_range("expert file batch read is outside source bounds");
@@ -340,18 +371,31 @@ struct file_source::impl {
                 throw std::invalid_argument("expert file batch read destination cannot be null");
             }
         }
-        if (requests.empty()) return;
+        if (total == 0) return;
 #if defined(__linux__)
         if (source_backend != read_backend::io_uring) {
-            for (const source::read_request & request : requests) {
-                read_exact(request.offset, request.destination, request.length);
+            // For large mmap files (> 64 MiB), small random reads incur ~2.5-3.5 us
+            // of minor PTE page faults per read via memcpy, whereas pread copies
+            // directly from the same kernel page cache with zero PTE faults.
+            const bool use_pread = avoid_mmap_faults &&
+                source_backend == read_backend::mmap &&
+                fd >= 0 &&
+                source_size > (64ULL << 20);
+            for (size_t i = 0; i < total; ++i) {
+                const source::read_request & request = requests[i];
+                if (request.length == 0) continue;
+                if (use_pread) {
+                    read_exact_pread(request.offset, request.destination, request.length);
+                } else {
+                    read_exact(request.offset, request.destination, request.length);
+                }
             }
             return;
         }
-        for (const source::read_request & request : requests) {
-            if (request.length > UINT_MAX) {
-                for (const source::read_request & fallback : requests) {
-                    read_exact(fallback.offset, fallback.destination, fallback.length);
+        for (size_t i = 0; i < total; ++i) {
+            if (requests[i].length > UINT_MAX) {
+                for (size_t j = 0; j < total; ++j) {
+                    read_exact(requests[j].offset, requests[j].destination, requests[j].length);
                 }
                 return;
             }
@@ -360,8 +404,8 @@ struct file_source::impl {
         std::lock_guard<std::mutex> lock(ring_mutex);
         const unsigned batch_limit = std::min<unsigned>(ring_entries, 64u);
         size_t first = 0;
-        while (first < requests.size()) {
-            const unsigned count = unsigned(std::min<size_t>(batch_limit, requests.size() - first));
+        while (first < total) {
+            const unsigned count = unsigned(std::min<size_t>(batch_limit, total - first));
             const unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
             for (unsigned index = 0; index < count; ++index) {
                 const unsigned ring_index = (tail + index) & *sq_mask;
@@ -435,6 +479,8 @@ struct file_source::impl {
         }
 #else
         (void) requests;
+        (void) total;
+        (void) avoid_mmap_faults;
 #endif
     }
 
@@ -484,6 +530,9 @@ read_backend file_source::backend() const { return impl_->source_backend; }
 void file_source::read(uint64_t offset, void * destination, size_t length) const { impl_->read_exact(offset, destination, length); }
 void file_source::read_many(const std::vector<read_request> & requests) const {
     impl_->read_many(requests);
+}
+void file_source::read_many_small(const read_request * requests, size_t count) const {
+    impl_->read_many_small(requests, count);
 }
 bool file_source::advise_will_need(uint64_t offset, uint64_t length) const {
     if (offset > size() || length > size() - offset) throw std::out_of_range("expert advice outside source");
