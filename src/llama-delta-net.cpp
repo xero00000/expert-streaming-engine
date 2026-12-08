@@ -6,6 +6,9 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -15,6 +18,50 @@
 static bool qwen4exp_delta_net_explicit_f32() {
     const char * value = std::getenv("ESE_QWEN4EXP_EXPERT_F32");
     return value && std::strcmp(value, "1") == 0;
+}
+
+bool llama_qwen4exp_can_defer_ssm(const llama_kv_cache & kv, const llama_hparams & hparams,
+        llama_seq_id seq_id, int prefix_offset, int64_t n_tok) {
+#ifndef GGML_USE_CUDA
+    GGML_UNUSED(kv); GGML_UNUSED(hparams); GGML_UNUSED(seq_id); GGML_UNUSED(prefix_offset); GGML_UNUSED(n_tok);
+    return false;
+#else
+    static const bool disable_deferred = []() {
+        const char * e = std::getenv("ESE_CUDA_DISABLE_DELTANET_DEFERRED_REPLAY");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    if (disable_deferred) {
+        return false;
+    }
+    if (prefix_offset != 0 || n_tok < 2 || n_tok > 8) {
+        return false;
+    }
+    if (hparams.ssm_d_state != 128 || hparams.ssm_dt_rank == 0 ||
+            hparams.ssm_d_inner / hparams.ssm_dt_rank != 128) {
+        return false;
+    }
+    if (kv.ckpt.qwen4exp_prefix_ssm.empty() || kv.ckpt.qwen4exp_prefix_ssm.size() != kv.s_l.size()) {
+        return false;
+    }
+    auto is_cuda_dev_buf = [](ggml_backend_buffer_t buf) -> bool {
+        if (!buf || ggml_backend_buffer_is_host(buf)) return false;
+        const char * name = ggml_backend_buft_name(ggml_backend_buffer_get_type(buf));
+        return name && std::strncmp(name, "CUDA", 4) == 0;
+    };
+    bool has_any = false;
+    for (size_t il = 0; il < kv.s_l.size(); ++il) {
+        const auto * sl = kv.s_l[il];
+        if (!sl) continue;
+        const auto * p_ssm = kv.ckpt.qwen4exp_prefix_ssm[il];
+        if (sl->extra || !is_cuda_dev_buf(sl->buffer) ||
+                !p_ssm || !is_cuda_dev_buf(p_ssm->buffer) ||
+                p_ssm->ne[1] < 2 || seq_id < 0 || seq_id >= p_ssm->ne[2]) {
+            return false;
+        }
+        has_any = true;
+    }
+    return has_any;
+#endif
 }
 
 #define QWEN3NEXT_CHUNK_SIZE 64
@@ -418,7 +465,8 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
         int64_t state_seq_id_local, uint32_t qnext_state_slots, bool reset_state_local,
         float eps_norm, int repeat_type, int il, const llm_build_cb & cb, ggml_cgraph * gf,
         ggml_tensor * per_step_ckpt, ggml_tensor * per_step_conv, bool qwen4exp_l2,
-        ggml_tensor * prefix_destination, ggml_tensor * ple_prefix_states, ggml_tensor * rda_delta) {
+        ggml_tensor * prefix_destination, ggml_tensor * ple_prefix_states, ggml_tensor * rda_delta,
+        ggml_tensor * deferred_ssm_dst) {
     const int64_t key_dim        = head_k_dim * num_k_heads;
     const int64_t value_dim      = head_v_dim * num_v_heads;
     const int64_t conv_dim       = key_dim * 2 + value_dim;
@@ -539,13 +587,19 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
 
     auto [output, new_state] = build_fused_delta_net(ctx0, q_conv, k_conv, v_conv, gate, beta, state, il, cb, repeat_type,
             per_step_ckpt);
+    if (deferred_ssm_dst != nullptr) {
+        GGML_ASSERT(new_state->view_src && new_state->view_src->op == GGML_OP_DELTA_NET);
+        new_state->view_src->op_params[1] = 1;
+    }
 
     cb(output, "attn_output", il);
     cb(new_state, "new_state", il);
 
     ggml_tensor * new_ssm_flat  = ggml_reshape_2d(ctx0, new_state, ssm_state_dim, 1);
-    ggml_tensor * ssm_dst        = ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
-            conv_state_dim * ggml_element_size(state_dst));
+    ggml_tensor * ssm_dst       = deferred_ssm_dst != nullptr
+        ? deferred_ssm_dst
+        : ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
+                conv_state_dim * ggml_element_size(state_dst));
 
     // expand this one first: ggml_delta_net_find_state_cpy() matches this copy only while nothing
     // but view no-ops stands between it and the op, and the backends then write the slot directly
@@ -873,6 +927,7 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear_core(
     const int prefix_offset = kv_self.ckpt.qwen4exp_prefix_offset(state_seq_id);
     const bool direct_prefix = prefix_offset >= 0 && !kv_self.ckpt.qwen4exp_prefix_ssm.empty();
     ggml_tensor * prefix_destination = nullptr;
+    ggml_tensor * deferred_ssm_dst   = nullptr;
     if (direct_prefix && n_tok > 1) {
         auto * p_ssm  = kv_self.ckpt.qwen4exp_prefix_ssm.at(il);
         auto * p_conv = kv_self.ckpt.qwen4exp_prefix_conv.at(il);
@@ -881,8 +936,17 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear_core(
         const int64_t conv_dim = p_conv->ne[0];
         GGML_ASSERT(prefix_offset + n_tok - 1 <= p_ssm->ne[1]);
         GGML_ASSERT(prefix_offset + n_tok <= p_conv->ne[1]);
-        per_step_ckpt = ggml_view_1d(ctx0, p_ssm, (n_tok - 1) * ssm_dim,
-                size_t(state_seq_id) * p_ssm->nb[2] + size_t(prefix_offset) * p_ssm->nb[1]);
+        const bool defer_ssm = !reset_state &&
+            llama_qwen4exp_can_defer_ssm(kv_self, hparams, (llama_seq_id) state_seq_id, prefix_offset, n_tok);
+        if (defer_ssm) {
+            per_step_ckpt = ggml_view_1d(ctx0, p_ssm, std::max<int64_t>(2, n_tok - 1) * ssm_dim,
+                    size_t(state_seq_id) * p_ssm->nb[2]);
+            deferred_ssm_dst = ggml_view_2d(ctx0, p_ssm, ssm_dim, 1, p_ssm->nb[1],
+                    size_t(state_seq_id) * p_ssm->nb[2]);
+        } else {
+            per_step_ckpt = ggml_view_1d(ctx0, p_ssm, (n_tok - 1) * ssm_dim,
+                    size_t(state_seq_id) * p_ssm->nb[2] + size_t(prefix_offset) * p_ssm->nb[1]);
+        }
         per_step_conv = ggml_view_1d(ctx0, p_conv, n_tok * conv_dim,
                 size_t(state_seq_id) * p_conv->nb[2] + size_t(prefix_offset) * p_conv->nb[1]);
         if (ple_prefix_states != nullptr) {
@@ -909,7 +973,7 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear_core(
             state_seq_id, state_slots, reset_state, hparams.f_norm_rms_eps,
             qwen4exp_repeat_type, il, cb, gf, per_step_ckpt, per_step_conv, true,
             prefix_destination,
-            prefix_destination ? ple_prefix_states : nullptr);
+            prefix_destination ? ple_prefix_states : nullptr, nullptr, deferred_ssm_dst);
     output = build_gated_output(lctx, ctx0, layer.ssm_norm, layer.ssm_out,
             output, z, head_v_dim, num_v_heads, n_tok, il, cb);
     if (inp_out_ids != nullptr) {

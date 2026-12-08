@@ -99,7 +99,8 @@ private:
             float eps_norm, int repeat_type, int il, const llm_build_cb & cb, ggml_cgraph * gf,
             ggml_tensor * per_step_ssm = nullptr, ggml_tensor * per_step_conv = nullptr,
             bool qwen4exp_l2 = false, ggml_tensor * prefix_destination = nullptr,
-            ggml_tensor * ple_prefix_states = nullptr, ggml_tensor * rda_delta = nullptr);
+            ggml_tensor * ple_prefix_states = nullptr, ggml_tensor * rda_delta = nullptr,
+            ggml_tensor * deferred_ssm_dst = nullptr);
 
     // gate_op selects the output gate: SiLU for the Qwen3-Next family, SIGMOID for qwen4exp
     static ggml_tensor * build_gated_output(llama_context & lctx, ggml_context * ctx0, ggml_tensor * ssm_norm, ggml_tensor * ssm_out,
@@ -113,3 +114,6 @@ private:
             ggml_tensor * mixed_input, ggml_tensor * inp_s_seq_qnext, ggml_tensor * inp_out_ids,
             uint32_t state_seq_id, bool reset_state, int il, const llm_build_cb & cb, ggml_tensor * ple_prefix_states = nullptr) const;
 };
+
+bool llama_qwen4exp_can_defer_ssm(const llama_kv_cache & kv, const llama_hparams & hparams,
+        llama_seq_id seq_id, int prefix_offset, int64_t n_tok);

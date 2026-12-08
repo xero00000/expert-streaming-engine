@@ -7970,6 +7970,97 @@ GGML_CALL bool ggml_backend_cuda_batch_d2d_copy_async(
     return true;
 }
 
+struct ggml_cuda_dn_replay_batch_args {
+    static constexpr int MAX_LAYERS = 64;
+    float       * states[MAX_LAYERS];
+    const float * logs[MAX_LAYERS];
+    int           count;
+    int           n_heads;
+    int           n_steps;
+};
+
+static __global__ void k_batch_delta_net_replay_f32(ggml_cuda_dn_replay_batch_args args) {
+    const int layer = blockIdx.y;
+    if (layer >= args.count) {
+        return;
+    }
+    constexpr int HEAD_DIM        = 128;
+    constexpr int num_warps       = 8;
+    constexpr int blocks_per_head = HEAD_DIM / num_warps;
+    const int head_idx = blockIdx.x / blocks_per_head;
+    const int sub_idx  = blockIdx.x % blocks_per_head;
+    const int warp_id  = threadIdx.x / WARP_SIZE;
+    const int lane     = threadIdx.x % WARP_SIZE;
+    const int row_out  = sub_idx * num_warps + warp_id;
+
+    float4 * row_ptr = reinterpret_cast<float4 *>(
+        args.states[layer] + (size_t(head_idx) * HEAD_DIM + row_out) * HEAD_DIM);
+    float4 s = row_ptr[lane];
+
+    const float * log_base = args.logs[layer];
+    for (int t = 0; t < args.n_steps; ++t) {
+        const float * log_head = log_base + (size_t(t) * args.n_heads + head_idx) * 260;
+        const float4 kv = reinterpret_cast<const float4 *>(log_head)[lane];
+        const float sv  = log_head[128 + row_out];
+        const float dec = log_head[256];
+        s.x = fminf(fmaxf(fmaf(dec, s.x, sv * kv.x), -1e6f), 1e6f);
+        s.y = fminf(fmaxf(fmaf(dec, s.y, sv * kv.y), -1e6f), 1e6f);
+        s.z = fminf(fmaxf(fmaf(dec, s.z, sv * kv.z), -1e6f), 1e6f);
+        s.w = fminf(fmaxf(fmaf(dec, s.w, sv * kv.w), -1e6f), 1e6f);
+    }
+    row_ptr[lane] = s;
+}
+
+GGML_CALL bool ggml_backend_cuda_batch_delta_net_replay_async(
+        ggml_backend_t backend,
+        const ggml_backend_buffer_t * state_bufs,
+        void * const * states,
+        const ggml_backend_buffer_t * log_bufs,
+        const void * const * logs,
+        int count,
+        int n_heads,
+        int n_steps) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !state_bufs || !states || !log_bufs || !logs ||
+            count <= 0 || n_heads <= 0 || n_steps <= 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    for (int i = 0; i < count; ++i) {
+        if (!state_bufs[i] || !log_bufs[i] || !states[i] || !logs[i]) {
+            return false;
+        }
+        if (!ggml_backend_buffer_is_cuda(state_bufs[i]) || !ggml_backend_buffer_is_cuda(log_bufs[i])) {
+            return false;
+        }
+        ggml_backend_cuda_buffer_context * sb = (ggml_backend_cuda_buffer_context *) state_bufs[i]->context;
+        ggml_backend_cuda_buffer_context * lb = (ggml_backend_cuda_buffer_context *) log_bufs[i]->context;
+        if (sb->device != cuda_ctx->device || lb->device != cuda_ctx->device) {
+            return false;
+        }
+        if (((uintptr_t) states[i] & 15u) != 0 || ((uintptr_t) logs[i] & 15u) != 0) {
+            return false;
+        }
+    }
+
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+
+    for (int off = 0; off < count; off += ggml_cuda_dn_replay_batch_args::MAX_LAYERS) {
+        ggml_cuda_dn_replay_batch_args args;
+        args.count   = std::min(count - off, ggml_cuda_dn_replay_batch_args::MAX_LAYERS);
+        args.n_heads = n_heads;
+        args.n_steps = n_steps;
+        for (int i = 0; i < args.count; ++i) {
+            args.states[i] = (float *) states[off + i];
+            args.logs[i]   = (const float *) logs[off + i];
+        }
+        constexpr uint32_t threads = 256;
+        const uint32_t blocks_x = (uint32_t) n_heads * 16u;
+        k_batch_delta_net_replay_f32<<<dim3(blocks_x, (uint32_t) args.count, 1), dim3(threads, 1, 1), 0, stream>>>(args);
+    }
+    return true;
+}
+
 GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 

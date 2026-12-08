@@ -7629,6 +7629,11 @@ static void llama_qwen4exp_materialize_last_logits(llama_context & ctx) {
     }
 }
 
+static void llama_qwen4exp_materialize_prefix_logits(llama_context & ctx);
+static void llama_qwen4exp_flush_deferred_ssm(llama_context & ctx, llama_seq_id seq_id, bool sync);
+bool llama_qwen4exp_can_defer_ssm(const llama_kv_cache & kv, const llama_hparams & hparams,
+        llama_seq_id seq_id, int prefix_offset, int64_t n_tok);
+
 static void llama_qwen4exp_materialize_prefix_logits(llama_context & ctx) {
     auto & ckpt = ctx.kv_self.ckpt;
     if (ckpt.qwen4exp_prefix_logits_in_ctx_seq < 0) return;
@@ -9704,6 +9709,9 @@ static int llama_decode_internal(
     }
 
     if (model.arch == LLM_ARCH_QWEN4EXP) {
+        // Commit any deferred SSM final state from an un-restored prefix decode
+        // before building or running a subsequent decode batch.
+        llama_qwen4exp_flush_deferred_ssm(lctx, -1, false);
         // Preserve any active prefix logits still living in ctx.logits before
         // llama_output_reserve or the new decode overwrites ctx.logits.
         llama_qwen4exp_materialize_prefix_logits(lctx);
@@ -10312,10 +10320,14 @@ static int llama_decode_internal(
                         }
                         if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
                             auto & ckpt = kv_self.ckpt;
+                            const int32_t prev_tok = ckpt.qwen4exp_prefix_tokens[seq];
                             ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
                             ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
                             if (size_t(seq) < ckpt.qwen4exp_prefix_argmax_only.size()) {
                                 ckpt.qwen4exp_prefix_argmax_only[seq] = 1;
+                            }
+                            if (prev_tok == 0 && llama_qwen4exp_can_defer_ssm(kv_self, model.hparams, seq, 0, n_tokens)) {
+                                ckpt.qwen4exp_prefix_active[seq] |= uint8_t(2);
                             }
                             ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
                         }
@@ -10446,6 +10458,9 @@ static int llama_decode_internal(
                                 if (ckpt.qwen4exp_prefix_tokens[seq] == 0) {
                                     ckpt.qwen4exp_prefix_logits_in_ctx_seq = seq;
                                     ckpt.qwen4exp_prefix_logits_in_ctx_n = int32_t(n_tokens);
+                                    if (llama_qwen4exp_can_defer_ssm(kv_self, model.hparams, seq, 0, n_tokens)) {
+                                        ckpt.qwen4exp_prefix_active[seq] |= uint8_t(2);
+                                    }
                                 } else {
                                     ggml_backend_synchronize(backend_res);
                                     float * saved = ckpt.qwen4exp_prefix_logits.data() +
@@ -14100,6 +14115,83 @@ static bool llama_qwen4exp_prefix_prepare(llama_context & ctx, int max_tokens) {
     return true;
 }
 
+static void llama_qwen4exp_flush_deferred_ssm(llama_context & ctx, llama_seq_id seq_id, bool sync) {
+    auto & kv = ctx.kv_self;
+    auto & ckpt = kv.ckpt;
+    if (ckpt.qwen4exp_prefix_ssm.empty() || ckpt.qwen4exp_prefix_active.empty()) {
+        return;
+    }
+    std::unordered_set<ggml_backend_t> backends;
+    for (size_t s = 0; s < ckpt.qwen4exp_prefix_active.size(); ++s) {
+        if (seq_id >= 0 && (size_t) seq_id != s) continue;
+        if ((ckpt.qwen4exp_prefix_active[s] & uint8_t(2)) == 0) continue;
+        ckpt.qwen4exp_prefix_active[s] &= ~uint8_t(2);
+        std::vector<llama_checkpoint_row_copy> copies;
+        if (!llama_checkpoint_rows(kv, ctx.sched, (llama_seq_id) s, copies)) continue;
+#ifdef GGML_USE_CUDA
+        struct flush_d2d_group {
+            ggml_backend_t backend = nullptr;
+            std::vector<ggml_backend_buffer_t> src_bufs, dst_bufs;
+            std::vector<const void *> srcs;
+            std::vector<void *> dsts;
+            std::vector<size_t> nbytes;
+            std::vector<ggml_tensor> src_tensors, dst_tensors;
+        };
+        std::vector<flush_d2d_group> groups;
+        auto get_group = [&](ggml_backend_t be) -> flush_d2d_group & {
+            for (auto & g : groups) if (g.backend == be) return g;
+            groups.emplace_back(); groups.back().backend = be;
+            return groups.back();
+        };
+#endif
+        size_t index = 0;
+        for (size_t il = 0; il < kv.s_l.size(); ++il) {
+            if (!kv.s_l[il]) continue;
+            const auto * p_conv = ckpt.qwen4exp_prefix_conv[il];
+            const auto * p_ssm  = ckpt.qwen4exp_prefix_ssm[il];
+            auto & copy = copies.at(index++);
+            if (!p_conv || !p_ssm || !p_ssm->data || (int64_t) s >= p_ssm->ne[2]) continue;
+            const int64_t conv_dim = p_conv->ne[0];
+            const int64_t ssm_dim  = p_ssm->ne[0];
+            ggml_tensor dst_s = copy.row;
+            dst_s.ne[0] = ssm_dim;
+            dst_s.nb[1] = ggml_row_size(dst_s.type, ssm_dim);
+            dst_s.nb[2] = dst_s.nb[1];
+            dst_s.nb[3] = dst_s.nb[1];
+            dst_s.data = (char *) copy.row.data + size_t(conv_dim) * sizeof(float);
+            ggml_tensor src_s = dst_s;
+            src_s.buffer = p_ssm->buffer;
+            src_s.data = (char *) p_ssm->data + size_t(s) * p_ssm->nb[2];
+            backends.insert(copy.backend);
+#ifdef GGML_USE_CUDA
+            if (ggml_backend_is_cuda(copy.backend)) {
+                auto & g = get_group(copy.backend);
+                g.src_bufs.push_back(src_s.buffer); g.srcs.push_back(src_s.data);
+                g.dst_bufs.push_back(dst_s.buffer); g.dsts.push_back(dst_s.data);
+                g.nbytes.push_back(ggml_nbytes(&dst_s));
+                g.src_tensors.push_back(src_s); g.dst_tensors.push_back(dst_s);
+                continue;
+            }
+#endif
+            ggml_backend_tensor_copy_async(copy.backend, copy.backend, &src_s, &dst_s);
+        }
+#ifdef GGML_USE_CUDA
+        for (auto & g : groups) {
+            if (!ggml_backend_cuda_batch_d2d_copy_async(
+                    g.backend, g.src_bufs.data(), g.srcs.data(), g.dst_bufs.data(), g.dsts.data(),
+                    g.nbytes.data(), (int) g.srcs.size())) {
+                for (size_t k = 0; k < g.src_tensors.size(); ++k) {
+                    ggml_backend_tensor_copy_async(g.backend, g.backend, &g.src_tensors[k], &g.dst_tensors[k]);
+                }
+            }
+        }
+#endif
+    }
+    if (sync) {
+        for (auto * backend : backends) ggml_backend_synchronize(backend);
+    }
+}
+
 static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
         llama_context & ctx, llama_seq_id seq_id, llama_pos n_past, int step) {
     auto & kv = ctx.kv_self;
@@ -14116,8 +14208,9 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
     if (!ctx.logits || ctx.output_ids.empty() || ctx.logits_size < vocab ||
             ckpt.qwen4exp_prefix_base_logits.size() != vocab * ckpt.sequences.size() ||
             ckpt.qwen4exp_prefix_logits.size() != vocab * size_t(ckpt.per_step_max_allocated) * ckpt.sequences.size()) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+    const bool ssm_deferred = (ckpt.qwen4exp_prefix_active[seq_id] & uint8_t(2)) != 0;
     const bool full_accept_direct = (step >= 0 && direct && step == ckpt.qwen4exp_prefix_tokens[seq_id] - 1);
-    if (!full_accept_direct) {
+    if (!full_accept_direct || ssm_deferred) {
         std::vector<llama_checkpoint_row_copy> copies;
         if (!llama_checkpoint_rows(kv, ctx.sched, seq_id, copies)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
         std::unordered_set<ggml_backend_t> backends;
@@ -14137,7 +14230,15 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 std::vector<ggml_tensor> src_tensors;
                 std::vector<ggml_tensor> dst_tensors;
             };
+            struct batch_replay_group {
+                ggml_backend_t backend = nullptr;
+                std::vector<ggml_backend_buffer_t> state_bufs;
+                std::vector<void *> states;
+                std::vector<ggml_backend_buffer_t> log_bufs;
+                std::vector<const void *> logs;
+            };
             std::vector<batch_d2d_group> groups;
+            std::vector<batch_replay_group> replay_groups;
             auto get_group = [&](ggml_backend_t be) -> batch_d2d_group & {
                 for (auto & g : groups) {
                     if (g.backend == be) return g;
@@ -14151,6 +14252,18 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 groups.back().nbytes.reserve(32);
                 return groups.back();
             };
+            auto get_replay_group = [&](ggml_backend_t be) -> batch_replay_group & {
+                for (auto & g : replay_groups) {
+                    if (g.backend == be) return g;
+                }
+                replay_groups.emplace_back();
+                replay_groups.back().backend = be;
+                replay_groups.back().state_bufs.reserve(32);
+                replay_groups.back().states.reserve(32);
+                replay_groups.back().log_bufs.reserve(32);
+                replay_groups.back().logs.reserve(32);
+                return replay_groups.back();
+            };
 #endif
             size_t index = 0;
             for (size_t il = 0; il < kv.s_l.size(); ++il) {
@@ -14160,7 +14273,8 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 const auto * p_ple  = il < ckpt.qwen4exp_prefix_ple.size() ? ckpt.qwen4exp_prefix_ple[il] : nullptr;
                 auto & copy = copies.at(index++);
                 if (!p_conv || !p_conv->data || !p_ssm || !p_ssm->data ||
-                        step >= p_conv->ne[1] || step >= p_ssm->ne[1] ||
+                        step >= p_conv->ne[1] || (!ssm_deferred && step >= p_ssm->ne[1]) ||
+                        (ssm_deferred && p_ssm->ne[1] < 2) ||
                         seq_id >= p_conv->ne[2] || seq_id >= p_ssm->ne[2]) {
                     return LLAMA_SPEC_CKPT_RESTORE_FAILED;
                 }
@@ -14168,14 +14282,14 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 const int64_t ssm_dim  = p_ssm->ne[0];
                 const int64_t ple_dim  = p_ple ? p_ple->ne[0] : 0;
                 if (conv_dim + ssm_dim + ple_dim != copy.row.ne[0]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-                auto copy_slice = [&](const ggml_tensor * src_t, int64_t elems, size_t dst_byte_off) {
+                auto copy_slice = [&](const ggml_tensor * src_t, int64_t src_step, int64_t elems, size_t dst_byte_off) {
                     ggml_tensor dst_s = copy.row;
                     dst_s.ne[0] = elems; dst_s.nb[1] = ggml_row_size(dst_s.type, elems);
                     dst_s.nb[2] = dst_s.nb[1]; dst_s.nb[3] = dst_s.nb[1];
                     dst_s.data = (char *) copy.row.data + dst_byte_off;
                     ggml_tensor src_s = dst_s;
                     src_s.buffer = src_t->buffer;
-                    src_s.data = (char *) src_t->data + size_t(seq_id) * src_t->nb[2] + size_t(step) * src_t->nb[1];
+                    src_s.data = (char *) src_t->data + size_t(seq_id) * src_t->nb[2] + size_t(src_step) * src_t->nb[1];
 #ifdef GGML_USE_CUDA
                     if (!disable_batch_d2d && ggml_backend_is_cuda(copy.backend)) {
                         auto & g = get_group(copy.backend);
@@ -14191,11 +14305,29 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
 #endif
                     ggml_backend_tensor_copy_async(copy.backend, copy.backend, &src_s, &dst_s);
                 };
-                copy_slice(p_conv, conv_dim, 0);
-                copy_slice(p_ssm,  ssm_dim,  size_t(conv_dim) * sizeof(float));
-                if (p_ple) {
-                    if (!p_ple->data || step >= p_ple->ne[1] || seq_id >= p_ple->ne[2]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-                    copy_slice(p_ple, ple_dim, size_t(conv_dim + ssm_dim) * sizeof(float));
+                if (full_accept_direct) {
+                    // Conv and PLE are already updated in-place to the final step;
+                    // only commit deferred S_final from p_ssm slot 0 into kv.s_l.
+                    copy_slice(p_ssm, 0, ssm_dim, size_t(conv_dim) * sizeof(float));
+                } else {
+                    copy_slice(p_conv, step, conv_dim, 0);
+                    if (ssm_deferred) {
+#ifdef GGML_USE_CUDA
+                        auto & rg = get_replay_group(copy.backend);
+                        rg.state_bufs.push_back(copy.row.buffer);
+                        rg.states.push_back((char *) copy.row.data + size_t(conv_dim) * sizeof(float));
+                        rg.log_bufs.push_back(p_ssm->buffer);
+                        rg.logs.push_back((const char *) p_ssm->data + size_t(seq_id) * p_ssm->nb[2] + p_ssm->nb[1]);
+#else
+                        return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+#endif
+                    } else {
+                        copy_slice(p_ssm, step, ssm_dim, size_t(conv_dim) * sizeof(float));
+                    }
+                    if (p_ple) {
+                        if (!p_ple->data || step >= p_ple->ne[1] || seq_id >= p_ple->ne[2]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+                        copy_slice(p_ple, step, ple_dim, size_t(conv_dim + ssm_dim) * sizeof(float));
+                    }
                 }
                 backends.insert(copy.backend);
             }
@@ -14207,6 +14339,14 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                     for (size_t k = 0; k < g.src_tensors.size(); ++k) {
                         ggml_backend_tensor_copy_async(g.backend, g.backend, &g.src_tensors[k], &g.dst_tensors[k]);
                     }
+                }
+            }
+            for (auto & rg : replay_groups) {
+                if (!ggml_backend_cuda_batch_delta_net_replay_async(
+                        rg.backend, rg.state_bufs.data(), rg.states.data(),
+                        rg.log_bufs.data(), rg.logs.data(), (int) rg.states.size(),
+                        (int) ctx.model.hparams.ssm_dt_rank, step + 1)) {
+                    return LLAMA_SPEC_CKPT_RESTORE_FAILED;
                 }
             }
 #endif
@@ -14239,6 +14379,7 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
             for (auto * backend : backends) ggml_backend_synchronize(backend);
         }
     }
+    ckpt.qwen4exp_prefix_active[seq_id] &= ~uint8_t(2);
     const llama_pos end = n_past + step + 1;
     if (!llama_kv_cache_seq_rm(&ctx, seq_id, end, -1)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
     if (ctx.qwen4exp_last_logits_deferred_seq >= 0 && ctx.qwen4exp_last_logits_deferred_seq != seq_id) {
@@ -14272,6 +14413,7 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
             ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
             ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
         }
+        kv.save_per_step_ssm = std::any_of(ckpt.qwen4exp_prefix_active.begin(), ckpt.qwen4exp_prefix_active.end(), [](uint8_t value) { return value != 0; });
         return LLAMA_SPEC_CKPT_RESTORE_DIRECT;
     }
     const bool in_ctx = (step >= 0 && ckpt.qwen4exp_prefix_logits_in_ctx_seq == seq_id && step < ckpt.qwen4exp_prefix_logits_in_ctx_n);
@@ -14813,6 +14955,7 @@ void llama_spec_ckpt_discard_seq(struct llama_context * ctx, llama_seq_id seq_id
     if (seq_id < 0) return;
     auto & kv = ctx->kv_self;
     if (ctx->model.arch == LLM_ARCH_QWEN4EXP && kv.ckpt.has_qwen4exp_prefix()) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id, true);
         kv.checkpoint_delete(seq_id);
         return;
     }
@@ -14828,6 +14971,9 @@ void llama_spec_ckpt_discard_seq(struct llama_context * ctx, llama_seq_id seq_id
 
 void llama_spec_ckpt_discard(struct llama_context * ctx) {
     auto & kv = ctx->kv_self;
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, -1, true);
+    }
     if (ctx->dsv41_runtime) {
         llama_synchronize(ctx);
         ctx->dsv41_runtime->discard_checkpoint();
@@ -14850,6 +14996,9 @@ void llama_spec_ckpt_discard(struct llama_context * ctx) {
 }
 
 bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id, false);
+    }
     if (ctx->dsv41_runtime) {
         llama_synchronize(ctx);
         if (!ctx->dsv41_runtime->remove(seq_id, p0, p1)) return false;
@@ -14880,6 +15029,9 @@ bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llam
 void llama_kv_cache_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     if (seq_id_src == seq_id_dst) {
         return;
+    }
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id_src, true);
     }
     if (ctx->dsv41_runtime) {
         LLAMA_LOG_ERROR("DeepSeek V4.1 sequence copying is not yet supported\n"); return;
@@ -18848,6 +19000,9 @@ static size_t llama_state_seq_get_data_internal(struct llama_context * ctx, llam
         llama_kv_openpangu_state_pos(ctx->kv_self, seq_id) < 0) {
         LLAMA_LOG_ERROR("%s: openPangu sequence %d has no kv cells to save\n", __func__, seq_id);
         return 0;
+    }
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id, true);
     }
     llama_synchronize(ctx);
     if (ctx->model.arch == LLM_ARCH_QWEN4EXP && ctx->kv_self.has_shift &&

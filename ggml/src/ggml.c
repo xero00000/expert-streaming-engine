@@ -26475,10 +26475,13 @@ int ggml_delta_net_find_state_cpy(const struct ggml_cgraph * cgraph, int i) {
             (src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             return -1;
         }
-        // the destination has to be the slot the state was read from: the fused kernel takes it
-        // as a plain pointer, which on CUDA is only covered by the graph check on src[5]
+        // the destination has to be the slot the state was read from (or src[6] slot 0
+        // when compact deferred checkpointing is enabled): the fused kernel takes it
+        // as a plain pointer, which on CUDA is covered by the graph check on src[5]/src[6]
+        const bool dst_matches_src = (dst->data == dn->src[5]->data) ||
+            (dn->op_params[1] == 1 && dn->src[6] && dn->src[6]->data && dst->data == dn->src[6]->data);
         if (dst->type != GGML_TYPE_F32 || !dst->data || !ggml_is_contiguous(dst) ||
-            ggml_nbytes(dst) != state_size || dst->data != dn->src[5]->data) {
+            ggml_nbytes(dst) != state_size || !dst_matches_src) {
             return -1;
         }
         return j;

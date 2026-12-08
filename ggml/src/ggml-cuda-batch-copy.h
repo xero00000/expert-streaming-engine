@@ -23,6 +23,19 @@ GGML_API GGML_CALL bool ggml_backend_cuda_batch_d2d_copy_async(
         const size_t * nbytes,
         int count);
 
+// Launches a single batched in-place DeltaNet rank-1 state replay kernel on the
+// CUDA backend's stream, replaying n_steps compact (k, sv_new, decay) records
+// onto HEAD_DIM=128 recurrent states for deferred speculative prefix commit.
+GGML_API GGML_CALL bool ggml_backend_cuda_batch_delta_net_replay_async(
+        ggml_backend_t backend,
+        const ggml_backend_buffer_t * state_bufs,
+        void * const * states,
+        const ggml_backend_buffer_t * log_bufs,
+        const void * const * logs,
+        int count,
+        int n_heads,
+        int n_steps);
+
 #ifdef __cplusplus
 }
 #endif
