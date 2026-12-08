@@ -1596,21 +1596,28 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     }
 
     // the fused up/gate op consumes the activation as-is; Hadamard-folded (Prism) weights need
-    // their activation transform, which is only applied by llm_build_lora_mm -> keep them separate
+    // their activation transform applied once before the fused op (and GPU PQ2_0 supports fused up+gate).
+    const bool pq2_gpu_fusable = up && gate && up->type == GGML_TYPE_PQ2_0 && gate->type == GGML_TYPE_PQ2_0 &&
+        up->buffer && gate->buffer && !ggml_backend_buffer_is_host(up->buffer) && !ggml_backend_buffer_is_host(gate->buffer);
     if (!explicit_shared && lctx.cparams.fused_up_gate &&
-        up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
+        up && gate && can_fuse_up_gate(up, gate) && ((up->type != GGML_TYPE_PQ2_0) || pq2_gpu_fusable) && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
         !up_b && !up_s && !gate_b && !gate_s && type_gate == LLM_FFN_PAR &&
         (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || type_op == LLM_FFN_SWIGLU_OAI || (type_op == LLM_FFN_SITU && lctx.model.n_gpu_layers == 0) || (type_op == LLM_FFN_GELU && !act_scales))) {
 
         auto hadamard_u = lctx.model.hadamard_rotation(up);
         auto hadamard_g = lctx.model.hadamard_rotation(gate);
-        if (hadamard_u && hadamard_g && hadamard_u != hadamard_g) {
-            printf("Oops: hadamard_u != hadamard_g?\n");
-        }
         if ((!hadamard_u && !hadamard_g) || (hadamard_u == hadamard_g) || (hadamard_u && hadamard_g && *hadamard_u == *hadamard_g)) {
             if (hadamard_u) {
-                cur = llm_build_hadamard_rotate(ctx, cur, *hadamard_u, false, true);
+                const auto memo_key = std::make_tuple((const struct ggml_tensor *) cur, (const struct ggml_tensor *) hadamard_u->signs,
+                        hadamard_u->block_size, hadamard_u->perm_hd, hadamard_u->perm_nk, hadamard_u->perm_rep);
+                const auto memo_it = lctx.hadamard_memo.find(memo_key);
+                if (memo_it != lctx.hadamard_memo.end()) {
+                    cur = memo_it->second;
+                } else {
+                    cur = llm_build_hadamard_rotate(ctx, cur, *hadamard_u, false, true);
+                    lctx.hadamard_memo[memo_key] = cur;
+                }
             }
             auto unary_op = type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
                             type_op == LLM_FFN_RELU ? GGML_UNARY_OP_RELU :
@@ -1622,9 +1629,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
             *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
             if (down) {
-                if (auto hadamard_d = lctx.model.hadamard_rotation(down); hadamard_d != nullptr) {
-                    cur = llm_build_hadamard_rotate(ctx, cur, *hadamard_d, false, true);
-                }
+                // Note: llm_build_lora_mm already applies lctx.model.hadamard_rotation(down) once.
                 cur = llm_build_lora_mm(lctx, ctx, down, cur);
                 cb(cur, "ffn_down", il);
                 if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
@@ -3704,6 +3709,8 @@ ggml_cgraph * llm_build_context::llama_build_graph(
     llm.init();
 
     lctx.cvec.graph = nullptr; // set by new_graph_custom; builders using their own graph get the plain add
+    lctx.mtp_argmax_tensor = nullptr;
+    lctx.target_argmax_tensor = nullptr;
 
     switch (model.arch) {
         case LLM_ARCH_LLAMA:
@@ -4108,6 +4115,56 @@ ggml_cgraph * llm_build_context::llama_build_graph(
     if (lctx.cparams.mtp_op_type == MTP_OP_NONE && (lctx.cparams.embeddings ||
         (lctx.model.hparams.nextn_predict_layers > 0 || lctx.model.mtp))) {
         result = llm.append_pooling(result);
+    }
+
+    // Universal GPU greedy argmax: attach ggml_argmax to result_output for any
+    // architecture when the caller requested argmax-only output (avoids copying
+    // 1-3 MB FP32 logits D2H over PCIe on every greedy decode / MTP step).
+    if (!worst_case && !lctx.cparams.embeddings &&
+        lctx.cparams.mtp_op_type != MTP_OP_WARMUP &&
+        (lctx.mtp_argmax_only || lctx.target_argmax_only) &&
+        result->n_nodes > 0) {
+        static const bool disable_univ_argmax = []() {
+            const char * e = std::getenv("ESE_CUDA_DISABLE_UNIV_ARGMAX");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
+        if (!disable_univ_argmax) {
+            ggml_tensor * out = nullptr;
+            for (int i = result->n_nodes - 1; i >= 0; --i) {
+                if (std::strcmp(result->nodes[i]->name, "result_output") == 0) {
+                    out = result->nodes[i];
+                    break;
+                }
+            }
+            const bool valid_out = out != nullptr &&
+                out->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(out) &&
+                out->ne[0] == (int64_t) model.hparams.n_vocab &&
+                out->ne[2] == 1 && out->ne[3] == 1;
+            if (valid_out) {
+                if (lctx.cparams.mtp_op_type != MTP_OP_NONE &&
+                    lctx.mtp_argmax_only &&
+                    lctx.mtp_argmax_tensor == nullptr &&
+                    llm.n_outputs == 1 &&
+                    out->ne[1] == 1) {
+                    ggml_tensor * argmax = ggml_argmax(llm.ctx0, out);
+                    cb(argmax, "result_mtp_argmax", -1);
+                    ggml_set_output(argmax);
+                    ggml_build_forward_expand(result, argmax);
+                    lctx.mtp_argmax_tensor = argmax;
+                } else if (lctx.cparams.mtp_op_type == MTP_OP_NONE &&
+                           lctx.target_argmax_only &&
+                           lctx.target_argmax_tensor == nullptr &&
+                           llm.n_outputs >= 1 && llm.n_outputs <= 8 &&
+                           out->ne[1] == llm.n_outputs) {
+                    ggml_tensor * argmax = ggml_argmax(llm.ctx0, out);
+                    cb(argmax, "result_target_argmax", -1);
+                    ggml_set_output(argmax);
+                    ggml_build_forward_expand(result, argmax);
+                    lctx.target_argmax_tensor = argmax;
+                }
+            }
+        }
     }
 
     llm.free();

@@ -283,7 +283,9 @@ static __device__ __forceinline__ void k_mmvq_accum_ncols(
     const void * __restrict__ vx, const block_q8_1 * __restrict__ y,
     const int row0, const int nrows_x, const int blocks_per_row_x, const int blocks_per_col_y,
     const int kbx, const int kby, const int kqs,
-    float (&tmp)[ncols_y][rows_per_cuda_block]) {
+    float (&tmp)[ncols_y][rows_per_cuda_block],
+    const uint32_t * __restrict__ s_grid = nullptr,
+    const uint2 * __restrict__ s_grid2 = nullptr) {
 
     if constexpr (type == GGML_TYPE_Q6_K && ncols_y > 1) {
         const int bq8_offset   = 2 * QR6_K * (kqs / (QI6_K/2)) + (kqs % (QI6_K/2)) / (QI6_K/4);
@@ -497,6 +499,254 @@ static __device__ __forceinline__ void k_mmvq_accum_ncols(
             }
         }
         return;
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        if constexpr (ncols_y == 1) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[0][i] += vec_dot_iq3_s_q8_1_smem(vx, &y[kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs, s_grid);
+            }
+        } else {
+            const int iq_half = kqs / 2;
+            const int sc_idx  = kqs / 4;
+            const int sc_shift = (kqs << 1) & 0x04;
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const block_iq3_s * bq3 = (const block_iq3_s *) vx + min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+                const int2 qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
+                const uint8_t * qs = (const uint8_t *) &qs_packed;
+                const int qh = bq3->qh[iq_half];
+                const int signs_packed_32 = get_int_b2(bq3->signs, iq_half);
+                const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+                int sumi[ncols_y] = {0};
+#pragma unroll
+                for (int l0 = 0; l0 < 8; l0 += 2) {
+                    const uint32_t g0 = s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+                    const uint32_t g1 = s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+                    const uint32_t sp = signs_packed_8[l0 / 2];
+                    const int grid_l = mmvq_apply_iq_signs_reg(g0, sp);
+                    const int grid_h = mmvq_apply_iq_signs_reg(g1, sp >> 4);
+#pragma unroll
+                    for (int j = 0; j < ncols_y; ++j) {
+                        const block_q8_1 * yj = &y[j*blocks_per_col_y + kby + iq_half];
+                        const int u0 = get_int_b4(yj->qs, l0 + 0);
+                        const int u1 = get_int_b4(yj->qs, l0 + 1);
+                        sumi[j] = ggml_cuda_dp4a(grid_l, u0, sumi[j]);
+                        sumi[j] = ggml_cuda_dp4a(grid_h, u1, sumi[j]);
+                    }
+                }
+                const int ls = 1 + 2*((bq3->scales[sc_idx] >> sc_shift) & 0x0F);
+                const float d_bx = __half2float(bq3->d);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const float d = d_bx * __low2float(y[j*blocks_per_col_y + kby + iq_half].ds);
+                    tmp[j][i] += d * (sumi[j] * ls);
+                }
+            }
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        if constexpr (ncols_y == 1) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[0][i] += vec_dot_iq3_xxs_q8_1_smem(vx, &y[kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs, s_grid);
+            }
+        } else {
+            const int iq_half = kqs / 2;
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vx + min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+                const int2 q3_packed = make_int2(get_int_b2(bq3->qs, kqs), get_int_b2(bq3->qs, kqs + 1));
+                const uint8_t * q3 = (const uint8_t *) &q3_packed;
+                const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + iq_half);
+                int sumi[ncols_y] = {0};
+#pragma unroll
+                for (int l0 = 0; l0 < 8; l0 += 2) {
+                    const uint32_t g0 = s_grid[q3[l0 + 0]];
+                    const uint32_t g1 = s_grid[q3[l0 + 1]];
+                    const uint32_t sp = ggml_cuda_ksigns_packed((aux32 >> (7*l0/2)) & 0x7Fu);
+                    const int grid_l = mmvq_apply_iq_signs_reg(g0, sp);
+                    const int grid_h = mmvq_apply_iq_signs_reg(g1, sp >> 4);
+#pragma unroll
+                    for (int j = 0; j < ncols_y; ++j) {
+                        const block_q8_1 * yj = &y[j*blocks_per_col_y + kby + iq_half];
+                        const int u0 = get_int_b4(yj->qs, l0 + 0);
+                        const int u1 = get_int_b4(yj->qs, l0 + 1);
+                        sumi[j] = ggml_cuda_dp4a(grid_l, u0, sumi[j]);
+                        sumi[j] = ggml_cuda_dp4a(grid_h, u1, sumi[j]);
+                    }
+                }
+                const int ls = aux32 >> 28;
+                const float ls_scale = (2*ls + 1) * 0.25f;
+                const float d_bx = __half2float(bq3->d);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const float d = d_bx * __low2float(y[j*blocks_per_col_y + kby + iq_half].ds);
+                    tmp[j][i] += d * (ls_scale * sumi[j]);
+                }
+            }
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        if constexpr (ncols_y == 1) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[0][i] += vec_dot_iq2_xxs_q8_1_grid<true>(vx, &y[kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs, s_grid2);
+            }
+        } else {
+            const int iq_half = kqs / 2;
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vx + min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+                const int q2 = get_int_b2(bq2->qs, kqs);
+                const uint8_t * aux8 = (const uint8_t *) &q2;
+                const uint32_t aux32 = get_int_b2(bq2->qs, kqs + 1);
+                int sumi[ncols_y] = {0};
+#pragma unroll
+                for (int k0 = 0; k0 < 8; k0 += 2) {
+                    const uint2 gp = s_grid2[aux8[k0/2]];
+                    const uint32_t sp = ggml_cuda_ksigns_packed((aux32 >> (7*k0/2)) & 0x7Fu);
+                    const int grid0 = mmvq_apply_iq_signs_reg(gp.x, sp);
+                    const int grid1 = mmvq_apply_iq_signs_reg(gp.y, sp >> 4);
+#pragma unroll
+                    for (int j = 0; j < ncols_y; ++j) {
+                        const block_q8_1 * yj = &y[j*blocks_per_col_y + kby + iq_half];
+                        const int u0 = get_int_b4(yj->qs, k0 + 0);
+                        const int u1 = get_int_b4(yj->qs, k0 + 1);
+                        sumi[j] = ggml_cuda_dp4a(grid0, u0, sumi[j]);
+                        sumi[j] = ggml_cuda_dp4a(grid1, u1, sumi[j]);
+                    }
+                }
+                const int ls = aux32 >> 28;
+                const float d_bx = __half2float(bq2->d);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const int s = (ls*sumi[j] + sumi[j]/2)/4;
+                    const float d = d_bx * __low2float(y[j*blocks_per_col_y + kby + iq_half].ds);
+                    tmp[j][i] += d * s;
+                }
+            }
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        if constexpr (ncols_y == 1) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[0][i] += vec_dot_iq2_xs_q8_1_grid<false>(vx, &y[kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs, nullptr);
+            }
+        } else {
+            const int iq_half = kqs / 2;
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const block_iq2_xs * bq2 = (const block_iq2_xs *) vx + min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+                const int2 q2_packed = make_int2(get_int_b2(bq2->qs, kqs + 0), get_int_b2(bq2->qs, kqs + 1));
+                const uint16_t * q2 = (const uint16_t *) &q2_packed;
+                const int ls0 = bq2->scales[iq_half] & 0x0F;
+                const int ls1 = bq2->scales[iq_half] >> 4;
+                int sumi0[ncols_y] = {0};
+                int sumi1[ncols_y] = {0};
+#pragma unroll
+                for (int l0 = 0; l0 < 8; l0 += 2) {
+                    const uint2 gp = ((const uint2 *) iq2xs_grid)[q2[l0/2] & 0x000001FF];
+                    const uint32_t sp = ggml_cuda_ksigns_packed(q2[l0/2] >> 9);
+                    const int grid_l = mmvq_apply_iq_signs_reg(gp.x, sp);
+                    const int grid_h = mmvq_apply_iq_signs_reg(gp.y, sp >> 4);
+#pragma unroll
+                    for (int j = 0; j < ncols_y; ++j) {
+                        const block_q8_1 * yj = &y[j*blocks_per_col_y + kby + iq_half];
+                        const int u0 = get_int_b4(yj->qs, l0 + 0);
+                        const int u1 = get_int_b4(yj->qs, l0 + 1);
+                        if (l0 < 4) {
+                            sumi0[j] = ggml_cuda_dp4a(grid_l, u0, sumi0[j]);
+                            sumi0[j] = ggml_cuda_dp4a(grid_h, u1, sumi0[j]);
+                        } else {
+                            sumi1[j] = ggml_cuda_dp4a(grid_l, u0, sumi1[j]);
+                            sumi1[j] = ggml_cuda_dp4a(grid_h, u1, sumi1[j]);
+                        }
+                    }
+                }
+                const float d_bx = __half2float(bq2->d);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const int s = (sumi0[j]*ls0 + sumi1[j]*ls1 + (sumi0[j] + sumi1[j])/2)/4;
+                    const float d = d_bx * __low2float(y[j*blocks_per_col_y + kby + iq_half].ds);
+                    tmp[j][i] += d * s;
+                }
+            }
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        if constexpr (ncols_y == 1) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp[0][i] += vec_dot_iq2_s_q8_1_grid<false>(vx, &y[kby], min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx, kqs, nullptr);
+            }
+        } else {
+            const int iq_half = kqs / 2;
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const block_iq2_s * bq2 = (const block_iq2_s *) vx + min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+                const int qs_packed = get_int_b2(bq2->qs, iq_half);
+                const uint8_t * qs = (const uint8_t *) &qs_packed;
+                const int qh = bq2->qh[iq_half];
+                const int signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + iq_half);
+                const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+                const int ls0 = bq2->scales[iq_half] & 0x0F;
+                const int ls1 = bq2->scales[iq_half] >> 4;
+                int sumi0[ncols_y] = {0};
+                int sumi1[ncols_y] = {0};
+#pragma unroll
+                for (int l0 = 0; l0 < 8; l0 += 2) {
+                    const uint2 gp = ((const uint2 *) iq2s_grid)[qs[l0/2] | ((qh << (8 - l0)) & 0x300)];
+                    const uint32_t sp = signs_packed_8[l0/2];
+                    const int grid_l = mmvq_apply_iq_signs_reg(gp.x, sp);
+                    const int grid_h = mmvq_apply_iq_signs_reg(gp.y, sp >> 4);
+#pragma unroll
+                    for (int j = 0; j < ncols_y; ++j) {
+                        const block_q8_1 * yj = &y[j*blocks_per_col_y + kby + iq_half];
+                        const int u0 = get_int_b4(yj->qs, l0 + 0);
+                        const int u1 = get_int_b4(yj->qs, l0 + 1);
+                        if (l0 < 4) {
+                            sumi0[j] = ggml_cuda_dp4a(grid_l, u0, sumi0[j]);
+                            sumi0[j] = ggml_cuda_dp4a(grid_h, u1, sumi0[j]);
+                        } else {
+                            sumi1[j] = ggml_cuda_dp4a(grid_l, u0, sumi1[j]);
+                            sumi1[j] = ggml_cuda_dp4a(grid_h, u1, sumi1[j]);
+                        }
+                    }
+                }
+                const float d_bx = __half2float(bq2->d);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const int s = (sumi0[j]*ls0 + sumi1[j]*ls1 + (sumi0[j] + sumi1[j])/2)/4;
+                    const float d = d_bx * __low2float(y[j*blocks_per_col_y + kby + iq_half].ds);
+                    tmp[j][i] += d * s;
+                }
+            }
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ4_NL && ncols_y > 1) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            const block_iq4_nl * bq4 = (const block_iq4_nl *) vx + min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+            int sumi[ncols_y] = {0};
+#pragma unroll
+            for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+                const int2 v = get_int_from_table_16(get_int_b2(bq4->qs, kqs + l));
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const int * q8 = (const int *) y[j*blocks_per_col_y + kby].qs + kqs;
+                    sumi[j] = ggml_cuda_dp4a(v.x, q8[l + 0], sumi[j]);
+                    sumi[j] = ggml_cuda_dp4a(v.y, q8[l + 4], sumi[j]);
+                }
+            }
+            const float d_bx = __half2float(bq4->d);
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const float d = d_bx * __low2float(y[j*blocks_per_col_y + kby].ds);
+                tmp[j][i] += d * sumi[j];
+            }
+        }
+        return;
     } else {
         constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 #pragma unroll
@@ -530,6 +780,29 @@ static __device__ void k_mul_mat_vec_q(
     constexpr int rows_per_cuda_block = ncols_y < 4 ? 1 : 2;
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA2) && !defined(RDNA3)
 
+    constexpr bool use_smem_u32 = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
+    constexpr bool use_smem_u64 = (type == GGML_TYPE_IQ2_XXS);
+    constexpr int smem_u32_n = type == GGML_TYPE_IQ3_XXS ? 256 : (type == GGML_TYPE_IQ3_S ? 512 : 1);
+    constexpr int smem_u64_n = type == GGML_TYPE_IQ2_XXS ? 256 : 1;
+    __shared__ uint32_t s_grid[smem_u32_n];
+    __shared__ uint2    s_grid2[smem_u64_n];
+    if constexpr (use_smem_u32 || use_smem_u64) {
+        const int flat_tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        const int flat_nth = blockDim.y * WARP_SIZE;
+        if constexpr (use_smem_u32) {
+            const uint32_t * g_src = type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+            for (int idx = flat_tid; idx < smem_u32_n; idx += flat_nth) {
+                s_grid[idx] = g_src[idx];
+            }
+        } else if constexpr (use_smem_u64) {
+            const uint2 * g_src = (const uint2 *) iq2xxs_grid;
+            for (int idx = flat_tid; idx < smem_u64_n; idx += flat_nth) {
+                s_grid2[idx] = g_src[idx];
+            }
+        }
+        __syncthreads();
+    }
+
     const     int tid = nwarps == 1 ? threadIdx.x : WARP_SIZE*threadIdx.y + threadIdx.x;
     const     int row0 = nwarps == 1
         ? rows_per_cuda_block*(blockIdx.x*blockDim.y + threadIdx.y)
@@ -555,7 +828,7 @@ static __device__ void k_mul_mat_vec_q(
         const int kqs = vdr * (tid % (qi/vdr));
 
         k_mmvq_accum_ncols<type, ncols_y, rows_per_cuda_block, nwarps>(
-            vx, y, row0, nrows_x, blocks_per_row_x, blocks_per_col_y, kbx, kby, kqs, tmp);
+            vx, y, row0, nrows_x, blocks_per_row_x, blocks_per_col_y, kbx, kby, kqs, tmp, s_grid, s_grid2);
     }
 
     float local_bias[rows_per_cuda_block]    = { 0.0f };
@@ -634,6 +907,29 @@ static __device__ void k_fused_mul_mat_vec_q(
     constexpr int rows_per_cuda_block = ncols_y < 4 ? 1 : 2;
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA2) && !defined(RDNA3)
 
+    constexpr bool use_smem_u32 = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
+    constexpr bool use_smem_u64 = (type == GGML_TYPE_IQ2_XXS);
+    constexpr int smem_u32_n = type == GGML_TYPE_IQ3_XXS ? 256 : (type == GGML_TYPE_IQ3_S ? 512 : 1);
+    constexpr int smem_u64_n = type == GGML_TYPE_IQ2_XXS ? 256 : 1;
+    __shared__ uint32_t s_grid[smem_u32_n];
+    __shared__ uint2    s_grid2[smem_u64_n];
+    if constexpr (use_smem_u32 || use_smem_u64) {
+        const int flat_tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        const int flat_nth = blockDim.y * WARP_SIZE;
+        if constexpr (use_smem_u32) {
+            const uint32_t * g_src = type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+            for (int idx = flat_tid; idx < smem_u32_n; idx += flat_nth) {
+                s_grid[idx] = g_src[idx];
+            }
+        } else if constexpr (use_smem_u64) {
+            const uint2 * g_src = (const uint2 *) iq2xxs_grid;
+            for (int idx = flat_tid; idx < smem_u64_n; idx += flat_nth) {
+                s_grid2[idx] = g_src[idx];
+            }
+        }
+        __syncthreads();
+    }
+
     const     int tid = nwarps == 1 ? threadIdx.x : WARP_SIZE*threadIdx.y + threadIdx.x;
     const     int row0 = nwarps == 1
         ? rows_per_cuda_block*(blockIdx.x*blockDim.y + threadIdx.y)
@@ -652,10 +948,10 @@ static __device__ void k_fused_mul_mat_vec_q(
     float tmp_g[ncols_y][rows_per_cuda_block] = {0.0f};
     float local_bias_u = 0.0f;
     float local_bias_g = 0.0f;
-    if (bias_u && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
+    if (bias_u && (nwarps == 1 || threadIdx.y == 0) && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
         local_bias_u = bias_u[row0 + threadIdx.x];
     }
-    if (bias_g && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
+    if (bias_g && (nwarps == 1 || threadIdx.y == 0) && threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_dst) {
         local_bias_g = bias_g[row0 + threadIdx.x];
     }
 
@@ -667,15 +963,10 @@ static __device__ void k_fused_mul_mat_vec_q(
         // x block quant index when casting the quants to int
         const int kqs = vdr * (tid % (qi/vdr));
 
-#pragma unroll
-        for (int i = 0; i < rows_per_cuda_block; ++i) {
-            const int row_kbx = min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
-#pragma unroll
-            for (int j = 0; j < ncols_y; ++j) {
-                tmp_u[j][i] += vec_dot_q_cuda(vup  , &y[j*blocks_per_col_y + kby], row_kbx, kqs);
-                tmp_g[j][i] += vec_dot_q_cuda(vgate, &y[j*blocks_per_col_y + kby], row_kbx, kqs);
-            }
-        }
+        k_mmvq_accum_ncols<type, ncols_y, rows_per_cuda_block, nwarps>(
+            vup,   y, row0, nrows_x, blocks_per_row_x, blocks_per_col_y, kbx, kby, kqs, tmp_u, s_grid, s_grid2);
+        k_mmvq_accum_ncols<type, ncols_y, rows_per_cuda_block, nwarps>(
+            vgate, y, row0, nrows_x, blocks_per_row_x, blocks_per_col_y, kbx, kby, kqs, tmp_g, s_grid, s_grid2);
     }
 
     if constexpr (nwarps > 1) {
@@ -820,8 +1111,7 @@ static __global__ void mul_mat_vec_q(
 
 template <ggml_type type, int ncols_y, int nwarps>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
-// tell the compiler to use as many registers as it wants, see nwarps definition below
-__launch_bounds__(nwarps*WARP_SIZE, 1)
+__launch_bounds__((nwarps == 1 ? 4 : nwarps)*WARP_SIZE, 1)
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 static __global__ void fused_mul_mat_vec_q(
     const void * __restrict__ vup, const void * __restrict__ vgate,
@@ -849,7 +1139,7 @@ static __global__ void fused_mul_mat_vec_q(
 // Grid: (ceil(nrows_x / c_rows_per_block), n_ids, 1)
 // Block: (WARP_SIZE, n_tokens_moe, 1) - each warp independently computes one token,
 // eliminating inter-warp shared memory + __syncthreads() and sharing weights in L1/L2.
-template <ggml_type type, int c_rows_per_block>
+template <ggml_type type, int c_rows_per_block, bool packed_rows = false>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 __launch_bounds__(MMVQ_MAX_BATCH_SIZE * WARP_SIZE, 1)
 #endif
@@ -861,9 +1151,13 @@ static __global__ void mul_mat_vec_q_moe(
     const int64_t ids_nb0, const int64_t bias_nb1,
     const int n_tokens_moe, const uint64_t nb1_tok, const uint64_t nb2_tok, const uint64_t ids_nb1) {
 
-    const int token_idx = threadIdx.y;
-    if (token_idx >= n_tokens_moe) {
-        return;
+    const int token_idx = packed_rows
+        ? (n_tokens_moe == 1 ? 0 : (threadIdx.y & 1))
+        : (int) threadIdx.y;
+    if constexpr (!packed_rows) {
+        if (token_idx >= n_tokens_moe) {
+            return;
+        }
     }
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
@@ -872,7 +1166,15 @@ static __global__ void mul_mat_vec_q_moe(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
     constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
 
-    const int row0 = c_rows_per_block * blockIdx.x;
+    const int row0 = packed_rows
+        ? c_rows_per_block * (blockIdx.x * (n_tokens_moe == 1 ? blockDim.y : (blockDim.y >> 1))
+                              + (n_tokens_moe == 1 ? threadIdx.y : (threadIdx.y >> 1)))
+        : c_rows_per_block * blockIdx.x;
+    if constexpr (packed_rows) {
+        if (row0 >= nrows_x) {
+            return;
+        }
+    }
     const int ie   = blockIdx.y;
     const int blocks_per_row_x = ncols_x / qk;
 
@@ -924,7 +1226,7 @@ static __global__ void mul_mat_vec_q_moe(
 // Subwarp MoE MMVQ for short-K projections (e.g., K=512 ffn_down_exps where 1 superblock uses 4 or 8 lanes):
 // Splits each 32-lane warp into (32 / SUBWARP_SIZE) independent rows so all 32 lanes stay active
 // and register pressure drops by computing 1 row per thread instead of looping over multiple rows.
-template <ggml_type type, int SUBWARP_SIZE>
+template <ggml_type type, int SUBWARP_SIZE, bool packed_rows = false>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 __launch_bounds__(MMVQ_MAX_BATCH_SIZE * WARP_SIZE, 1)
 #endif
@@ -936,7 +1238,9 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
     const int64_t ids_nb0, const int64_t bias_nb1,
     const int n_tokens_moe, const uint64_t nb1_tok, const uint64_t nb2_tok, const uint64_t ids_nb1) {
 
-    const int token_idx = threadIdx.y;
+    const int token_idx = packed_rows
+        ? (n_tokens_moe == 1 ? 0 : (threadIdx.y & 1))
+        : (int) threadIdx.y;
     // Subwarp runs short-K (K=512 = 2 superblocks): only cache small 1-2 KB IQ3 tables in smem.
     // IQ2 tables (2-8 KB) cannot be amortized over 2 superblocks; read them via L1/L2 with fast register signs.
     constexpr bool use_smem_grid = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
@@ -951,8 +1255,10 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
         }
         __syncthreads();
     }
-    if (token_idx >= n_tokens_moe) {
-        return;
+    if constexpr (!packed_rows) {
+        if (token_idx >= n_tokens_moe) {
+            return;
+        }
     }
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
@@ -963,9 +1269,18 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
     constexpr int threads_per_block_x = qi / vdr;
     constexpr int blocks_per_subwarp  = SUBWARP_SIZE / threads_per_block_x;
 
+    const int warp_row0  = packed_rows
+        ? rows_per_warp * (blockIdx.x * (n_tokens_moe == 1 ? blockDim.y : (blockDim.y >> 1))
+                           + (n_tokens_moe == 1 ? threadIdx.y : (threadIdx.y >> 1)))
+        : rows_per_warp * blockIdx.x;
+    if constexpr (packed_rows) {
+        if (warp_row0 >= nrows_x) {
+            return;
+        }
+    }
     const int subwarp_id = threadIdx.x / SUBWARP_SIZE;
     const int sub_lane   = threadIdx.x % SUBWARP_SIZE;
-    const int row        = rows_per_warp * blockIdx.x + subwarp_id;
+    const int row        = warp_row0 + subwarp_id;
     const int ie         = blockIdx.y;
     const int blocks_per_row_x = ncols_x / qk;
 
@@ -1013,7 +1328,7 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
     }
 }
 
-template <ggml_type type, int c_rows_per_block>
+template <ggml_type type, int c_rows_per_block, bool packed_rows = false>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 __launch_bounds__(MMVQ_MAX_BATCH_SIZE * WARP_SIZE, 1)
 #endif
@@ -1026,7 +1341,9 @@ static __global__ void fused_mul_mat_vec_q_moe(
     const int n_tokens_moe, const uint64_t nb1_tok, const uint64_t nb2_tok, const uint64_t ids_nb1,
     ggml_unary_op unary_op, float limit) {
 
-    const int token_idx = threadIdx.y;
+    const int token_idx = packed_rows
+        ? (n_tokens_moe == 1 ? 0 : (threadIdx.y & 1))
+        : (int) threadIdx.y;
     // Cache 1-2 KB IQ3/IQ2_XXS tables in shared memory on all architectures.
     // Larger 4-8 KB IQ2_XS/IQ2_S tables help Turing (sm_75, smaller L1) while Ampere+
     // (sm_86+, larger L1) is faster reading them directly through L1 without the 8 KB preload.
@@ -1058,8 +1375,10 @@ static __global__ void fused_mul_mat_vec_q_moe(
         }
         __syncthreads();
     }
-    if (token_idx >= n_tokens_moe) {
-        return;
+    if constexpr (!packed_rows) {
+        if (token_idx >= n_tokens_moe) {
+            return;
+        }
     }
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
@@ -1068,7 +1387,15 @@ static __global__ void fused_mul_mat_vec_q_moe(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
     constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
 
-    const int row0 = c_rows_per_block * blockIdx.x;
+    const int row0 = packed_rows
+        ? c_rows_per_block * (blockIdx.x * (n_tokens_moe == 1 ? blockDim.y : (blockDim.y >> 1))
+                              + (n_tokens_moe == 1 ? threadIdx.y : (threadIdx.y >> 1)))
+        : c_rows_per_block * blockIdx.x;
+    if constexpr (packed_rows) {
+        if (row0 >= nrows_x) {
+            return;
+        }
+    }
     const int ie   = blockIdx.y;
     const int blocks_per_row_x = ncols_x / qk;
 
@@ -1200,10 +1527,8 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
     int warps_per_block = nwarps;
     int64_t grid_x = nblocks;
     if constexpr (nwarps == 1) {
-        if (!is_fused) {
-            warps_per_block = nblocks >= 256 ? 4 : (nblocks >= 64 ? 2 : 1);
-            grid_x = (nblocks + warps_per_block - 1) / warps_per_block;
-        }
+        warps_per_block = nblocks >= 256 ? 4 : (nblocks >= 64 ? 2 : 1);
+        grid_x = (nblocks + warps_per_block - 1) / warps_per_block;
     }
     const dim3 block_nums(grid_x, args.ne2, 1);
     const dim3 block_dims(WARP_SIZE, warps_per_block, 1);
@@ -1333,13 +1658,23 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
     if (args.n_tokens_moe > 0 && args.ids_data != nullptr) {
         GGML_ASSERT(args.ncols_x % ggml_blck_size(type) == 0);
         GGML_ASSERT(args.n_tokens_moe <= MMVQ_MAX_BATCH_SIZE);
-        const dim3 block_dims(WARP_SIZE, args.n_tokens_moe, 1);
+        // Pack 4 warps/block when n_tokens_moe == 1 (or 2 row-groups x 2 tokens when n_tokens_moe == 2)
+        // so Turing/Ampere (max 16 blocks/SM) reach 100% warp occupancy instead of 33-50%.
+        // Use a dedicated packed_rows template so n_tokens_moe >= 3 keeps zero division/register overhead.
+        const int target_row_warps = (args.n_tokens_moe == 1) ? 4 : ((args.n_tokens_moe == 2) ? 2 : 1);
+        auto make_moe_launch = [&](int64_t nblocks, bool & packed) {
+            const int rw = (target_row_warps > 1 && nblocks >= (int64_t)target_row_warps * 8) ? target_row_warps : 1;
+            packed = rw > 1;
+            const int64_t gx = (nblocks + rw - 1) / rw;
+            return std::pair<dim3, dim3>(dim3(gx, args.ne2, 1), dim3(WARP_SIZE, args.n_tokens_moe * rw, 1));
+        };
         if (args.vx_u && args.vx_g && args.unary_op != GGML_UNARY_OP_COUNT) {
             // 1 row/block keeps register pressure low (~72-89 regs vs 117-128 for 2 rows)
             // so Turing (sm_75) and Ampere (sm_86) sustain high warp occupancy for fused up+gate.
             constexpr int rows_per_block = 1;
             const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
-            const dim3 block_nums(nblocks, args.ne2, 1);
+            bool packed = false;
+            const auto [block_nums, block_dims] = make_moe_launch(nblocks, packed);
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
             if constexpr (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS) {
                 static bool carved[GGML_CUDA_MAX_DEVICES] = {};
@@ -1348,19 +1683,31 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
                     carved[dev] = true;
                     const int cc = ggml_cuda_info().devices[dev].cc;
                     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc <= CC_TURING) {
-                        cudaFuncSetAttribute(fused_mul_mat_vec_q_moe<type, rows_per_block>,
+                        cudaFuncSetAttribute(fused_mul_mat_vec_q_moe<type, rows_per_block, false>,
+                            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        cudaFuncSetAttribute(fused_mul_mat_vec_q_moe<type, rows_per_block, true>,
                             cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
                     }
                 }
             }
 #endif
-            fused_mul_mat_vec_q_moe<type, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
-                args.vx_u, args.vx_g, args.vy, args.dst, args.ids_data,
-                args.bias_u, args.bias_g, args.bias_nb1,
-                args.ncols_x, args.nrows_x, args.nrows_dst,
-                args.nb02, args.nb12, args.nb2, args.ids_nb0,
-                args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1,
-                args.unary_op, args.limit);
+            if (packed) {
+                fused_mul_mat_vec_q_moe<type, rows_per_block, true><<<block_nums, block_dims, 0, stream>>>(
+                    args.vx_u, args.vx_g, args.vy, args.dst, args.ids_data,
+                    args.bias_u, args.bias_g, args.bias_nb1,
+                    args.ncols_x, args.nrows_x, args.nrows_dst,
+                    args.nb02, args.nb12, args.nb2, args.ids_nb0,
+                    args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1,
+                    args.unary_op, args.limit);
+            } else {
+                fused_mul_mat_vec_q_moe<type, rows_per_block, false><<<block_nums, block_dims, 0, stream>>>(
+                    args.vx_u, args.vx_g, args.vy, args.dst, args.ids_data,
+                    args.bias_u, args.bias_g, args.bias_nb1,
+                    args.ncols_x, args.nrows_x, args.nrows_dst,
+                    args.nb02, args.nb12, args.nb2, args.ids_nb0,
+                    args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1,
+                    args.unary_op, args.limit);
+            }
         } else {
             constexpr int qk = ggml_cuda_type_traits<type>::qk;
             constexpr int qi = ggml_cuda_type_traits<type>::qi;
@@ -1371,12 +1718,21 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
                 if (blocks_per_row_x * threads_per_block_x <= 8) {
                     constexpr int rows_per_block = WARP_SIZE / 8;
                     const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
-                    const dim3 block_nums(nblocks, args.ne2, 1);
-                    mul_mat_vec_q_moe_subwarp<type, 8><<<block_nums, block_dims, 0, stream>>>(
-                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                        args.ncols_x, args.nrows_x, args.nrows_dst,
-                        args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
-                        args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    bool packed = false;
+                    const auto [block_nums, block_dims] = make_moe_launch(nblocks, packed);
+                    if (packed) {
+                        mul_mat_vec_q_moe_subwarp<type, 8, true><<<block_nums, block_dims, 0, stream>>>(
+                            args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                            args.ncols_x, args.nrows_x, args.nrows_dst,
+                            args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                            args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    } else {
+                        mul_mat_vec_q_moe_subwarp<type, 8, false><<<block_nums, block_dims, 0, stream>>>(
+                            args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                            args.ncols_x, args.nrows_x, args.nrows_dst,
+                            args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                            args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    }
                     return;
                 }
             }
@@ -1384,23 +1740,41 @@ static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
                 if (blocks_per_row_x * threads_per_block_x <= 16) {
                     constexpr int rows_per_block = WARP_SIZE / 16;
                     const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
-                    const dim3 block_nums(nblocks, args.ne2, 1);
-                    mul_mat_vec_q_moe_subwarp<type, 16><<<block_nums, block_dims, 0, stream>>>(
-                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                        args.ncols_x, args.nrows_x, args.nrows_dst,
-                        args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
-                        args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    bool packed = false;
+                    const auto [block_nums, block_dims] = make_moe_launch(nblocks, packed);
+                    if (packed) {
+                        mul_mat_vec_q_moe_subwarp<type, 16, true><<<block_nums, block_dims, 0, stream>>>(
+                            args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                            args.ncols_x, args.nrows_x, args.nrows_dst,
+                            args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                            args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    } else {
+                        mul_mat_vec_q_moe_subwarp<type, 16, false><<<block_nums, block_dims, 0, stream>>>(
+                            args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                            args.ncols_x, args.nrows_x, args.nrows_dst,
+                            args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                            args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+                    }
                     return;
                 }
             }
             constexpr int rows_per_block = 2;
             const int64_t nblocks = (args.nrows_x + rows_per_block - 1) / rows_per_block;
-            const dim3 block_nums(nblocks, args.ne2, 1);
-            mul_mat_vec_q_moe<type, rows_per_block><<<block_nums, block_dims, 0, stream>>>(
-                args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                args.ncols_x, args.nrows_x, args.nrows_dst,
-                args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
-                args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+            bool packed = false;
+            const auto [block_nums, block_dims] = make_moe_launch(nblocks, packed);
+            if (packed) {
+                mul_mat_vec_q_moe<type, rows_per_block, true><<<block_nums, block_dims, 0, stream>>>(
+                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                    args.ncols_x, args.nrows_x, args.nrows_dst,
+                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                    args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+            } else {
+                mul_mat_vec_q_moe<type, rows_per_block, false><<<block_nums, block_dims, 0, stream>>>(
+                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
+                    args.ncols_x, args.nrows_x, args.nrows_dst,
+                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1,
+                    args.n_tokens_moe, args.nb1_tok, args.nb2_tok, args.ids_nb1);
+            }
         }
         return;
     }

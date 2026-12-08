@@ -6,6 +6,54 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-08
+
+### Performance
+
+- Extend universal engine speedups across dense, MoE, quantized-KV, ternary
+  `PQ2_0`, speculative MTP, and expert streaming paths, outperforming upstream
+  stock `ik_llama.cpp` (`acb18b1da8`) on every benchmarked workload on a
+  heterogeneous 3-GPU Turing + Ampere rig:
+  - **Qwen4-35B-A3B GSQ IQ3_XXS** (`q4_0` KV, 64K, MTP): `85.62` → `157.09 tok/s`
+    (`1.83×`) vs stock default (`79.48` → `170.14 tok/s`, `2.14×` vs stock
+    `-dple`), 4K prefill `964.4` → `1,819.1 tok/s` (`1.89×`), 4K decode `86.89`
+    → `147.36 tok/s` (`1.70×`) with ~11 GiB less pinned host RAM.
+  - **Dense 27B MTP** (`Qwen3.8-27B IQ3_S`): `27.44` → `43.27 tok/s` (`1.58×`)
+    short, `27.11` → `50.97 tok/s` (`1.88×`) at 4K context, `+16.0%` 4K prefill.
+  - **MoE Concurrent 4-Slot** (`Gemma-4-26B-A4B IQ4_XS`, `-np 4`): `178.25` →
+    `251.90 tok/s` (`1.41×`, `+41.3%`).
+  - **Ternary `PQ2_0` 27B**: `43.82` → `54.53 tok/s` (`1.24×`, `+19.0%` over
+    ESE 0.3.1), 4K decode `45.28` → `53.23 tok/s` (`1.18×`).
+  - **MoE Single-Stream** (`Gemma-4-26B-A4B IQ4_XS`): `101.38` → `123.57 tok/s`
+    (`1.22×` vs stock, `+14.5%` over ESE 0.3.1) on `q4_0` KV; `+19.7%` on `q8_0`
+    KV; `+11.7%` on `f16` KV; `+22.6%` with n-gram speculative decoding.
+  - **Hybrid CPU MoE & Expert VRAM Cache**: hybrid 4K prefill `387.0` →
+    `581.2 tok/s` (`1.50×` vs stock, `+52.6%` over ESE 0.3.1); expert VRAM
+    cache streaming `21.64` → `29.41 tok/s` (`+35.9%` over ESE 0.3.1).
+- Enable universal GPU greedy argmax across all model architectures, skipping
+  full-vocabulary FP32 logits D2H transfers.
+- Add 4-warp packed MoE MMVQ for 1–2 tokens and shared-memory `s_grid` LUT
+  caching + single-unpack multi-column loads for `IQ3_*`, `IQ2_*`, and `IQ4_NL`.
+- Add native `Q4_0`/`Q8_0` `fattn-vec-f32` decode kernels (`D=256` SWA and
+  `D=512`), native `D=512` QKV MMA FlashAttention, and warp-cooperative
+  `Q4_0`/`Q8_0` KV cache writes.
+- Overhaul ternary `PQ2_0` and Hadamard execution: barrier-free 2-row/warp
+  `PQ2_0` MMVQ (39 regs, 0 SMEM), warp-shuffle Hadamard butterfly + fused
+  signed-Hadamard to `q8_1_cache`, and GPU `FUSED_UP_GATE` for `PQ2_0`.
+- Size MoE `mmq_id` prefill tile width to routed tokens per expert with early
+  skip of empty `jt` tiles, and switch fused RMS/add norm kernels to 1-pass
+  `float4` register caching.
+- Enable CUDA graphs on standalone `MUL_MAT_ID` streaming splits, non-blocking
+  active-expert staging, per-component `compute_event` sync, and CPU-side MoE
+  reduction.
+
+### Fixed
+
+- Fix double-Hadamard transform bug on `PQ2_0` `down` projections when GPU
+  `FUSED_UP_GATE` is active.
+- Fix crash when combining `-rtr` with `--expert-vram-cache-mib` in expert
+  streaming.
+
 ## [0.3.1] - 2026-12-08
 
 ### Performance

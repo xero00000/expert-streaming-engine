@@ -222,7 +222,7 @@ static __global__ void flash_attn_vec_ext_f32(
         if (mask) {
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
-                maskf_shared[j*Dk + tid] = slope*__half2float(maskh[j*ne11 + tid]);
+                maskf_shared[j*Dk + tid] = (FATTN_KQ_STRIDE % Dk != 0 && k_VKQ_0 + tid >= ne11) ? -FLT_MAX/2.0f : slope*__half2float(maskh[j*ne11 + tid]);
             }
             __syncthreads();
         }
@@ -518,6 +518,7 @@ extern DECL_FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_F16);
 extern DECL_FATTN_VEC_F32_CASE(128, GGML_TYPE_F16,  GGML_TYPE_F16);
 
 extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_F16,  GGML_TYPE_F16);
+extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 
 extern DECL_FATTN_VEC_F32_CASE_DKDV(192, 128, GGML_TYPE_F16, GGML_TYPE_F16);

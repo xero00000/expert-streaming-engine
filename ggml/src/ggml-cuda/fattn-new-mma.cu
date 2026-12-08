@@ -2244,12 +2244,18 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ct
         return;
     }
 
-    if constexpr (ncols1 == 1 && !use_sparse &&
-            ((DKQ == 256 && DV == 256 && ncols2 == 8 && !is_mla) ||
-             (DV == 512 && ncols2 == 16 && ((DKQ == 576 && is_mla) || (DKQ == 512 && !is_mla))))) {
+    if constexpr (!use_sparse &&
+            ((ncols1 == 1 && DKQ == 256 && DV == 256 && ncols2 == 8 && !is_mla) ||
+             (DV == 512 &&
+              ((ncols1 == 1 && ncols2 == 16 && ((DKQ == 576 && is_mla) || (DKQ == 512 && !is_mla))) ||
+               (DKQ == 512 && !is_mla && ((ncols1 == 2 && ncols2 == 8) || (ncols1 == 4 && ncols2 == 4))))))) {
+        static const bool disable_native_qkv = []() {
+            const char * e = std::getenv("ESE_CUDA_DISABLE_NATIVE_QKV_FA");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];
-        if (dst->src[0]->ne[1] == 1 && ggml_nrows(K) >= 2048 && K->type == V->type &&
+        if (!disable_native_qkv && dst->src[0]->ne[1] == 1 && ggml_nrows(K) >= 2048 && K->type == V->type &&
                 (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
                 fattn_mma_can_copy_rows(K) && (is_mla || fattn_mma_can_copy_rows(V)) &&
                 cp_async_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {

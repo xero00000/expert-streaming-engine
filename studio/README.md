@@ -60,7 +60,7 @@ are recognized rather than overwritten. Use `HF_TOKEN` or
 
 The AppImage, DEB and RPM packages contain both Studio and ESE, with separate
 CPU and CUDA variants. New users can follow the [first conversation guide](../docs/START_HERE.md).
-The v0.3.1 candidate AppImage signatures and local installation/recovery checks
+The v0.3.2 candidate AppImage signatures and local installation/recovery checks
 were verified before publication. AppImage and Windows NSIS packages use signed
 automatic updates; DEB/RPM use their package manager. See the
 [installation guide](../docs/install.md) for exact filenames and verification limits.

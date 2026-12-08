@@ -1,6 +1,6 @@
 [package]
 name = "ese-studio"
-version = "0.3.1"
+version = "0.3.2"
 description = "Desktop control center for Expert Streaming Engine"
 authors = ["ESE contributors"]
 edition = "2021"
