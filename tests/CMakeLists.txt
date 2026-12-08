@@ -410,6 +410,9 @@ endif()
 llama_test(test-expert-cache)
 llama_build(test-expert-cache-transaction.cpp)
 
+llama_build(test-flash-kv-io.cpp)
+llama_test(test-flash-kv-io)
+
 # Phase 3 transient residency: bounded, failure-atomic module transactions.
 llama_build(test-transient-module-manager.cpp)
 llama_test(test-transient-module-manager)
