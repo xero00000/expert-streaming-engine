@@ -164,6 +164,27 @@ static void launch_mmq_ids_helper(
         (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
 }
 
+int64_t mmq_id_select_tile_ncols(const mmq_args_id & args, int cc) {
+    GGML_UNUSED(cc);
+    if (!args.ids_dst || args.nchannels_y <= 0) {
+        return args.ncols_max;
+    }
+    static const bool disable = []() {
+        const char * v = getenv("ESE_CUDA_DISABLE_MMQ_ID_AVG_TILE");
+        return v && strcmp(v, "1") == 0;
+    }();
+    if (disable) {
+        return args.ncols_max;
+    }
+    // Size the MoE MMQ tile width to expected routed tokens per expert (1.5x mean)
+    // with a floor of 48 so Turing/Ampere MMA keeps granularity=16 (rows_per_warp=32,
+    // ntx=2) and avoids excessive weight reloads on skewed hot experts, while avoiding
+    // oversized 96..128-column tiles that waste tile_y bandwidth and spill registers.
+    const double avg = (double) args.ncols_dst / (double) args.nchannels_y;
+    const int64_t target = std::max<int64_t>(48, (int64_t) ceil(avg * 1.5));
+    return std::min<int64_t>(args.ncols_max, target);
+}
+
 static void ggml_cuda_mul_mat_q_switch_type_id(ggml_backend_cuda_context & ctx, const mmq_args_id & args, cudaStream_t stream) {
     switch (args.type_x) {
         case GGML_TYPE_Q4_0:

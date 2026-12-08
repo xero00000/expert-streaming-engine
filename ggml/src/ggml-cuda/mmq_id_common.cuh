@@ -4114,7 +4114,7 @@ static __global__ void mul_mat_q_id(
             offset_dst = 0;
 
             if (jt*mmq_x >= col_diff) {
-                kbc += blocks_per_ne00;
+                kbc += (int64_t)(ntx - jt) * blocks_per_ne00;
                 kbc -= kbc % blocks_per_ne00;
 
                 kb0_start = 0;
@@ -4510,6 +4510,8 @@ static void launch_mul_mat_q_id(ggml_backend_cuda_context & ctx, const mmq_args_
     launch_mul_mat_q_id_impl<type, mmq_x, false>(ctx, args, stream);
 }
 
+int64_t mmq_id_select_tile_ncols(const mmq_args_id & args, int cc);
+
 template <ggml_type type>
 void mul_mat_q_case_id(ggml_backend_cuda_context & ctx, const mmq_args_id & args, cudaStream_t stream) {
     const int    id     = ggml_cuda_get_device();
@@ -4520,6 +4522,7 @@ void mul_mat_q_case_id(ggml_backend_cuda_context & ctx, const mmq_args_id & args
 
     const int mmq_x_max = get_mmq_x_max_host(cc);
     const int mmq_y = get_mmq_y_host(cc);
+    const int64_t ncols_tile = mmq_id_select_tile_ncols(args, cc);
 
     int mmq_x_best  = 0;
     int ntiles_x_best = INT_MAX;
@@ -4531,7 +4534,7 @@ void mul_mat_q_case_id(ggml_backend_cuda_context & ctx, const mmq_args_id & args
             continue;
         }
 
-        const int ntiles_x = (args.ncols_max + mmq_x - 1) / mmq_x;
+        const int ntiles_x = (ncols_tile + mmq_x - 1) / mmq_x;
 
         if (ntiles_x < ntiles_x_best) {
             mmq_x_best = mmq_x;
