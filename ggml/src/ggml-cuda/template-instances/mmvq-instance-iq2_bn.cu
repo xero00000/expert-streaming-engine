@@ -232,11 +232,152 @@ static __global__ void k_pq2_0_warp_mmvq(
     }
 }
 
+template <int warps_per_block>
+static __global__ void k_pq2_0_warp_fused_up_gate_1(
+        const void * __restrict__ vup,
+        const void * __restrict__ vgate,
+        const void * __restrict__ vy,
+        const float * __restrict__ bias_u,
+        const float * __restrict__ bias_g,
+        float * __restrict__ dst,
+        const int ncols_x,
+        const int nrows_x,
+        const int nrows_dst,
+        const ggml_unary_op unary_op,
+        const float limit) {
+    const int lane    = threadIdx.x;
+    const int warp_id = threadIdx.y;
+    const int row     = blockIdx.x * warps_per_block + warp_id;
+    if (row >= nrows_x) {
+        return;
+    }
+
+    const int blocks_per_row_x = ncols_x / QK_PQ2_0;
+    const int iqs = lane & 3;
+
+    const block_pq2_0 * row_u = (const block_pq2_0 *) vup   + (size_t) row * blocks_per_row_x;
+    const block_pq2_0 * row_g = (const block_pq2_0 *) vgate + (size_t) row * blocks_per_row_x;
+    const block_q8_1  * y     = (const block_q8_1  *) vy;
+
+    float acc_u = 0.0f;
+    float acc_g = 0.0f;
+
+    for (int kbx = lane >> 2; kbx < blocks_per_row_x; kbx += 8) {
+        const int kby = kbx * 4 + iqs;
+        const block_q8_1 * y0 = y + kby;
+        const int * yq = (const int *) y0->qs;
+        const int u0 = yq[0], u1 = yq[1], u2 = yq[2], u3 = yq[3];
+        const int u4 = yq[4], u5 = yq[5], u6 = yq[6], u7 = yq[7];
+        const float d8 = __low2float(y0->ds);
+
+        auto dot_row = [&](const block_pq2_0 * rp) -> float {
+            const block_pq2_0 * bq = rp + kbx;
+            const uint16_t * qs = (const uint16_t *) bq->qs + iqs * 4;
+            const int q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
+            const float d2 = bq->d;
+            int sumi = 0;
+#if __CUDA_ARCH__ >= MIN_CC_DP4A
+            {
+                const int qe = __byte_perm(0x020100FF, 0x020100FF, q0 >> 0);
+                const int qo = __byte_perm(0x020100FF, 0x020100FF, q0 >> 2);
+                sumi = ggml_cuda_dp4a(u0, __byte_perm(qe, qo, 0x5140), sumi);
+                sumi = ggml_cuda_dp4a(u1, __byte_perm(qe, qo, 0x7362), sumi);
+            }
+            {
+                const int qe = __byte_perm(0x020100FF, 0x020100FF, q1 >> 0);
+                const int qo = __byte_perm(0x020100FF, 0x020100FF, q1 >> 2);
+                sumi = ggml_cuda_dp4a(u2, __byte_perm(qe, qo, 0x5140), sumi);
+                sumi = ggml_cuda_dp4a(u3, __byte_perm(qe, qo, 0x7362), sumi);
+            }
+            {
+                const int qe = __byte_perm(0x020100FF, 0x020100FF, q2 >> 0);
+                const int qo = __byte_perm(0x020100FF, 0x020100FF, q2 >> 2);
+                sumi = ggml_cuda_dp4a(u4, __byte_perm(qe, qo, 0x5140), sumi);
+                sumi = ggml_cuda_dp4a(u5, __byte_perm(qe, qo, 0x7362), sumi);
+            }
+            {
+                const int qe = __byte_perm(0x020100FF, 0x020100FF, q3 >> 0);
+                const int qo = __byte_perm(0x020100FF, 0x020100FF, q3 >> 2);
+                sumi = ggml_cuda_dp4a(u6, __byte_perm(qe, qo, 0x5140), sumi);
+                sumi = ggml_cuda_dp4a(u7, __byte_perm(qe, qo, 0x7362), sumi);
+            }
+#else
+            for (int jj = 0; jj < 8; ++jj) {
+                sumi += y0->qs[4*jj + 0] * (((bq->qs[8*iqs + jj] >> 0) & 0x03) - 1);
+                sumi += y0->qs[4*jj + 1] * (((bq->qs[8*iqs + jj] >> 2) & 0x03) - 1);
+                sumi += y0->qs[4*jj + 2] * (((bq->qs[8*iqs + jj] >> 4) & 0x03) - 1);
+                sumi += y0->qs[4*jj + 3] * (((bq->qs[8*iqs + jj] >> 6) & 0x03) - 1);
+            }
+#endif
+            return d2 * d8 * sumi;
+        };
+
+        acc_u += dot_row(row_u);
+        acc_g += dot_row(row_g);
+    }
+
+    float u = warp_reduce_sum(acc_u);
+    float g = warp_reduce_sum(acc_g);
+    if (lane == 0 && row < nrows_dst) {
+        if (bias_u) u += bias_u[row];
+        if (bias_g) g += bias_g[row];
+        float r;
+        if (unary_op == GGML_UNARY_OP_SWIGLU_OAI && !bias_u) {
+            constexpr float alpha = 1.702f;
+            constexpr float oai_limit = 7.0f;
+            g = fminf(g, oai_limit);
+            u = fmaxf(fminf(u, oai_limit), -oai_limit);
+            r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+        } else {
+            switch (unary_op) {
+                case GGML_UNARY_OP_SILU:
+                    g = g / (1.0f + expf(-g));
+                    g = min(g, limit);
+                    r = max(-limit, min(limit, u)) * g;
+                    break;
+                case GGML_UNARY_OP_RELU:
+                    r = fmaxf(g, 0.0f) * u;
+                    break;
+                case GGML_UNARY_OP_GELU: {
+                    constexpr float GELU_COEF_A    = 0.044715f;
+                    constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+                    r = 0.5f * g * u * (1.0f + tanhf(SQRT_2_OVER_PI * g * (1.0f + GELU_COEF_A * g * g)));
+                } break;
+                default: {
+                    constexpr float alpha = 1.702f;
+                    constexpr float oai_limit = 7.0f;
+                    g = fminf(g, oai_limit);
+                    u = fmaxf(fminf(u, oai_limit), -oai_limit);
+                    r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+                } break;
+            }
+        }
+        dst[row] = r;
+    }
+}
+
 void mul_mat_vec_pq2_0_q8_1_cuda(const mmvq_args & args, cudaStream_t stream) {
     static const bool disable_warp_pq2 = []() {
         const char * e = std::getenv("ESE_CUDA_DISABLE_WARP_PQ2");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
     }();
+    if (!disable_warp_pq2 &&
+            args.ids_data == nullptr && args.vx_g != nullptr &&
+            args.unary_op != GGML_UNARY_OP_COUNT &&
+            args.ne2 == 1 && args.ncols_y == 1 &&
+            (args.ncols_x % QK_PQ2_0) == 0) {
+        const int dev = ggml_cuda_get_device();
+        const int cc  = ggml_cuda_info().devices[dev].cc;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+            constexpr int W = 4;
+            const int blocks = (args.nrows_x + W - 1) / W;
+            k_pq2_0_warp_fused_up_gate_1<W><<<dim3(blocks, 1, 1), dim3(WARP_SIZE, W, 1), 0, stream>>>(
+                args.vx_u, args.vx_g, args.vy,
+                (const float *)args.bias_u, (const float *)args.bias_g, args.dst,
+                args.ncols_x, args.nrows_x, args.nrows_dst, args.unary_op, args.limit);
+            return;
+        }
+    }
     if (!disable_warp_pq2 &&
             args.ids_data == nullptr && args.vx_g == nullptr &&
             args.ne2 == 1 && args.ncols_y >= 1 && args.ncols_y <= 8 &&
