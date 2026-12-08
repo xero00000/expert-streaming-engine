@@ -8137,7 +8137,7 @@ static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & 
 }
 
 static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph * graph, ggml_cgraph * cgraph,
-    bool use_cuda_graph, cudaStream_t stream) {
+    bool use_cuda_graph, cudaStream_t stream, int device_id) {
 
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
     graph->cpy_dest_ptrs.clear();
@@ -8170,11 +8170,36 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
         }
 
         if (node->op == GGML_OP_MUL_MAT_ID && (node->ne[2] != 1 || node->src[2]->ne[0] != 1)) {
-            use_cuda_graph = false; // This node type is not supported by CUDA graph capture
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            const ggml_tensor * ids  = node->src[2];
+            const bool same_cuda_device =
+                src0 && src1 && ids &&
+                src0->buffer && src1->buffer && node->buffer &&
+                ggml_backend_buffer_is_cuda(src0->buffer) &&
+                ggml_backend_buffer_is_cuda(src1->buffer) &&
+                ggml_backend_buffer_is_cuda(node->buffer) &&
+                ((ggml_backend_cuda_buffer_context *) src0->buffer->context)->device == device_id &&
+                ((ggml_backend_cuda_buffer_context *) src1->buffer->context)->device == device_id &&
+                ((ggml_backend_cuda_buffer_context *) node->buffer->context)->device == device_id;
+            const bool is_f8 = src0 && (src0->type == GGML_TYPE_F8_E4M3_KS || src0->type == GGML_TYPE_F8_E4M3_B128);
+            const bool device_side_mmvq_batched = same_cuda_device && !is_f8 &&
+                src1->type == GGML_TYPE_F32 && (src1->ne[0] % QK8_1 == 0) &&
+                src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && src1->ne[3] == 1 &&
+                (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
+                ggml_is_contiguous(src1) &&
+                ggml_cuda_mmvq_moe_batched_supported(src0->type);
+            const bool device_side_mmvq_single = same_cuda_device && !is_f8 &&
+                src1->type == GGML_TYPE_F32 && (src1->ne[0] % QK8_1 == 0) &&
+                src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+                ggml_is_quantized(src0->type);
+            if (!device_side_mmvq_batched && !device_side_mmvq_single) {
+                use_cuda_graph = false; // This node type is not supported by CUDA graph capture
 #ifndef NDEBUG
-            GGML_CUDA_LOG_DEBUG("%s(%s): disabling CUDA graphs due to unsupported node type %ld %ld\n",
-                    __func__, node->src[0]->name, node->ne[2], node->src[2]->ne[0]);
+                GGML_CUDA_LOG_DEBUG("%s(%s): disabling CUDA graphs due to unsupported node type %ld %ld\n",
+                        __func__, node->src[0]->name, node->ne[2], node->src[2]->ne[0]);
 #endif
+            }
         }
         if (node->op == GGML_OP_MOE_FUSED_UP_GATE) {
             auto src0_1 = node->src[0];
@@ -8630,7 +8655,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     if (use_cuda_graph) {
         cuda_graph_update_required = is_cuda_graph_update_required(graph, cgraph);
 
-        use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(graph, cgraph, use_cuda_graph, cuda_ctx->stream());
+        use_cuda_graph = check_node_graph_compatibility_and_refresh_copy_ops(graph, cgraph, use_cuda_graph, cuda_ctx->stream(), cuda_ctx->device);
 
         // Disable CUDA graphs (from the next token) if the use-case is demanding too many consecutive graph updates.
         if (use_cuda_graph) {

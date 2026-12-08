@@ -1388,6 +1388,8 @@ struct ggml_active_expert_cache_component_state {
     size_t slot_bytes = 0;
     size_t expert_bytes = 0;
     size_t buffer_bytes = 0;
+    ggml_backend_event_t compute_event = nullptr;
+    bool compute_event_recorded = false;
 };
 
 struct ggml_active_expert_cache_device {
@@ -1427,6 +1429,7 @@ struct ggml_active_expert_cache_device {
     bool lease_event_recorded = false;
     bool compute_event_recorded = false;
     bool used_this_pass = false;
+    uint8_t used_components_this_split = 0;
     std::vector<void *> lease_handles;
     std::unordered_map<uint64_t, uint32_t> observations;
     std::unordered_map<uint64_t, uint64_t> admission_thresholds;
@@ -2382,6 +2385,7 @@ static int ggml_active_expert_cache_backend_for_node(
 
     auto realize_backend = [&](int backend_id) {
         if (backend_id < 0 || backend_id >= sched->n_backends - 1) return -1;
+        if (!ggml_backend_supports_op(sched->backends[backend_id], node)) return -1;
         if (ggml_active_expert_cache_init(sched, backend_id, node->src[0])) {
             return backend_id;
         }
@@ -2482,7 +2486,9 @@ static int ggml_expert_prefill_backend_for_node(
     const int backend_id = layer >= 0
         ? ggml_active_expert_cache_layer_backend(sched, graph, layer) : -1;
     if (debug) fprintf(stderr, "ggml expert prefill: layer=%d fallback backend %d\n", layer, backend_id);
-    return backend_id >= 0 && ggml_expert_prefill_init_device(sched, backend_id)
+    return backend_id >= 0 &&
+            ggml_backend_supports_op(sched->backends[backend_id], node) &&
+            ggml_expert_prefill_init_device(sched, backend_id)
         ? backend_id : -1;
 }
 
@@ -2622,6 +2628,14 @@ static void ggml_active_expert_cache_release(ggml_active_expert_cache_device & c
         cache.transfer_backend = nullptr;
     }
     for (auto & component : cache.components) {
+        if (component.compute_event) {
+            if (component.compute_event_recorded) {
+                ggml_backend_event_synchronize(component.compute_event);
+            }
+            ggml_backend_event_free(component.compute_event);
+            component.compute_event = nullptr;
+            component.compute_event_recorded = false;
+        }
         if (component.buffer) {
             ggml_backend_buffer_free(component.buffer);
             component.buffer = nullptr;
@@ -2651,6 +2665,7 @@ static void ggml_active_expert_cache_release(ggml_active_expert_cache_device & c
     cache.allocated_bytes = 0;
     cache.capacity_bytes = 0;
     cache.used_this_pass = false;
+    cache.used_components_this_split = 0;
     cache.ready = false;
     cache.preflight_generation = 0;
 }
@@ -2885,6 +2900,14 @@ static bool ggml_active_expert_cache_init_for_policy(
         fprintf(stderr, "ggml active-expert cache: unable to create compute-readiness event on backend %d\n", backend_id);
         ggml_active_expert_cache_release(cache);
         return false;
+    }
+    for (auto & component : cache.components) {
+        component.compute_event = ggml_backend_event_new(sched->backends[backend_id]);
+        if (cache.transfer_backend && !component.compute_event) {
+            fprintf(stderr, "ggml active-expert cache: unable to create component compute-readiness event on backend %d\n", backend_id);
+            ggml_active_expert_cache_release(cache);
+            return false;
+        }
     }
     cache.ready = true;
     if (cache.frequency_retention) {
@@ -3469,6 +3492,7 @@ static void ggml_active_expert_cache_reset_pass(ggml_backend_sched_t sched) {
         cache.ids_next = 0;
         cache.observed_this_pass.clear();
         cache.used_this_pass = false;
+        cache.used_components_this_split = 0;
     }
     for (auto & device : sched->expert_prefill_devices) {
         if (!device.ready) continue;
@@ -4521,12 +4545,18 @@ static bool ggml_active_expert_cache_stage(
     bool staged_from_lease = false;
     bool uploaded = false;
     ggml_backend_t upload_backend = route->cache->transfer_backend ? route->cache->transfer_backend : split_backend;
-    if (needs_upload && route->cache->compute_event_recorded) {
-        // A cache slot may be reused only after the previous compute stream has
-        // consumed it. Queue the dependency on the transfer stream instead of
-        // globally synchronizing either backend.
-        ggml_backend_event_wait(upload_backend, route->cache->compute_event);
-        route->cache->compute_event_recorded = false;
+    if (needs_upload) {
+        if (component.compute_event_recorded && component.compute_event) {
+            // A cache slot in this component may be reused only after the
+            // previous compute split that read this component has consumed it.
+            // Per-component events let disjoint components (e.g. down weights)
+            // upload on transfer_backend in parallel with up/gate compute.
+            ggml_backend_event_wait(upload_backend, component.compute_event);
+            component.compute_event_recorded = false;
+        } else if (!component.compute_event && route->cache->compute_event_recorded) {
+            ggml_backend_event_wait(upload_backend, route->cache->compute_event);
+            route->cache->compute_event_recorded = false;
+        }
     }
     std::vector<size_t> upload_indices;
     std::vector<int> missing_experts;
@@ -4658,6 +4688,7 @@ static bool ggml_active_expert_cache_stage(
             sched, input_cpy, input, component.tensor->data, component.tensor->buffer, int(component.tensor->ne[2]), component.slot_bytes);
     ggml_active_expert_cache_redirect_ids(sched, node, ids_index, ids_source, route->mapped_ids);
     route->cache->used_this_pass = true;
+    route->cache->used_components_this_split |= component_mask;
     if (sched->expert_trace) {
         const auto & now = sched->active_expert_cache_layer_stats[layer];
         std::fprintf(sched->expert_trace.get(),
@@ -5073,6 +5104,17 @@ static void ggml_active_expert_cache_record_compute(
     if (backend_id < 0) return;
     auto & cache = sched->active_expert_caches[backend_id];
     if (!cache.ready || !cache.used_this_pass || !cache.compute_event) return;
+    const uint8_t mask = cache.used_components_this_split;
+    if (mask == 0) return;
+    cache.used_components_this_split = 0;
+    for (size_t c = 0; c < cache.components.size(); ++c) {
+        if ((mask & (uint8_t(1u) << c)) == 0) continue;
+        auto & component = cache.components[c];
+        if (component.compute_event) {
+            ggml_backend_event_record(component.compute_event);
+            component.compute_event_recorded = true;
+        }
+    }
     ggml_backend_event_record(cache.compute_event);
     cache.compute_event_recorded = true;
 }
@@ -5482,9 +5524,11 @@ static void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct gg
         // do not overwrite user assignments
         if (*node_backend_id == -1) {
             *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
-            if (*node_backend_id == -1 && node->op == GGML_OP_MUL_MULTI_ADD && ggml_nrows(node) > 32) {
+            if (node->op == GGML_OP_MUL_MULTI_ADD && node->src[0] && node->src[0]->ne[1] > 1) {
                 const int cpu_id = sched->n_backends - 1;
-                if (tensor_backend_id(node->src[0]) == cpu_id && ggml_backend_supports_op(sched->backends[cpu_id], node)) {
+                if (tensor_backend_id(node->src[0]) == cpu_id &&
+                        (*node_backend_id == -1 || (node->src[2] && ggml_nbytes(node->src[2]) < ggml_nbytes(node->src[0]))) &&
+                        ggml_backend_supports_op(sched->backends[cpu_id], node)) {
                     *node_backend_id = cpu_id;
                     SET_CAUSE(node, "1.mma");
                 }
@@ -6154,14 +6198,36 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     ggml_backend_t last_input_backend = nullptr;
     std::set<ggml_backend_t> backends_to_sync;
     bool synced_on_input = false;
+    // Copy user FLAG_INPUT tensors before staging active-expert uploads so syncing
+    // split_backend never waits behind a newly queued expert-cache lease_event.
+    for (int j = 0; j < split->n_inputs; ++j) {
+        struct ggml_tensor * input = split->inputs[j];
+        if (!(input->flags & GGML_TENSOR_FLAG_INPUT)) {
+            continue;
+        }
+        struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+        if (!synced_on_input) {
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
+            synced_on_input = true;
+            needs_sync[split_backend_id] = k_set_sync;
+        }
+        ggml_backend_tensor_copy(input, input_cpy);
+    }
     const int n_input_passes = sched->callback_copy ? 2 : 1;
     for (int pass_input = 0; pass_input < n_input_passes*split->n_inputs; ++pass_input) {
         const bool callback_copy_pass = pass_input >= split->n_inputs;
         const int j = pass_input % split->n_inputs;
         ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[j]);
         struct ggml_tensor * input = split->inputs[j];
+        if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+            continue;
+        }
         struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
-        const bool callback_handles_copy = !(input->flags & GGML_TENSOR_FLAG_INPUT) && sched->callback_copy &&
+        const bool callback_handles_copy = sched->callback_copy &&
                 sched->callback_copy(split_backend, input, input_cpy, &split->graph,
                         GGML_BACKEND_SCHED_COPY_PHASE_QUERY,
                         sched->callback_copy_user_data);
@@ -6169,21 +6235,24 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
             continue;
         }
 
-        if (input->flags & GGML_TENSOR_FLAG_INPUT) {
-            // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-            // if there are multiple inputs for the split, and we have already synchronized this backend, no need to do it again.
-            if (!synced_on_input) {
-                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                    ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-                } else {
-                    ggml_backend_synchronize(split_backend);
-                }
-                synced_on_input = true;
-            }
-            ggml_backend_tensor_copy(input, input_cpy);
-        } else {
+        {
+            const bool is_active_expert_host_input =
+                !callback_handles_copy &&
+                sched->only_active_experts &&
+                split->graph.n_nodes > 0 &&
+                split_backend->iface.set_tensor_async != nullptr &&
+                ggml_active_expert_cache_is_host_expert_weight(input);
+            const bool is_same_stream_host_copy =
+                !callback_handles_copy &&
+                !is_active_expert_host_input &&
+                ggml_backend_is_cpu(input_backend) &&
+                !ggml_backend_is_cpu(split_backend) &&
+                split_backend->iface.set_tensor_async != nullptr;
             // wait for the split backend to finish using the input before overwriting it
-            if (needs_sync[split_backend_id]) {
+            // Same-stream host->device async copies are already stream-ordered on split_backend,
+            // and active-expert cache/prefill staging redirects to dedicated cache buffers with
+            // explicit per-component/lane events instead of overwriting input_cpy->data.
+            if (needs_sync[split_backend_id] && !is_active_expert_host_input && !is_same_stream_host_copy) {
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
                 } else {
