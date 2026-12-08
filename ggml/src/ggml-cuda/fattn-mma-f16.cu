@@ -183,12 +183,40 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         return;
     }
 
+    auto can_use_native_q80_spec = [&]() -> bool {
+        if constexpr (D == 256 && ncols2 == 8) {
+            static const bool disable_q80_spec = []() {
+                const char * e = std::getenv("ESE_CUDA_DISABLE_FATTN_Q80_SPEC");
+                return e && e[0] && e[0] != '0';
+            }();
+            constexpr int min_rows_unpack = 8192;
+            const ggml_tensor * K = dst->src[1];
+            const ggml_tensor * V = dst->src[2];
+            return !disable_q80_spec && ggml_nrows(K) >= min_rows_unpack &&
+                   K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                   cp_async_available(ggml_cuda_info().devices[ctx.device].cc);
+        }
+        return false;
+    };
+
     if (Q->ne[1] <= 16/ncols2) {
+        if constexpr (D == 256 && ncols2 == 8) {
+            if (can_use_native_q80_spec()) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 2, 8, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
         ggml_cuda_flash_attn_ext_mma_f16_case<D, 16/ncols2, ncols2>(ctx, dst);
         return;
     }
 
     if (Q->ne[1] <= 32/ncols2) {
+        if constexpr (D == 256 && ncols2 == 8) {
+            if (can_use_native_q80_spec()) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 4, 8, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
         ggml_cuda_flash_attn_ext_mma_f16_case<D, 32/ncols2, ncols2>(ctx, dst);
         return;
     }
