@@ -31,7 +31,7 @@ __device__ __forceinline__ float reduce_sum(float x, float * s) {
     return x;
 }
 
-template <int HEAD_DIM, int block_size>
+template <int HEAD_DIM, int block_size, int NORM_MODE = 0>
 __global__ void delta_net_recurrent_f32(
     const float * __restrict__ q,         // [HEAD_DIM, n_tokens, n_heads, n_seqs]
     const float * __restrict__ k,         // [HEAD_DIM, n_tokens, n_heads, n_seqs]
@@ -48,7 +48,11 @@ __global__ void delta_net_recurrent_f32(
     const int64_t n_tokens,
     const int64_t n_seqs,
     const bool kda,
-    size_t vnb1, size_t vnb2, size_t vnb3) {
+    size_t vnb1, size_t vnb2, size_t vnb3,
+    size_t qnb1 = 0, size_t qnb2 = 0, size_t qnb3 = 0,
+    size_t knb1 = 0, size_t knb2 = 0, size_t knb3 = 0,
+    float q_eps = 0.0f, float q_out_scale = 1.0f,
+    float k_eps = 0.0f, float k_out_scale = 1.0f) {
     constexpr int num_warps = block_size / WARP_SIZE;
     constexpr int blocks_per_head = HEAD_DIM / num_warps;
     constexpr int elems_per_lane = HEAD_DIM / WARP_SIZE;
@@ -85,8 +89,12 @@ __global__ void delta_net_recurrent_f32(
     const int64_t state_step_stride = HEAD_DIM * HEAD_DIM * n_heads * n_seqs;
 
     // Pointers for this batch/head
-    const float * q_ptr = q + batch_idx * qkv_stride_batch_kq + head_idx_kq * qkv_stride_head;
-    const float * k_ptr = k + batch_idx * qkv_stride_batch_kq + head_idx_kq * qkv_stride_head;
+    const float * q_ptr = NORM_MODE == 0
+        ? (q + batch_idx * qkv_stride_batch_kq + head_idx_kq * qkv_stride_head)
+        : (q + batch_idx * qnb3 + head_idx_kq * qnb2);
+    const float * k_ptr = NORM_MODE == 0
+        ? (k + batch_idx * qkv_stride_batch_kq + head_idx_kq * qkv_stride_head)
+        : (k + batch_idx * knb3 + head_idx_kq * knb2);
     const float * v_ptr = v + batch_idx * vnb3 + head_idx * vnb2;
     const float * g_ptr = g + batch_idx * g_stride_batch + head_idx * (kda ? HEAD_DIM * n_tokens : 1);
     const float * beta_ptr = beta_in + batch_idx * (n_tokens * n_heads) +
@@ -125,18 +133,56 @@ __global__ void delta_net_recurrent_f32(
     }
 
     for (int64_t t = 0; t < n_tokens; t++) {
-        float sum_kq = 0.0f;
-        for (int i = tid; i < HEAD_DIM; i += block_size) {
-            const float qv = q_ptr[t * qkv_stride_token + i] * scale;
-            const float kv = k_ptr[t * qkv_stride_token + i];
-            sQ[i] = qv;
-            sK[i] = kv;
-            sum_kq += kv * qv;
-        }
+        float attn_score;
+        float4 kv4, qv4;
+        if constexpr (NORM_MODE != 0 && elems_per_lane == 4 && num_warps >= 2) {
+            if (warp_id == 0) {
+                const float4 qv = reinterpret_cast<const float4 *>(q_ptr + t * qnb1)[lane];
+                float tmp = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+                tmp = warp_reduce_sum(tmp);
+                float nrm;
+                if constexpr (NORM_MODE == 1) {
+                    nrm = rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + q_eps) * q_out_scale;
+                } else {
+                    nrm = rsqrtf(fmaxf(tmp, q_eps * q_eps));
+                }
+                reinterpret_cast<float4 *>(sQ)[lane] = make_float4(
+                    (qv.x * nrm) * scale, (qv.y * nrm) * scale, (qv.z * nrm) * scale, (qv.w * nrm) * scale);
+            } else if (warp_id == 1) {
+                const float4 kv = reinterpret_cast<const float4 *>(k_ptr + t * knb1)[lane];
+                float tmp = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
+                tmp = warp_reduce_sum(tmp);
+                float nrm;
+                if constexpr (NORM_MODE == 1) {
+                    nrm = rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + k_eps) * k_out_scale;
+                } else {
+                    nrm = rsqrtf(fmaxf(tmp, k_eps * k_eps));
+                }
+                reinterpret_cast<float4 *>(sK)[lane] = make_float4(
+                    kv.x * nrm, kv.y * nrm, kv.z * nrm, kv.w * nrm);
+            }
+            __syncthreads();
+            kv4 = reinterpret_cast<const float4 *>(sK)[lane];
+            qv4 = reinterpret_cast<const float4 *>(sQ)[lane];
+            attn_score = warp_reduce_sum(fmaf(qv4.x, kv4.x, fmaf(qv4.y, kv4.y, fmaf(qv4.z, kv4.z, qv4.w * kv4.w))));
+        } else {
+            float sum_kq = 0.0f;
+            for (int i = tid; i < HEAD_DIM; i += block_size) {
+                const float qv = q_ptr[t * qkv_stride_token + i] * scale;
+                const float kv = k_ptr[t * qkv_stride_token + i];
+                sQ[i] = qv;
+                sK[i] = kv;
+                sum_kq += kv * qv;
+            }
 
-        // reduce_sum executes __syncthreads() before reading sum_helper, which also
-        // publishes sQ and sK to all warps in the block.
-        const float attn_score = reduce_sum<block_size>(sum_kq, sum_helper);
+            // reduce_sum executes __syncthreads() before reading sum_helper, which also
+            // publishes sQ and sK to all warps in the block.
+            attn_score = reduce_sum<block_size>(sum_kq, sum_helper);
+            if constexpr (elems_per_lane == 4) {
+                kv4 = reinterpret_cast<const float4 *>(sK)[lane];
+                qv4 = reinterpret_cast<const float4 *>(sQ)[lane];
+            }
+        }
 
         const float beta_val = sigmoid_f(beta_ptr[kda ? t : t * n_heads]);
         const float decay    = kda ? 1.0f : expf(fminf(g_ptr[t * n_heads], 50.0f));
@@ -159,10 +205,7 @@ __global__ void delta_net_recurrent_f32(
 
         float sum1 = 0.0f;
         float sum2 = 0.0f;
-        float4 kv4, qv4;
         if constexpr (elems_per_lane == 4) {
-            kv4 = reinterpret_cast<const float4 *>(sK)[lane];
-            qv4 = reinterpret_cast<const float4 *>(sQ)[lane];
             sum1 = fmaf(state_local[0], kv4.x, fmaf(state_local[1], kv4.y, fmaf(state_local[2], kv4.z, state_local[3] * kv4.w)));
             sum2 = fmaf(state_local[0], qv4.x, fmaf(state_local[1], qv4.y, fmaf(state_local[2], qv4.z, state_local[3] * qv4.w)));
         } else {
@@ -704,4 +747,58 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         device_id, cc,
         ctx.stream());
 
+}
+
+void ggml_cuda_op_delta_net_fused_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_delta_net_qk_norm & qk_norm) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src2 = dst->src[2];
+    const ggml_tensor * src3 = dst->src[3];
+    const ggml_tensor * src4 = dst->src[4];
+    const ggml_tensor * src5 = dst->src[5];
+    const ggml_tensor * src6 = dst->src[6];
+    const ggml_tensor * src7 = dst->src[7];
+
+    const int64_t head_dim   = src0->ne[0];
+    const int64_t n_tokens   = src0->ne[1];
+    const int64_t n_heads    = src2->ne[2];
+    const int64_t n_heads_kq = src0->ne[2];
+    const int64_t n_seqs     = src0->ne[3];
+    const int64_t gqa_ratio  = n_heads / n_heads_kq;
+    const int64_t output_size = head_dim * n_tokens * n_heads * n_seqs;
+    const int     repeat_type = dst->op_params[0];
+
+    GGML_ASSERT(head_dim == 128 && n_tokens <= 8 && (qk_norm.norm_mode == 1 || qk_norm.norm_mode == 2));
+
+    constexpr int threads_per_block = 256;
+    constexpr int num_warps = threads_per_block / WARP_SIZE;
+    const int num_blocks = (int)(n_seqs * n_heads * (head_dim / num_warps));
+    const size_t smem_size = 2 * head_dim * sizeof(float);
+
+    float * state_out = src7 ? (float *)src7->data : (float *)dst->data + output_size;
+    float * saved_states = src6 ? (float *)src6->data : nullptr;
+
+    if (qk_norm.norm_mode == 1) {
+        delta_net_recurrent_f32<128, threads_per_block, 1><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
+            qk_norm.q_raw, qk_norm.k_raw,
+            (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
+            (const float *)src5->data, (float *)dst->data, state_out, saved_states,
+            n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
+            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+            qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
+            qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
+            qk_norm.q_eps, qk_norm.q_out_scale,
+            qk_norm.k_eps, qk_norm.k_out_scale);
+    } else {
+        delta_net_recurrent_f32<128, threads_per_block, 2><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
+            qk_norm.q_raw, qk_norm.k_raw,
+            (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
+            (const float *)src5->data, (float *)dst->data, state_out, saved_states,
+            n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
+            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+            qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
+            qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
+            qk_norm.q_eps, qk_norm.q_out_scale,
+            qk_norm.k_eps, qk_norm.k_out_scale);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }

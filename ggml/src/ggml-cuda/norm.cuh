@@ -10,6 +10,8 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_fused_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool is_norm = false);
 
+bool ggml_cuda_op_fused_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst);
+
 void ggml_cuda_op_fused_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * dst);
 
 void ggml_cuda_op_fused_add_add_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * add1, ggml_tensor * add2, ggml_tensor * dst);
@@ -23,4 +25,5 @@ void ggml_cuda_op_fused_rms_add_rms(ggml_backend_cuda_context & ctx, ggml_tensor
 void ggml_cuda_op_fused_rms_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_op_fused_rms_norm_mul_sigmoid(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * norm_node, const ggml_tensor * gate_src, ggml_tensor * dst);
+        const ggml_tensor * norm_node, const ggml_tensor * gate_src, ggml_tensor * dst,
+        void * q8_1_dst = nullptr, bool * emitted_q8_1 = nullptr);
