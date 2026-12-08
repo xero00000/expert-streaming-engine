@@ -36,7 +36,8 @@ typedef void (* fattn_kernel_mma_t)(
         const int nb01, const int nb02, const int nb03,
         const int nb11, const int nb12, const int nb13,
         const int nb21, const int nb22, const int nb23,
-        const int ne0, const int ne1, const int ne2, const int ne3);
+        const int ne0, const int ne1, const int ne2, const int ne3,
+        const int sk_stride);
 
 template<int D, int nwarps, int KQ_per_iter>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
@@ -1015,7 +1016,8 @@ static __global__ void flash_attn_mma_ext_f16(
         const int nb01, const int nb02, const int nb03,
         const int nb11, const int nb12, const int nb13,
         const int nb21, const int nb22, const int nb23,
-        const int ne0, const int ne1, const int ne2, const int ne3) {
+        const int ne0, const int ne1, const int ne2, const int ne3,
+        const int sk_stride) {
 #if defined(INT8_MMA_AVAILABLE)
 
     // Skip unused kernel variants for faster compilation:
@@ -1052,10 +1054,10 @@ static __global__ void flash_attn_mma_ext_f16(
     const int stride_V    = f16_KV ? nb21 / sizeof(half2) : nb21;
     const int stride_mask = nb31 / sizeof(half2);
 
-    const int iter_k = ne11 / FATTN_KQ_STRIDE;
+    const int iter_k = ne11 / sk_stride;
     const int iter_j = (ne01 + (ncols1 - 1)) / ncols1;
 
-    constexpr int kb_niter = FATTN_KQ_STRIDE / KQ_per_iter; // Number of kernel iterations per assigned KQ slice.
+    const int kb_niter = sk_stride / KQ_per_iter; // Number of kernel iterations per assigned KQ slice.
 
     // kbc == k block continuous, current index in continuous ijk space.
     int       kbc      = (int64_t(blockIdx.x + 0)*iter_k*iter_j*(ne02/ncols2)) / gridDim.x;
@@ -1148,6 +1150,7 @@ static __global__ void flash_attn_mma_ext_f16(
     GGML_UNUSED(nb11); GGML_UNUSED(nb12); GGML_UNUSED(nb13); GGML_UNUSED(nb21);
     GGML_UNUSED(nb22); GGML_UNUSED(nb23); GGML_UNUSED(ne0); GGML_UNUSED(ne1);
     GGML_UNUSED(ne2); GGML_UNUSED(ne3);
+    GGML_UNUSED(sk_stride);
     NO_DEVICE_CODE;
 #endif // defined(INT8_MMA_AVAILABLE)
 }
@@ -1156,7 +1159,7 @@ template<int D, int ncols1, int ncols2, int KQ_stride> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_mma_stream_k_fixup(
         float * __restrict__ dst, const float2 * __restrict__ dst_fixup, const int ne01_full, const int ne02, const int ne11,
-        const int nblocks_sk) {
+        const int nblocks_sk, const int sk_stride) {
     constexpr int ncols = ncols1*ncols2;
 
     const int bidx0 = gridDim.x < nblocks_sk
@@ -1176,7 +1179,7 @@ static __global__ void flash_attn_mma_stream_k_fixup(
 
     const float * dst_fixup_data = ((const float *) dst_fixup) + nblocks_sk*(2*2*ncols);
 
-    const int iter_k = ne11 / FATTN_KQ_STRIDE;
+    const int iter_k = ne11 / sk_stride;
     const int iter_j = (ne01 + (ncols1 - 1)) / ncols1;
 
     const int kbc0      = (int64_t(bidx0 + 0)*iter_k*iter_j*(ne02/ncols2)) / nblocks_sk;
@@ -1504,15 +1507,35 @@ void launch_fattn_mma(
 
     const dim3 block_dim(warp_size, nwarps, 1);
     dim3 blocks_num;
+    int sk_stride = FATTN_KQ_STRIDE;
     if (stream_k) {
+        static const bool disable_fine_sk = []() {
+            const char * e = std::getenv("ESE_CUDA_DISABLE_FATTN_FINE_SK");
+            return e && e[0] && e[0] != '0';
+        }();
+
+        // For low-KV-head decode/spec-decode batches where 256-row Stream-K slices leave most SMs
+        // idle, subdivide Stream-K slices down to KQ_stride (32 for D=256, 64 for D<=128) and cap
+        // at 1 block/SM (nsm) so high-SMEM tiles run in a single full-SM wave with half the fixup work.
+        const bool use_fine_sk = !disable_fine_sk &&
+                                 KV_min_max.ptr == nullptr &&
+                                 Q->ne[1] <= 32 &&
+                                 partition_tiles < nsm &&
+                                 KQ_stride < FATTN_KQ_STRIDE &&
+                                 FATTN_KQ_STRIDE % KQ_stride == 0 &&
+                                 K->ne[1] % KQ_stride == 0;
+        if (use_fine_sk) {
+            sk_stride = KQ_stride;
+        }
+
         // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
-        const int max_blocks = !stable_batch && Q->ne[1] > 1 ? 2*nsm : nsm;
+        const int max_blocks = (!stable_batch && !use_fine_sk && Q->ne[1] > 1) ? 2*nsm : nsm;
         const int tiles_nwaves = (partition_tiles + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * partition_tiles / (max_blocks*tiles_nwaves);
 
         // Never launch more Stream-K blocks than total KQ iterations across all tiles:
         // excess blocks sit idle (kbc0 == kbc0_stop) while inflating metadata and fixup overhead.
-        const int64_t total_iters = int64_t(K->ne[1] / FATTN_KQ_STRIDE) * partition_tiles;
+        const int64_t total_iters = int64_t(K->ne[1] / sk_stride) * partition_tiles;
         const int nblocks_stream_k = (int) std::min<int64_t>(max_blocks, std::max<int64_t>(partition_tiles, total_iters));
 
         //const bool use_stream_k = cc >= CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
@@ -1604,7 +1627,8 @@ void launch_fattn_mma(
         Q->nb[1], Q->nb[2], Q->nb[3],
         nb11, nb12, nb13,
         nb21, nb22, nb23,
-        KQV->ne[0], KQV->ne[1], KQV->ne[2], KQV->ne[3]
+        KQV->ne[0], KQV->ne[1], KQV->ne[2], KQV->ne[3],
+        sk_stride
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -1619,7 +1643,7 @@ void launch_fattn_mma(
 
             flash_attn_mma_stream_k_fixup<D, ncols1, ncols2, KQ_stride>
                 <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
-                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], K->ne[1], nblocks_sk);
+                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], K->ne[1], nblocks_sk, sk_stride);
         }
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(D, 1, 1);
