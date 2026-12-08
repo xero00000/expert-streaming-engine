@@ -536,18 +536,25 @@ static llama_token llama_sampling_sample_impl(
         ctx_sampling->elb_states.size() <= ctx_sampling->elb_idx &&
         (ctx_sampling->server_biases == nullptr ||
          (int) ctx_sampling->server_biases->size() != llama_n_vocab(llama_get_model(ctx_main)))) {
-        const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
-        float * logits = llama_get_logits_ith(ctx_main, idx);
-        for (const auto & kv : params.logit_bias) {
-            logits[kv.first] += kv.second;
-        }
-
         const int32_t penalty_last_n  = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
         const float   penalty_repeat  = params.penalty_repeat;
         const float   penalty_freq    = params.penalty_freq;
         const float   penalty_present = params.penalty_present;
         const bool    has_penalties   = penalty_last_n != 0 &&
             (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
+
+        llama_token gpu_argmax_id = LLAMA_TOKEN_NULL;
+        if (params.logit_bias.empty() && !has_penalties &&
+            llama_get_target_argmax_token(ctx_main, idx, &gpu_argmax_id)) {
+            ctx_sampling->n_valid = 0;
+            return gpu_argmax_id;
+        }
+
+        const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
+        float * logits = llama_get_logits_ith(ctx_main, idx);
+        for (const auto & kv : params.logit_bias) {
+            logits[kv.first] += kv.second;
+        }
 
         std::vector<std::pair<llama_token, float>> saved_logits;
         if (has_penalties) {

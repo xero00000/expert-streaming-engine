@@ -2119,6 +2119,8 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
     LLAMA_API void llama_set_mtp_op_type(struct llama_context * ctx, enum llama_mtp_op_type mtp_op_type);
     LLAMA_API void llama_set_mtp_argmax_only(struct llama_context * ctx, bool enabled);
     LLAMA_API bool llama_get_mtp_argmax_token(struct llama_context * ctx, llama_token * out_token);
+    LLAMA_API void llama_set_target_argmax_only(struct llama_context * ctx, bool enabled);
+    LLAMA_API bool llama_get_target_argmax_token(struct llama_context * ctx, int32_t i, llama_token * out_token);
 
     LLAMA_API void llama_set_draft_input_hidden_state(struct llama_context * ctx, const float * hidden_state);
 

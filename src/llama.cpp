@@ -1339,6 +1339,8 @@ struct llama_context::Prev {
     int32_t mtp_n_heads;
     bool    mtp_argmax_only;
     ggml_tensor * mtp_argmax_tensor;
+    bool    target_argmax_only;
+    ggml_tensor * target_argmax_tensor;
     enum ggml_backend_expert_hybrid_guard_status expert_hybrid_guard_status;
     ggml_cgraph * graph;
     std::vector<std::pair<llama_seq_id, bool>> recurrent_state_identity;
@@ -1522,6 +1524,7 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            mtp_graph_compatible &&
            mtp_n_heads == the_prev->mtp_n_heads &&
            mtp_argmax_only == the_prev->mtp_argmax_only &&
+           target_argmax_only == the_prev->target_argmax_only &&
            ggml_backend_sched_get_expert_hybrid_guard_status(sched) ==
                    the_prev->expert_hybrid_guard_status &&
            update_cache_copies();
@@ -7604,6 +7607,7 @@ static void llama_qwen4exp_output_ledger_init(llama_context & ctx) {
     std::vector<llama_pos> positions(slots, -1);
     ctx.qwen4exp_last_logits = std::move(values);
     ctx.qwen4exp_last_logit_pos = std::move(positions);
+    ctx.qwen4exp_last_logits_argmax_only.assign(slots, 0);
     ctx.qwen4exp_last_logits_deferred_seq = -1;
     ctx.qwen4exp_last_logits_deferred_row = 0;
 }
@@ -10033,6 +10037,7 @@ static int llama_decode_internal(
                         kv_self_used.save_per_step_ssm, kv_self_used.ckpt.per_step_max_allocated, kv_self_used.ckpt.qwen4exp_prefix_offset(llama_qwen4exp_batch_seq(u_batch)),
                         cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
                         lctx.mtp_argmax_only, lctx.mtp_argmax_tensor,
+                        lctx.target_argmax_only, lctx.target_argmax_tensor,
                         ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched), gf,
                         llama_recurrent_state_identity(model, u_batch),
                         0, 0, seq_fingerprint, state_hash});
@@ -10041,6 +10046,7 @@ static int llama_decode_internal(
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
             lctx.mtp_argmax_tensor = prev->mtp_argmax_tensor;
+            lctx.target_argmax_tensor = prev->target_argmax_tensor;
         }
 
         if (cparams.mtp_op_type != MTP_OP_NONE) {
@@ -10061,8 +10067,8 @@ static int llama_decode_internal(
         struct ggml_tensor * res  = gf->nodes[gf->n_nodes - 1];
         struct ggml_tensor * embd = nullptr;
 
-        // DFlash / MTP GPU argmax node
-        if ((lctx.dflash.draft_tokens_tensor != nullptr || lctx.mtp_argmax_tensor != nullptr) &&
+        // DFlash / MTP / Target GPU argmax node
+        if ((lctx.dflash.draft_tokens_tensor != nullptr || lctx.mtp_argmax_tensor != nullptr || lctx.target_argmax_tensor != nullptr) &&
             strcmp(res->name, "result_output") != 0) {
             for (int i = gf->n_nodes - 2; i >= 0; --i) {
                 if (strcmp(gf->nodes[i]->name, "result_output") == 0) {
@@ -10265,6 +10271,8 @@ static int llama_decode_internal(
         }
 
         lctx.mtp_argmax_valid = false;
+        lctx.target_argmax_valid = false;
+        lctx.target_argmax_synced = false;
         if (cparams.mtp_op_type != MTP_OP_NONE && cparams.mtp_op_type != MTP_OP_WARMUP &&
             lctx.mtp_argmax_only && lctx.mtp_argmax_tensor != nullptr && lctx.n_outputs == 1) {
             ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
@@ -10273,6 +10281,46 @@ static int llama_decode_internal(
                 ggml_backend_tensor_get_async(backend_argmax, lctx.mtp_argmax_tensor,
                         &lctx.mtp_argmax_token, 0, sizeof(int32_t));
                 lctx.mtp_argmax_valid = true;
+                res = nullptr;
+            }
+        }
+        if (cparams.mtp_op_type == MTP_OP_NONE &&
+            lctx.target_argmax_only && lctx.target_argmax_tensor != nullptr &&
+            n_outputs_prev == 0 && lctx.n_outputs >= 1 && lctx.n_outputs <= 8 &&
+            lctx.target_argmax_tensor->ne[0] == lctx.n_outputs) {
+            ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
+                lctx.sched, lctx.target_argmax_tensor);
+            if (backend_argmax != nullptr) {
+                lctx.target_argmax_tokens.resize((size_t) lctx.n_outputs);
+                ggml_backend_tensor_get_async(backend_argmax, lctx.target_argmax_tensor,
+                        lctx.target_argmax_tokens.data(), 0, (size_t) lctx.n_outputs * sizeof(int32_t));
+                lctx.target_argmax_valid = true;
+                if (model.arch == LLM_ARCH_QWEN4EXP) {
+                    const llama_seq_id seq = llama_qwen4exp_batch_seq(u_batch);
+                    if (seq >= 0 && size_t(seq) < lctx.qwen4exp_last_logit_pos.size()) {
+                        int last_input = int(n_tokens) - 1;
+                        if (u_batch.logits && !embd_pooled) {
+                            while (last_input >= 0 && !u_batch.logits[last_input]) --last_input;
+                        }
+                        if (last_input >= 0) {
+                            lctx.qwen4exp_last_logit_pos[seq] = u_batch.pos[last_input];
+                        }
+                        lctx.qwen4exp_last_logits_deferred_seq = -1;
+                        lctx.qwen4exp_last_logits_deferred_row = 0;
+                        if (size_t(seq) < lctx.qwen4exp_last_logits_argmax_only.size()) {
+                            lctx.qwen4exp_last_logits_argmax_only[seq] = 1;
+                        }
+                        if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
+                            auto & ckpt = kv_self.ckpt;
+                            ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+                            ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
+                            if (size_t(seq) < ckpt.qwen4exp_prefix_argmax_only.size()) {
+                                ckpt.qwen4exp_prefix_argmax_only[seq] = 1;
+                            }
+                            ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
+                        }
+                    }
+                }
                 res = nullptr;
             }
         }
@@ -10379,6 +10427,12 @@ static int llama_decode_internal(
                         }
                         GGML_ASSERT(last_input >= 0);
                         lctx.qwen4exp_last_logit_pos[seq] = u_batch.pos[last_input];
+                        if (size_t(seq) < lctx.qwen4exp_last_logits_argmax_only.size()) {
+                            lctx.qwen4exp_last_logits_argmax_only[seq] = 0;
+                        }
+                        if (size_t(seq) < kv_self.ckpt.qwen4exp_prefix_argmax_only.size()) {
+                            kv_self.ckpt.qwen4exp_prefix_argmax_only[seq] = 0;
+                        }
                         if (n_outputs_prev == 0) {
                             // Keep last_logits (and single-ubatch prefix_logits) lazily resident
                             // in lctx.logits to avoid 4 MB of synchronous host memcpy per step
@@ -14037,6 +14091,7 @@ static bool llama_qwen4exp_prefix_prepare(llama_context & ctx, int max_tokens) {
     ckpt.qwen4exp_prefix_logits = std::move(prefix_logits);
     ckpt.qwen4exp_prefix_tokens = std::move(prefix_tokens);
     ckpt.qwen4exp_prefix_active = std::move(prefix_active);
+    ckpt.qwen4exp_prefix_argmax_only.assign(slots, 0);
     ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
     ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
     ckpt.per_step_max_allocated = max_tokens;
@@ -14188,6 +14243,36 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
     if (!llama_kv_cache_seq_rm(&ctx, seq_id, end, -1)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
     if (ctx.qwen4exp_last_logits_deferred_seq >= 0 && ctx.qwen4exp_last_logits_deferred_seq != seq_id) {
         llama_qwen4exp_materialize_last_logits(ctx);
+    }
+    const bool argmax_only_prefix = (step >= 0 &&
+            size_t(seq_id) < ckpt.qwen4exp_prefix_argmax_only.size() &&
+            ckpt.qwen4exp_prefix_argmax_only[seq_id] != 0);
+    if (argmax_only_prefix) {
+        if (ctx.target_argmax_valid && (size_t) step < ctx.target_argmax_tokens.size()) {
+            if (!ctx.target_argmax_synced) {
+                llama_synchronize(&ctx);
+                ctx.target_argmax_synced = true;
+            }
+            ctx.target_argmax_tokens[0] = ctx.target_argmax_tokens[step];
+            ctx.target_argmax_tokens.resize(1);
+        }
+        std::fill(ctx.output_ids.begin(), ctx.output_ids.end(), -1);
+        ctx.output_ids[0] = 0;
+        ctx.n_outputs = 1;
+        ctx.n_outputs_embd = 0;
+        ctx.qwen4exp_last_logits_deferred_seq = -1;
+        ctx.qwen4exp_last_logits_deferred_row = 0;
+        if (size_t(seq_id) < ctx.qwen4exp_last_logits_argmax_only.size()) {
+            ctx.qwen4exp_last_logits_argmax_only[seq_id] = 1;
+        }
+        ctx.qwen4exp_last_logit_pos[seq_id] = end - 1;
+        ckpt.qwen4exp_prefix_active[seq_id] = 0;
+        ckpt.qwen4exp_prefix_argmax_only[seq_id] = 0;
+        if (ckpt.qwen4exp_prefix_logits_in_ctx_seq == seq_id) {
+            ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+            ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
+        }
+        return LLAMA_SPEC_CKPT_RESTORE_DIRECT;
     }
     const bool in_ctx = (step >= 0 && ckpt.qwen4exp_prefix_logits_in_ctx_seq == seq_id && step < ckpt.qwen4exp_prefix_logits_in_ctx_n);
     const float * selected = in_ctx
@@ -14570,6 +14655,8 @@ bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bo
                 if (expected_last < 0 || ctx->qwen4exp_last_logit_pos[seq_id] != expected_last) return false;
                 auto & snapshot = kv.ckpt.sequences[seq_id];
                 if (need_base) {
+                    if (size_t(seq_id) < ctx->qwen4exp_last_logits_argmax_only.size() &&
+                            ctx->qwen4exp_last_logits_argmax_only[seq_id] != 0) return false;
                     if (!kv.checkpoint_save(ctx->sched, seq_id)) return false;
                     snapshot.base_saved = true;
                     llama_qwen4exp_materialize_last_logits(*ctx);
@@ -16580,7 +16667,9 @@ struct llama_data_write {
             const uint32_t vocab = ctx->model.hparams.n_vocab;
             write(&magic, sizeof(magic)); write(&slots, sizeof(slots)); write(&vocab, sizeof(vocab));
             for (uint32_t seq = 0; seq < slots; ++seq) {
-                const llama_pos pos = ctx->qwen4exp_last_logit_pos[seq];
+                const llama_pos pos = (seq < ctx->qwen4exp_last_logits_argmax_only.size() &&
+                        ctx->qwen4exp_last_logits_argmax_only[seq] != 0)
+                    ? -1 : ctx->qwen4exp_last_logit_pos[seq];
                 write(&pos, sizeof(pos));
                 if (pos >= 0) {
                     const float * src_logits = (ctx->qwen4exp_last_logits_deferred_seq == (llama_seq_id) seq &&
@@ -19065,6 +19154,38 @@ bool llama_get_mtp_argmax_token(llama_context * ctx, llama_token * out_token) {
     }
     ggml_backend_sched_synchronize(ctx->sched);
     *out_token = (llama_token) ctx->mtp_argmax_token;
+    return true;
+}
+
+void llama_set_target_argmax_only(llama_context * ctx, bool enabled) {
+    if (!ctx) return;
+    if (ctx->target_argmax_only != enabled) {
+        ctx->target_argmax_only = enabled;
+        ctx->target_argmax_valid = false;
+        ctx->target_argmax_synced = false;
+        ctx->target_argmax_tensor = nullptr;
+        ctx->prev.reset();
+    }
+}
+
+bool llama_get_target_argmax_token(llama_context * ctx, int32_t i, llama_token * out_token) {
+    if (!ctx || !ctx->target_argmax_valid || !out_token) {
+        return false;
+    }
+    int32_t j = -1;
+    if (i < 0) {
+        j = ctx->n_outputs + i;
+    } else if ((size_t) i < ctx->output_ids.size()) {
+        j = ctx->output_ids[i];
+    }
+    if (j < 0 || (size_t) j >= ctx->target_argmax_tokens.size()) {
+        return false;
+    }
+    if (!ctx->target_argmax_synced) {
+        llama_synchronize(ctx);
+        ctx->target_argmax_synced = true;
+    }
+    *out_token = (llama_token) ctx->target_argmax_tokens[j];
     return true;
 }
 

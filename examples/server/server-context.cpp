@@ -2882,6 +2882,7 @@ void server_context::system_prompt_update() {
                 common_batch_add(batch, system_tokens[i + j], i + j, { 0 }, false);
             }
 
+            llama_set_target_argmax_only(ctx, false);
             const int ret = server_decode(ctx, batch);
             if (ret != 0) {
                 LOG_ERROR("system prompt decode failed", {{"ret", ret}});
@@ -6153,6 +6154,17 @@ void server_context::speculative_decoding_accept() {
         const llama_pos spec_pos_base = slot.cache_tokens.pos_next();
         slot.n_past = slot.cache_tokens.n_tokens();
 
+        std::vector<completion_token_output> pre_probs;
+        if (slot.sparams.n_probs > 0) {
+            pre_probs.resize(ids.size());
+            for (size_t i = 0; i < ids.size(); ++i) {
+                pre_probs[i].tok = ids[i];
+                pre_probs[i].prob = 1.0f;
+                const int32_t logit_idx = (i < slot.i_batch_dft.size()) ? slot.i_batch_dft[i] : (int32_t) i;
+                populate_token_probs(slot, pre_probs[i], slot.params.post_sampling_probs, params_base.special, logit_idx);
+            }
+        }
+
         if (!common_speculative_commit(
             slot.spec,
             ctx,
@@ -6193,7 +6205,8 @@ void server_context::speculative_decoding_accept() {
                 slot.n_past++;
             }
             if (slot.sparams.n_probs > 0) {
-                populate_token_probs(slot, result, slot.params.post_sampling_probs, params_base.special, i);
+                result.prob = pre_probs[i].prob;
+                result.probs = std::move(pre_probs[i].probs);
             }
 
             slot.ctx_sampling->n_rewind = 0;
@@ -6590,6 +6603,53 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             return n;
         };
 
+        static const bool disable_target_argmax = []() {
+            const char * e = std::getenv("ESE_CUDA_DISABLE_TARGET_ARGMAX");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
+        bool use_target_argmax = !disable_target_argmax &&
+            i == 0 && batch.n_tokens == n_tokens && n_tokens >= 1 && n_tokens <= 8;
+        if (use_target_argmax) {
+            int n_eligible_slots = 0;
+            for (const auto & slot : slots) {
+                if (slot.state != SLOT_STATE_PROCESSING) {
+                    continue;
+                }
+                const bool in_batch = (slot.i_batch >= 0) || !slot.i_batch_dft.empty();
+                if (!in_batch) {
+                    continue;
+                }
+                if (slot.n_decoded == 0 || slot.embedding ||
+                        slot.command == SLOT_COMMAND_LOAD_PROMPT ||
+                        slot.do_checkpoint || slot.do_rewind_chekpoint ||
+                        (slot.task && slot.task->type == SERVER_TASK_TYPE_DECISION) ||
+                        slot.ctx_sampling == nullptr ||
+                        slot.ctx_sampling->grammar != nullptr ||
+                        slot.ctx_sampling->rbudget != nullptr ||
+                        slot.ctx_sampling->elb_states.size() > slot.ctx_sampling->elb_idx ||
+                        slot.allow_idx < slot.allow_biasess.size() ||
+                        !slot.logit_bias.empty() || !slot.positional_bans.empty() ||
+                        (slot.n_buffer != 0 && params_base.can_ban_phrases) ||
+                        !slot.draft_proposal_dists.empty()) {
+                    use_target_argmax = false;
+                    break;
+                }
+                const auto & sp = slot.ctx_sampling->params;
+                const int32_t pln = sp.penalty_last_n < 0 ? sp.n_prev : sp.penalty_last_n;
+                const bool has_penalties = pln != 0 &&
+                    (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+                if (sp.temp != 0.0f || sp.n_probs != 0 || slot.sparams.n_probs != 0 || sp.dry_multiplier != 0.0f ||
+                        !sp.logit_bias.empty() || has_penalties) {
+                    use_target_argmax = false;
+                    break;
+                }
+                ++n_eligible_slots;
+            }
+            if (n_eligible_slots == 0) {
+                use_target_argmax = false;
+            }
+        }
+        llama_set_target_argmax_only(ctx, use_target_argmax);
         const int ret = server_decode(ctx, batch_view);
         if (ret != 0) {
             if (n_batch == 1 || ret != 1) {
