@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 //
 #include "ggml-cuda.h"
+#include "ggml-cuda-batch-copy.h"
 #include "ggml-cuda-pool-memory.h"
 #include "ggml.h"
 #include "ggml-backend-impl.h"
@@ -7814,6 +7815,103 @@ GGML_CALL static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_
         // src and dst are on the same backend
         // printf("Why is this being invoked?\n");
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+    }
+    return true;
+}
+
+struct ggml_cuda_d2d_batch_args {
+    static constexpr int MAX_SLICES = 64;
+    const uint4 * srcs[MAX_SLICES];
+    uint4       * dsts[MAX_SLICES];
+    uint32_t      nu4[MAX_SLICES];
+    int           count;
+};
+
+static __global__ void k_batch_d2d_copy_u4(ggml_cuda_d2d_batch_args args) {
+    const int s = blockIdx.y;
+    if (s >= args.count) {
+        return;
+    }
+    const uint32_t n   = args.nu4[s];
+    const uint4 *  src = args.srcs[s];
+    uint4 *        dst = args.dsts[s];
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t str = gridDim.x * blockDim.x;
+    for (uint32_t i = tid; i < n; i += str) {
+        dst[i] = src[i];
+    }
+}
+
+GGML_CALL bool ggml_backend_cuda_batch_d2d_copy_async(
+        ggml_backend_t backend,
+        const ggml_backend_buffer_t * src_bufs,
+        const void * const * srcs,
+        const ggml_backend_buffer_t * dst_bufs,
+        void * const * dsts,
+        const size_t * nbytes,
+        int count) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !src_bufs || !srcs || !dst_bufs || !dsts || !nbytes || count <= 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    for (int i = 0; i < count; ++i) {
+        const size_t nb = nbytes[i];
+        if (nb == 0) {
+            continue;
+        }
+        if (!src_bufs[i] || !dst_bufs[i] || !srcs[i] || !dsts[i]) {
+            return false;
+        }
+        if (!ggml_backend_buffer_is_cuda(src_bufs[i]) || !ggml_backend_buffer_is_cuda(dst_bufs[i])) {
+            return false;
+        }
+        ggml_backend_cuda_buffer_context * sb = (ggml_backend_cuda_buffer_context *) src_bufs[i]->context;
+        ggml_backend_cuda_buffer_context * db = (ggml_backend_cuda_buffer_context *) dst_bufs[i]->context;
+        if (sb->device != cuda_ctx->device || db->device != cuda_ctx->device) {
+            return false;
+        }
+        const uintptr_t sp = (uintptr_t) srcs[i];
+        const uintptr_t dp = (uintptr_t) dsts[i];
+        if ((sp & 15u) != 0 || (dp & 15u) != 0 || (nb & 15u) != 0 || (nb >> 4) > UINT32_MAX) {
+            return false;
+        }
+        if (sp < dp + nb && dp < sp + nb) {
+            return false;
+        }
+    }
+
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+
+    for (int off = 0; off < count; off += ggml_cuda_d2d_batch_args::MAX_SLICES) {
+        ggml_cuda_d2d_batch_args args;
+        args.count = 0;
+        uint32_t max_nu4 = 0;
+        const int end = std::min(count, off + ggml_cuda_d2d_batch_args::MAX_SLICES);
+        for (int i = off; i < end; ++i) {
+            if (nbytes[i] == 0) {
+                continue;
+            }
+            const uint32_t nu4 = (uint32_t)(nbytes[i] >> 4);
+            args.srcs[args.count] = (const uint4 *) srcs[i];
+            args.dsts[args.count] = (uint4 *) dsts[i];
+            args.nu4[args.count]  = nu4;
+            ++args.count;
+            if (nu4 > max_nu4) {
+                max_nu4 = nu4;
+            }
+        }
+        if (args.count == 0) {
+            continue;
+        }
+        constexpr uint32_t threads = 256;
+        uint32_t blocks_x = (max_nu4 + threads * 4 - 1) / (threads * 4);
+        if (blocks_x < 1) {
+            blocks_x = 1;
+        } else if (blocks_x > 128) {
+            blocks_x = 128;
+        }
+        k_batch_d2d_copy_u4<<<dim3(blocks_x, (uint32_t) args.count, 1), dim3(threads, 1, 1), 0, stream>>>(args);
     }
     return true;
 }

@@ -619,6 +619,7 @@ expert_prefetch_mode expert_prefetch_requested() {
 #ifdef GGML_USE_CUDA
 #  include "ggml-cuda.h"
 #  include "ggml-cuda-pool-memory.h"
+#  include "ggml-cuda-batch-copy.h"
 #elif defined(GGML_USE_VULKAN)
 #  include "ggml-vulkan.h"
 #elif defined(GGML_USE_SYCL)
@@ -14066,6 +14067,36 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
         if (!llama_checkpoint_rows(kv, ctx.sched, seq_id, copies)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
         std::unordered_set<ggml_backend_t> backends;
         if (step >= 0 && direct) {
+#ifdef GGML_USE_CUDA
+            static const bool disable_batch_d2d = []() {
+                const char * e = std::getenv("ESE_CUDA_DISABLE_BATCH_D2D_RESTORE");
+                return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+            }();
+            struct batch_d2d_group {
+                ggml_backend_t backend = nullptr;
+                std::vector<ggml_backend_buffer_t> src_bufs;
+                std::vector<const void *> srcs;
+                std::vector<ggml_backend_buffer_t> dst_bufs;
+                std::vector<void *> dsts;
+                std::vector<size_t> nbytes;
+                std::vector<ggml_tensor> src_tensors;
+                std::vector<ggml_tensor> dst_tensors;
+            };
+            std::vector<batch_d2d_group> groups;
+            auto get_group = [&](ggml_backend_t be) -> batch_d2d_group & {
+                for (auto & g : groups) {
+                    if (g.backend == be) return g;
+                }
+                groups.emplace_back();
+                groups.back().backend = be;
+                groups.back().src_bufs.reserve(32);
+                groups.back().srcs.reserve(32);
+                groups.back().dst_bufs.reserve(32);
+                groups.back().dsts.reserve(32);
+                groups.back().nbytes.reserve(32);
+                return groups.back();
+            };
+#endif
             size_t index = 0;
             for (size_t il = 0; il < kv.s_l.size(); ++il) {
                 if (!kv.s_l[il]) continue;
@@ -14090,6 +14121,19 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                     ggml_tensor src_s = dst_s;
                     src_s.buffer = src_t->buffer;
                     src_s.data = (char *) src_t->data + size_t(seq_id) * src_t->nb[2] + size_t(step) * src_t->nb[1];
+#ifdef GGML_USE_CUDA
+                    if (!disable_batch_d2d && ggml_backend_is_cuda(copy.backend)) {
+                        auto & g = get_group(copy.backend);
+                        g.src_bufs.push_back(src_s.buffer);
+                        g.srcs.push_back(src_s.data);
+                        g.dst_bufs.push_back(dst_s.buffer);
+                        g.dsts.push_back(dst_s.data);
+                        g.nbytes.push_back(ggml_nbytes(&dst_s));
+                        g.src_tensors.push_back(src_s);
+                        g.dst_tensors.push_back(dst_s);
+                        return;
+                    }
+#endif
                     ggml_backend_tensor_copy_async(copy.backend, copy.backend, &src_s, &dst_s);
                 };
                 copy_slice(p_conv, conv_dim, 0);
@@ -14100,6 +14144,17 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 }
                 backends.insert(copy.backend);
             }
+#ifdef GGML_USE_CUDA
+            for (auto & g : groups) {
+                if (!ggml_backend_cuda_batch_d2d_copy_async(
+                        g.backend, g.src_bufs.data(), g.srcs.data(), g.dst_bufs.data(), g.dsts.data(),
+                        g.nbytes.data(), (int) g.srcs.size())) {
+                    for (size_t k = 0; k < g.src_tensors.size(); ++k) {
+                        ggml_backend_tensor_copy_async(g.backend, g.backend, &g.src_tensors[k], &g.dst_tensors[k]);
+                    }
+                }
+            }
+#endif
         } else {
             if (step >= 0) {
                 size_t index = 0;
