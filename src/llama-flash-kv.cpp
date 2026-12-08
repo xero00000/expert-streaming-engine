@@ -1,0 +1,1797 @@
+#include "llama-flash-kv.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+#if defined(__SSE4_2__) && (defined(__x86_64__) || defined(_M_X64))
+#include <nmmintrin.h>
+#define FLASH_KV_HAVE_HW_CRC32C 1
+#else
+#define FLASH_KV_HAVE_HW_CRC32C 0
+#endif
+
+namespace llama_flash_kv {
+
+namespace {
+
+constexpr uint32_t k_page_magic      = 0x464B5631u; // "FKV1"
+constexpr uint32_t k_manifest_magic  = 0x464B4D31u; // "FKM1"
+constexpr uint32_t k_manifest_ver    = 1u;
+constexpr uint32_t k_flag_sidecar    = 1u << 0;
+
+struct alignas(8) page_footer {
+    uint32_t magic         = k_page_magic;
+    uint32_t flags         = 0;
+    uint64_t key_hi        = 0;
+    uint64_t key_lo        = 0;
+    uint32_t payload_bytes = 0;
+    uint32_t checksum      = 0;
+};
+static_assert(sizeof(page_footer) == 32, "page_footer must be 32 bytes");
+
+uint64_t now_ns() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+inline uint64_t mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+inline uint64_t rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+// Software Castagnoli CRC32C table (fallback when SSE4.2 is absent).
+const uint32_t * crc32c_table() {
+    static uint32_t table[256];
+    static bool init = []() {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+        return true;
+    }();
+    (void) init;
+    return table;
+}
+
+// Helper to asynchronously read/write a contiguous row slice of a ggml tensor
+// (handling both standard single-device tensors and -sm graph split tensors).
+void tensor_get_rows_async(
+        const kv_tensor_binding & b,
+        const std::vector<ggml_backend_t> & split_backends,
+        uint32_t src_cell_start,
+        uint32_t n_rows,
+        uint8_t * dst_pinned,
+        std::vector<uint8_t> & split_scratch,
+        std::vector<ggml_backend_t> & touched_backends) {
+    if (n_rows == 0 || b.row_bytes == 0 || !b.tensor) return;
+    auto record_backend = [&](ggml_backend_t bk) {
+        if (!bk) return;
+        for (auto * existing : touched_backends) {
+            if (existing == bk) return;
+        }
+        touched_backends.push_back(bk);
+    };
+
+    if (b.tensor->extra == nullptr) {
+        const size_t offset = size_t(src_cell_start) * b.row_bytes;
+        const size_t nbytes = size_t(n_rows) * b.row_bytes;
+        if (b.backend) {
+            ggml_backend_tensor_get_async(b.backend, b.tensor, dst_pinned, offset, nbytes);
+            record_backend(b.backend);
+        } else {
+            ggml_backend_tensor_get(b.tensor, dst_pinned, offset, nbytes);
+        }
+        return;
+    }
+
+    // Split-mode graph tensor: assemble rows from each active device split.
+    const auto * extra = static_cast<const ggml_split_tensor_t *>(b.tensor->extra);
+    if (!extra || b.cache_rows == 0) return;
+
+    // Replicated MLA tensors (split_dim == -1) hold identical data on each split.
+    if (extra->split_dim < 0) {
+        for (int id = 0; id < extra->n_device; ++id) {
+            ggml_tensor * sp = extra->splits[id];
+            if (!sp) continue;
+            const size_t offset = size_t(src_cell_start) * b.row_bytes;
+            const size_t nbytes = size_t(n_rows) * b.row_bytes;
+            ggml_backend_t bk = (size_t(id) < split_backends.size()) ? split_backends[id] : nullptr;
+            if (bk) {
+                ggml_backend_tensor_get_async(bk, sp, dst_pinned, offset, nbytes);
+                record_backend(bk);
+            } else {
+                ggml_backend_tensor_get(sp, dst_pinned, offset, nbytes);
+            }
+            return;
+        }
+        return;
+    }
+
+    size_t col_off = 0;
+    for (int id = 0; id < extra->n_device; ++id) {
+        ggml_tensor * sp = extra->splits[id];
+        if (!sp) continue;
+        const size_t split_row = ggml_nbytes(sp) / b.cache_rows;
+        const size_t nbytes = split_row * n_rows;
+        split_scratch.resize(nbytes);
+        ggml_backend_tensor_get(sp, split_scratch.data(), size_t(src_cell_start) * split_row, nbytes);
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            std::memcpy(dst_pinned + size_t(r) * b.row_bytes + col_off,
+                    split_scratch.data() + size_t(r) * split_row, split_row);
+        }
+        col_off += split_row;
+    }
+}
+
+void tensor_set_rows_async(
+        const kv_tensor_binding & b,
+        const std::vector<ggml_backend_t> & split_backends,
+        uint32_t dst_cell_start,
+        uint32_t n_rows,
+        const uint8_t * src_pinned,
+        std::vector<uint8_t> & split_scratch,
+        std::vector<ggml_backend_t> & touched_backends) {
+    if (n_rows == 0 || b.row_bytes == 0 || !b.tensor) return;
+    auto record_backend = [&](ggml_backend_t bk) {
+        if (!bk) return;
+        for (auto * existing : touched_backends) {
+            if (existing == bk) return;
+        }
+        touched_backends.push_back(bk);
+    };
+
+    if (b.tensor->extra == nullptr) {
+        const size_t offset = size_t(dst_cell_start) * b.row_bytes;
+        const size_t nbytes = size_t(n_rows) * b.row_bytes;
+        if (b.backend) {
+            ggml_backend_tensor_set_async(b.backend, b.tensor, src_pinned, offset, nbytes);
+            record_backend(b.backend);
+        } else {
+            ggml_backend_tensor_set(b.tensor, src_pinned, offset, nbytes);
+        }
+        return;
+    }
+
+    const auto * extra = static_cast<const ggml_split_tensor_t *>(b.tensor->extra);
+    if (!extra || b.cache_rows == 0) return;
+
+    if (extra->split_dim < 0) {
+        const size_t offset = size_t(dst_cell_start) * b.row_bytes;
+        const size_t nbytes = size_t(n_rows) * b.row_bytes;
+        for (int id = 0; id < extra->n_device; ++id) {
+            ggml_tensor * sp = extra->splits[id];
+            if (!sp) continue;
+            ggml_backend_t bk = (size_t(id) < split_backends.size()) ? split_backends[id] : nullptr;
+            if (bk) {
+                ggml_backend_tensor_set_async(bk, sp, src_pinned, offset, nbytes);
+                record_backend(bk);
+            } else {
+                ggml_backend_tensor_set(sp, src_pinned, offset, nbytes);
+            }
+        }
+        return;
+    }
+
+    size_t col_off = 0;
+    for (int id = 0; id < extra->n_device; ++id) {
+        ggml_tensor * sp = extra->splits[id];
+        if (!sp) continue;
+        const size_t split_row = ggml_nbytes(sp) / b.cache_rows;
+        const size_t nbytes = split_row * n_rows;
+        split_scratch.resize(nbytes);
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            std::memcpy(split_scratch.data() + size_t(r) * split_row,
+                    src_pinned + size_t(r) * b.row_bytes + col_off, split_row);
+        }
+        ggml_backend_tensor_set(sp, split_scratch.data(), size_t(dst_cell_start) * split_row, nbytes);
+        col_off += split_row;
+    }
+}
+
+void recurrent_get_async(
+        const recurrent_tensor_binding & b,
+        int32_t seq_slot,
+        uint8_t * dst_pinned,
+        std::vector<uint8_t> & split_scratch,
+        std::vector<ggml_backend_t> & touched_backends) {
+    if (seq_slot < 0 || b.row_bytes == 0 || !b.tensor) return;
+    auto record_backend = [&](ggml_backend_t bk) {
+        if (!bk) return;
+        for (auto * existing : touched_backends) {
+            if (existing == bk) return;
+        }
+        touched_backends.push_back(bk);
+    };
+    if (b.tensor->extra == nullptr) {
+        const size_t offset = size_t(seq_slot) * b.row_bytes;
+        if (b.backend) {
+            ggml_backend_tensor_get_async(b.backend, b.tensor, dst_pinned, offset, b.row_bytes);
+            record_backend(b.backend);
+        } else {
+            ggml_backend_tensor_get(b.tensor, dst_pinned, offset, b.row_bytes);
+        }
+        return;
+    }
+    const auto * extra = static_cast<const ggml_split_tensor_t *>(b.tensor->extra);
+    if (!extra) return;
+    size_t col_off = 0;
+    for (int id = 0; id < extra->n_device; ++id) {
+        ggml_tensor * sp = extra->splits[id];
+        if (!sp) continue;
+        const size_t split_row = ggml_row_size(sp->type, sp->ne[0]);
+        split_scratch.resize(split_row);
+        ggml_backend_tensor_get(sp, split_scratch.data(), size_t(seq_slot) * split_row, split_row);
+        std::memcpy(dst_pinned + col_off, split_scratch.data(), split_row);
+        col_off += split_row;
+    }
+}
+
+void recurrent_set_async(
+        const recurrent_tensor_binding & b,
+        int32_t seq_slot,
+        const uint8_t * src_pinned,
+        std::vector<uint8_t> & split_scratch,
+        std::vector<ggml_backend_t> & touched_backends) {
+    if (seq_slot < 0 || b.row_bytes == 0 || !b.tensor) return;
+    auto record_backend = [&](ggml_backend_t bk) {
+        if (!bk) return;
+        for (auto * existing : touched_backends) {
+            if (existing == bk) return;
+        }
+        touched_backends.push_back(bk);
+    };
+    if (b.tensor->extra == nullptr) {
+        const size_t offset = size_t(seq_slot) * b.row_bytes;
+        if (b.backend) {
+            ggml_backend_tensor_set_async(b.backend, b.tensor, src_pinned, offset, b.row_bytes);
+            record_backend(b.backend);
+        } else {
+            ggml_backend_tensor_set(b.tensor, src_pinned, offset, b.row_bytes);
+        }
+        return;
+    }
+    const auto * extra = static_cast<const ggml_split_tensor_t *>(b.tensor->extra);
+    if (!extra) return;
+    size_t col_off = 0;
+    for (int id = 0; id < extra->n_device; ++id) {
+        ggml_tensor * sp = extra->splits[id];
+        if (!sp) continue;
+        const size_t split_row = ggml_row_size(sp->type, sp->ne[0]);
+        split_scratch.resize(split_row);
+        std::memcpy(split_scratch.data(), src_pinned + col_off, split_row);
+        ggml_backend_tensor_set(sp, split_scratch.data(), size_t(seq_slot) * split_row, split_row);
+        col_off += split_row;
+    }
+}
+
+// Intrusive O(1) LRU list over fixed indices [0 .. cap-1].
+struct index_lru {
+    static constexpr uint32_t k_none = UINT32_MAX;
+    struct node {
+        uint32_t prev = k_none;
+        uint32_t next = k_none;
+        bool     linked = false;
+    };
+    std::vector<node> nodes;
+    uint32_t head = k_none; // MRU
+    uint32_t tail = k_none; // LRU
+
+    void init(size_t n) {
+        nodes.assign(n, {});
+        head = tail = k_none;
+    }
+
+    void unlink(uint32_t idx) {
+        auto & nd = nodes[idx];
+        if (!nd.linked) return;
+        if (nd.prev != k_none) nodes[nd.prev].next = nd.next;
+        else head = nd.next;
+        if (nd.next != k_none) nodes[nd.next].prev = nd.prev;
+        else tail = nd.prev;
+        nd.prev = nd.next = k_none;
+        nd.linked = false;
+    }
+
+    void touch_mru(uint32_t idx) {
+        if (head == idx && nodes[idx].linked) return;
+        unlink(idx);
+        auto & nd = nodes[idx];
+        nd.prev = k_none;
+        nd.next = head;
+        if (head != k_none) nodes[head].prev = idx;
+        else tail = idx;
+        head = idx;
+        nd.linked = true;
+    }
+
+    void clear() {
+        for (auto & nd : nodes) nd = {};
+        head = tail = k_none;
+    }
+};
+
+} // namespace
+
+uint32_t crc32c(const void * data, size_t len, uint32_t seed) {
+    const uint8_t * p = static_cast<const uint8_t *>(data);
+    uint32_t crc = ~seed;
+#if FLASH_KV_HAVE_HW_CRC32C
+    uint64_t crc64 = crc;
+    while (len >= 8) {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        crc64 = _mm_crc32_u64(crc64, v);
+        p += 8;
+        len -= 8;
+    }
+    crc = uint32_t(crc64);
+    while (len >= 4) {
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        crc = _mm_crc32_u32(crc, v);
+        p += 4;
+        len -= 4;
+    }
+    while (len > 0) {
+        crc = _mm_crc32_u8(crc, *p++);
+        --len;
+    }
+#else
+    const uint32_t * tbl = crc32c_table();
+    for (size_t i = 0; i < len; ++i) {
+        crc = tbl[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
+    }
+#endif
+    return ~crc;
+}
+
+page_key make_layout_seed(uint64_t model_fingerprint, uint64_t layout_fingerprint, uint32_t page_tokens) {
+    uint64_t h0 = mix64(model_fingerprint ^ 0x243f6a8885a308d3ULL);
+    uint64_t h1 = mix64(layout_fingerprint ^ (uint64_t(page_tokens) << 32) ^ 0x13198a2e03707344ULL);
+    h0 ^= rotl64(h1, 27);
+    h1 ^= rotl64(h0, 31);
+    return { mix64(h0), mix64(h1) };
+}
+
+page_key chain_page_key(page_key parent, const int32_t * tokens, uint32_t count, uint32_t page_index) {
+    uint64_t h0 = parent.hi ^ mix64(uint64_t(page_index) + 0x9e3779b97f4a7c15ULL);
+    uint64_t h1 = parent.lo ^ mix64(uint64_t(count) * 0xbf58476d1ce4e5b9ULL);
+    uint32_t i = 0;
+    while (i + 1 < count) {
+        const uint64_t pair = (uint64_t(uint32_t(tokens[i])) << 32) | uint64_t(uint32_t(tokens[i + 1]));
+        h0 = mix64(h0 ^ pair);
+        h1 = rotl64(h1 + h0, 19) ^ mix64(pair ^ uint64_t(i));
+        i += 2;
+    }
+    if (i < count) {
+        const uint64_t last = uint64_t(uint32_t(tokens[i])) | 0x8000000000000000ULL;
+        h0 = mix64(h0 ^ last);
+        h1 = rotl64(h1 + h0, 23);
+    }
+    page_key out { mix64(h0 ^ h1), mix64(h1 ^ rotl64(h0, 33)) };
+    if (out.empty()) out.lo = 1;
+    return out;
+}
+
+void kv_layout::finalize() {
+    if (page_tokens == 0) {
+        throw std::invalid_argument("flash_kv: page_tokens must be > 0");
+    }
+    uint64_t off = 0;
+    uint64_t fp = mix64(uint64_t(page_tokens) ^ 0x517cc1b727220a95ULL);
+    for (auto & b : kv_bindings) {
+        b.page_offset = off;
+        const uint64_t slice_bytes = uint64_t(b.row_bytes) * page_tokens;
+        off += slice_bytes;
+        const uint64_t t_type = b.tensor ? uint64_t(b.tensor->type) : 0ULL;
+        fp = mix64(fp ^ ((uint64_t(b.layer) << 32) | (uint64_t(b.kind) << 24) | t_type));
+        fp = mix64(fp ^ uint64_t(b.row_bytes));
+    }
+    kv_payload_bytes = off;
+    page_stride_bytes = kv_payload_bytes > 0
+        ? align_up_4k(kv_payload_bytes + sizeof(page_footer))
+        : 0;
+
+    uint64_t roff = 0;
+    for (auto & rb : recurrent_bindings) {
+        rb.sidecar_offset = roff;
+        roff += rb.row_bytes;
+        const uint64_t t_type = rb.tensor ? uint64_t(rb.tensor->type) : 0ULL;
+        fp = mix64(fp ^ ((uint64_t(rb.layer) << 32) | (uint64_t(rb.kind) << 24) | t_type | 0x80000000ULL));
+        fp = mix64(fp ^ uint64_t(rb.row_bytes));
+    }
+    recurrent_payload_bytes = roff;
+    sidecar_stride_bytes = recurrent_payload_bytes > 0
+        ? align_up_4k(recurrent_payload_bytes + sizeof(page_footer))
+        : 0;
+    layout_fingerprint = fp;
+}
+
+// ============================================================================
+// kv_page_store::impl
+// ============================================================================
+
+struct kv_page_store::impl {
+    struct ram_slot_meta {
+        bool     occupied = false;
+        page_key key;
+        uint32_t pin_count = 0;
+    };
+
+    struct disk_slot_meta {
+        bool     occupied  = false;
+        bool     committed = false; // false while async write-behind is in flight
+        page_key key;
+    };
+
+    struct write_job {
+        bool     is_sidecar = false;
+        page_key key;
+        uint32_t ram_slot = 0;
+        uint32_t disk_slot = 0;
+        // For sidecars (small, rare), carry a pinned 4 KiB-aligned staging copy.
+        std::shared_ptr<pinned_buffer> sidecar_buf;
+    };
+
+    kv_store_config cfg;
+    kv_layout       lay;
+    page_key        seed_key;
+
+    // Warm RAM KV page slab (4 KiB-aligned; CUDA-pinned if <= 256 MiB for zero-copy H2D)
+    pinned_buffer              ram_arena;
+    uint32_t                   n_ram_slots = 0;
+    std::vector<ram_slot_meta> ram_meta;
+    std::vector<uint32_t>      ram_free;
+    index_lru                  ram_lru;
+    std::unordered_map<page_key, uint32_t, page_key_hash> ram_index;
+
+    // Warm RAM recurrent sidecar cache (bounded small LRU)
+    std::unordered_map<page_key, std::shared_ptr<pinned_buffer>, page_key_hash> ram_sidecars;
+    std::deque<page_key> ram_sidecar_fifo;
+    size_t max_ram_sidecars = 16;
+
+    // Cold NVMe pool (`flashkv.pool`) + manifest (`flashkv.index`)
+    std::unique_ptr<io_link>    nvme;
+    std::string                 pool_path;
+    std::string                 manifest_path;
+    uint32_t                    n_disk_page_slots = 0;
+    uint64_t                    disk_sidecar_base_offset = 0;
+    uint32_t                    n_disk_sidecar_slots = 0;
+    std::vector<disk_slot_meta> disk_page_meta;
+    std::vector<uint32_t>       disk_page_free;
+    index_lru                   disk_page_lru;
+    std::unordered_map<page_key, uint32_t, page_key_hash> disk_page_index;
+
+    std::vector<disk_slot_meta> disk_sidecar_meta;
+    std::vector<uint32_t>       disk_sidecar_free;
+    index_lru                   disk_sidecar_lru;
+    std::unordered_map<page_key, uint32_t, page_key_hash> disk_sidecar_index;
+
+    // Double-buffered CUDA-pinned staging buffers for 3-stage pipeline:
+    //   NVMe io_uring -> nvme_stage[c&1] -> CPU repack -> dma_stage[c&1] -> Multi-GPU Async H2D
+    pinned_buffer nvme_stage[2];
+    pinned_buffer dma_stage[2];
+    uint32_t      chunk_max_pages = 1;
+    std::mutex    transfer_mutex; // serializes staging buffer use across concurrent slots
+
+    // Background async NVMe write-behind thread
+    mutable std::mutex          index_mutex;
+    std::condition_variable     writer_cv;
+    std::condition_variable     flush_cv;
+    std::deque<write_job>       write_queue;
+    size_t                      inflight_writes = 0;
+    bool                        stop_writer = false;
+    std::thread                 writer_thread;
+
+    // Telemetry
+    std::atomic<uint64_t> stat_ram_hits{0};
+    std::atomic<uint64_t> stat_disk_hits{0};
+    std::atomic<uint64_t> stat_misses{0};
+    std::atomic<uint64_t> stat_pages_saved{0};
+    std::atomic<uint64_t> stat_pages_dedup{0};
+    std::atomic<uint64_t> stat_pages_restored{0};
+    std::atomic<uint64_t> stat_sidecars_saved{0};
+    std::atomic<uint64_t> stat_sidecars_restored{0};
+    std::atomic<uint64_t> stat_ram_evictions{0};
+    std::atomic<uint64_t> stat_disk_evictions{0};
+    std::atomic<uint64_t> stat_crc_errors{0};
+    std::atomic<uint64_t> stat_restore_calls{0};
+    std::atomic<uint64_t> stat_save_calls{0};
+    std::atomic<uint64_t> stat_restore_ns{0};
+    std::atomic<uint64_t> stat_save_d2h_ns{0};
+    std::atomic<uint64_t> stat_tokens_restored{0};
+
+    impl(const kv_store_config & config, kv_layout layout)
+        : cfg(config), lay(std::move(layout)) {
+        if (lay.page_stride_bytes == 0) {
+            lay.finalize();
+        }
+        if (lay.page_stride_bytes == 0) {
+            throw std::invalid_argument("flash_kv: layout has zero KV payload size");
+        }
+        seed_key = make_layout_seed(lay.model_fingerprint, lay.layout_fingerprint, lay.page_tokens);
+
+        // 1. Allocate double-buffered CUDA-pinned staging buffers (default 4 x 16 MiB = 64 MiB).
+        const uint64_t total_stage = std::max<uint64_t>(uint64_t(cfg.staging_mib) << 20, lay.page_stride_bytes * 4ULL);
+        const uint64_t per_buf = align_up_4k(std::max<uint64_t>(total_stage / 4ULL, lay.page_stride_bytes));
+        chunk_max_pages = uint32_t(std::clamp<uint64_t>(per_buf / lay.page_stride_bytes, 1ULL, 32ULL));
+        const size_t stage_bytes = size_t(chunk_max_pages) * size_t(lay.page_stride_bytes);
+        for (int b = 0; b < 2; ++b) {
+            nvme_stage[b] = pinned_buffer(stage_bytes, true);
+            dma_stage[b]  = pinned_buffer(stage_bytes, true);
+        }
+
+        // 2. Allocate Warm RAM slab (4 KiB-aligned; CUDA-pinned directly if <= 256 MiB for fast init).
+        if (cfg.ram_budget_bytes >= lay.page_stride_bytes) {
+            const uint64_t max_slots = std::min<uint64_t>(
+                    cfg.ram_budget_bytes / lay.page_stride_bytes,
+                    uint64_t(std::numeric_limits<uint32_t>::max() - 1));
+            n_ram_slots = uint32_t(max_slots);
+            const size_t ram_bytes = size_t(n_ram_slots) * size_t(lay.page_stride_bytes);
+            const bool pin_ram = (ram_bytes <= (256ULL << 20));
+            ram_arena = pinned_buffer(ram_bytes, pin_ram);
+            ram_meta.resize(n_ram_slots);
+            ram_free.reserve(n_ram_slots);
+            for (uint32_t i = n_ram_slots; i > 0; --i) {
+                ram_free.push_back(i - 1);
+            }
+            ram_lru.init(n_ram_slots);
+        }
+
+        // 3. Initialize Cold NVMe pool if `cfg.dir` is configured.
+        if (!cfg.dir.empty() && cfg.disk_budget_bytes >= lay.page_stride_bytes) {
+            namespace fs = std::filesystem;
+            fs::create_directories(cfg.dir);
+            pool_path     = (fs::path(cfg.dir) / "flashkv.pool").string();
+            manifest_path = (fs::path(cfg.dir) / "flashkv.index").string();
+
+            uint64_t sidecar_bytes_budget = 0;
+            if (lay.has_recurrent() && lay.sidecar_stride_bytes > 0) {
+                const uint64_t quarter = cfg.disk_budget_bytes / 4ULL;
+                const uint64_t max_sc = std::min<uint64_t>(64ULL, quarter / lay.sidecar_stride_bytes);
+                n_disk_sidecar_slots = uint32_t(std::max<uint64_t>(max_sc,
+                        cfg.disk_budget_bytes >= lay.sidecar_stride_bytes * 2 ? 1ULL : 0ULL));
+                sidecar_bytes_budget = uint64_t(n_disk_sidecar_slots) * lay.sidecar_stride_bytes;
+            }
+            const uint64_t page_bytes_budget = cfg.disk_budget_bytes > sidecar_bytes_budget
+                ? (cfg.disk_budget_bytes - sidecar_bytes_budget) : 0;
+            n_disk_page_slots = uint32_t(std::min<uint64_t>(
+                    page_bytes_budget / lay.page_stride_bytes,
+                    uint64_t(std::numeric_limits<uint32_t>::max() - 1)));
+            disk_sidecar_base_offset = uint64_t(n_disk_page_slots) * lay.page_stride_bytes;
+            const uint64_t exact_pool_bytes = disk_sidecar_base_offset + sidecar_bytes_budget;
+
+            if (n_disk_page_slots > 0) {
+                io_link_config io_cfg;
+                io_cfg.path = pool_path;
+                io_cfg.capacity_bytes = exact_pool_bytes;
+                io_cfg.queue_depth = cfg.queue_depth;
+                io_cfg.max_coalesce_bytes = 262144;
+                io_cfg.use_direct_io = cfg.use_direct_io;
+                io_cfg.create_or_truncate = !cfg.persist_index;
+                io_cfg.backend = cfg.backend;
+                nvme = std::make_unique<io_link>(io_cfg);
+
+                // Best-effort register nvme_stage[0..1] as fixed io_uring buffers!
+                nvme->register_fixed_buffers({
+                    { nvme_stage[0].data(), nvme_stage[0].size() },
+                    { nvme_stage[1].data(), nvme_stage[1].size() },
+                });
+
+                disk_page_meta.resize(n_disk_page_slots);
+                disk_page_lru.init(n_disk_page_slots);
+                disk_sidecar_meta.resize(n_disk_sidecar_slots);
+                disk_sidecar_lru.init(n_disk_sidecar_slots);
+
+                bool reloaded = false;
+                if (cfg.persist_index) {
+                    reloaded = load_manifest_locked();
+                }
+                if (!reloaded) {
+                    rebuild_disk_free_lists_locked();
+                }
+
+                stop_writer = false;
+                writer_thread = std::thread([this]() { writer_loop(); });
+            }
+        }
+    }
+
+    ~impl() {
+        if (writer_thread.joinable()) {
+            flush();
+            {
+                std::lock_guard<std::mutex> lock(index_mutex);
+                stop_writer = true;
+            }
+            writer_cv.notify_all();
+            writer_thread.join();
+        }
+        if (nvme && cfg.persist_index) {
+            try {
+                save_manifest();
+            } catch (...) {
+            }
+        }
+        if (nvme) {
+            nvme->unregister_fixed_buffers();
+            nvme.reset();
+        }
+    }
+
+    uint8_t * ram_slot_ptr(uint32_t slot) {
+        return ram_arena.data() + size_t(slot) * size_t(lay.page_stride_bytes);
+    }
+
+    const uint8_t * ram_slot_ptr(uint32_t slot) const {
+        return ram_arena.data() + size_t(slot) * size_t(lay.page_stride_bytes);
+    }
+
+    uint64_t disk_page_offset(uint32_t slot) const {
+        return uint64_t(slot) * lay.page_stride_bytes;
+    }
+
+    uint64_t disk_sidecar_offset(uint32_t slot) const {
+        return disk_sidecar_base_offset + uint64_t(slot) * lay.sidecar_stride_bytes;
+    }
+
+    void stamp_footer(uint8_t * slot_buf, uint64_t stride, uint64_t payload_bytes,
+            page_key key, uint32_t flags) const {
+        page_footer ft;
+        ft.magic = k_page_magic;
+        ft.flags = flags;
+        ft.key_hi = key.hi;
+        ft.key_lo = key.lo;
+        ft.payload_bytes = uint32_t(payload_bytes);
+        ft.checksum = cfg.verify_crc ? crc32c(slot_buf, size_t(payload_bytes)) : 0u;
+        const size_t pad_off = size_t(payload_bytes);
+        if (stride > pad_off + sizeof(page_footer)) {
+            std::memset(slot_buf + pad_off, 0, size_t(stride) - pad_off - sizeof(page_footer));
+        }
+        std::memcpy(slot_buf + size_t(stride) - sizeof(page_footer), &ft, sizeof(ft));
+    }
+
+    bool verify_footer(const uint8_t * slot_buf, uint64_t stride, uint64_t expected_payload,
+            page_key expected_key, uint32_t expected_flags) const {
+        page_footer ft;
+        std::memcpy(&ft, slot_buf + size_t(stride) - sizeof(page_footer), sizeof(ft));
+        if (ft.magic != k_page_magic || ft.flags != expected_flags ||
+                ft.key_hi != expected_key.hi || ft.key_lo != expected_key.lo ||
+                ft.payload_bytes != uint32_t(expected_payload)) {
+            return false;
+        }
+        if (cfg.verify_crc) {
+            const uint32_t actual = crc32c(slot_buf, size_t(expected_payload));
+            if (actual != ft.checksum) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void rebuild_disk_free_lists_locked() {
+        disk_page_index.clear();
+        disk_page_free.clear();
+        disk_page_lru.clear();
+        disk_page_meta.assign(n_disk_page_slots, {});
+        for (uint32_t i = n_disk_page_slots; i > 0; --i) {
+            disk_page_free.push_back(i - 1);
+        }
+        disk_sidecar_index.clear();
+        disk_sidecar_free.clear();
+        disk_sidecar_lru.clear();
+        disk_sidecar_meta.assign(n_disk_sidecar_slots, {});
+        for (uint32_t i = n_disk_sidecar_slots; i > 0; --i) {
+            disk_sidecar_free.push_back(i - 1);
+        }
+    }
+
+    // Allocate or LRU-evict an unpinned RAM slot. Returns UINT32_MAX if all slots pinned or RAM=0.
+    uint32_t alloc_ram_slot_locked() {
+        if (n_ram_slots == 0) return UINT32_MAX;
+        if (!ram_free.empty()) {
+            const uint32_t s = ram_free.back();
+            ram_free.pop_back();
+            return s;
+        }
+        // Walk from LRU tail to find first unpinned slot.
+        uint32_t cur = ram_lru.tail;
+        while (cur != index_lru::k_none) {
+            if (ram_meta[cur].pin_count == 0) {
+                ram_lru.unlink(cur);
+                if (ram_meta[cur].occupied) {
+                    ram_index.erase(ram_meta[cur].key);
+                    ram_meta[cur].occupied = false;
+                    stat_ram_evictions.fetch_add(1, std::memory_order_relaxed);
+                }
+                return cur;
+            }
+            cur = ram_lru.nodes[cur].prev;
+        }
+        return UINT32_MAX;
+    }
+
+    uint32_t alloc_disk_page_slot_locked() {
+        if (n_disk_page_slots == 0) return UINT32_MAX;
+        if (!disk_page_free.empty()) {
+            const uint32_t s = disk_page_free.back();
+            disk_page_free.pop_back();
+            return s;
+        }
+        uint32_t cur = disk_page_lru.tail;
+        while (cur != index_lru::k_none) {
+            if (disk_page_meta[cur].committed) {
+                disk_page_lru.unlink(cur);
+                if (disk_page_meta[cur].occupied) {
+                    disk_page_index.erase(disk_page_meta[cur].key);
+                    disk_page_meta[cur].occupied = false;
+                    disk_page_meta[cur].committed = false;
+                    stat_disk_evictions.fetch_add(1, std::memory_order_relaxed);
+                }
+                return cur;
+            }
+            cur = disk_page_lru.nodes[cur].prev;
+        }
+        return UINT32_MAX;
+    }
+
+    uint32_t alloc_disk_sidecar_slot_locked() {
+        if (n_disk_sidecar_slots == 0) return UINT32_MAX;
+        if (!disk_sidecar_free.empty()) {
+            const uint32_t s = disk_sidecar_free.back();
+            disk_sidecar_free.pop_back();
+            return s;
+        }
+        uint32_t cur = disk_sidecar_lru.tail;
+        while (cur != index_lru::k_none) {
+            if (disk_sidecar_meta[cur].committed) {
+                disk_sidecar_lru.unlink(cur);
+                if (disk_sidecar_meta[cur].occupied) {
+                    disk_sidecar_index.erase(disk_sidecar_meta[cur].key);
+                    disk_sidecar_meta[cur].occupied = false;
+                    disk_sidecar_meta[cur].committed = false;
+                }
+                return cur;
+            }
+            cur = disk_sidecar_lru.nodes[cur].prev;
+        }
+        return UINT32_MAX;
+    }
+
+    void writer_loop() {
+        std::vector<write_job> batch;
+        batch.reserve(32);
+        std::vector<io_request> reqs;
+        reqs.reserve(32);
+
+        while (true) {
+            batch.clear();
+            {
+                std::unique_lock<std::mutex> lock(index_mutex);
+                writer_cv.wait(lock, [this]() { return stop_writer || !write_queue.empty(); });
+                if (stop_writer && write_queue.empty()) {
+                    return;
+                }
+                while (!write_queue.empty() && batch.size() < 32) {
+                    batch.push_back(std::move(write_queue.front()));
+                    write_queue.pop_front();
+                }
+                inflight_writes += batch.size();
+            }
+
+            reqs.clear();
+            for (const auto & j : batch) {
+                if (j.is_sidecar) {
+                    reqs.push_back({
+                        disk_sidecar_offset(j.disk_slot),
+                        j.sidecar_buf->data(),
+                        uint32_t(lay.sidecar_stride_bytes),
+                    });
+                } else {
+                    reqs.push_back({
+                        disk_page_offset(j.disk_slot),
+                        ram_slot_ptr(j.ram_slot),
+                        uint32_t(lay.page_stride_bytes),
+                    });
+                }
+            }
+
+            bool ok = true;
+            try {
+                auto h = nvme->submit_write(reqs);
+                nvme->finish(h);
+            } catch (...) {
+                ok = false;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(index_mutex);
+                for (const auto & j : batch) {
+                    if (j.is_sidecar) {
+                        auto & dm = disk_sidecar_meta[j.disk_slot];
+                        if (ok && dm.occupied && dm.key == j.key) {
+                            dm.committed = true;
+                            disk_sidecar_lru.touch_mru(j.disk_slot);
+                        } else if (!ok && dm.occupied && dm.key == j.key) {
+                            disk_sidecar_index.erase(j.key);
+                            dm = {};
+                            disk_sidecar_free.push_back(j.disk_slot);
+                        }
+                    } else {
+                        auto & rm = ram_meta[j.ram_slot];
+                        if (rm.pin_count > 0) --rm.pin_count;
+                        auto & dm = disk_page_meta[j.disk_slot];
+                        if (ok && dm.occupied && dm.key == j.key) {
+                            dm.committed = true;
+                            disk_page_lru.touch_mru(j.disk_slot);
+                        } else if (!ok && dm.occupied && dm.key == j.key) {
+                            disk_page_index.erase(j.key);
+                            dm = {};
+                            disk_page_free.push_back(j.disk_slot);
+                        }
+                    }
+                }
+                inflight_writes -= batch.size();
+                if (write_queue.empty() && inflight_writes == 0) {
+                    flush_cv.notify_all();
+                }
+            }
+        }
+    }
+
+    void flush() {
+        std::unique_lock<std::mutex> lock(index_mutex);
+        flush_cv.wait(lock, [this]() { return write_queue.empty() && inflight_writes == 0; });
+    }
+
+    // Reserve a RAM slot (or fallback temp buffer) and publish a page written in-place
+    // by `writer_fn(uint8_t * dst, size_t payload_bytes)` to avoid redundant host copies.
+    template <typename WriterFn>
+    bool admit_page_in_place(page_key key, WriterFn && writer_fn) {
+        uint32_t rs = UINT32_MAX;
+        {
+            std::lock_guard<std::mutex> lock(index_mutex);
+            if (ram_index.find(key) != ram_index.end()) {
+                ram_lru.touch_mru(ram_index[key]);
+                stat_pages_dedup.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            if (disk_page_index.find(key) != disk_page_index.end()) {
+                stat_pages_dedup.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            rs = alloc_ram_slot_locked();
+            if (rs != UINT32_MAX) {
+                // Pin while filling outside the lock so no eviction can reclaim `rs`.
+                ram_meta[rs] = { false, key, 1u };
+            }
+        }
+
+        if (rs == UINT32_MAX) {
+            if (!nvme) return false;
+            pinned_buffer tmp(size_t(lay.page_stride_bytes), false);
+            writer_fn(tmp.data(), size_t(lay.kv_payload_bytes));
+            stamp_footer(tmp.data(), lay.page_stride_bytes, lay.kv_payload_bytes, key, 0u);
+            std::lock_guard<std::mutex> lock(index_mutex);
+            if (disk_page_index.find(key) != disk_page_index.end()) {
+                stat_pages_dedup.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            const uint32_t ds = alloc_disk_page_slot_locked();
+            if (ds == UINT32_MAX) return false;
+            io_request req = { disk_page_offset(ds), tmp.data(), uint32_t(lay.page_stride_bytes) };
+            nvme->write_sync(&req, 1);
+            disk_page_meta[ds] = { true, true, key };
+            disk_page_index[key] = ds;
+            disk_page_lru.touch_mru(ds);
+            stat_pages_saved.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+
+        // Fill RAM slot directly (zero extra page_tmp copy) and compute CRC32C outside lock!
+        uint8_t * dst = ram_slot_ptr(rs);
+        writer_fn(dst, size_t(lay.kv_payload_bytes));
+        stamp_footer(dst, lay.page_stride_bytes, lay.kv_payload_bytes, key, 0u);
+
+        std::lock_guard<std::mutex> lock(index_mutex);
+        if (ram_index.find(key) != ram_index.end() || disk_page_index.find(key) != disk_page_index.end()) {
+            ram_meta[rs] = {};
+            ram_free.push_back(rs);
+            stat_pages_dedup.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        ram_meta[rs].occupied = true;
+        ram_meta[rs].key = key;
+        ram_index[key] = rs;
+        ram_lru.touch_mru(rs);
+        stat_pages_saved.fetch_add(1, std::memory_order_relaxed);
+
+        if (nvme) {
+            const uint32_t ds = alloc_disk_page_slot_locked();
+            if (ds != UINT32_MAX) {
+                disk_page_meta[ds] = { true, false, key };
+                disk_page_index[key] = ds;
+                // Keep pin_count == 1 for the async writer thread!
+                write_queue.push_back({ false, key, rs, ds, {} });
+                writer_cv.notify_one();
+                return true;
+            }
+        }
+        if (ram_meta[rs].pin_count > 0) --ram_meta[rs].pin_count;
+        return true;
+    }
+
+    // Admit a fully prepared page buffer into RAM + enqueue background NVMe write-behind.
+    bool admit_prepared_page(page_key key, const uint8_t * payload, size_t payload_len) {
+        if (payload_len != lay.kv_payload_bytes) return false;
+        return admit_page_in_place(key, [&](uint8_t * dst, size_t len) {
+            std::memcpy(dst, payload, len);
+        });
+    }
+
+    void admit_sidecar(page_key key, std::shared_ptr<pinned_buffer> buf) {
+        stamp_footer(buf->data(), lay.sidecar_stride_bytes, lay.recurrent_payload_bytes, key, k_flag_sidecar);
+        std::lock_guard<std::mutex> lock(index_mutex);
+        if (ram_sidecars.find(key) == ram_sidecars.end()) {
+            if (ram_sidecars.size() >= max_ram_sidecars && !ram_sidecar_fifo.empty()) {
+                ram_sidecars.erase(ram_sidecar_fifo.front());
+                ram_sidecar_fifo.pop_front();
+            }
+            ram_sidecars[key] = buf;
+            ram_sidecar_fifo.push_back(key);
+        }
+        stat_sidecars_saved.fetch_add(1, std::memory_order_relaxed);
+
+        if (nvme && n_disk_sidecar_slots > 0 && disk_sidecar_index.find(key) == disk_sidecar_index.end()) {
+            const uint32_t ds = alloc_disk_sidecar_slot_locked();
+            if (ds != UINT32_MAX) {
+                disk_sidecar_meta[ds] = { true, false, key };
+                disk_sidecar_index[key] = ds;
+                write_queue.push_back({ true, key, 0u, ds, std::move(buf) });
+                writer_cv.notify_one();
+            }
+        }
+    }
+
+    bool has_sidecar_locked(page_key key) const {
+        if (ram_sidecars.find(key) != ram_sidecars.end()) return true;
+        auto it = disk_sidecar_index.find(key);
+        return it != disk_sidecar_index.end() && disk_sidecar_meta[it->second].committed;
+    }
+
+    prefix_match_result match_prefix(const int32_t * tokens, size_t n_tokens, uint32_t start_page) const {
+        prefix_match_result res;
+        const uint32_t total_pages = uint32_t(n_tokens / lay.page_tokens);
+        if (total_pages == 0 || start_page >= total_pages) {
+            return res;
+        }
+
+        // Compute Merkle chain keys [0 .. total_pages).
+        std::vector<page_key> all_keys;
+        all_keys.reserve(total_pages);
+        page_key cur = seed_key;
+        for (uint32_t p = 0; p < total_pages; ++p) {
+            cur = chain_page_key(cur, tokens + size_t(p) * lay.page_tokens, lay.page_tokens, p);
+            all_keys.push_back(cur);
+        }
+
+        std::lock_guard<std::mutex> lock(index_mutex);
+        uint32_t p = start_page;
+        uint32_t ram_hits = 0;
+        uint32_t disk_hits = 0;
+        uint32_t best_hybrid_end = 0;
+        uint32_t best_hybrid_ram = 0;
+        uint32_t best_hybrid_disk = 0;
+
+        for (; p < total_pages; ++p) {
+            const page_key k = all_keys[p];
+            if (ram_index.find(k) != ram_index.end()) {
+                ++ram_hits;
+            } else {
+                auto it = disk_page_index.find(k);
+                if (it != disk_page_index.end() && disk_page_meta[it->second].committed) {
+                    ++disk_hits;
+                } else {
+                    break;
+                }
+            }
+            if (lay.has_recurrent() && has_sidecar_locked(k)) {
+                best_hybrid_end  = p + 1;
+                best_hybrid_ram  = ram_hits;
+                best_hybrid_disk = disk_hits;
+            }
+        }
+
+        if (lay.has_recurrent()) {
+            if (best_hybrid_end > start_page) {
+                res.matched_pages = best_hybrid_end;
+                res.ram_hit_pages = best_hybrid_ram;
+                res.disk_hit_pages = best_hybrid_disk;
+                res.has_recurrent_snap = true;
+                res.keys.assign(all_keys.begin(), all_keys.begin() + best_hybrid_end);
+            }
+        } else {
+            if (p > start_page) {
+                res.matched_pages = p;
+                res.ram_hit_pages = ram_hits;
+                res.disk_hit_pages = disk_hits;
+                res.keys.assign(all_keys.begin(), all_keys.begin() + p);
+            }
+        }
+        return res;
+    }
+
+    size_t save_from_tensors(
+            const int32_t * tokens,
+            size_t n_tokens,
+            const uint32_t * cell_indices,
+            uint32_t start_page,
+            int32_t recurrent_seq_slot) {
+        const uint32_t total_pages = uint32_t(n_tokens / lay.page_tokens);
+        if (total_pages == 0 || start_page >= total_pages) return 0;
+
+        const uint64_t t0 = now_ns();
+        stat_save_calls.fetch_add(1, std::memory_order_relaxed);
+
+        // Compute Merkle keys [0 .. total_pages).
+        std::vector<page_key> keys;
+        keys.reserve(total_pages);
+        page_key cur = seed_key;
+        for (uint32_t p = 0; p < total_pages; ++p) {
+            cur = chain_page_key(cur, tokens + size_t(p) * lay.page_tokens, lay.page_tokens, p);
+            keys.push_back(cur);
+        }
+
+        // Identify which pages in [start_page .. total_pages) are NOT yet cached.
+        std::vector<uint32_t> pages_to_save;
+        {
+            std::lock_guard<std::mutex> lock(index_mutex);
+            for (uint32_t p = start_page; p < total_pages; ++p) {
+                const page_key k = keys[p];
+                if (ram_index.find(k) != ram_index.end() || disk_page_index.find(k) != disk_page_index.end()) {
+                    stat_pages_dedup.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                pages_to_save.push_back(p);
+            }
+        }
+
+        std::lock_guard<std::mutex> xfer_lock(transfer_mutex);
+        std::vector<uint8_t> split_scratch;
+        std::vector<ggml_backend_t> touched;
+        size_t newly_saved = 0;
+
+        // Group pages_to_save into contiguous cell runs up to `chunk_max_pages`
+        // so we fire bulk concurrent multi-GPU async D2H into CUDA-pinned dma_stage[0]
+        // and scatter directly into RAM slab slots (zero intermediate page_tmp copy + CRC32C outside lock!).
+        size_t idx = 0;
+        while (idx < pages_to_save.size()) {
+            const uint32_t p0 = pages_to_save[idx];
+            const size_t tok0 = size_t(p0) * lay.page_tokens;
+            auto page_is_contiguous = [&](uint32_t p) -> bool {
+                const size_t base = size_t(p) * lay.page_tokens;
+                const uint32_t c0 = cell_indices[base];
+                for (uint32_t t = 1; t < lay.page_tokens; ++t) {
+                    if (cell_indices[base + t] != c0 + t) return false;
+                }
+                return true;
+            };
+
+            if (page_is_contiguous(p0)) {
+                size_t run_end = idx + 1;
+                uint32_t expected_cell = cell_indices[tok0] + lay.page_tokens;
+                while (run_end < pages_to_save.size() &&
+                        (run_end - idx) < chunk_max_pages &&
+                        pages_to_save[run_end] == pages_to_save[run_end - 1] + 1 &&
+                        page_is_contiguous(pages_to_save[run_end]) &&
+                        cell_indices[size_t(pages_to_save[run_end]) * lay.page_tokens] == expected_cell) {
+                    expected_cell += lay.page_tokens;
+                    ++run_end;
+                }
+
+                const uint32_t n_run_pages = uint32_t(run_end - idx);
+                const uint32_t n_run_rows  = n_run_pages * lay.page_tokens;
+                const uint32_t cell_start  = cell_indices[tok0];
+
+                touched.clear();
+                uint8_t * strip_base = dma_stage[0].data();
+                size_t strip_off = 0;
+                for (const auto & b : lay.kv_bindings) {
+                    const size_t strip_bytes = size_t(b.row_bytes) * n_run_rows;
+                    tensor_get_rows_async(b, lay.split_backends, cell_start, n_run_rows,
+                            strip_base + strip_off, split_scratch, touched);
+                    strip_off += strip_bytes;
+                }
+                for (auto * bk : touched) {
+                    ggml_backend_synchronize(bk);
+                }
+
+                for (uint32_t rp = 0; rp < n_run_pages; ++rp) {
+                    const uint32_t p = pages_to_save[idx + rp];
+                    const bool ok = admit_page_in_place(keys[p], [&](uint8_t * dst_page, size_t) {
+                        size_t s_off = 0;
+                        for (const auto & b : lay.kv_bindings) {
+                            const size_t page_slice = size_t(b.row_bytes) * lay.page_tokens;
+                            std::memcpy(dst_page + size_t(b.page_offset),
+                                    strip_base + s_off + size_t(rp) * page_slice,
+                                    page_slice);
+                            s_off += size_t(b.row_bytes) * n_run_rows;
+                        }
+                    });
+                    if (ok) ++newly_saved;
+                }
+                idx = run_end;
+            } else {
+                // Disordered cells inside a single page: gather token-by-token cleanly.
+                touched.clear();
+                uint8_t * stage = dma_stage[0].data();
+                for (const auto & b : lay.kv_bindings) {
+                    for (uint32_t t = 0; t < lay.page_tokens; ++t) {
+                        const uint32_t c = cell_indices[tok0 + t];
+                        tensor_get_rows_async(b, lay.split_backends, c, 1,
+                                stage + size_t(b.page_offset) + size_t(t) * b.row_bytes,
+                                split_scratch, touched);
+                    }
+                }
+                for (auto * bk : touched) {
+                    ggml_backend_synchronize(bk);
+                }
+                if (admit_prepared_page(keys[p0], stage, size_t(lay.kv_payload_bytes))) {
+                    ++newly_saved;
+                }
+                ++idx;
+            }
+        }
+
+        // Save recurrent sidecar snapshot at the final full page boundary for hybrid models.
+        if (lay.has_recurrent() && recurrent_seq_slot >= 0) {
+            const page_key end_key = keys[total_pages - 1];
+            bool need_sidecar = false;
+            {
+                std::lock_guard<std::mutex> lock(index_mutex);
+                need_sidecar = !has_sidecar_locked(end_key);
+            }
+            if (need_sidecar) {
+                auto sc_buf = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), true);
+                touched.clear();
+                for (const auto & rb : lay.recurrent_bindings) {
+                    recurrent_get_async(rb, recurrent_seq_slot,
+                            sc_buf->data() + size_t(rb.sidecar_offset),
+                            split_scratch, touched);
+                }
+                for (auto * bk : touched) {
+                    ggml_backend_synchronize(bk);
+                }
+                admit_sidecar(end_key, std::move(sc_buf));
+            }
+        }
+
+        stat_save_d2h_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        return newly_saved;
+    }
+
+    bool restore_to_tensors(
+            const prefix_match_result & match,
+            uint32_t start_page,
+            uint32_t dst_cell_base,
+            int32_t recurrent_seq_slot) {
+        if (match.matched_pages <= start_page || match.keys.size() < match.matched_pages) {
+            return false;
+        }
+        const uint64_t t0 = now_ns();
+        stat_restore_calls.fetch_add(1, std::memory_order_relaxed);
+
+        const uint32_t total_restore = match.matched_pages - start_page;
+
+        // Build per-chunk plan: identify RAM hits (pinning them!) vs Cold NVMe disk slots.
+        struct page_plan {
+            page_key key;
+            uint32_t ram_slot  = UINT32_MAX; // pinned while restoring if != UINT32_MAX
+            uint32_t disk_slot = UINT32_MAX;
+            uint32_t nvme_idx  = UINT32_MAX; // offset index inside nvme_stage[c & 1]
+        };
+        struct chunk_plan {
+            uint32_t first_rel_page = 0;
+            std::vector<page_plan> pages;
+            std::vector<io_request> nvme_reqs;
+            io_batch_handle nvme_handle;
+        };
+
+        std::vector<chunk_plan> chunks;
+        {
+            std::lock_guard<std::mutex> lock(index_mutex);
+            for (uint32_t rel = 0; rel < total_restore; rel += chunk_max_pages) {
+                const uint32_t cnt = std::min<uint32_t>(chunk_max_pages, total_restore - rel);
+                chunk_plan ch;
+                ch.first_rel_page = rel;
+                ch.pages.reserve(cnt);
+                for (uint32_t j = 0; j < cnt; ++j) {
+                    const page_key k = match.keys[start_page + rel + j];
+                    page_plan pp;
+                    pp.key = k;
+                    auto rit = ram_index.find(k);
+                    if (rit != ram_index.end()) {
+                        pp.ram_slot = rit->second;
+                        ++ram_meta[pp.ram_slot].pin_count;
+                        ram_lru.touch_mru(pp.ram_slot);
+                    } else {
+                        auto dit = disk_page_index.find(k);
+                        if (dit != disk_page_index.end() && disk_page_meta[dit->second].committed) {
+                            pp.disk_slot = dit->second;
+                            disk_page_lru.touch_mru(pp.disk_slot);
+                        } else {
+                            // Page evicted between match_prefix() and restore_to_tensors():
+                            // unpin everything acquired so far and fail cleanly!
+                            for (auto & c : chunks) {
+                                for (auto & p : c.pages) {
+                                    if (p.ram_slot != UINT32_MAX) --ram_meta[p.ram_slot].pin_count;
+                                }
+                            }
+                            for (auto & p : ch.pages) {
+                                if (p.ram_slot != UINT32_MAX) --ram_meta[p.ram_slot].pin_count;
+                            }
+                            stat_misses.fetch_add(1, std::memory_order_relaxed);
+                            return false;
+                        }
+                    }
+                    ch.pages.push_back(pp);
+                }
+                chunks.push_back(std::move(ch));
+            }
+        }
+
+        // RAII guard to guarantee all pinned RAM slots are unpinned on any exit path.
+        struct unpin_guard {
+            impl * self;
+            std::vector<chunk_plan> & chunks;
+            ~unpin_guard() {
+                std::lock_guard<std::mutex> lock(self->index_mutex);
+                for (auto & c : chunks) {
+                    for (auto & p : c.pages) {
+                        if (p.ram_slot != UINT32_MAX && self->ram_meta[p.ram_slot].pin_count > 0) {
+                            --self->ram_meta[p.ram_slot].pin_count;
+                            p.ram_slot = UINT32_MAX;
+                        }
+                    }
+                }
+            }
+        } guard{ this, chunks };
+
+        std::lock_guard<std::mutex> xfer_lock(transfer_mutex);
+
+        auto submit_chunk_nvme = [&](size_t c_idx) {
+            auto & ch = chunks[c_idx];
+            ch.nvme_reqs.clear();
+            uint8_t * buf = nvme_stage[c_idx & 1].data();
+            uint32_t cold_i = 0;
+            for (auto & pp : ch.pages) {
+                if (pp.ram_slot == UINT32_MAX && pp.disk_slot != UINT32_MAX) {
+                    pp.nvme_idx = cold_i;
+                    ch.nvme_reqs.push_back({
+                        disk_page_offset(pp.disk_slot),
+                        buf + size_t(cold_i) * size_t(lay.page_stride_bytes),
+                        uint32_t(lay.page_stride_bytes),
+                    });
+                    ++cold_i;
+                }
+            }
+            if (!ch.nvme_reqs.empty() && nvme) {
+                ch.nvme_handle = nvme->submit_read(ch.nvme_reqs);
+            }
+        };
+
+        // Kick off lookahead NVMe read for chunk 0 immediately!
+        if (!chunks.empty()) {
+            submit_chunk_nvme(0);
+        }
+
+        std::vector<uint8_t> split_scratch;
+        std::vector<ggml_backend_t> prev_touched[2];
+        bool ok = true;
+        uint64_t restored_ram = 0;
+        uint64_t restored_disk = 0;
+
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            auto & ch = chunks[c];
+            const size_t slot_parity = c & 1;
+
+            // 1. Wait for this chunk's NVMe read (if any) BEFORE kicking off chunk c+1?
+            //    NO! Kick off chunk c+1 into the OTHER buffer ((c+1)&1) RIGHT NOW so
+            //    NVMe reads chunk c+1 in parallel while we repack & DMA chunk c!
+            if (c + 1 < chunks.size() && ok) {
+                submit_chunk_nvme(c + 1);
+            }
+
+            // 2. Finish chunk c's NVMe read.
+            if (ch.nvme_handle.valid()) {
+                try {
+                    nvme->finish(ch.nvme_handle);
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok) continue;
+
+            // 3. Verify integrity of cold NVMe pages and promote them into Warm RAM!
+            const uint8_t * nvme_buf = nvme_stage[slot_parity].data();
+            for (auto & pp : ch.pages) {
+                if (pp.nvme_idx != UINT32_MAX) {
+                    const uint8_t * raw = nvme_buf + size_t(pp.nvme_idx) * size_t(lay.page_stride_bytes);
+                    if (!verify_footer(raw, lay.page_stride_bytes, lay.kv_payload_bytes, pp.key, 0u)) {
+                        stat_crc_errors.fetch_add(1, std::memory_order_relaxed);
+                        ok = false;
+                        break;
+                    }
+                    ++restored_disk;
+                } else {
+                    ++restored_ram;
+                }
+            }
+            if (!ok) continue;
+
+            // 4. Before overwriting dma_stage[slot_parity], wait only for the prior
+            //    chunk that used THIS same parity buffer (chunk c-2).
+            for (auto * bk : prev_touched[slot_parity]) {
+                ggml_backend_synchronize(bk);
+            }
+            prev_touched[slot_parity].clear();
+
+            // 5. Repack chunk pages into per-layer contiguous strips inside CUDA-pinned dma_stage[slot_parity]!
+            const uint32_t n_ch_pages = uint32_t(ch.pages.size());
+            const uint32_t n_ch_rows  = n_ch_pages * lay.page_tokens;
+            uint8_t * dma_buf = dma_stage[slot_parity].data();
+
+            size_t strip_off = 0;
+            for (const auto & b : lay.kv_bindings) {
+                const size_t page_slice = size_t(b.row_bytes) * lay.page_tokens;
+                for (uint32_t j = 0; j < n_ch_pages; ++j) {
+                    const auto & pp = ch.pages[j];
+                    const uint8_t * src_page = (pp.ram_slot != UINT32_MAX)
+                        ? ram_slot_ptr(pp.ram_slot)
+                        : (nvme_buf + size_t(pp.nvme_idx) * size_t(lay.page_stride_bytes));
+                    std::memcpy(dma_buf + strip_off + size_t(j) * page_slice,
+                            src_page + size_t(b.page_offset),
+                            page_slice);
+                }
+                strip_off += size_t(b.row_bytes) * n_ch_rows;
+            }
+
+            // 6. Fire concurrent async H2D across ALL GPUs for chunk c!
+            const uint32_t dst_cell = dst_cell_base + ch.first_rel_page * lay.page_tokens;
+            strip_off = 0;
+            for (const auto & b : lay.kv_bindings) {
+                const size_t strip_bytes = size_t(b.row_bytes) * n_ch_rows;
+                tensor_set_rows_async(b, lay.split_backends, dst_cell, n_ch_rows,
+                        dma_buf + strip_off, split_scratch, prev_touched[slot_parity]);
+                strip_off += strip_bytes;
+            }
+
+            // 7. Promote cold NVMe pages into Warm RAM while GPU H2D runs asynchronously!
+            if (n_ram_slots > 0) {
+                std::lock_guard<std::mutex> lock(index_mutex);
+                for (const auto & pp : ch.pages) {
+                    if (pp.nvme_idx == UINT32_MAX) continue;
+                    if (ram_index.find(pp.key) != ram_index.end()) continue;
+                    const uint32_t rs = alloc_ram_slot_locked();
+                    if (rs == UINT32_MAX) break;
+                    const uint8_t * raw = nvme_buf + size_t(pp.nvme_idx) * size_t(lay.page_stride_bytes);
+                    std::memcpy(ram_slot_ptr(rs), raw, size_t(lay.page_stride_bytes));
+                    ram_meta[rs] = { true, pp.key, 0u };
+                    ram_index[pp.key] = rs;
+                    ram_lru.touch_mru(rs);
+                }
+            }
+        }
+
+        // Wait for any remaining GPU H2D DMA on both parity buffers.
+        for (int p = 0; p < 2; ++p) {
+            for (auto * bk : prev_touched[p]) {
+                ggml_backend_synchronize(bk);
+            }
+        }
+
+        // Restore hybrid recurrent state snapshot if applicable.
+        if (ok && lay.has_recurrent() && recurrent_seq_slot >= 0) {
+            const page_key end_key = match.keys[match.matched_pages - 1];
+            std::shared_ptr<pinned_buffer> sc_buf;
+            uint32_t sc_disk_slot = UINT32_MAX;
+            {
+                std::lock_guard<std::mutex> lock(index_mutex);
+                auto rit = ram_sidecars.find(end_key);
+                if (rit != ram_sidecars.end()) {
+                    sc_buf = rit->second;
+                } else {
+                    auto dit = disk_sidecar_index.find(end_key);
+                    if (dit != disk_sidecar_index.end() && disk_sidecar_meta[dit->second].committed) {
+                        sc_disk_slot = dit->second;
+                        disk_sidecar_lru.touch_mru(sc_disk_slot);
+                    }
+                }
+            }
+            if (!sc_buf && sc_disk_slot != UINT32_MAX && nvme) {
+                auto tmp = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), true);
+                io_request req = {
+                    disk_sidecar_offset(sc_disk_slot),
+                    tmp->data(),
+                    uint32_t(lay.sidecar_stride_bytes),
+                };
+                try {
+                    nvme->read_sync(&req, 1);
+                    if (verify_footer(tmp->data(), lay.sidecar_stride_bytes,
+                            lay.recurrent_payload_bytes, end_key, k_flag_sidecar)) {
+                        sc_buf = std::move(tmp);
+                        std::lock_guard<std::mutex> lock(index_mutex);
+                        if (ram_sidecars.size() >= max_ram_sidecars && !ram_sidecar_fifo.empty()) {
+                            ram_sidecars.erase(ram_sidecar_fifo.front());
+                            ram_sidecar_fifo.pop_front();
+                        }
+                        ram_sidecars[end_key] = sc_buf;
+                        ram_sidecar_fifo.push_back(end_key);
+                    } else {
+                        stat_crc_errors.fetch_add(1, std::memory_order_relaxed);
+                        ok = false;
+                    }
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!sc_buf) {
+                ok = false;
+            } else {
+                std::vector<ggml_backend_t> sc_touched;
+                for (const auto & rb : lay.recurrent_bindings) {
+                    recurrent_set_async(rb, recurrent_seq_slot,
+                            sc_buf->data() + size_t(rb.sidecar_offset),
+                            split_scratch, sc_touched);
+                }
+                for (auto * bk : sc_touched) {
+                    ggml_backend_synchronize(bk);
+                }
+                stat_sidecars_restored.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        if (ok) {
+            stat_ram_hits.fetch_add(restored_ram, std::memory_order_relaxed);
+            stat_disk_hits.fetch_add(restored_disk, std::memory_order_relaxed);
+            stat_pages_restored.fetch_add(total_restore, std::memory_order_relaxed);
+            stat_tokens_restored.fetch_add(uint64_t(total_restore) * lay.page_tokens, std::memory_order_relaxed);
+        }
+        stat_restore_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        return ok;
+    }
+
+    bool get_raw_page(page_key key, uint8_t * dst_payload, size_t payload_len) {
+        if (payload_len != lay.kv_payload_bytes || !dst_payload) return false;
+        uint32_t disk_slot = UINT32_MAX;
+        {
+            std::lock_guard<std::mutex> lock(index_mutex);
+            auto rit = ram_index.find(key);
+            if (rit != ram_index.end()) {
+                const uint32_t rs = rit->second;
+                ram_lru.touch_mru(rs);
+                std::memcpy(dst_payload, ram_slot_ptr(rs), payload_len);
+                stat_ram_hits.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            auto dit = disk_page_index.find(key);
+            if (dit != disk_page_index.end() && disk_page_meta[dit->second].committed) {
+                disk_slot = dit->second;
+                disk_page_lru.touch_mru(disk_slot);
+            }
+        }
+        if (disk_slot == UINT32_MAX || !nvme) {
+            stat_misses.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        std::lock_guard<std::mutex> xfer_lock(transfer_mutex);
+        uint8_t * buf = nvme_stage[0].data();
+        io_request req = { disk_page_offset(disk_slot), buf, uint32_t(lay.page_stride_bytes) };
+        try {
+            nvme->read_sync(&req, 1);
+        } catch (...) {
+            return false;
+        }
+        if (!verify_footer(buf, lay.page_stride_bytes, payload_len, key, 0u)) {
+            stat_crc_errors.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        std::memcpy(dst_payload, buf, payload_len);
+        stat_disk_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    struct manifest_header {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t model_fingerprint;
+        uint64_t layout_fingerprint;
+        uint32_t page_tokens;
+        uint32_t n_page_entries;
+        uint64_t page_stride_bytes;
+        uint64_t sidecar_stride_bytes;
+        uint32_t n_sidecar_entries;
+        uint32_t n_disk_page_slots;
+        uint32_t n_disk_sidecar_slots;
+        uint32_t entries_crc32c;
+    };
+
+    struct manifest_entry {
+        uint64_t key_hi;
+        uint64_t key_lo;
+        uint32_t disk_slot;
+        uint32_t reserved;
+    };
+
+    bool save_manifest() {
+        if (!nvme || manifest_path.empty()) return false;
+        flush();
+        nvme->sync_data();
+
+        std::vector<manifest_entry> page_entries;
+        std::vector<manifest_entry> sc_entries;
+        {
+            std::lock_guard<std::mutex> lock(index_mutex);
+            // Walk LRU from tail (oldest) -> head (newest) so reloading restores exact LRU order!
+            for (uint32_t cur = disk_page_lru.tail; cur != index_lru::k_none; cur = disk_page_lru.nodes[cur].prev) {
+                const auto & m = disk_page_meta[cur];
+                if (m.occupied && m.committed) {
+                    page_entries.push_back({ m.key.hi, m.key.lo, cur, 0u });
+                }
+            }
+            for (uint32_t cur = disk_sidecar_lru.tail; cur != index_lru::k_none; cur = disk_sidecar_lru.nodes[cur].prev) {
+                const auto & m = disk_sidecar_meta[cur];
+                if (m.occupied && m.committed) {
+                    sc_entries.push_back({ m.key.hi, m.key.lo, cur, 0u });
+                }
+            }
+        }
+
+        uint32_t crc = 0;
+        if (!page_entries.empty()) {
+            crc = crc32c(page_entries.data(), page_entries.size() * sizeof(manifest_entry), crc);
+        }
+        if (!sc_entries.empty()) {
+            crc = crc32c(sc_entries.data(), sc_entries.size() * sizeof(manifest_entry), crc);
+        }
+
+        manifest_header hdr = {};
+        hdr.magic                = k_manifest_magic;
+        hdr.version              = k_manifest_ver;
+        hdr.model_fingerprint    = lay.model_fingerprint;
+        hdr.layout_fingerprint   = lay.layout_fingerprint;
+        hdr.page_tokens          = lay.page_tokens;
+        hdr.n_page_entries       = uint32_t(page_entries.size());
+        hdr.page_stride_bytes    = lay.page_stride_bytes;
+        hdr.sidecar_stride_bytes = lay.sidecar_stride_bytes;
+        hdr.n_sidecar_entries    = uint32_t(sc_entries.size());
+        hdr.n_disk_page_slots    = n_disk_page_slots;
+        hdr.n_disk_sidecar_slots = n_disk_sidecar_slots;
+        hdr.entries_crc32c       = crc;
+
+        const std::string tmp_path = manifest_path + ".tmp";
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+        if (!page_entries.empty()) {
+            out.write(reinterpret_cast<const char *>(page_entries.data()),
+                    std::streamsize(page_entries.size() * sizeof(manifest_entry)));
+        }
+        if (!sc_entries.empty()) {
+            out.write(reinterpret_cast<const char *>(sc_entries.data()),
+                    std::streamsize(sc_entries.size() * sizeof(manifest_entry)));
+        }
+        out.flush();
+        if (!out.good()) return false;
+        out.close();
+
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, manifest_path, ec);
+        return !ec;
+    }
+
+    bool load_manifest_locked() {
+        std::ifstream in(manifest_path, std::ios::binary);
+        if (!in) return false;
+        manifest_header hdr = {};
+        in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+        if (!in.good()) return false;
+        if (hdr.magic != k_manifest_magic || hdr.version != k_manifest_ver ||
+                hdr.model_fingerprint != lay.model_fingerprint ||
+                hdr.layout_fingerprint != lay.layout_fingerprint ||
+                hdr.page_tokens != lay.page_tokens ||
+                hdr.page_stride_bytes != lay.page_stride_bytes ||
+                hdr.sidecar_stride_bytes != lay.sidecar_stride_bytes ||
+                hdr.n_disk_page_slots != n_disk_page_slots ||
+                hdr.n_disk_sidecar_slots != n_disk_sidecar_slots ||
+                hdr.n_page_entries > n_disk_page_slots ||
+                hdr.n_sidecar_entries > n_disk_sidecar_slots) {
+            return false;
+        }
+        std::vector<manifest_entry> page_entries(hdr.n_page_entries);
+        std::vector<manifest_entry> sc_entries(hdr.n_sidecar_entries);
+        if (!page_entries.empty()) {
+            in.read(reinterpret_cast<char *>(page_entries.data()),
+                    std::streamsize(page_entries.size() * sizeof(manifest_entry)));
+        }
+        if (!sc_entries.empty()) {
+            in.read(reinterpret_cast<char *>(sc_entries.data()),
+                    std::streamsize(sc_entries.size() * sizeof(manifest_entry)));
+        }
+        if (!in.good()) return false;
+
+        uint32_t crc = 0;
+        if (!page_entries.empty()) {
+            crc = crc32c(page_entries.data(), page_entries.size() * sizeof(manifest_entry), crc);
+        }
+        if (!sc_entries.empty()) {
+            crc = crc32c(sc_entries.data(), sc_entries.size() * sizeof(manifest_entry), crc);
+        }
+        if (crc != hdr.entries_crc32c) return false;
+
+        disk_page_index.clear();
+        disk_page_meta.assign(n_disk_page_slots, {});
+        disk_page_lru.clear();
+        std::vector<uint8_t> used_page(n_disk_page_slots, 0);
+        for (const auto & e : page_entries) {
+            if (e.disk_slot >= n_disk_page_slots || used_page[e.disk_slot]) return false;
+            used_page[e.disk_slot] = 1;
+            const page_key k { e.key_hi, e.key_lo };
+            disk_page_meta[e.disk_slot] = { true, true, k };
+            disk_page_index[k] = e.disk_slot;
+            disk_page_lru.touch_mru(e.disk_slot);
+        }
+        disk_page_free.clear();
+        for (uint32_t i = n_disk_page_slots; i > 0; --i) {
+            if (!used_page[i - 1]) disk_page_free.push_back(i - 1);
+        }
+
+        disk_sidecar_index.clear();
+        disk_sidecar_meta.assign(n_disk_sidecar_slots, {});
+        disk_sidecar_lru.clear();
+        std::vector<uint8_t> used_sc(n_disk_sidecar_slots, 0);
+        for (const auto & e : sc_entries) {
+            if (e.disk_slot >= n_disk_sidecar_slots || used_sc[e.disk_slot]) return false;
+            used_sc[e.disk_slot] = 1;
+            const page_key k { e.key_hi, e.key_lo };
+            disk_sidecar_meta[e.disk_slot] = { true, true, k };
+            disk_sidecar_index[k] = e.disk_slot;
+            disk_sidecar_lru.touch_mru(e.disk_slot);
+        }
+        disk_sidecar_free.clear();
+        for (uint32_t i = n_disk_sidecar_slots; i > 0; --i) {
+            if (!used_sc[i - 1]) disk_sidecar_free.push_back(i - 1);
+        }
+        return true;
+    }
+
+    void clear() {
+        flush();
+        std::lock_guard<std::mutex> lock(index_mutex);
+        ram_index.clear();
+        ram_meta.assign(n_ram_slots, {});
+        ram_free.clear();
+        for (uint32_t i = n_ram_slots; i > 0; --i) ram_free.push_back(i - 1);
+        ram_lru.clear();
+        ram_sidecars.clear();
+        ram_sidecar_fifo.clear();
+        if (nvme) {
+            rebuild_disk_free_lists_locked();
+        }
+    }
+};
+
+kv_page_store::kv_page_store(const kv_store_config & config, kv_layout layout)
+    : impl_(std::make_unique<impl>(config, std::move(layout))) {}
+
+kv_page_store::~kv_page_store() = default;
+
+prefix_match_result kv_page_store::match_prefix(
+        const int32_t * tokens, size_t n_tokens, uint32_t start_page) const {
+    return impl_->match_prefix(tokens, n_tokens, start_page);
+}
+
+size_t kv_page_store::save_from_tensors(
+        const int32_t * tokens, size_t n_tokens,
+        const uint32_t * cell_indices, uint32_t start_page, int32_t recurrent_seq_slot) {
+    return impl_->save_from_tensors(tokens, n_tokens, cell_indices, start_page, recurrent_seq_slot);
+}
+
+bool kv_page_store::restore_to_tensors(
+        const prefix_match_result & match, uint32_t start_page,
+        uint32_t dst_cell_base, int32_t recurrent_seq_slot) {
+    return impl_->restore_to_tensors(match, start_page, dst_cell_base, recurrent_seq_slot);
+}
+
+bool kv_page_store::put_raw_page(page_key key, const uint8_t * payload, size_t payload_len) {
+    return impl_->admit_prepared_page(key, payload, payload_len);
+}
+
+bool kv_page_store::get_raw_page(page_key key, uint8_t * dst_payload, size_t payload_len) {
+    return impl_->get_raw_page(key, dst_payload, payload_len);
+}
+
+bool kv_page_store::has_page(page_key key) const {
+    std::lock_guard<std::mutex> lock(impl_->index_mutex);
+    if (impl_->ram_index.find(key) != impl_->ram_index.end()) return true;
+    auto it = impl_->disk_page_index.find(key);
+    return it != impl_->disk_page_index.end() && impl_->disk_page_meta[it->second].committed;
+}
+
+void kv_page_store::flush() {
+    impl_->flush();
+}
+
+bool kv_page_store::save_manifest() {
+    return impl_->save_manifest();
+}
+
+void kv_page_store::clear() {
+    impl_->clear();
+}
+
+const kv_layout & kv_page_store::layout() const {
+    return impl_->lay;
+}
+
+kv_store_stats kv_page_store::stats() const {
+    kv_store_stats s;
+    s.page_tokens            = impl_->lay.page_tokens;
+    s.page_stride_bytes      = impl_->lay.page_stride_bytes;
+    s.sidecar_stride_bytes   = impl_->lay.sidecar_stride_bytes;
+    s.ram_capacity_pages     = impl_->n_ram_slots;
+    s.disk_capacity_pages    = impl_->n_disk_page_slots;
+    s.disk_capacity_sidecars = impl_->n_disk_sidecar_slots;
+    {
+        std::lock_guard<std::mutex> lock(impl_->index_mutex);
+        s.ram_resident_pages     = impl_->ram_index.size();
+        s.disk_resident_pages    = impl_->disk_page_index.size();
+        s.disk_resident_sidecars = impl_->disk_sidecar_index.size();
+        s.pending_writes         = impl_->write_queue.size() + impl_->inflight_writes;
+    }
+    s.ram_hits            = impl_->stat_ram_hits.load(std::memory_order_relaxed);
+    s.disk_hits           = impl_->stat_disk_hits.load(std::memory_order_relaxed);
+    s.misses              = impl_->stat_misses.load(std::memory_order_relaxed);
+    s.pages_saved         = impl_->stat_pages_saved.load(std::memory_order_relaxed);
+    s.pages_dedup_skipped = impl_->stat_pages_dedup.load(std::memory_order_relaxed);
+    s.pages_restored      = impl_->stat_pages_restored.load(std::memory_order_relaxed);
+    s.sidecars_saved      = impl_->stat_sidecars_saved.load(std::memory_order_relaxed);
+    s.sidecars_restored   = impl_->stat_sidecars_restored.load(std::memory_order_relaxed);
+    s.ram_evictions       = impl_->stat_ram_evictions.load(std::memory_order_relaxed);
+    s.disk_evictions      = impl_->stat_disk_evictions.load(std::memory_order_relaxed);
+    s.crc_errors          = impl_->stat_crc_errors.load(std::memory_order_relaxed);
+    s.restore_calls       = impl_->stat_restore_calls.load(std::memory_order_relaxed);
+    s.save_calls          = impl_->stat_save_calls.load(std::memory_order_relaxed);
+    s.restore_total_ns    = impl_->stat_restore_ns.load(std::memory_order_relaxed);
+    s.save_d2h_total_ns   = impl_->stat_save_d2h_ns.load(std::memory_order_relaxed);
+    s.tokens_restored     = impl_->stat_tokens_restored.load(std::memory_order_relaxed);
+    s.nvme_enabled        = impl_->nvme != nullptr;
+    s.staging_cuda_pinned = impl_->nvme_stage[0].is_cuda_pinned();
+    if (impl_->nvme) {
+        s.io = impl_->nvme->stats();
+    }
+    return s;
+}
+
+} // namespace llama_flash_kv

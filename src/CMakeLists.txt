@@ -44,6 +44,8 @@ add_library(llama
             llama-expert-cache.cpp
             llama-flash-kv-io.h
             llama-flash-kv-io.cpp
+            llama-flash-kv.h
+            llama-flash-kv.cpp
             llama-kv-tier-policy.h
             llama-kv-tier-policy.cpp
             llama-mapped-draft.h

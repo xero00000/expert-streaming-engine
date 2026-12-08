@@ -127,6 +127,8 @@ struct pinned_buffer::impl {
     }
 };
 
+pinned_buffer::pinned_buffer() = default;
+
 pinned_buffer::pinned_buffer(size_t size_bytes, bool prefer_cuda_pinned) {
     if (size_bytes == 0) {
         return;

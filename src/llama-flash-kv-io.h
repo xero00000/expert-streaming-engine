@@ -36,7 +36,7 @@ const char * io_backend_name(io_backend backend);
 // falling back cleanly to 4 KiB-aligned OS host memory on CPU-only builds.
 class pinned_buffer {
 public:
-    pinned_buffer() = default;
+    pinned_buffer();
     explicit pinned_buffer(size_t size_bytes, bool prefer_cuda_pinned = true);
     ~pinned_buffer();
 
