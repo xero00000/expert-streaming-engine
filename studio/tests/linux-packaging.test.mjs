@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { gtkPluginWithRuntimeExclusions, packagingEnvironment, linuxPackageConfiguration } from "../scripts/package-linux.mjs";
+import {
+  assertNoBundledCudaDriver,
+  gtkPluginWithRuntimeExclusions,
+  linuxPackageConfiguration,
+  packagingEnvironment,
+  prepareCudaDriverStubDir,
+  resolveCudaDriverStub,
+} from "../scripts/package-linux.mjs";
 import { protectsNvidiaLibrary } from "../scripts/patchelf-runtime.mjs";
 
 const studioRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -121,6 +128,76 @@ test("linuxdeploy launcher adds literal exclusions and forwards the bundler argu
     for (const pattern of ["libcuda.so*", "libnvidia-*", "libcudart.so*", "libnccl.so*"]) {
       assert.ok(callbackArgs.some((arg, index) => arg === "--exclude-library" && callbackArgs[index + 1] === pattern), pattern);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CUDA driver stub resolution and AppDir guard keep libcuda.so.1 out of bundles", () => {
+  const root = mkdtempSync(join(tmpdir(), "ese-cuda-stub-"));
+  try {
+    const buildDir = join(root, "build");
+    const cudaRoot = join(root, "cuda");
+    const stubFile = join(cudaRoot, "lib", "stubs", "libcuda.so");
+    mkdirSync(buildDir, { recursive: true });
+    mkdirSync(dirname(stubFile), { recursive: true });
+    writeFileSync(stubFile, "stub\n");
+
+    assert.equal(resolveCudaDriverStub(buildDir, { CUDA_PATH: cudaRoot }), stubFile);
+    const cachedStub = join(root, "cached-libcuda.so");
+    writeFileSync(cachedStub, "cached\n");
+    writeFileSync(join(buildDir, "CMakeCache.txt"), `CUDA_cuda_driver_LIBRARY:FILEPATH=${cachedStub}\n`);
+    assert.equal(resolveCudaDriverStub(buildDir, { CUDA_PATH: cudaRoot }), cachedStub);
+
+    const stubDir = prepareCudaDriverStubDir(root, stubFile);
+    assert.equal(readlinkSync(join(stubDir, "libcuda.so.1")), stubFile);
+
+    const env = packagingEnvironment(root, "/fixture/ld", "/fixture/pe", { LD_LIBRARY_PATH: "/orig" }, stubDir);
+    assert.equal(env.ESE_LINUXDEPLOY_CUDA_STUB_DIR, stubDir);
+    assert.equal(env.LD_LIBRARY_PATH, "/orig");
+
+    const appDir = join(root, "AppDir");
+    mkdirSync(join(appDir, "usr", "lib"), { recursive: true });
+    writeFileSync(join(appDir, "usr", "lib", "libcudart.so.12"), "ok\n");
+    assert.doesNotThrow(() => assertNoBundledCudaDriver(appDir));
+    writeFileSync(join(appDir, "usr", "lib", "libcuda.so.1"), "bad\n");
+    assert.throws(() => assertNoBundledCudaDriver(appDir), /must not be bundled/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("linuxdeploy launcher exposes CUDA driver stub dir on LD_LIBRARY_PATH without duplication", { skip: process.platform !== "linux" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "ese-linuxdeploy-stub-env-"));
+  try {
+    const wrapper = join(root, "linuxdeploy.AppImage");
+    const compiled = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", join(studioRoot, "scripts", "linuxdeploy-runtime.c"), "-o", wrapper], { encoding: "utf8" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const envLog = join(root, "ldpath.txt");
+    const real = join(root, "real-linuxdeploy.mjs");
+    writeFileSync(real, `#!${process.execPath}\nimport fs from "node:fs";fs.writeFileSync(${JSON.stringify(envLog)}, process.env.LD_LIBRARY_PATH || "");\n`);
+    chmodSync(real, 0o755);
+
+    const r1 = spawnSync(wrapper, [], {
+      env: { PATH: process.env.PATH, ESE_REAL_LINUXDEPLOY: real, ESE_LINUXDEPLOY_CUDA_STUB_DIR: "/tmp/stub-dir" },
+      encoding: "utf8",
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(readFileSync(envLog, "utf8"), "/tmp/stub-dir");
+
+    const r2 = spawnSync(wrapper, [], {
+      env: { PATH: process.env.PATH, ESE_REAL_LINUXDEPLOY: real, LD_LIBRARY_PATH: "/existing/a:/existing/b", ESE_LINUXDEPLOY_CUDA_STUB_DIR: "/tmp/stub-dir" },
+      encoding: "utf8",
+    });
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(readFileSync(envLog, "utf8"), "/existing/a:/existing/b:/tmp/stub-dir");
+
+    const r3 = spawnSync(wrapper, [], {
+      env: { PATH: process.env.PATH, LINUXDEPLOY_PLUGIN_MODE: "1", LINUXDEPLOY: real, LD_LIBRARY_PATH: "/existing/a:/tmp/stub-dir", ESE_LINUXDEPLOY_CUDA_STUB_DIR: "/tmp/stub-dir" },
+      encoding: "utf8",
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    assert.equal(readFileSync(envLog, "utf8"), "/existing/a:/tmp/stub-dir");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
