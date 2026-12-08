@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,7 +31,49 @@ function executable(name) {
   throw new Error(`Linux packaging requires ${name}.`);
 }
 
-export function packagingEnvironment(cacheRoot, linuxdeploy, patchelf, base = process.env) {
+export function resolveCudaDriverStub(buildRoot, env = process.env) {
+  const candidates = [];
+  const cachePath = join(buildRoot, "CMakeCache.txt");
+  if (existsSync(cachePath)) {
+    const cache = readFileSync(cachePath, "utf8");
+    const match = cache.match(/^CUDA_cuda_driver_LIBRARY:FILEPATH=(.+)$/m);
+    if (match && match[1].trim()) candidates.push(match[1].trim());
+  }
+  for (const root of [env.CUDA_PATH, env.CUDAToolkit_ROOT, "/usr/local/cuda"]) {
+    if (!root) continue;
+    candidates.push(
+      join(root, "lib", "stubs", "libcuda.so"),
+      join(root, "lib64", "stubs", "libcuda.so"),
+      join(root, "targets", "x86_64-linux", "lib", "stubs", "libcuda.so"),
+    );
+  }
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
+export function prepareCudaDriverStubDir(cacheRoot, stubPath) {
+  const stubDir = join(cacheRoot, "cuda-driver-stub");
+  mkdirSync(stubDir, { recursive: true });
+  symlinkSync(stubPath, join(stubDir, "libcuda.so.1"));
+  return stubDir;
+}
+
+export function assertNoBundledCudaDriver(appDir) {
+  if (!existsSync(appDir)) return;
+  const pending = [appDir];
+  while (pending.length) {
+    const dir = pending.pop();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        pending.push(full);
+      } else if (/^libcuda\.so(?:\.\d+)*$/.test(entry.name)) {
+        throw new Error(`Host CUDA driver library must not be bundled in AppDir: ${full}`);
+      }
+    }
+  }
+}
+
+export function packagingEnvironment(cacheRoot, linuxdeploy, patchelf, base = process.env, cudaStubDir = null) {
   return {
     ...base,
     XDG_CACHE_HOME: cacheRoot,
@@ -41,6 +83,7 @@ export function packagingEnvironment(cacheRoot, linuxdeploy, patchelf, base = pr
     ESE_LINUXDEPLOY_LAUNCHER: join(cacheRoot, "tauri", linuxdeployName),
     ESE_REAL_PATCHELF: patchelf,
     PATCHELF: join(studioRoot, "scripts", "patchelf-runtime.mjs"),
+    ...(cudaStubDir ? { ESE_LINUXDEPLOY_CUDA_STUB_DIR: cudaStubDir } : {}),
   };
 }
 
@@ -93,14 +136,24 @@ async function main() {
     if (compiled.error) throw compiled.error;
     if (compiled.status !== 0) throw new Error("Could not build the linuxdeploy launcher.");
     chmodSync(join(studioRoot, "scripts", "patchelf-runtime.mjs"), 0o755);
+    let cudaStubDir = null;
+    if (packageConfig.variant === "cuda") {
+      const stubPath = resolveCudaDriverStub(buildRoot, process.env);
+      if (stubPath) {
+        cudaStubDir = prepareCudaDriverStubDir(cacheRoot, stubPath);
+      }
+    }
     const result = spawnSync("pnpm", ["tauri", "build", "--config", packageConfig.config, ...process.argv.slice(2)], {
       cwd: studioRoot,
       stdio: "inherit",
       env: packagingEnvironment(cacheRoot, realLinuxdeploy, realPatchelf, {
         ...process.env, ESE_RUNTIME_BUILD_DIR: buildRoot, ESE_PACKAGE_VARIANT: packageConfig.variant,
-      }),
+      }, cudaStubDir),
     });
     if (result.error) throw result.error;
+    if ((result.status ?? 1) === 0) {
+      assertNoBundledCudaDriver(join(studioRoot, "src-tauri", "target", "release", "bundle", "appimage", "ESE Studio.AppDir"));
+    }
     process.exitCode = result.status ?? 1;
   } finally {
     rmSync(cacheRoot, { recursive: true, force: true });
