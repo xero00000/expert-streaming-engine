@@ -1093,6 +1093,10 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
     }
     std::unordered_set<int> copied;
     ggml_cuda_set_device(ctx.device);
+    static const bool disable_async_p2p_handoff = []() {
+        const char * e = std::getenv("ESE_CUDA_DISABLE_ASYNC_P2P_HANDOFF");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
     // First copy all host inputs that are not experts
     for (int j = 0; j < n_inputs; ++j) {
         if (!ggml_backend_buffer_is_host(inputs[j]->buffer)) continue;
@@ -1103,6 +1107,13 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
             sync_after_copy = true;
         }
         copied.insert(j);
+    }
+    // Synchronize host-to-device input copies BEFORE queuing cross-GPU
+    // cudaStreamWaitEvent dependencies so synchronizing this device's H2D
+    // transfers does not block the CPU on an upstream GPU's full split graph.
+    if (sync_after_copy && !disable_async_p2p_handoff) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        sync_after_copy = false;
     }
     // Then copy all device inputs that are on the same device
     for (int j = 0; j < n_inputs; ++j) {
@@ -1140,6 +1151,24 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         } else {
             GGML_ABORT("Fatal error");
         }
+    }
+    if (!event_recorded.empty() && int(copied.size()) == n_inputs && !disable_async_p2p_handoff) {
+        // Order any future work on each upstream device AFTER this device's
+        // P2P copy finishes reading the source activation buffers, without
+        // blocking the host thread so downstream CUDA graphs launch ahead of time.
+        ggml_cuda_set_device(ctx.device);
+        if (!ctx.copy_event) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.copy_event, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(ctx.copy_event, ctx.stream()));
+        auto & model_ctxs = info.all_ctx.at(ctx.model);
+        for (int src_device : event_recorded) {
+            auto src_ctx = model_ctxs[src_device];
+            ggml_cuda_set_device(src_ctx->device);
+            CUDA_CHECK(cudaStreamWaitEvent(src_ctx->stream(), ctx.copy_event));
+        }
+        ggml_cuda_set_device(ctx.device);
+        return true;
     }
     if (sync_after_copy || !event_recorded.empty()) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
