@@ -86,8 +86,187 @@ void mul_mat_vec_iq2_bn_q8_1_cuda(const mmvq_args & args, cudaStream_t stream) {
     iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ2_BN, 1, vec_dot_iq2_bn_q8_1>(args, stream);
 }
 
+// Barrier-free warp-multi-row PQ2_0 MMVQ:
+// - 1 warp (32 lanes) owns rows_per_warp rows and processes 8 PQ2_0 blocks (1024 elems) per iter,
+//   eliminating inter-warp __syncthreads(), shared memory, and idle lanes on 5120/6144/17408 dims.
+// - Loads each 32-element Q8_1 block once into registers and reuses it across rows_per_warp rows.
+template <int ncols_y, int rows_per_warp, int warps_per_block>
+static __global__ void k_pq2_0_warp_mmvq(
+        const void * __restrict__ vx,
+        const void * __restrict__ vy,
+        const float * __restrict__ bias,
+        float * __restrict__ dst,
+        const int ncols_x,
+        const int nrows_x,
+        const int nrows_y,
+        const int nrows_dst) {
+    const int lane    = threadIdx.x;
+    const int warp_id = threadIdx.y;
+    const int row0    = (blockIdx.x * warps_per_block + warp_id) * rows_per_warp;
+    if (row0 >= nrows_x) {
+        return;
+    }
+
+    const int blocks_per_row_x = ncols_x / QK_PQ2_0;
+    const int blocks_per_col_y = nrows_y / QK8_1;
+    const int iqs = lane & 3;
+
+    const block_pq2_0 * bq_base = (const block_pq2_0 *) vx;
+    const block_q8_1  * y       = (const block_q8_1  *) vy;
+
+    const block_pq2_0 * row_ptr[rows_per_warp];
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+        row_ptr[r] = bq_base + (size_t) min(row0 + r, nrows_x - 1) * blocks_per_row_x;
+    }
+
+    float acc[ncols_y][rows_per_warp] = {};
+
+    for (int kbx = lane >> 2; kbx < blocks_per_row_x; kbx += 8) {
+        const int kby = kbx * 4 + iqs;
+        if constexpr (ncols_y == 1) {
+            const block_q8_1 * y0 = y + kby;
+            const int * yq = (const int *) y0->qs;
+            const int u0 = yq[0], u1 = yq[1], u2 = yq[2], u3 = yq[3];
+            const int u4 = yq[4], u5 = yq[5], u6 = yq[6], u7 = yq[7];
+            const float d8 = __low2float(y0->ds);
+
+#pragma unroll
+            for (int r = 0; r < rows_per_warp; ++r) {
+                const block_pq2_0 * bq = row_ptr[r] + kbx;
+                const uint16_t * qs = (const uint16_t *) bq->qs + iqs * 4;
+                const int q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
+                const float d2 = bq->d;
+
+                int sumi = 0;
+#if __CUDA_ARCH__ >= MIN_CC_DP4A
+                {
+                    const int qe = __byte_perm(0x020100FF, 0x020100FF, q0 >> 0);
+                    const int qo = __byte_perm(0x020100FF, 0x020100FF, q0 >> 2);
+                    sumi = ggml_cuda_dp4a(u0, __byte_perm(qe, qo, 0x5140), sumi);
+                    sumi = ggml_cuda_dp4a(u1, __byte_perm(qe, qo, 0x7362), sumi);
+                }
+                {
+                    const int qe = __byte_perm(0x020100FF, 0x020100FF, q1 >> 0);
+                    const int qo = __byte_perm(0x020100FF, 0x020100FF, q1 >> 2);
+                    sumi = ggml_cuda_dp4a(u2, __byte_perm(qe, qo, 0x5140), sumi);
+                    sumi = ggml_cuda_dp4a(u3, __byte_perm(qe, qo, 0x7362), sumi);
+                }
+                {
+                    const int qe = __byte_perm(0x020100FF, 0x020100FF, q2 >> 0);
+                    const int qo = __byte_perm(0x020100FF, 0x020100FF, q2 >> 2);
+                    sumi = ggml_cuda_dp4a(u4, __byte_perm(qe, qo, 0x5140), sumi);
+                    sumi = ggml_cuda_dp4a(u5, __byte_perm(qe, qo, 0x7362), sumi);
+                }
+                {
+                    const int qe = __byte_perm(0x020100FF, 0x020100FF, q3 >> 0);
+                    const int qo = __byte_perm(0x020100FF, 0x020100FF, q3 >> 2);
+                    sumi = ggml_cuda_dp4a(u6, __byte_perm(qe, qo, 0x5140), sumi);
+                    sumi = ggml_cuda_dp4a(u7, __byte_perm(qe, qo, 0x7362), sumi);
+                }
+#else
+                for (int jj = 0; jj < 8; ++jj) {
+                    sumi += y0->qs[4*jj + 0] * (((bq->qs[8*iqs + jj] >> 0) & 0x03) - 1);
+                    sumi += y0->qs[4*jj + 1] * (((bq->qs[8*iqs + jj] >> 2) & 0x03) - 1);
+                    sumi += y0->qs[4*jj + 2] * (((bq->qs[8*iqs + jj] >> 4) & 0x03) - 1);
+                    sumi += y0->qs[4*jj + 3] * (((bq->qs[8*iqs + jj] >> 6) & 0x03) - 1);
+                }
+#endif
+                acc[0][r] += d2 * d8 * sumi;
+            }
+        } else {
+            // Multi-column decode (ncols_y = 2..8): unpack each weight row once and apply to all columns.
+#pragma unroll
+            for (int r = 0; r < rows_per_warp; ++r) {
+                const block_pq2_0 * bq = row_ptr[r] + kbx;
+                const uint16_t * qs = (const uint16_t *) bq->qs + iqs * 4;
+                const float d2 = bq->d;
+#if __CUDA_ARCH__ >= MIN_CC_DP4A
+                int wq[8];
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int q  = qs[jj];
+                    const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+                    const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+                    wq[2*jj + 0] = __byte_perm(qe, qo, 0x5140);
+                    wq[2*jj + 1] = __byte_perm(qe, qo, 0x7362);
+                }
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const block_q8_1 * yj = y + j * blocks_per_col_y + kby;
+                    const int * yq = (const int *) yj->qs;
+                    int sumi = 0;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        sumi = ggml_cuda_dp4a(yq[k], wq[k], sumi);
+                    }
+                    acc[j][r] += d2 * __low2float(yj->ds) * sumi;
+                }
+#else
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const block_q8_1 * yj = y + j * blocks_per_col_y + kby;
+                    int sumi = 0;
+                    for (int jj = 0; jj < 8; ++jj) {
+                        sumi += yj->qs[4*jj + 0] * (((bq->qs[8*iqs + jj] >> 0) & 0x03) - 1);
+                        sumi += yj->qs[4*jj + 1] * (((bq->qs[8*iqs + jj] >> 2) & 0x03) - 1);
+                        sumi += yj->qs[4*jj + 2] * (((bq->qs[8*iqs + jj] >> 4) & 0x03) - 1);
+                        sumi += yj->qs[4*jj + 3] * (((bq->qs[8*iqs + jj] >> 6) & 0x03) - 1);
+                    }
+                    acc[j][r] += d2 * __low2float(yj->ds) * sumi;
+                }
+#endif
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+        for (int r = 0; r < rows_per_warp; ++r) {
+            const float sum = warp_reduce_sum(acc[j][r]);
+            if (lane == 0 && (row0 + r < nrows_dst)) {
+                dst[j * nrows_dst + row0 + r] = bias ? sum + bias[row0 + r] : sum;
+            }
+        }
+    }
+}
+
 void mul_mat_vec_pq2_0_q8_1_cuda(const mmvq_args & args, cudaStream_t stream) {
-    //printf("========================= nx, ny = %d, %d\n", args.ncols_x, args.ncols_y);
+    static const bool disable_warp_pq2 = []() {
+        const char * e = std::getenv("ESE_CUDA_DISABLE_WARP_PQ2");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (!disable_warp_pq2 &&
+            args.ids_data == nullptr && args.vx_g == nullptr &&
+            args.ne2 == 1 && args.ncols_y >= 1 && args.ncols_y <= 8 &&
+            (args.ncols_x % QK_PQ2_0) == 0) {
+        const int dev = ggml_cuda_get_device();
+        const int cc  = ggml_cuda_info().devices[dev].cc;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+            constexpr int W = 4;
+            auto launch_rpw = [&](auto ncols_tag, auto rpw_tag) {
+                constexpr int NY  = decltype(ncols_tag)::value;
+                constexpr int RPW = decltype(rpw_tag)::value;
+                const int blocks = (args.nrows_x + RPW * W - 1) / (RPW * W);
+                const dim3 block_dims(WARP_SIZE, W, 1);
+                const dim3 block_nums(blocks, 1, 1);
+                k_pq2_0_warp_mmvq<NY, RPW, W><<<block_nums, block_dims, 0, stream>>>(
+                    args.vx_u, args.vy, (const float *)args.bias_u, args.dst,
+                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst);
+            };
+            switch (args.ncols_y) {
+                case 1: launch_rpw(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}); return;
+                case 2: launch_rpw(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}); return;
+                case 3: launch_rpw(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}); return;
+                case 4: launch_rpw(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}); return;
+                case 5: launch_rpw(std::integral_constant<int, 5>{}, std::integral_constant<int, 1>{}); return;
+                case 6: launch_rpw(std::integral_constant<int, 6>{}, std::integral_constant<int, 1>{}); return;
+                case 7: launch_rpw(std::integral_constant<int, 7>{}, std::integral_constant<int, 1>{}); return;
+                case 8: launch_rpw(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{}); return;
+            }
+        }
+    }
     iqk_mul_mat_vec_q_cuda<GGML_TYPE_PQ2_0, 1, vec_dot_pq2_0_q8_1>(args, stream);
 }
 
