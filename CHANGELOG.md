@@ -6,6 +6,61 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+### Added
+
+- **ESE FlashKV — 3-Tier NVMe/RAM Paged KV Prefix Cache** (`--flash-kv-dir`,
+  `--flash-kv-ram-mib`, `--flash-kv-disk-mib`, `--flash-kv-page-tokens`,
+  `--flash-kv-queue-depth`, `--flash-kv-no-persist`, `--flash-kv-no-direct`):
+  - Raw Linux `io_uring` NVMe engine (`src/llama-flash-kv-io.*`, zero `liburing`
+    dependency) with `O_DIRECT`, btrfs `FS_NOCOW_FL`, registered fixed files and
+    buffers, 256 KiB coalescing, CUDA-pinned 4 KiB staging, and portable
+    multi-threaded `pread`/`pwrite` fallback.
+  - Content-addressed 128-bit Merkle prefix store (`src/llama-flash-kv.*`) with
+    runtime-dispatched SSE4.2 64-bit CRC32C verification, `MADV_HUGEPAGE` warm
+    RAM tier, 3-stage overlapped restore (`NVMe io_uring || CPU strip repack ||
+    per-GPU async H2D`), hybrid DeltaNet/recurrent state sidecars, and
+    persistent `flashkv.index` manifest across server restarts.
+  - Bit-exact end-to-end restore speedups at ~6K prompt tokens: `Gemma-4-26B`
+    cold NVMe `216.8 ms` (`1,680 MiB/s` = 95% NVMe peak, `8.7×` faster than
+    cold prefill), `Qwen3.8-27B` hybrid DeltaNet `129.6 ms` RAM / `227.1 ms`
+    cold NVMe (`37.8×` faster; legacy `--cache-ram` missed 100%), `Qwen4-35B`
+    hybrid+QSA+PLE `45.1 ms` RAM / `105.2 ms` cold NVMe (`49.4×` faster).
+- **ESE FlashKV — Live Layer-Pipelined CUDA KV Streaming**
+  (`--flash-kv-vram-mib N`, `--flash-kv-stream`):
+  - Keeps authoritative full KV in CUDA-pinned host RAM and overlaps dedicated
+    `copy_stream` lookahead H2D + minimal delta D2H against `compute_stream`
+    native CUDA FlashAttention through 1- or 2-slot per-GPU VRAM staging
+    aliases with zero CPU synchronization (`ggml-flash-kv-stream.h`,
+    `ggml-cuda.cu`, `src/llama.cpp`, `src/llama-build-context.cpp`).
+  - Hardware PCIe-speed-aware placement auto-probes per-GPU pinned H2D GB/s at
+    init to keep slow-PCIe GPUs resident first and stream overflow layers from
+    fastest-PCIe GPUs first, with automatic single-slot staging on fast buses
+    when hybrid/sparse compute gaps cover H2D latency.
+  - SWA-windowed H2D skips masked-out leading rows on sliding-window layers
+    (zeroed on GPU `copy_stream`), cutting PCIe H2D traffic by 5×–10× while
+    preserving 100% bit-exact FlashAttention parity.
+  - Real-model 32K context results (~10.9K prompt, bit-exact vs VRAM resident):
+    - Single RTX 3080 10 GB (`Gemma-4-26B` 32K `f16` KV, `7,040 MiB` OOM in
+      VRAM): **13.75× KV VRAM reduction** (`7,040 → 512 MiB`), `988.3 tok/s` PP,
+      `19.92 tok/s` TG (`2.73×` faster than `-nkvo`).
+    - 3-GPU `Qwen3.8-27B` (32K `f16` KV): `--flash-kv-vram-mib 1600` saves
+      `640 MiB` VRAM at `659.2 tok/s` PP (99.5% of all-VRAM) and `24.96 tok/s`
+      TG (92.4% of all-VRAM, `11.1×` faster than `-nkvo`).
+    - 3-GPU `Gemma-4-26B` (32K `f16` KV): `--flash-kv-vram-mib 5200` saves
+      `2,048 MiB` VRAM at `3,786.9 tok/s` PP and `33.74 tok/s` TG (`52.7×`
+      faster than `-nkvo`); `--flash-kv-stream` shrinks KV VRAM `4.58×`
+      (`7,040 → 1,536 MiB`) at `4.55×` PP / `5.83×` TG over `-nkvo`.
+    - 3-GPU `Qwen4-35B-A3B` (32K `q4_0` KV): `--flash-kv-stream` achieves
+      bit-exact `28.10 tok/s` TG (`3.41×` faster than `-nkvo`).
+    - Combined `--flash-kv-dir` + `--flash-kv-vram-mib 256` on `Qwen3.8-27B`
+      streams all 16 attention layers (`2.20×` less KV VRAM) with `149.5×` warm
+      RAM (`123.5 ms`) and `66.5×` cold NVMe (`277.6 ms`) bit-exact restores.
+- Add CTest coverage (`test-flash-kv-io`, `test-flash-kv`,
+  `test-flash-kv-stream`) and register all FlashKV value flags in
+  `tools/ese.py`.
+
 ## [0.3.2] - 2026-12-08
 
 ### Performance
