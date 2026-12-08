@@ -2615,6 +2615,15 @@ llm_expert_gating_func_type   gating_op,
         auto the_gate_inp = gate_inp->extra ? ((ggml_split_tensor_t *)gate_inp->extra)->splits[lctx.model.main_gpu] : gate_inp;
         auto the_gate_inp_b = gate_inp_b ? gate_inp_b->extra ? ((ggml_split_tensor_t *)gate_inp_b->extra)->splits[lctx.model.main_gpu] : gate_inp_b : nullptr;
         auto the_exp_probs_b = exp_probs_b ? exp_probs_b->extra ? ((ggml_split_tensor_t *)exp_probs_b->extra)->splits[lctx.model.main_gpu] : exp_probs_b : nullptr;
+        // Expand shared_expert_gate immediately before ffn_moe_logits when both share the same
+        // activation `cur` on a single device so CUDA can fuse both F32/BF16 GEMVs into one launch.
+        ggml_tensor * pre_shared_gate = nullptr;
+        if (!split_up_shexp && up_shexp && gate_shexp && down_shexp && shexp_gate) {
+            pre_shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur,
+                    qwen4exp_explicit_arithmetic(lctx) ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
+            cb(pre_shared_gate, "shared_expert_gate", il);
+            ggml_build_forward_expand(graph, pre_shared_gate);
+        }
         //int n_before = graph->n_nodes;
         auto routed_out = llm_build_moe_ffn(ctx, lctx, cur,
                     the_gate_inp, the_gate_inp_b,
@@ -2709,10 +2718,19 @@ llm_expert_gating_func_type   gating_op,
                         nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, graph);
                 cb(shared_out, "ffn_shexp_out", il);
                 if (shexp_gate) {
-                    auto shared_gate = llm_build_lora_mm(lctx, ctx, shexp_gate, cur,
-                            qwen4exp_explicit_arithmetic(lctx) ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
-                    cb(shared_gate, "shared_expert_gate", il);
-                    if (shared_gate->ne[1] == 1) {
+                    auto shared_gate = pre_shared_gate
+                        ? pre_shared_gate
+                        : llm_build_lora_mm(lctx, ctx, shexp_gate, cur,
+                                qwen4exp_explicit_arithmetic(lctx) ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
+                    if (!pre_shared_gate) {
+                        cb(shared_gate, "shared_expert_gate", il);
+                    }
+                    if (shared_gate->ne[0] == 1 &&
+                        shared_gate->ne[1] == shared_out->ne[1] &&
+                        shared_gate->ne[2] == shared_out->ne[2] &&
+                        shared_gate->ne[3] == shared_out->ne[3] &&
+                        shared_gate->type == GGML_TYPE_F32 &&
+                        shared_out->type == GGML_TYPE_F32) {
                         shared_out = ggml_fused_mul_unary(ctx, shared_gate, shared_out, GGML_UNARY_OP_SIGMOID);
                     } else {
                         shared_gate = ggml_sigmoid(ctx, shared_gate);

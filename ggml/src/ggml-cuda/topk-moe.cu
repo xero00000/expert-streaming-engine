@@ -41,6 +41,65 @@ __launch_bounds__(topk_moe_rows_per_block * WARP_SIZE, 1) __global__ void topk_m
     // the outputs may overlap the logits of other rows in this block
     __syncthreads();
 
+    // When top-k weights are normalized over the selected experts, softmax(logits) / sum_topk
+    // cancels the full-vocabulary partition function algebraically, and exp() is monotonic:
+    // select top-k directly on logits and evaluate expf() only once per selected expert.
+    if constexpr (normalize) {
+        if (n_expert_used <= WARP_SIZE) {
+            float my_logit = -INFINITY;
+            int   my_id    = 0;
+            float max0     = -INFINITY;
+            for (int k = 0; k < n_expert_used; k++) {
+                float best_val    = logits_r[0];
+                int   best_expert = threadIdx.x;
+
+#pragma unroll
+                for (int i = 1; i < experts_per_thread; i++) {
+                    const int expert = threadIdx.x + i * WARP_SIZE;
+                    if (expert < n_experts && logits_r[i] > best_val) {
+                        best_val    = logits_r[i];
+                        best_expert = expert;
+                    }
+                }
+
+#pragma unroll
+                for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+                    const float val    = __shfl_xor_sync(0xFFFFFFFF, best_val, mask, WARP_SIZE);
+                    const int   expert = __shfl_xor_sync(0xFFFFFFFF, best_expert, mask, WARP_SIZE);
+                    if (val > best_val) {
+                        best_val    = val;
+                        best_expert = expert;
+                    }
+                }
+
+                if (k == 0) {
+                    max0 = best_val;
+                }
+                if (threadIdx.x == k) {
+                    my_logit = best_val;
+                    my_id    = best_expert;
+                }
+                if ((best_expert & (WARP_SIZE - 1)) == threadIdx.x) {
+                    const int slot = best_expert / WARP_SIZE;
+#pragma unroll
+                    for (int i = 0; i < experts_per_thread; ++i) {
+                        if (i == slot) {
+                            logits_r[i] = -INFINITY;
+                        }
+                    }
+                }
+            }
+
+            const float w = (threadIdx.x < n_expert_used) ? expf(my_logit - max0) : 0.0f;
+            const float sum_sel = warp_reduce_sum(w);
+            if (threadIdx.x < n_expert_used) {
+                weights[threadIdx.x] = w / sum_sel;
+                ids[threadIdx.x]     = my_id;
+            }
+            return;
+        }
+    }
+
     float max_val = logits_r[0];
 
 #pragma unroll
@@ -99,7 +158,13 @@ __launch_bounds__(topk_moe_rows_per_block * WARP_SIZE, 1) __global__ void topk_m
 
         sum_selected += max_val;
         if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
-            wt[max_expert / WARP_SIZE] = -INFINITY;
+            const int slot = max_expert / WARP_SIZE;
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; ++i) {
+                if (i == slot) {
+                    wt[i] = -INFINITY;
+                }
+            }
 
             weights[k] = max_val;
             ids[k]     = max_expert;

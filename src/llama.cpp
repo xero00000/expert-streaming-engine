@@ -619,6 +619,7 @@ expert_prefetch_mode expert_prefetch_requested() {
 #ifdef GGML_USE_CUDA
 #  include "ggml-cuda.h"
 #  include "ggml-cuda-pool-memory.h"
+#  include "ggml-cuda-batch-copy.h"
 #elif defined(GGML_USE_VULKAN)
 #  include "ggml-vulkan.h"
 #elif defined(GGML_USE_SYCL)
@@ -1336,6 +1337,10 @@ struct llama_context::Prev {
     llama_mtp_op_type mtp_op_type;
     int32_t mtp_step_idx;
     int32_t mtp_n_heads;
+    bool    mtp_argmax_only;
+    ggml_tensor * mtp_argmax_tensor;
+    bool    target_argmax_only;
+    ggml_tensor * target_argmax_tensor;
     enum ggml_backend_expert_hybrid_guard_status expert_hybrid_guard_status;
     ggml_cgraph * graph;
     std::vector<std::pair<llama_seq_id, bool>> recurrent_state_identity;
@@ -1427,8 +1432,12 @@ void llama_context::reset_scheduler() {
 // In particular, a one-token microbatch of a multi-token prompt is prefill.
 static void llama_set_expert_decode_policy(llama_context & ctx, bool decode) {
     if (ctx.active_expert_decode != decode) {
-        ctx.prev.reset();
-        ctx.prev_mtp.reset();
+        const bool has_offload_policy = ctx.cparams.expert_vram_cache_bytes > 0 ||
+                ctx.moe_cache != nullptr || ctx.dsv41_runtime != nullptr;
+        if (has_offload_policy) {
+            ctx.prev.reset();
+            ctx.prev_mtp.reset();
+        }
         ctx.active_expert_decode = decode;
     }
     ggml_backend_sched_set_active_expert_decode(ctx.sched, decode || bool(ctx.dsv41_runtime));
@@ -1514,6 +1523,8 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            u_batch.n_tokens == the_prev->n_tokens &&
            mtp_graph_compatible &&
            mtp_n_heads == the_prev->mtp_n_heads &&
+           mtp_argmax_only == the_prev->mtp_argmax_only &&
+           target_argmax_only == the_prev->target_argmax_only &&
            ggml_backend_sched_get_expert_hybrid_guard_status(sched) ==
                    the_prev->expert_hybrid_guard_status &&
            update_cache_copies();
@@ -1824,10 +1835,11 @@ static void llama_init_qwen4exp_ple(llama_context & ctx) {
     constexpr size_t workers = 4;
     const size_t queue_depth = model.qwen4exp_ple_queue_depth;
     if (model.qwen4exp_ple_mode == LLAMA_QWEN4EXP_PLE_RAM ||
+            backend == llama_expert_cache::read_backend::mmap ||
             backend == llama_expert_cache::read_backend::io_uring) {
-        // Random PLE lookups have little 4 KiB page locality. RAM mode and
+        // Random PLE lookups have little 4 KiB page locality. RAM, OS mmap, and
         // batched io_uring therefore use the compact selected-row store:
-        // exact 90-byte reads and every cache byte available to rows.
+        // exact row reads without redundant 4 KiB software page amplification.
         ctx.qwen4exp_ple_row_store = std::make_unique<qwen4exp_ple_storage::row_store>(
             std::move(source), std::move(extents), workers, cache_bytes, queue_depth);
     } else {
@@ -2030,6 +2042,9 @@ static int llama_openpangu_chunked_graph_nodes(const llama_model & model, const 
 
 static int64_t llama_graph_max_nodes(const llama_model & model, const llama_cparams & cparams,
         const llama_kv_cache & kv_self, int n_tokens, int n_kv) {
+    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_op_type != MTP_OP_NONE) {
+        return 2048;
+    }
     int64_t max_nodes = model.max_nodes(n_tokens);
     max_nodes += llama_openpangu_chunked_graph_nodes(model, cparams, n_tokens, n_kv);
     if (model.arch == LLM_ARCH_MINIMAX_M3 && !kv_self.kr_l.empty()) {
@@ -3254,28 +3269,69 @@ static bool llama_kv_cache_find_slot(
     }
 
     std::unordered_map<llama_seq_id, int64_t> next_order;
+    bool qwen4exp_single_seq = false;
+    llama_seq_id qwen4exp_seq0 = -1;
+    int64_t qwen4exp_single_order = -1;
     if (cache.qwen4exp_ordered) {
+        qwen4exp_single_seq = (n_tokens > 0);
         for (uint32_t i = 0; i < n_tokens; ++i) {
             if (batch.n_seq_id[i] != 1) return false;
-            next_order.emplace(batch.seq_id[i][0], -1);
-        }
-        for (const auto & cell : cache.cells) {
-            if (cell.pos < 0) continue;
-            for (auto seq : cell.seq_id) {
-                auto found = next_order.find(seq);
-                if (found != next_order.end())
-                    found->second = std::max(found->second, cell.qwen4exp_order >= 0 ? cell.qwen4exp_order : int64_t(cell.pos));
+            const llama_seq_id sid = batch.seq_id[i][0];
+            if (i == 0) {
+                qwen4exp_seq0 = sid;
+            } else if (sid != qwen4exp_seq0) {
+                qwen4exp_single_seq = false;
             }
         }
-        for (const auto & entry : next_order)
-            if (entry.second > std::numeric_limits<int64_t>::max() - 1 - n_tokens) return false;
+        const uint32_t used_before = cache.used;
+        if (qwen4exp_single_seq) {
+            if (used_before > 0) {
+                uint32_t seen_used = 0;
+                for (const auto & cell : cache.cells) {
+                    if (cell.pos < 0) continue;
+                    if (cell.has_seq_id(qwen4exp_seq0)) {
+                        const int64_t ord = cell.qwen4exp_order >= 0 ? cell.qwen4exp_order : int64_t(cell.pos);
+                        if (ord > qwen4exp_single_order) qwen4exp_single_order = ord;
+                    }
+                    if (++seen_used >= used_before) break;
+                }
+            }
+            if (qwen4exp_single_order > std::numeric_limits<int64_t>::max() - 1 - n_tokens) return false;
+        } else {
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                next_order.emplace(batch.seq_id[i][0], -1);
+            }
+            if (used_before > 0) {
+                uint32_t seen_used = 0;
+                for (const auto & cell : cache.cells) {
+                    if (cell.pos < 0) continue;
+                    for (auto seq : cell.seq_id) {
+                        auto found = next_order.find(seq);
+                        if (found != next_order.end())
+                            found->second = std::max(found->second, cell.qwen4exp_order >= 0 ? cell.qwen4exp_order : int64_t(cell.pos));
+                    }
+                    if (++seen_used >= used_before) break;
+                }
+            }
+            for (const auto & entry : next_order)
+                if (entry.second > std::numeric_limits<int64_t>::max() - 1 - n_tokens) return false;
+        }
     }
     for (uint32_t i = 0; i < n_tokens; i++) {
         auto & cell = cache.cells[cache.head + i];
         if (cache.qwen4exp_ordered) cell.delta = 0;
-        cell.qwen4exp_order = cache.qwen4exp_ordered
-            ? (next_order[batch.seq_id[i][0]] < 0 ? next_order[batch.seq_id[i][0]] = batch.pos[i]
-                                              : ++next_order[batch.seq_id[i][0]]) : -1;
+        if (cache.qwen4exp_ordered) {
+            if (qwen4exp_single_seq) {
+                cell.qwen4exp_order = qwen4exp_single_order < 0
+                    ? (qwen4exp_single_order = batch.pos[i])
+                    : ++qwen4exp_single_order;
+            } else {
+                auto & ord = next_order[batch.seq_id[i][0]];
+                cell.qwen4exp_order = ord < 0 ? (ord = batch.pos[i]) : ++ord;
+            }
+        } else {
+            cell.qwen4exp_order = -1;
+        }
         cell.pos = batch.pos[i];
 
         for (int32_t j = 0; j < batch.n_seq_id[i]; j++) {
@@ -3447,6 +3503,20 @@ static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache) {
 }
 
 static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache, uint32_t pad) {
+    if (cache.used > 0 && cache.used <= cache.size / 4) {
+        uint32_t seen = 0;
+        uint32_t last_used = 0;
+        for (uint32_t i = 0; i < cache.size; ++i) {
+            const llama_kv_cell & cell = cache.cells[i];
+            if (cell.pos >= 0 && !cell.is_empty()) {
+                last_used = i + 1;
+                if (++seen >= cache.used) {
+                    return last_used;
+                }
+            }
+        }
+        return last_used;
+    }
     uint32_t last = cache.size;
     for (uint32_t i = cache.size; i > 0; i -= pad) {
         const llama_kv_cell & cell = cache.cells[i - 1];
@@ -3734,6 +3804,10 @@ void llama_kv_cache::checkpoint_delete(llama_seq_id seq_id) {
             ckpt.qwen4exp_prefix_active[i] = 0;
             ckpt.qwen4exp_prefix_tokens[i] = 0;
         }
+    }
+    if (seq_id < 0 || seq_id == ckpt.qwen4exp_prefix_logits_in_ctx_seq) {
+        ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+        ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
     }
     if (!ckpt.qwen4exp_prefix_active.empty())
         save_per_step_ssm = std::any_of(ckpt.qwen4exp_prefix_active.begin(), ckpt.qwen4exp_prefix_active.end(), [](uint8_t value) { return value != 0; });
@@ -4079,13 +4153,20 @@ static bool llama_kv_cache_seq_rm(
 
     const bool has_qnext_state = llama_kv_has_qnext_state_storage(cache);
 
+    const uint32_t used_before = cache.used;
+    uint32_t seen = 0;
     for (uint32_t i = 0; i < cache.size; ++i) {
+        const bool occupied = cache.cells[i].pos >= 0 && !cache.cells[i].is_empty();
+        if (occupied) {
+            ++seen;
+        }
         if (cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             if (seq_id < 0) {
                 cache.cells[i].seq_id.clear();
             } else if (cache.cells[i].has_seq_id(seq_id)) {
                 cache.cells[i].seq_id.erase(seq_id);
             } else {
+                if (used_before > 0 && seen >= used_before) break;
                 continue;
             }
             if (cache.cells[i].is_empty()) {
@@ -4098,6 +4179,9 @@ static bool llama_kv_cache_seq_rm(
                 }
                 if (new_head == cache.size) new_head = i;
             }
+        }
+        if (used_before > 0 && seen >= used_before) {
+            break;
         }
     }
 
@@ -4296,9 +4380,19 @@ static void llama_kv_cache_seq_div(
 
 static llama_pos llama_kv_cache_seq_pos_max(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
     llama_pos result = 0;
+    const uint32_t used_before = cache.used;
+    uint32_t seen = 0;
 
     for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].has_seq_id(seq_id)) {
+        if (cache.cells[i].pos >= 0 && !cache.cells[i].is_empty()) {
+            ++seen;
+            if (cache.cells[i].has_seq_id(seq_id)) {
+                result = std::max(result, cache.cells[i].pos);
+            }
+            if (used_before > 0 && seen >= used_before) {
+                break;
+            }
+        } else if (cache.cells[i].has_seq_id(seq_id)) {
             result = std::max(result, cache.cells[i].pos);
         }
     }
@@ -4353,24 +4447,37 @@ std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_la
         if (result.empty() || result.back().sequence != sequence) {
             llama_context::qwen4exp_attention_input group;
             group.sequence = sequence; group.first_query = query;
-            for (uint32_t row = 0; row < kv.n; ++row) {
-                if (kv.cells[row].pos >= 0 && kv.cells[row].has_seq_id(sequence))
-                    group.physical_rows.push_back(int32_t(row));
-            }
+            group.physical_rows.reserve(kv.n);
             const auto order = [&](int32_t row) {
                 return kv.cells[row].qwen4exp_order >= 0 ? kv.cells[row].qwen4exp_order : int64_t(kv.cells[row].pos);
             };
-            std::sort(group.physical_rows.begin(), group.physical_rows.end(), [&](int32_t a, int32_t b) {
-                return order(a) < order(b);
-            });
-            for (size_t i = 1; i < group.physical_rows.size(); ++i) {
-                if (order(group.physical_rows[i - 1]) == order(group.physical_rows[i]))
-                    throw std::runtime_error("Qwen attention cache contains duplicate chronological token order");
+            bool already_sorted = true;
+            int64_t prev_order = INT64_MIN;
+            for (uint32_t row = 0; row < kv.n; ++row) {
+                if (kv.cells[row].pos >= 0 && kv.cells[row].has_seq_id(sequence)) {
+                    const int64_t cur_order = order(int32_t(row));
+                    if (!group.physical_rows.empty() && cur_order <= prev_order) {
+                        already_sorted = false;
+                    }
+                    prev_order = cur_order;
+                    group.physical_rows.push_back(int32_t(row));
+                }
+            }
+            if (!already_sorted) {
+                std::sort(group.physical_rows.begin(), group.physical_rows.end(), [&](int32_t a, int32_t b) {
+                    return order(a) < order(b);
+                });
+                for (size_t i = 1; i < group.physical_rows.size(); ++i) {
+                    if (order(group.physical_rows[i - 1]) == order(group.physical_rows[i]))
+                        throw std::runtime_error("Qwen attention cache contains duplicate chronological token order");
+                }
             }
             group.key_count = reservation_rows > 0 ? reservation_rows :
                     int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(group.physical_rows.size(), padding))));
-            bool identity = reservation_rows == 0 && !group.physical_rows.empty();
-            for (size_t i = 0; identity && i < group.physical_rows.size(); ++i) {
+            bool identity = reservation_rows > 0
+                    ? (context.cparams.n_seq_max <= 1)
+                    : !group.physical_rows.empty();
+            for (size_t i = 0; identity && reservation_rows == 0 && i < group.physical_rows.size(); ++i) {
                 identity = (group.physical_rows[i] == int32_t(i));
             }
             group.identity_order = identity;
@@ -4409,14 +4516,13 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                     group.query_count != input.query_count || group.key_count != input.key_count ||
                     (input.uses_identity_order && !group.identity_order) || group.physical_rows.empty())
                 throw std::runtime_error("Qwen attention input shape changed");
-            for (auto * tensor : {input.causal_mask, input.block_pos, input.block_end,
-                    input.block_map, input.tail})
-                GGML_ASSERT(tensor && ggml_backend_buffer_is_host(tensor->buffer));
-            if (input.rows && input.rows->buffer) {
-                GGML_ASSERT(ggml_backend_buffer_is_host(input.rows->buffer));
-            }
-            if (input.tail_enabled && input.tail_enabled->buffer) {
-                GGML_ASSERT(ggml_backend_buffer_is_host(input.tail_enabled->buffer));
+            GGML_ASSERT(input.causal_mask && input.causal_mask->buffer &&
+                    ggml_backend_buffer_is_host(input.causal_mask->buffer));
+            for (auto * tensor : {input.block_pos, input.block_end, input.block_map,
+                    input.tail, input.rows, input.tail_enabled}) {
+                if (tensor && tensor->buffer) {
+                    GGML_ASSERT(ggml_backend_buffer_is_host(tensor->buffer));
+                }
             }
             if (input.rows && input.rows->buffer) {
                 auto * rows = static_cast<int32_t *>(input.rows->data);
@@ -4435,7 +4541,8 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
             } else {
                 std::fill_n(mask_f32, ggml_nelements(input.causal_mask), -INFINITY);
             }
-            auto * tails = static_cast<int32_t *>(input.tail->data);
+            auto * tails = (input.tail && input.tail->buffer)
+                    ? static_cast<int32_t *>(input.tail->data) : nullptr;
             auto * enabled = (input.tail_enabled && input.tail_enabled->buffer)
                     ? static_cast<float *>(input.tail_enabled->data) : nullptr;
             const int64_t ratio = input.block_map->ne[0];
@@ -4460,19 +4567,25 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                 }
                 const size_t tail_count = visible % ratio;
                 if (enabled) enabled[query] = tail_count ? 1 : 0;
-                for (int64_t tail = 0; tail < ratio - 1; ++tail)
-                    tails[query * (ratio - 1) + tail] = size_t(tail) < tail_count
-                            ? int32_t(visible - tail_count + tail) : (tail_count ? int32_t(visible - tail_count) : -1);
+                if (tails) {
+                    for (int64_t tail = 0; tail < ratio - 1; ++tail)
+                        tails[query * (ratio - 1) + tail] = size_t(tail) < tail_count
+                                ? int32_t(visible - tail_count + tail) : (tail_count ? int32_t(visible - tail_count) : -1);
+                }
             }
-            auto * starts = static_cast<int32_t *>(input.block_pos->data);
-            auto * ends = static_cast<int32_t *>(input.block_end->data);
-            auto * map = static_cast<int32_t *>(input.block_map->data);
-            for (int64_t block = 0; block < input.block_map->ne[1]; ++block) {
-                const size_t first = size_t(block * ratio);
-                starts[block] = first < group.physical_rows.size() ? kv_self.cells[group.physical_rows[first]].pos : 0;
-                ends[block] = int32_t((block + 1) * ratio - 1);
-                for (int64_t offset = 0; offset < ratio; ++offset)
-                    map[block * ratio + offset] = int32_t(block * ratio + offset);
+            if (input.block_pos && input.block_pos->buffer &&
+                input.block_end && input.block_end->buffer &&
+                input.block_map && input.block_map->buffer) {
+                auto * starts = static_cast<int32_t *>(input.block_pos->data);
+                auto * ends = static_cast<int32_t *>(input.block_end->data);
+                auto * map = static_cast<int32_t *>(input.block_map->data);
+                for (int64_t block = 0; block < input.block_map->ne[1]; ++block) {
+                    const size_t first = size_t(block * ratio);
+                    starts[block] = first < group.physical_rows.size() ? kv_self.cells[group.physical_rows[first]].pos : 0;
+                    ends[block] = int32_t((block + 1) * ratio - 1);
+                    for (int64_t offset = 0; offset < ratio; ++offset)
+                        map[block * ratio + offset] = int32_t(block * ratio + offset);
+                }
             }
             input.physical_rows = group.physical_rows;
         }
@@ -7494,6 +7607,49 @@ static void llama_qwen4exp_output_ledger_init(llama_context & ctx) {
     std::vector<llama_pos> positions(slots, -1);
     ctx.qwen4exp_last_logits = std::move(values);
     ctx.qwen4exp_last_logit_pos = std::move(positions);
+    ctx.qwen4exp_last_logits_argmax_only.assign(slots, 0);
+    ctx.qwen4exp_last_logits_deferred_seq = -1;
+    ctx.qwen4exp_last_logits_deferred_row = 0;
+}
+
+static void llama_qwen4exp_materialize_last_logits(llama_context & ctx) {
+    if (ctx.qwen4exp_last_logits_deferred_seq < 0) return;
+    const llama_seq_id seq = ctx.qwen4exp_last_logits_deferred_seq;
+    const int32_t row = ctx.qwen4exp_last_logits_deferred_row;
+    ctx.qwen4exp_last_logits_deferred_seq = -1;
+    ctx.qwen4exp_last_logits_deferred_row = 0;
+    const size_t vocab = ctx.model.hparams.n_vocab;
+    if (ctx.logits && size_t(seq) < ctx.qwen4exp_last_logit_pos.size() &&
+            ctx.qwen4exp_last_logit_pos[seq] >= 0 &&
+            (size_t(seq) + 1) * vocab <= ctx.qwen4exp_last_logits.size() &&
+            row >= 0 && (size_t(row) + 1) * vocab <= ctx.logits_size) {
+        llama_synchronize(&ctx);
+        std::memcpy(ctx.qwen4exp_last_logits.data() + size_t(seq) * vocab,
+                ctx.logits + size_t(row) * vocab, vocab * sizeof(float));
+    }
+}
+
+static void llama_qwen4exp_materialize_prefix_logits(llama_context & ctx);
+static void llama_qwen4exp_flush_deferred_ssm(llama_context & ctx, llama_seq_id seq_id, bool sync);
+bool llama_qwen4exp_can_defer_ssm(const llama_kv_cache & kv, const llama_hparams & hparams,
+        llama_seq_id seq_id, int prefix_offset, int64_t n_tok);
+
+static void llama_qwen4exp_materialize_prefix_logits(llama_context & ctx) {
+    auto & ckpt = ctx.kv_self.ckpt;
+    if (ckpt.qwen4exp_prefix_logits_in_ctx_seq < 0) return;
+    const llama_seq_id seq = ckpt.qwen4exp_prefix_logits_in_ctx_seq;
+    const int32_t n_tok = ckpt.qwen4exp_prefix_logits_in_ctx_n;
+    ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+    ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
+    const size_t vocab = ctx.model.hparams.n_vocab;
+    if (ctx.logits && n_tok > 0 && size_t(n_tok) * vocab <= ctx.logits_size &&
+            size_t(seq) < ckpt.qwen4exp_prefix_active.size() && ckpt.qwen4exp_prefix_active[seq] &&
+            (size_t(seq) * ckpt.per_step_max_allocated + size_t(n_tok)) * vocab <= ckpt.qwen4exp_prefix_logits.size()) {
+        llama_synchronize(&ctx);
+        float * saved = ckpt.qwen4exp_prefix_logits.data() +
+                (size_t(seq) * ckpt.per_step_max_allocated) * vocab;
+        std::memcpy(saved, ctx.logits, size_t(n_tok) * vocab * sizeof(float));
+    }
 }
 
 // For every token of the batch, the ids of the n tokens that precede it in its sequence,
@@ -7665,41 +7821,49 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         const uint32_t image_token_id = hparams.qwen4exp_ple_image_token_id != 0
             ? hparams.qwen4exp_ple_image_token_id
             : hparams.qwen4exp_ple_eos_token_id;
-        auto pending = std::make_unique<qwen4exp_ple_sequence_state>(*lctx.qwen4exp_ple_sequences);
+        lctx.qwen4exp_ple_sequences->stage_begin(size_t(batch.n_tokens));
         std::vector<uint64_t> rows;
         rows.reserve(size_t(batch.n_tokens) * ple_heads);
-        for (int32_t token_index = 0; token_index < batch.n_tokens; ++token_index) {
-            if (batch.n_seq_id[token_index] != 1 || batch.seq_id[token_index] == nullptr) {
-                throw std::runtime_error("qwen4exp PLE currently requires exactly one sequence per token");
+        try {
+            for (int32_t token_index = 0; token_index < batch.n_tokens; ++token_index) {
+                if (batch.n_seq_id[token_index] != 1 || batch.seq_id[token_index] == nullptr) {
+                    throw std::runtime_error("qwen4exp PLE currently requires exactly one sequence per token");
+                }
+                const uint32_t token_id = batch.token
+                    ? uint32_t(batch.token[token_index])
+                    : image_token_id;
+                const bool allow_coincident = batch.token == nullptr;
+                const auto token_rows = lctx.qwen4exp_ple_sequences->stage_accept(
+                    batch.seq_id[token_index][0], batch.pos[token_index], token_id, allow_coincident);
+                rows.insert(rows.end(), token_rows.begin(), token_rows.end());
             }
-            const uint32_t token_id = batch.token
-                ? uint32_t(batch.token[token_index])
-                : image_token_id;
-            const bool allow_coincident = batch.token == nullptr;
-            const auto token_rows = pending->accept(
-                batch.seq_id[token_index][0], batch.pos[token_index], token_id, allow_coincident);
-            rows.insert(rows.end(), token_rows.begin(), token_rows.end());
-        }
 
-        const uint64_t owner = ++lctx.qwen4exp_ple_read_owner;
-        lctx.qwen4exp_ple_logical_rows += rows.size();
-        lctx.qwen4exp_ple_logical_bytes += uint64_t(rows.size()) * lctx.model.qwen4exp_ple_source.row_size;
-        const auto wait_started = std::chrono::steady_clock::now();
-        if (lctx.qwen4exp_ple_row_store) {
-            auto staged = lctx.qwen4exp_ple_row_store->submit(owner, rows).get();
-            staged.dequantize(
-                static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
-        } else {
-            auto staged = lctx.qwen4exp_ple_store->submit(owner, rows).get();
-            staged.dequantize(
-                static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
+            const uint64_t owner = ++lctx.qwen4exp_ple_read_owner;
+            lctx.qwen4exp_ple_logical_rows += rows.size();
+            lctx.qwen4exp_ple_logical_bytes += uint64_t(rows.size()) * lctx.model.qwen4exp_ple_source.row_size;
+            const auto wait_started = std::chrono::steady_clock::now();
+            if (lctx.qwen4exp_ple_row_store) {
+                if (!lctx.qwen4exp_ple_row_store->read_direct_mmap(
+                        rows.data(), rows.size(),
+                        static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values)) {
+                    auto staged = lctx.qwen4exp_ple_row_store->submit(owner, rows).get();
+                    staged.dequantize(
+                        static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
+                }
+            } else {
+                auto staged = lctx.qwen4exp_ple_store->submit(owner, rows).get();
+                staged.dequantize(
+                    static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
+            }
+            const uint64_t wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - wait_started).count());
+            ++lctx.qwen4exp_ple_input_wait_calls;
+            lctx.qwen4exp_ple_input_wait_ns += wait_ns;
+            lctx.qwen4exp_ple_input_wait_max_ns = std::max(lctx.qwen4exp_ple_input_wait_max_ns, wait_ns);
+        } catch (...) {
+            lctx.qwen4exp_ple_sequences->stage_abort();
+            throw;
         }
-        const uint64_t wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - wait_started).count());
-        ++lctx.qwen4exp_ple_input_wait_calls;
-        lctx.qwen4exp_ple_input_wait_ns += wait_ns;
-        lctx.qwen4exp_ple_input_wait_max_ns = std::max(lctx.qwen4exp_ple_input_wait_max_ns, wait_ns);
-        lctx.qwen4exp_ple_sequences_pending = std::move(pending);
     }
 
     llama_qwen4exp_set_attention_inputs(lctx, batch);
@@ -9343,7 +9507,8 @@ static ggml_status llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
                   int   n_threads,
-                 bool   single_token_decode = false) {
+                 bool   single_token_decode = false,
+                 bool   refresh_budgets = true) {
 #ifdef GGML_USE_METAL
     if (ggml_backend_is_metal(lctx.backend_metal)) {
         ggml_backend_metal_set_n_cb(lctx.backend_metal, n_threads);
@@ -9362,7 +9527,7 @@ static ggml_status llama_graph_compute(
                 lctx.model.expert_sidecar_only);
     }
 
-    if(!llama_refresh_compute_budgets(lctx)) return GGML_STATUS_ALLOC_FAILED;
+    if (refresh_budgets && !llama_refresh_compute_budgets(lctx)) return GGML_STATUS_ALLOC_FAILED;
     const bool periodic_tg_eligible = single_token_decode && !lctx.cparams.warmup && lctx.moe_cache;
     if (lctx.moe_cache) lctx.moe_cache->begin_compute(periodic_tg_eligible);
     const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
@@ -9540,6 +9705,37 @@ static int llama_decode_internal(
         if (!valid) {
             LLAMA_LOG_ERROR("%s: Qwen prefix journals require bounded contiguous per-sequence inputs with all verification logits\n", __func__);
             return -1;
+        }
+    }
+
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        // Commit any deferred SSM final state from an un-restored prefix decode
+        // before building or running a subsequent decode batch.
+        llama_qwen4exp_flush_deferred_ssm(lctx, -1, false);
+        // Preserve any active prefix logits still living in ctx.logits before
+        // llama_output_reserve or the new decode overwrites ctx.logits.
+        llama_qwen4exp_materialize_prefix_logits(lctx);
+        if (lctx.qwen4exp_last_logits_deferred_seq >= 0) {
+            bool overwritten_by_this_batch = false;
+            if (cparams.mtp_op_type == MTP_OP_NONE && n_outputs > 0) {
+                const llama_seq_id def_seq = lctx.qwen4exp_last_logits_deferred_seq;
+                bool same_seq = true;
+                for (uint32_t i = 0; i < n_tokens_all; ++i) {
+                    const int32_t n_seq = batch_all.n_seq_id ? batch_all.n_seq_id[i] : 1;
+                    const llama_seq_id s = (batch_all.seq_id && batch_all.seq_id[i]) ? batch_all.seq_id[i][0] : 0;
+                    if (n_seq != 1 || s != def_seq) {
+                        same_seq = false;
+                        break;
+                    }
+                }
+                overwritten_by_this_batch = same_seq;
+            }
+            if (overwritten_by_this_batch) {
+                lctx.qwen4exp_last_logits_deferred_seq = -1;
+                lctx.qwen4exp_last_logits_deferred_row = 0;
+            } else {
+                llama_qwen4exp_materialize_last_logits(lctx);
+            }
         }
     }
 
@@ -9831,7 +10027,11 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
             tim1 = ggml_time_us();
 #endif
-            if (!llama_refresh_compute_budgets(lctx) || !ggml_backend_sched_alloc_graph(lctx.sched, gf)) return GGML_STATUS_ALLOC_FAILED;
+            if (!ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
+                if (!llama_refresh_compute_budgets(lctx) || !ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
+                    return GGML_STATUS_ALLOC_FAILED;
+                }
+            }
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
             printf("sched_alloc_graph(...): %d us\n", int(tim2-tim1));
@@ -9844,6 +10044,8 @@ static int llama_decode_internal(
                         (int)u_batch.n_tokens,
                         kv_self_used.save_per_step_ssm, kv_self_used.ckpt.per_step_max_allocated, kv_self_used.ckpt.qwen4exp_prefix_offset(llama_qwen4exp_batch_seq(u_batch)),
                         cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
+                        lctx.mtp_argmax_only, lctx.mtp_argmax_tensor,
+                        lctx.target_argmax_only, lctx.target_argmax_tensor,
                         ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched), gf,
                         llama_recurrent_state_identity(model, u_batch),
                         0, 0, seq_fingerprint, state_hash});
@@ -9851,6 +10053,8 @@ static int llama_decode_internal(
         } else {
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
+            lctx.mtp_argmax_tensor = prev->mtp_argmax_tensor;
+            lctx.target_argmax_tensor = prev->target_argmax_tensor;
         }
 
         if (cparams.mtp_op_type != MTP_OP_NONE) {
@@ -9871,8 +10075,8 @@ static int llama_decode_internal(
         struct ggml_tensor * res  = gf->nodes[gf->n_nodes - 1];
         struct ggml_tensor * embd = nullptr;
 
-        // DFlash GPU argmax draft_argmax node
-        if (lctx.dflash.draft_tokens_tensor != nullptr &&
+        // DFlash / MTP / Target GPU argmax node
+        if ((lctx.dflash.draft_tokens_tensor != nullptr || lctx.mtp_argmax_tensor != nullptr || lctx.target_argmax_tensor != nullptr) &&
             strcmp(res->name, "result_output") != 0) {
             for (int i = gf->n_nodes - 2; i >= 0; --i) {
                 if (strcmp(gf->nodes[i]->name, "result_output") == 0) {
@@ -9927,6 +10131,15 @@ static int llama_decode_internal(
         if (lctx.dflash.capture && lctx.dsv41_replay.active) {
             llama_begin_dflash_capture_batch(&lctx, (int32_t) lctx.dsv41_replay.keep, false);
         }
+        struct qwen4exp_ple_stage_guard {
+            qwen4exp_ple_sequence_state * state = nullptr;
+            bool committed = false;
+            ~qwen4exp_ple_stage_guard() {
+                if (state && !committed) {
+                    state->stage_abort();
+                }
+            }
+        } ple_stage_guard{lctx.qwen4exp_ple_sequences.get(), false};
         //fprintf(stderr, "%s: setting inputs\n", __func__);
         llama_set_inputs(lctx, u_batch);
 #if IK_PRINT_TIMING == 1
@@ -9937,11 +10150,14 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
-        const auto graph_status = llama_graph_compute(lctx, gf, n_threads);
+        const auto graph_status = llama_graph_compute(lctx, gf, n_threads, false, lctx.moe_cache != nullptr);
         if (graph_status != GGML_STATUS_SUCCESS) {
             // An aborted/failed graph has no completed outputs or PLE history
             // to commit. The caller must restore its checkpoint before replay.
             lctx.qwen4exp_ple_sequences_pending.reset();
+            if (lctx.qwen4exp_ple_sequences) {
+                lctx.qwen4exp_ple_sequences->stage_abort();
+            }
             // GGML_STATUS_ABORTED is positive 1, which the public decode API
             // reserves for KV-slot exhaustion. Do not invite a batch-size
             // retry after a partially executed graph.
@@ -9954,6 +10170,10 @@ static int llama_decode_internal(
             dsv41_guard.committed = true;
         }
 
+        if (lctx.qwen4exp_ple_sequences) {
+            lctx.qwen4exp_ple_sequences->stage_commit();
+            ple_stage_guard.committed = true;
+        }
         if (lctx.qwen4exp_ple_sequences_pending) {
             lctx.qwen4exp_ple_sequences = std::move(lctx.qwen4exp_ple_sequences_pending);
         }
@@ -10058,6 +10278,65 @@ static int llama_decode_internal(
             }
         }
 
+        lctx.mtp_argmax_valid = false;
+        lctx.target_argmax_valid = false;
+        lctx.target_argmax_synced = false;
+        if (cparams.mtp_op_type != MTP_OP_NONE && cparams.mtp_op_type != MTP_OP_WARMUP &&
+            lctx.mtp_argmax_only && lctx.mtp_argmax_tensor != nullptr && lctx.n_outputs == 1) {
+            ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
+                lctx.sched, lctx.mtp_argmax_tensor);
+            if (backend_argmax != nullptr) {
+                ggml_backend_tensor_get_async(backend_argmax, lctx.mtp_argmax_tensor,
+                        &lctx.mtp_argmax_token, 0, sizeof(int32_t));
+                lctx.mtp_argmax_valid = true;
+                res = nullptr;
+            }
+        }
+        if (cparams.mtp_op_type == MTP_OP_NONE &&
+            lctx.target_argmax_only && lctx.target_argmax_tensor != nullptr &&
+            n_outputs_prev == 0 && lctx.n_outputs >= 1 && lctx.n_outputs <= 8 &&
+            lctx.target_argmax_tensor->ne[0] == lctx.n_outputs) {
+            ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
+                lctx.sched, lctx.target_argmax_tensor);
+            if (backend_argmax != nullptr) {
+                lctx.target_argmax_tokens.resize((size_t) lctx.n_outputs);
+                ggml_backend_tensor_get_async(backend_argmax, lctx.target_argmax_tensor,
+                        lctx.target_argmax_tokens.data(), 0, (size_t) lctx.n_outputs * sizeof(int32_t));
+                lctx.target_argmax_valid = true;
+                if (model.arch == LLM_ARCH_QWEN4EXP) {
+                    const llama_seq_id seq = llama_qwen4exp_batch_seq(u_batch);
+                    if (seq >= 0 && size_t(seq) < lctx.qwen4exp_last_logit_pos.size()) {
+                        int last_input = int(n_tokens) - 1;
+                        if (u_batch.logits && !embd_pooled) {
+                            while (last_input >= 0 && !u_batch.logits[last_input]) --last_input;
+                        }
+                        if (last_input >= 0) {
+                            lctx.qwen4exp_last_logit_pos[seq] = u_batch.pos[last_input];
+                        }
+                        lctx.qwen4exp_last_logits_deferred_seq = -1;
+                        lctx.qwen4exp_last_logits_deferred_row = 0;
+                        if (size_t(seq) < lctx.qwen4exp_last_logits_argmax_only.size()) {
+                            lctx.qwen4exp_last_logits_argmax_only[seq] = 1;
+                        }
+                        if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
+                            auto & ckpt = kv_self.ckpt;
+                            const int32_t prev_tok = ckpt.qwen4exp_prefix_tokens[seq];
+                            ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+                            ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
+                            if (size_t(seq) < ckpt.qwen4exp_prefix_argmax_only.size()) {
+                                ckpt.qwen4exp_prefix_argmax_only[seq] = 1;
+                            }
+                            if (prev_tok == 0 && llama_qwen4exp_can_defer_ssm(kv_self, model.hparams, seq, 0, n_tokens)) {
+                                ckpt.qwen4exp_prefix_active[seq] |= uint8_t(2);
+                            }
+                            ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
+                        }
+                    }
+                }
+                res = nullptr;
+            }
+        }
+
         // extract logits
         {
             const bool dflash_skip_logits = (llm_arch_is_dflash_family(lctx.model.arch)
@@ -10067,73 +10346,8 @@ static int llama_decode_internal(
                 res = nullptr;
             }
         }
-        if (res) {
-#if IK_PRINT_TIMING
-            tim1 = ggml_time_us();
-#endif
-            // Do not process logits if MTP is only updating the KV cache.
-            if (cparams.mtp_op_type != MTP_OP_WARMUP) { // && cparams.mtp_op_type != MTP_OP_UPDATE_ACCEPTED) {
-                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(lctx.sched, res);
-                GGML_ASSERT(backend_res != nullptr);
-                GGML_ASSERT(lctx.logits != nullptr);
-
-                float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
-                const int32_t n_outputs_new = lctx.n_outputs;
-
-                if (n_outputs_new) {
-                    GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
-                    GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
-
-                    if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
-                        int32_t i_out = 0;
-                        if (u_batch.logits && !embd_pooled) {
-                            for (uint32_t i = 0; i < n_tokens; i++) {
-                                if (u_batch.logits[i]) {
-                                    ggml_backend_tensor_get_async(backend_res, res, logits_out + i_out*n_vocab, i*n_vocab*sizeof(float), n_vocab*sizeof(float));
-                                    i_out++;
-                                }
-                            }
-                        } else if (cur_token + n_tokens >= n_tokens_all) {
-                            ggml_backend_tensor_get_async(backend_res, res, logits_out, (n_tokens - 1)*n_vocab*sizeof(float), n_vocab*sizeof(float));
-                        }
-                    } else {
-                        ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
-                    }
-                    if (model.arch == LLM_ARCH_QWEN4EXP) {
-                        const llama_seq_id seq = llama_qwen4exp_batch_seq(u_batch);
-                        GGML_ASSERT(seq >= 0 && size_t(seq) < lctx.qwen4exp_last_logit_pos.size());
-                        int last_input = int(n_tokens) - 1;
-                        if (u_batch.logits && !embd_pooled) {
-                            while (last_input >= 0 && !u_batch.logits[last_input]) --last_input;
-                        }
-                        GGML_ASSERT(last_input >= 0);
-                        // Reuse the single D2H transfer into logits_out instead of issuing
-                        // duplicate PCIe transfers for last_logits and prefix_logits.
-                        ggml_backend_synchronize(backend_res);
-                        std::memcpy(lctx.qwen4exp_last_logits.data() + size_t(seq) * n_vocab,
-                                logits_out + size_t(n_outputs_new - 1) * n_vocab,
-                                size_t(n_vocab) * sizeof(float));
-                        lctx.qwen4exp_last_logit_pos[seq] = u_batch.pos[last_input];
-                        if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
-                            auto & ckpt = kv_self.ckpt;
-                            GGML_ASSERT(n_outputs_new == int32_t(n_tokens) && res->ne[1] == n_tokens);
-                            GGML_ASSERT(ckpt.qwen4exp_prefix_tokens[seq] + int32_t(n_tokens) <= ckpt.per_step_max_allocated);
-                            float * saved = ckpt.qwen4exp_prefix_logits.data() +
-                                    (size_t(seq) * ckpt.per_step_max_allocated + ckpt.qwen4exp_prefix_tokens[seq]) * n_vocab;
-                            std::memcpy(saved, logits_out, size_t(n_outputs_new) * n_vocab * sizeof(float));
-                            ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
-                        }
-                    }
-                }
-            }
-#if IK_PRINT_TIMING
-            tim2 = ggml_time_us();
-            printf("get_result(...): %d us\n", int(tim2-tim1));
-#endif
-        }
-
-        // extract embeddings
-        //if (embd && (cparams.mtp_op_type == MTP_OP_NONE || cparams.mtp_op_type == MTP_OP_DRAFT_GEN)) {
+        // Queue async embedding D2H before any synchronous logits copy so both
+        // transfers overlap on the device stream.
         if (embd && cparams.mtp_op_type != MTP_OP_WARMUP) {
 #if IK_PRINT_TIMING
             tim1 = ggml_time_us();
@@ -10180,6 +10394,107 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
             printf("get_embedding(...): %d us\n", int(tim2-tim1));
+#endif
+        }
+        if (res) {
+#if IK_PRINT_TIMING
+            tim1 = ggml_time_us();
+#endif
+            // Do not process logits if MTP is only updating the KV cache.
+            if (cparams.mtp_op_type != MTP_OP_WARMUP) { // && cparams.mtp_op_type != MTP_OP_UPDATE_ACCEPTED) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(lctx.sched, res);
+                GGML_ASSERT(backend_res != nullptr);
+                GGML_ASSERT(lctx.logits != nullptr);
+
+                float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
+                const int32_t n_outputs_new = lctx.n_outputs;
+
+                if (n_outputs_new) {
+                    GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
+                    GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
+
+                    if (res->ne[1] == n_tokens && n_outputs_new < n_tokens) {
+                        int32_t i_out = 0;
+                        if (u_batch.logits && !embd_pooled) {
+                            for (uint32_t i = 0; i < n_tokens; i++) {
+                                if (u_batch.logits[i]) {
+                                    ggml_backend_tensor_get_async(backend_res, res, logits_out + i_out*n_vocab, i*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                                    i_out++;
+                                }
+                            }
+                        } else if (cur_token + n_tokens >= n_tokens_all) {
+                            ggml_backend_tensor_get_async(backend_res, res, logits_out, (n_tokens - 1)*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                        }
+                    } else {
+                        ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
+                    }
+                    // MTP draft/update contexts never participate in target prefix rollback
+                    // or state serialization, so skip the synchronous 1 MB last-logits copy.
+                    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_op_type == MTP_OP_NONE) {
+                        const llama_seq_id seq = llama_qwen4exp_batch_seq(u_batch);
+                        GGML_ASSERT(seq >= 0 && size_t(seq) < lctx.qwen4exp_last_logit_pos.size());
+                        int last_input = int(n_tokens) - 1;
+                        if (u_batch.logits && !embd_pooled) {
+                            while (last_input >= 0 && !u_batch.logits[last_input]) --last_input;
+                        }
+                        GGML_ASSERT(last_input >= 0);
+                        lctx.qwen4exp_last_logit_pos[seq] = u_batch.pos[last_input];
+                        if (size_t(seq) < lctx.qwen4exp_last_logits_argmax_only.size()) {
+                            lctx.qwen4exp_last_logits_argmax_only[seq] = 0;
+                        }
+                        if (size_t(seq) < kv_self.ckpt.qwen4exp_prefix_argmax_only.size()) {
+                            kv_self.ckpt.qwen4exp_prefix_argmax_only[seq] = 0;
+                        }
+                        if (n_outputs_prev == 0) {
+                            // Keep last_logits (and single-ubatch prefix_logits) lazily resident
+                            // in lctx.logits to avoid 4 MB of synchronous host memcpy per step
+                            // and let the logits D2H stay async until logits are read.
+                            lctx.qwen4exp_last_logits_deferred_seq = seq;
+                            lctx.qwen4exp_last_logits_deferred_row = n_outputs_new - 1;
+                            if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
+                                auto & ckpt = kv_self.ckpt;
+                                GGML_ASSERT(n_outputs_new == int32_t(n_tokens) && res->ne[1] == n_tokens);
+                                GGML_ASSERT(ckpt.qwen4exp_prefix_tokens[seq] + int32_t(n_tokens) <= ckpt.per_step_max_allocated);
+                                if (ckpt.qwen4exp_prefix_tokens[seq] == 0) {
+                                    ckpt.qwen4exp_prefix_logits_in_ctx_seq = seq;
+                                    ckpt.qwen4exp_prefix_logits_in_ctx_n = int32_t(n_tokens);
+                                    if (llama_qwen4exp_can_defer_ssm(kv_self, model.hparams, seq, 0, n_tokens)) {
+                                        ckpt.qwen4exp_prefix_active[seq] |= uint8_t(2);
+                                    }
+                                } else {
+                                    ggml_backend_synchronize(backend_res);
+                                    float * saved = ckpt.qwen4exp_prefix_logits.data() +
+                                            (size_t(seq) * ckpt.per_step_max_allocated + ckpt.qwen4exp_prefix_tokens[seq]) * n_vocab;
+                                    std::memcpy(saved, logits_out, size_t(n_outputs_new) * n_vocab * sizeof(float));
+                                }
+                                ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
+                            }
+                        } else {
+                            // Multi-ubatch decode: materialize any earlier in-ctx prefix rows
+                            // and copy this ubatch's outputs synchronously.
+                            llama_qwen4exp_materialize_prefix_logits(lctx);
+                            lctx.qwen4exp_last_logits_deferred_seq = -1;
+                            lctx.qwen4exp_last_logits_deferred_row = 0;
+                            ggml_backend_synchronize(backend_res);
+                            std::memcpy(lctx.qwen4exp_last_logits.data() + size_t(seq) * n_vocab,
+                                    logits_out + size_t(n_outputs_new - 1) * n_vocab,
+                                    size_t(n_vocab) * sizeof(float));
+                            if (kv_self.ckpt.qwen4exp_prefix_offset(seq) >= 0) {
+                                auto & ckpt = kv_self.ckpt;
+                                GGML_ASSERT(n_outputs_new == int32_t(n_tokens) && res->ne[1] == n_tokens);
+                                GGML_ASSERT(ckpt.qwen4exp_prefix_tokens[seq] + int32_t(n_tokens) <= ckpt.per_step_max_allocated);
+                                float * saved = ckpt.qwen4exp_prefix_logits.data() +
+                                        (size_t(seq) * ckpt.per_step_max_allocated + ckpt.qwen4exp_prefix_tokens[seq]) * n_vocab;
+                                std::memcpy(saved, logits_out, size_t(n_outputs_new) * n_vocab * sizeof(float));
+                                ckpt.qwen4exp_prefix_tokens[seq] += n_tokens;
+                            }
+                        }
+                    }
+                }
+            }
+#if IK_PRINT_TIMING
+            tim2 = ggml_time_us();
+            printf("get_result(...): %d us\n", int(tim2-tim1));
 #endif
         }
         // persist the multi-head MTP carries (each head's output at the last committed row)
@@ -13680,6 +13995,8 @@ void llama_kv_cache_clear(struct llama_context * ctx) {
     ctx->kv_self.checkpoint_delete();
     llama_kv_cache_clear(ctx->kv_self);
     std::fill(ctx->qwen4exp_last_logit_pos.begin(), ctx->qwen4exp_last_logit_pos.end(), -1);
+    ctx->qwen4exp_last_logits_deferred_seq = -1;
+    ctx->qwen4exp_last_logits_deferred_row = 0;
     if (ctx->qwen4exp_ple_sequences) {
         ctx->qwen4exp_ple_sequences->clear();
     }
@@ -13789,10 +14106,90 @@ static bool llama_qwen4exp_prefix_prepare(llama_context & ctx, int max_tokens) {
     ckpt.qwen4exp_prefix_logits = std::move(prefix_logits);
     ckpt.qwen4exp_prefix_tokens = std::move(prefix_tokens);
     ckpt.qwen4exp_prefix_active = std::move(prefix_active);
+    ckpt.qwen4exp_prefix_argmax_only.assign(slots, 0);
+    ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+    ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
     ckpt.per_step_max_allocated = max_tokens;
     LLAMA_LOG_INFO("%s: direct Qwen journals + base/logits = %.2f MiB, capacity=%d inputs x %zu sequences\n",
             __func__, actual_bytes / 1024.0 / 1024.0, max_tokens, slots);
     return true;
+}
+
+static void llama_qwen4exp_flush_deferred_ssm(llama_context & ctx, llama_seq_id seq_id, bool sync) {
+    auto & kv = ctx.kv_self;
+    auto & ckpt = kv.ckpt;
+    if (ckpt.qwen4exp_prefix_ssm.empty() || ckpt.qwen4exp_prefix_active.empty()) {
+        return;
+    }
+    std::unordered_set<ggml_backend_t> backends;
+    for (size_t s = 0; s < ckpt.qwen4exp_prefix_active.size(); ++s) {
+        if (seq_id >= 0 && (size_t) seq_id != s) continue;
+        if ((ckpt.qwen4exp_prefix_active[s] & uint8_t(2)) == 0) continue;
+        ckpt.qwen4exp_prefix_active[s] &= ~uint8_t(2);
+        std::vector<llama_checkpoint_row_copy> copies;
+        if (!llama_checkpoint_rows(kv, ctx.sched, (llama_seq_id) s, copies)) continue;
+#ifdef GGML_USE_CUDA
+        struct flush_d2d_group {
+            ggml_backend_t backend = nullptr;
+            std::vector<ggml_backend_buffer_t> src_bufs, dst_bufs;
+            std::vector<const void *> srcs;
+            std::vector<void *> dsts;
+            std::vector<size_t> nbytes;
+            std::vector<ggml_tensor> src_tensors, dst_tensors;
+        };
+        std::vector<flush_d2d_group> groups;
+        auto get_group = [&](ggml_backend_t be) -> flush_d2d_group & {
+            for (auto & g : groups) if (g.backend == be) return g;
+            groups.emplace_back(); groups.back().backend = be;
+            return groups.back();
+        };
+#endif
+        size_t index = 0;
+        for (size_t il = 0; il < kv.s_l.size(); ++il) {
+            if (!kv.s_l[il]) continue;
+            const auto * p_conv = ckpt.qwen4exp_prefix_conv[il];
+            const auto * p_ssm  = ckpt.qwen4exp_prefix_ssm[il];
+            auto & copy = copies.at(index++);
+            if (!p_conv || !p_ssm || !p_ssm->data || (int64_t) s >= p_ssm->ne[2]) continue;
+            const int64_t conv_dim = p_conv->ne[0];
+            const int64_t ssm_dim  = p_ssm->ne[0];
+            ggml_tensor dst_s = copy.row;
+            dst_s.ne[0] = ssm_dim;
+            dst_s.nb[1] = ggml_row_size(dst_s.type, ssm_dim);
+            dst_s.nb[2] = dst_s.nb[1];
+            dst_s.nb[3] = dst_s.nb[1];
+            dst_s.data = (char *) copy.row.data + size_t(conv_dim) * sizeof(float);
+            ggml_tensor src_s = dst_s;
+            src_s.buffer = p_ssm->buffer;
+            src_s.data = (char *) p_ssm->data + size_t(s) * p_ssm->nb[2];
+            backends.insert(copy.backend);
+#ifdef GGML_USE_CUDA
+            if (ggml_backend_is_cuda(copy.backend)) {
+                auto & g = get_group(copy.backend);
+                g.src_bufs.push_back(src_s.buffer); g.srcs.push_back(src_s.data);
+                g.dst_bufs.push_back(dst_s.buffer); g.dsts.push_back(dst_s.data);
+                g.nbytes.push_back(ggml_nbytes(&dst_s));
+                g.src_tensors.push_back(src_s); g.dst_tensors.push_back(dst_s);
+                continue;
+            }
+#endif
+            ggml_backend_tensor_copy_async(copy.backend, copy.backend, &src_s, &dst_s);
+        }
+#ifdef GGML_USE_CUDA
+        for (auto & g : groups) {
+            if (!ggml_backend_cuda_batch_d2d_copy_async(
+                    g.backend, g.src_bufs.data(), g.srcs.data(), g.dst_bufs.data(), g.dsts.data(),
+                    g.nbytes.data(), (int) g.srcs.size())) {
+                for (size_t k = 0; k < g.src_tensors.size(); ++k) {
+                    ggml_backend_tensor_copy_async(g.backend, g.backend, &g.src_tensors[k], &g.dst_tensors[k]);
+                }
+            }
+        }
+#endif
+    }
+    if (sync) {
+        for (auto * backend : backends) ggml_backend_synchronize(backend);
+    }
 }
 
 static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
@@ -13811,12 +14208,63 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
     if (!ctx.logits || ctx.output_ids.empty() || ctx.logits_size < vocab ||
             ckpt.qwen4exp_prefix_base_logits.size() != vocab * ckpt.sequences.size() ||
             ckpt.qwen4exp_prefix_logits.size() != vocab * size_t(ckpt.per_step_max_allocated) * ckpt.sequences.size()) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-    std::vector<llama_checkpoint_row_copy> copies;
-    if (!llama_checkpoint_rows(kv, ctx.sched, seq_id, copies)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-    std::unordered_set<ggml_backend_t> backends;
-    if (step >= 0 && direct) {
-        // If step is the final token of the journaled window, s_l already holds its exact state.
-        if (step < ckpt.qwen4exp_prefix_tokens[seq_id] - 1) {
+    const bool ssm_deferred = (ckpt.qwen4exp_prefix_active[seq_id] & uint8_t(2)) != 0;
+    const bool full_accept_direct = (step >= 0 && direct && step == ckpt.qwen4exp_prefix_tokens[seq_id] - 1);
+    if (!full_accept_direct || ssm_deferred) {
+        std::vector<llama_checkpoint_row_copy> copies;
+        if (!llama_checkpoint_rows(kv, ctx.sched, seq_id, copies)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+        std::unordered_set<ggml_backend_t> backends;
+        if (step >= 0 && direct) {
+#ifdef GGML_USE_CUDA
+            static const bool disable_batch_d2d = []() {
+                const char * e = std::getenv("ESE_CUDA_DISABLE_BATCH_D2D_RESTORE");
+                return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+            }();
+            struct batch_d2d_group {
+                ggml_backend_t backend = nullptr;
+                std::vector<ggml_backend_buffer_t> src_bufs;
+                std::vector<const void *> srcs;
+                std::vector<ggml_backend_buffer_t> dst_bufs;
+                std::vector<void *> dsts;
+                std::vector<size_t> nbytes;
+                std::vector<ggml_tensor> src_tensors;
+                std::vector<ggml_tensor> dst_tensors;
+            };
+            struct batch_replay_group {
+                ggml_backend_t backend = nullptr;
+                std::vector<ggml_backend_buffer_t> state_bufs;
+                std::vector<void *> states;
+                std::vector<ggml_backend_buffer_t> log_bufs;
+                std::vector<const void *> logs;
+            };
+            std::vector<batch_d2d_group> groups;
+            std::vector<batch_replay_group> replay_groups;
+            auto get_group = [&](ggml_backend_t be) -> batch_d2d_group & {
+                for (auto & g : groups) {
+                    if (g.backend == be) return g;
+                }
+                groups.emplace_back();
+                groups.back().backend = be;
+                groups.back().src_bufs.reserve(32);
+                groups.back().srcs.reserve(32);
+                groups.back().dst_bufs.reserve(32);
+                groups.back().dsts.reserve(32);
+                groups.back().nbytes.reserve(32);
+                return groups.back();
+            };
+            auto get_replay_group = [&](ggml_backend_t be) -> batch_replay_group & {
+                for (auto & g : replay_groups) {
+                    if (g.backend == be) return g;
+                }
+                replay_groups.emplace_back();
+                replay_groups.back().backend = be;
+                replay_groups.back().state_bufs.reserve(32);
+                replay_groups.back().states.reserve(32);
+                replay_groups.back().log_bufs.reserve(32);
+                replay_groups.back().logs.reserve(32);
+                return replay_groups.back();
+            };
+#endif
             size_t index = 0;
             for (size_t il = 0; il < kv.s_l.size(); ++il) {
                 if (!kv.s_l[il]) continue;
@@ -13825,7 +14273,8 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 const auto * p_ple  = il < ckpt.qwen4exp_prefix_ple.size() ? ckpt.qwen4exp_prefix_ple[il] : nullptr;
                 auto & copy = copies.at(index++);
                 if (!p_conv || !p_conv->data || !p_ssm || !p_ssm->data ||
-                        step >= p_conv->ne[1] || step >= p_ssm->ne[1] ||
+                        step >= p_conv->ne[1] || (!ssm_deferred && step >= p_ssm->ne[1]) ||
+                        (ssm_deferred && p_ssm->ne[1] < 2) ||
                         seq_id >= p_conv->ne[2] || seq_id >= p_ssm->ne[2]) {
                     return LLAMA_SPEC_CKPT_RESTORE_FAILED;
                 }
@@ -13833,58 +14282,169 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
                 const int64_t ssm_dim  = p_ssm->ne[0];
                 const int64_t ple_dim  = p_ple ? p_ple->ne[0] : 0;
                 if (conv_dim + ssm_dim + ple_dim != copy.row.ne[0]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-                auto copy_slice = [&](const ggml_tensor * src_t, int64_t elems, size_t dst_byte_off) {
+                auto copy_slice = [&](const ggml_tensor * src_t, int64_t src_step, int64_t elems, size_t dst_byte_off) {
                     ggml_tensor dst_s = copy.row;
                     dst_s.ne[0] = elems; dst_s.nb[1] = ggml_row_size(dst_s.type, elems);
                     dst_s.nb[2] = dst_s.nb[1]; dst_s.nb[3] = dst_s.nb[1];
                     dst_s.data = (char *) copy.row.data + dst_byte_off;
                     ggml_tensor src_s = dst_s;
                     src_s.buffer = src_t->buffer;
-                    src_s.data = (char *) src_t->data + size_t(seq_id) * src_t->nb[2] + size_t(step) * src_t->nb[1];
+                    src_s.data = (char *) src_t->data + size_t(seq_id) * src_t->nb[2] + size_t(src_step) * src_t->nb[1];
+#ifdef GGML_USE_CUDA
+                    if (!disable_batch_d2d && ggml_backend_is_cuda(copy.backend)) {
+                        auto & g = get_group(copy.backend);
+                        g.src_bufs.push_back(src_s.buffer);
+                        g.srcs.push_back(src_s.data);
+                        g.dst_bufs.push_back(dst_s.buffer);
+                        g.dsts.push_back(dst_s.data);
+                        g.nbytes.push_back(ggml_nbytes(&dst_s));
+                        g.src_tensors.push_back(src_s);
+                        g.dst_tensors.push_back(dst_s);
+                        return;
+                    }
+#endif
                     ggml_backend_tensor_copy_async(copy.backend, copy.backend, &src_s, &dst_s);
                 };
-                copy_slice(p_conv, conv_dim, 0);
-                copy_slice(p_ssm,  ssm_dim,  size_t(conv_dim) * sizeof(float));
-                if (p_ple) {
-                    if (!p_ple->data || step >= p_ple->ne[1] || seq_id >= p_ple->ne[2]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-                    copy_slice(p_ple, ple_dim, size_t(conv_dim + ssm_dim) * sizeof(float));
+                if (full_accept_direct) {
+                    // Conv and PLE are already updated in-place to the final step;
+                    // only commit deferred S_final from p_ssm slot 0 into kv.s_l.
+                    copy_slice(p_ssm, 0, ssm_dim, size_t(conv_dim) * sizeof(float));
+                } else {
+                    copy_slice(p_conv, step, conv_dim, 0);
+                    if (ssm_deferred) {
+#ifdef GGML_USE_CUDA
+                        auto & rg = get_replay_group(copy.backend);
+                        rg.state_bufs.push_back(copy.row.buffer);
+                        rg.states.push_back((char *) copy.row.data + size_t(conv_dim) * sizeof(float));
+                        rg.log_bufs.push_back(p_ssm->buffer);
+                        rg.logs.push_back((const char *) p_ssm->data + size_t(seq_id) * p_ssm->nb[2] + p_ssm->nb[1]);
+#else
+                        return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+#endif
+                    } else {
+                        copy_slice(p_ssm, step, ssm_dim, size_t(conv_dim) * sizeof(float));
+                    }
+                    if (p_ple) {
+                        if (!p_ple->data || step >= p_ple->ne[1] || seq_id >= p_ple->ne[2]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+                        copy_slice(p_ple, step, ple_dim, size_t(conv_dim + ssm_dim) * sizeof(float));
+                    }
                 }
                 backends.insert(copy.backend);
             }
-        }
-    } else {
-        if (step >= 0) {
-            size_t index = 0;
-            for (size_t il = 0; il < kv.s_l.size(); ++il) {
-                if (!kv.s_l[il]) continue;
-                const auto * prefix = ckpt.qwen4exp_prefix_state[il];
-                auto & copy = copies.at(index++);
-                if (!prefix || !prefix->data || prefix->type != copy.row.type || prefix->ne[0] != copy.row.ne[0] ||
-                        prefix->ne[1] <= step || prefix->ne[2] <= seq_id || prefix->nb[1] != copy.row.nb[1]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-                copy.shadow = copy.row;
-                copy.shadow.buffer = prefix->buffer;
-                copy.shadow.data = (char *) prefix->data + size_t(seq_id) * prefix->nb[2] + size_t(step) * prefix->nb[1];
+#ifdef GGML_USE_CUDA
+            for (auto & g : groups) {
+                if (!ggml_backend_cuda_batch_d2d_copy_async(
+                        g.backend, g.src_bufs.data(), g.srcs.data(), g.dst_bufs.data(), g.dsts.data(),
+                        g.nbytes.data(), (int) g.srcs.size())) {
+                    for (size_t k = 0; k < g.src_tensors.size(); ++k) {
+                        ggml_backend_tensor_copy_async(g.backend, g.backend, &g.src_tensors[k], &g.dst_tensors[k]);
+                    }
+                }
+            }
+            for (auto & rg : replay_groups) {
+                if (!ggml_backend_cuda_batch_delta_net_replay_async(
+                        rg.backend, rg.state_bufs.data(), rg.states.data(),
+                        rg.log_bufs.data(), rg.logs.data(), (int) rg.states.size(),
+                        (int) ctx.model.hparams.ssm_dt_rank, step + 1)) {
+                    return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+                }
+            }
+#endif
+        } else {
+            if (step >= 0) {
+                size_t index = 0;
+                for (size_t il = 0; il < kv.s_l.size(); ++il) {
+                    if (!kv.s_l[il]) continue;
+                    const auto * prefix = ckpt.qwen4exp_prefix_state[il];
+                    auto & copy = copies.at(index++);
+                    if (!prefix || !prefix->data || prefix->type != copy.row.type || prefix->ne[0] != copy.row.ne[0] ||
+                            prefix->ne[1] <= step || prefix->ne[2] <= seq_id || prefix->nb[1] != copy.row.nb[1]) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+                    copy.shadow = copy.row;
+                    copy.shadow.buffer = prefix->buffer;
+                    copy.shadow.data = (char *) prefix->data + size_t(seq_id) * prefix->nb[2] + size_t(step) * prefix->nb[1];
+                }
+            }
+            for (auto & copy : copies) {
+                ggml_backend_tensor_copy_async(copy.backend, copy.backend, &copy.shadow, &copy.row);
+                backends.insert(copy.backend);
             }
         }
-        for (auto & copy : copies) {
-            ggml_backend_tensor_copy_async(copy.backend, copy.backend, &copy.shadow, &copy.row);
-            backends.insert(copy.backend);
+        // For direct partial-accept restores (step >= 0), the async D2D copies
+        // are ordered on each backend's stream ahead of any subsequent decode
+        // graph on this context, allowing them to overlap with MTP drafting on
+        // the separate MTP context stream. Base restores (step < 0) and shadow
+        // restores still synchronize eagerly for callers that inspect state
+        // directly.
+        if (!(step >= 0 && direct)) {
+            for (auto * backend : backends) ggml_backend_synchronize(backend);
         }
     }
-    for (auto * backend : backends) ggml_backend_synchronize(backend);
+    ckpt.qwen4exp_prefix_active[seq_id] &= ~uint8_t(2);
     const llama_pos end = n_past + step + 1;
     if (!llama_kv_cache_seq_rm(&ctx, seq_id, end, -1)) return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-    const float * selected = step >= 0
-        ? ckpt.qwen4exp_prefix_logits.data() + (size_t(seq_id) * ckpt.per_step_max_allocated + step) * vocab
-        : ckpt.qwen4exp_prefix_base_logits.data() + size_t(seq_id) * vocab;
-    std::memmove(ctx.logits, selected, vocab * sizeof(float));
+    if (ctx.qwen4exp_last_logits_deferred_seq >= 0 && ctx.qwen4exp_last_logits_deferred_seq != seq_id) {
+        llama_qwen4exp_materialize_last_logits(ctx);
+    }
+    const bool argmax_only_prefix = (step >= 0 &&
+            size_t(seq_id) < ckpt.qwen4exp_prefix_argmax_only.size() &&
+            ckpt.qwen4exp_prefix_argmax_only[seq_id] != 0);
+    if (argmax_only_prefix) {
+        if (ctx.target_argmax_valid && (size_t) step < ctx.target_argmax_tokens.size()) {
+            if (!ctx.target_argmax_synced) {
+                llama_synchronize(&ctx);
+                ctx.target_argmax_synced = true;
+            }
+            ctx.target_argmax_tokens[0] = ctx.target_argmax_tokens[step];
+            ctx.target_argmax_tokens.resize(1);
+        }
+        std::fill(ctx.output_ids.begin(), ctx.output_ids.end(), -1);
+        ctx.output_ids[0] = 0;
+        ctx.n_outputs = 1;
+        ctx.n_outputs_embd = 0;
+        ctx.qwen4exp_last_logits_deferred_seq = -1;
+        ctx.qwen4exp_last_logits_deferred_row = 0;
+        if (size_t(seq_id) < ctx.qwen4exp_last_logits_argmax_only.size()) {
+            ctx.qwen4exp_last_logits_argmax_only[seq_id] = 1;
+        }
+        ctx.qwen4exp_last_logit_pos[seq_id] = end - 1;
+        ckpt.qwen4exp_prefix_active[seq_id] = 0;
+        ckpt.qwen4exp_prefix_argmax_only[seq_id] = 0;
+        if (ckpt.qwen4exp_prefix_logits_in_ctx_seq == seq_id) {
+            ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+            ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
+        }
+        kv.save_per_step_ssm = std::any_of(ckpt.qwen4exp_prefix_active.begin(), ckpt.qwen4exp_prefix_active.end(), [](uint8_t value) { return value != 0; });
+        return LLAMA_SPEC_CKPT_RESTORE_DIRECT;
+    }
+    const bool in_ctx = (step >= 0 && ckpt.qwen4exp_prefix_logits_in_ctx_seq == seq_id && step < ckpt.qwen4exp_prefix_logits_in_ctx_n);
+    const float * selected = in_ctx
+        ? ctx.logits + size_t(step) * vocab
+        : (step >= 0
+            ? ckpt.qwen4exp_prefix_logits.data() + (size_t(seq_id) * ckpt.per_step_max_allocated + step) * vocab
+            : ckpt.qwen4exp_prefix_base_logits.data() + size_t(seq_id) * vocab);
+    if (selected != ctx.logits) {
+        std::memmove(ctx.logits, selected, vocab * sizeof(float));
+    }
     std::fill(ctx.output_ids.begin(), ctx.output_ids.end(), -1);
     ctx.output_ids[0] = 0;
     ctx.n_outputs = 1;
     ctx.n_outputs_embd = 0;
-    std::copy_n(selected, vocab, ctx.qwen4exp_last_logits.data() + size_t(seq_id) * vocab);
+    if (step < 0) {
+        std::copy_n(selected, vocab, ctx.qwen4exp_last_logits.data() + size_t(seq_id) * vocab);
+        if (ctx.qwen4exp_last_logits_deferred_seq == seq_id) {
+            ctx.qwen4exp_last_logits_deferred_seq = -1;
+            ctx.qwen4exp_last_logits_deferred_row = 0;
+        }
+    } else {
+        ctx.qwen4exp_last_logits_deferred_seq = seq_id;
+        ctx.qwen4exp_last_logits_deferred_row = 0;
+    }
     ctx.qwen4exp_last_logit_pos[seq_id] = step >= 0 ? end - 1 : ckpt.sequences[seq_id].qwen4exp_logit_pos;
     ckpt.qwen4exp_prefix_active[seq_id] = 0;
+    if (ckpt.qwen4exp_prefix_logits_in_ctx_seq == seq_id) {
+        ckpt.qwen4exp_prefix_logits_in_ctx_seq = -1;
+        ckpt.qwen4exp_prefix_logits_in_ctx_n = 0;
+    }
     kv.save_per_step_ssm = std::any_of(ckpt.qwen4exp_prefix_active.begin(), ckpt.qwen4exp_prefix_active.end(), [](uint8_t value) { return value != 0; });
     return LLAMA_SPEC_CKPT_RESTORE_DIRECT;
 }
@@ -14237,8 +14797,11 @@ bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bo
                 if (expected_last < 0 || ctx->qwen4exp_last_logit_pos[seq_id] != expected_last) return false;
                 auto & snapshot = kv.ckpt.sequences[seq_id];
                 if (need_base) {
+                    if (size_t(seq_id) < ctx->qwen4exp_last_logits_argmax_only.size() &&
+                            ctx->qwen4exp_last_logits_argmax_only[seq_id] != 0) return false;
                     if (!kv.checkpoint_save(ctx->sched, seq_id)) return false;
                     snapshot.base_saved = true;
+                    llama_qwen4exp_materialize_last_logits(*ctx);
                     const size_t vocab = ctx->model.hparams.n_vocab;
                     std::copy_n(ctx->qwen4exp_last_logits.data() + size_t(seq_id) * vocab, vocab,
                             kv.ckpt.qwen4exp_prefix_base_logits.data() + size_t(seq_id) * vocab);
@@ -14392,6 +14955,7 @@ void llama_spec_ckpt_discard_seq(struct llama_context * ctx, llama_seq_id seq_id
     if (seq_id < 0) return;
     auto & kv = ctx->kv_self;
     if (ctx->model.arch == LLM_ARCH_QWEN4EXP && kv.ckpt.has_qwen4exp_prefix()) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id, true);
         kv.checkpoint_delete(seq_id);
         return;
     }
@@ -14407,6 +14971,9 @@ void llama_spec_ckpt_discard_seq(struct llama_context * ctx, llama_seq_id seq_id
 
 void llama_spec_ckpt_discard(struct llama_context * ctx) {
     auto & kv = ctx->kv_self;
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, -1, true);
+    }
     if (ctx->dsv41_runtime) {
         llama_synchronize(ctx);
         ctx->dsv41_runtime->discard_checkpoint();
@@ -14429,6 +14996,9 @@ void llama_spec_ckpt_discard(struct llama_context * ctx) {
 }
 
 bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id, false);
+    }
     if (ctx->dsv41_runtime) {
         llama_synchronize(ctx);
         if (!ctx->dsv41_runtime->remove(seq_id, p0, p1)) return false;
@@ -14438,7 +15008,13 @@ bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llam
     if (result) {
         for (size_t seq = 0; seq < ctx->qwen4exp_last_logit_pos.size(); ++seq) {
             auto & pos = ctx->qwen4exp_last_logit_pos[seq];
-            if ((seq_id < 0 || size_t(seq_id) == seq) && pos >= std::max<llama_pos>(0, p0) && (p1 < 0 || pos < p1)) pos = -1;
+            if ((seq_id < 0 || size_t(seq_id) == seq) && pos >= std::max<llama_pos>(0, p0) && (p1 < 0 || pos < p1)) {
+                pos = -1;
+                if (ctx->qwen4exp_last_logits_deferred_seq == (llama_seq_id) seq) {
+                    ctx->qwen4exp_last_logits_deferred_seq = -1;
+                    ctx->qwen4exp_last_logits_deferred_row = 0;
+                }
+            }
         }
     }
     if (result && ctx->qwen4exp_ple_sequences) {
@@ -14453,6 +15029,9 @@ bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llam
 void llama_kv_cache_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     if (seq_id_src == seq_id_dst) {
         return;
+    }
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id_src, true);
     }
     if (ctx->dsv41_runtime) {
         LLAMA_LOG_ERROR("DeepSeek V4.1 sequence copying is not yet supported\n"); return;
@@ -14493,10 +15072,15 @@ void llama_kv_cache_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, 
         }
     }
     if (seq_id_dst >= 0 && size_t(seq_id_dst) < ctx->qwen4exp_last_logit_pos.size()) {
+        if (ctx->qwen4exp_last_logits_deferred_seq == seq_id_dst) {
+            ctx->qwen4exp_last_logits_deferred_seq = -1;
+            ctx->qwen4exp_last_logits_deferred_row = 0;
+        }
         ctx->qwen4exp_last_logit_pos[seq_id_dst] = -1;
         if (seq_id_src >= 0 && size_t(seq_id_src) < ctx->qwen4exp_last_logit_pos.size()) {
             const auto pos = ctx->qwen4exp_last_logit_pos[seq_id_src];
             if (pos >= std::max<llama_pos>(0, p0) && (p1 < 0 || pos < p1)) {
+                llama_qwen4exp_materialize_last_logits(*ctx);
                 llama_synchronize(ctx);
                 const size_t vocab = ctx->model.hparams.n_vocab;
                 std::copy_n(ctx->qwen4exp_last_logits.data() + size_t(seq_id_src) * vocab, vocab,
@@ -14514,8 +15098,15 @@ void llama_kv_cache_seq_keep(struct llama_context * ctx, llama_seq_id seq_id) {
     for (size_t i = 0; i < ctx->kv_self.ckpt.sequences.size(); ++i) {
         if (seq_id < 0 || i != size_t(seq_id)) ctx->kv_self.checkpoint_delete(i);
     }
-    for (size_t seq = 0; seq < ctx->qwen4exp_last_logit_pos.size(); ++seq)
-        if (seq_id < 0 || size_t(seq_id) != seq) ctx->qwen4exp_last_logit_pos[seq] = -1;
+    for (size_t seq = 0; seq < ctx->qwen4exp_last_logit_pos.size(); ++seq) {
+        if (seq_id < 0 || size_t(seq_id) != seq) {
+            ctx->qwen4exp_last_logit_pos[seq] = -1;
+            if (ctx->qwen4exp_last_logits_deferred_seq == (llama_seq_id) seq) {
+                ctx->qwen4exp_last_logits_deferred_seq = -1;
+                ctx->qwen4exp_last_logits_deferred_row = 0;
+            }
+        }
+    }
     llama_kv_cache_seq_keep(ctx->kv_self, seq_id);
     if (ctx->qwen4exp_ple_sequences) {
         ctx->qwen4exp_ple_sequences->keep(seq_id);
@@ -16228,9 +16819,18 @@ struct llama_data_write {
             const uint32_t vocab = ctx->model.hparams.n_vocab;
             write(&magic, sizeof(magic)); write(&slots, sizeof(slots)); write(&vocab, sizeof(vocab));
             for (uint32_t seq = 0; seq < slots; ++seq) {
-                const llama_pos pos = ctx->qwen4exp_last_logit_pos[seq];
+                const llama_pos pos = (seq < ctx->qwen4exp_last_logits_argmax_only.size() &&
+                        ctx->qwen4exp_last_logits_argmax_only[seq] != 0)
+                    ? -1 : ctx->qwen4exp_last_logit_pos[seq];
                 write(&pos, sizeof(pos));
-                if (pos >= 0) write(ctx->qwen4exp_last_logits.data() + size_t(seq) * vocab, size_t(vocab) * sizeof(float));
+                if (pos >= 0) {
+                    const float * src_logits = (ctx->qwen4exp_last_logits_deferred_seq == (llama_seq_id) seq &&
+                            ctx->logits && ctx->qwen4exp_last_logits_deferred_row >= 0 &&
+                            (size_t(ctx->qwen4exp_last_logits_deferred_row) + 1) * vocab <= ctx->logits_size)
+                        ? ctx->logits + size_t(ctx->qwen4exp_last_logits_deferred_row) * vocab
+                        : ctx->qwen4exp_last_logits.data() + size_t(seq) * vocab;
+                    write(src_logits, size_t(vocab) * sizeof(float));
+                }
             }
         }
     }
@@ -16910,6 +17510,8 @@ struct llama_data_read {
             }
             ctx->qwen4exp_last_logit_pos = std::move(positions);
             ctx->qwen4exp_last_logits = std::move(values);
+            ctx->qwen4exp_last_logits_deferred_seq = -1;
+            ctx->qwen4exp_last_logits_deferred_row = 0;
         }
     }
 
@@ -18399,6 +19001,9 @@ static size_t llama_state_seq_get_data_internal(struct llama_context * ctx, llam
         LLAMA_LOG_ERROR("%s: openPangu sequence %d has no kv cells to save\n", __func__, seq_id);
         return 0;
     }
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_flush_deferred_ssm(*ctx, seq_id, true);
+    }
     llama_synchronize(ctx);
     if (ctx->model.arch == LLM_ARCH_QWEN4EXP && ctx->kv_self.has_shift &&
             std::any_of(ctx->kv_self.k_l.begin(), ctx->kv_self.k_l.end(), [](const ggml_tensor * k) { return k != nullptr; }) &&
@@ -18686,6 +19291,57 @@ int32_t llama_decode(
 
 void llama_set_mtp_op_type(llama_context * ctx, llama_mtp_op_type mtp_op_type) {
     ctx->set_mtp_op_type(mtp_op_type);
+}
+
+void llama_set_mtp_argmax_only(llama_context * ctx, bool enabled) {
+    if (!ctx) return;
+    if (ctx->mtp_argmax_only != enabled) {
+        ctx->mtp_argmax_only = enabled;
+        ctx->mtp_argmax_valid = false;
+        ctx->mtp_argmax_tensor = nullptr;
+        ctx->prev_mtp.reset();
+    }
+}
+
+bool llama_get_mtp_argmax_token(llama_context * ctx, llama_token * out_token) {
+    if (!ctx || !ctx->mtp_argmax_valid || !out_token) {
+        return false;
+    }
+    ggml_backend_sched_synchronize(ctx->sched);
+    *out_token = (llama_token) ctx->mtp_argmax_token;
+    return true;
+}
+
+void llama_set_target_argmax_only(llama_context * ctx, bool enabled) {
+    if (!ctx) return;
+    if (ctx->target_argmax_only != enabled) {
+        ctx->target_argmax_only = enabled;
+        ctx->target_argmax_valid = false;
+        ctx->target_argmax_synced = false;
+        ctx->target_argmax_tensor = nullptr;
+        ctx->prev.reset();
+    }
+}
+
+bool llama_get_target_argmax_token(llama_context * ctx, int32_t i, llama_token * out_token) {
+    if (!ctx || !ctx->target_argmax_valid || !out_token) {
+        return false;
+    }
+    int32_t j = -1;
+    if (i < 0) {
+        j = ctx->n_outputs + i;
+    } else if ((size_t) i < ctx->output_ids.size()) {
+        j = ctx->output_ids[i];
+    }
+    if (j < 0 || (size_t) j >= ctx->target_argmax_tokens.size()) {
+        return false;
+    }
+    if (!ctx->target_argmax_synced) {
+        llama_synchronize(ctx);
+        ctx->target_argmax_synced = true;
+    }
+    *out_token = (llama_token) ctx->target_argmax_tokens[j];
+    return true;
 }
 
 void llama_set_mtp_step_idx(llama_context * ctx, int32_t mtp_step_idx) {

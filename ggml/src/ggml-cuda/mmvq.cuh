@@ -30,6 +30,21 @@ void ggml_cuda_op_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
 bool ggml_cuda_mmvq_type_supported(ggml_type src0_type);
+bool ggml_cuda_mmvq_moe_batched_supported(ggml_type src0_type);
+
+void ggml_cuda_op_mul_mat_vec_q_id_batched(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+    const ggml_tensor * bias,
+    const char * src0_dd_i, const char * src1_ddq_i, float * dst_dd_i,
+    int64_t n_tokens, int64_t nb12, int64_t nb1_tok, int64_t nb2, int64_t nb2_tok,
+    int64_t src1_padded_row_size, cudaStream_t stream);
+
+void ggml_cuda_op_fused_mul_mat_vec_q_id_batched(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+    const ggml_tensor * bias_u, const ggml_tensor * bias_g,
+    const char * src0_dd_u, const char * src0_dd_g, const char * src1_ddq_i, float * dst_dd_i,
+    int64_t n_tokens, int64_t nb1_tok, int64_t nb2, int64_t nb2_tok,
+    int64_t src1_padded_row_size, ggml_unary_op unary_op, float limit, cudaStream_t stream);
 
 void ggml_cuda_op_mul_mat_vec_q_3D(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,

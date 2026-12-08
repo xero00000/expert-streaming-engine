@@ -283,6 +283,7 @@ struct common_speculative_state_mtp : public common_speculative_state {
     }
     // For Gemma 4 external MTP assistant: draft positions are held constant
     bool constant_draft_positions = false;
+    bool need_draft_prob = true;
     int n_embd = 0;
     std::unordered_map<llama_seq_id, std::vector<float>> target_hidden_by_seq;
     std::unordered_map<llama_seq_id, mtp_last_embd> draft_cache_by_seq;
@@ -293,13 +294,15 @@ struct common_speculative_state_mtp : public common_speculative_state {
             llama_context * ctx_tgt,
             llama_context * ctx_mtp,
             llama_context_params cparams_mtp,
-            bool constant_draft_positions = false)
+            bool constant_draft_positions = false,
+            bool need_draft_prob = true)
         : common_speculative_state(type)
         , ctx_tgt(ctx_tgt)
         , ctx_mtp(ctx_mtp)
         , model_mtp(const_cast<llama_model *>(llama_get_model(ctx_mtp)))
         , cparams_mtp(cparams_mtp)
         , constant_draft_positions(constant_draft_positions)
+        , need_draft_prob(need_draft_prob)
     {
         struct common_params_sampling sparams;
         sparams.samplers_sequence = {
@@ -374,6 +377,7 @@ struct common_speculative_state_mtp : public common_speculative_state {
 
         llama_context * ctx = ctx_mtp;
         mtp_heads_active = std::max<int32_t>(0, params.mtp_heads);
+        need_draft_prob = params.p_min > 0.0f;
 
         const auto hidden_it = target_hidden_by_seq.find(seq_id);
         if (hidden_it == target_hidden_by_seq.end() || (int) hidden_it->second.size() != n_embd) {
@@ -1514,7 +1518,8 @@ common_speculative * common_speculative_init(
 
                 const bool use_constant_draft_positions = llama_model_is_gemma4_mtp_assistant(llama_get_model(ctx_mtp));
                 impls.push_back(std::make_unique<common_speculative_state_mtp>(
-                    config.type, ctx_tgt, ctx_mtp, config.params.cparams_dft, use_constant_draft_positions));
+                    config.type, ctx_tgt, ctx_mtp, config.params.cparams_dft,
+                    use_constant_draft_positions, config.params.p_min > 0.0f));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_EAGLE3: {
@@ -2242,6 +2247,16 @@ bool common_speculative_prepare_mtp_runtime(
     params.cparams_dft.mtp         = true;
     params.cparams_dft.mtp_op_type = MTP_OP_WARMUP;
     params.cparams_dft.embeddings  = true;
+    // MTP requests logits for at most one token per sequence (never the full ubatch),
+    // so capping worst_case_tokens avoids reserving a full-ubatch vocab logits arena in VRAM.
+    // Also cap n_ubatch to 256 so the 1-layer MTP context does not reserve oversized
+    // intermediate activation buffers on the output GPU during prompt warmup.
+    if (params.cparams_dft.worst_case_tokens <= 0) {
+        params.cparams_dft.worst_case_tokens = std::max<int32_t>(1, (int32_t) params.cparams_dft.n_seq_max);
+    }
+    if (params.cparams_dft.n_ubatch > 128) {
+        params.cparams_dft.n_ubatch = 128;
+    }
 
     return true;
 }
@@ -3416,6 +3431,9 @@ static int32_t mtp_accept_batch(
     if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, hidden_rows, hidden_rows_floats)) {
         return -1;
     }
+    const bool use_gpu_argmax = !state.need_draft_prob &&
+            !llama_model_is_openpangu(llama_get_model(state.ctx_mtp));
+    llama_set_mtp_argmax_only(state.ctx_mtp, use_gpu_argmax);
     if (mtp_update_kv_cache(state.ctx_mtp, accepted_batch, false, state.mtp_heads_active) != 0) {
         return -1;
     }
@@ -3437,7 +3455,14 @@ static int32_t mtp_accept_batch(
         if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, last.embd.data(), last.embd.size())) {
             return -1;
         }
-        last.last_id = common_sampler_sample_speculative(nullptr, state.ctx_mtp, accepted_batch.n_tokens - 1, &last.prob);
+        last.prob = 1.0f;
+        if (!state.need_draft_prob && llama_get_mtp_argmax_token(state.ctx_mtp, &last.last_id)) {
+            // GPU argmax already returned the exact top-1 token without 1 MB logits D2H copy.
+        } else {
+            last.last_id = common_sampler_sample_speculative(
+                    nullptr, state.ctx_mtp, accepted_batch.n_tokens - 1,
+                    state.need_draft_prob ? &last.prob : nullptr);
+        }
     }
 
     return 0;
@@ -3692,6 +3717,7 @@ std::vector<llama_token> mtp_speculative_gen_draft(
 
     float prob;
     auto prob_ptr = p_min > 0 ? &prob : nullptr;
+    llama_set_mtp_argmax_only(ctx, prob_ptr == nullptr);
 
     llama_token current_input_id = id_last;
     llama_pos current_n_past = n_past;
@@ -3728,13 +3754,22 @@ std::vector<llama_token> mtp_speculative_gen_draft(
             break;
         }
 
-        llama_token id_next = common_sampler_sample_speculative(smpl, ctx, 0, prob_ptr);
+        llama_token id_next = -1;
+        if (!prob_ptr && llama_get_mtp_argmax_token(ctx, &id_next)) {
+            // GPU argmax already returned the exact top-1 token without 1 MB logits D2H copy.
+        } else {
+            id_next = common_sampler_sample_speculative(smpl, ctx, 0, prob_ptr);
+        }
 
         if (i > 0 && prob_ptr && prob < p_min) {
             break;
         }
 
         drafts.push_back(id_next);
+
+        if (i + 1 >= n_draft) {
+            break;
+        }
 
         const float * emb = llama_get_embeddings_ith(ctx, 0);
         if (!emb) {
@@ -3877,6 +3912,19 @@ common_speculative_round_result common_speculative_run_round(
         common_sampler_accept(sampler, ctx, result.sampled_before, true);
     }
     result.sampled_before_ready = true;
+
+    if (auto * mtp_state = common_speculative_get_mtp_state(spec); mtp_state != nullptr) {
+        bool has_mtp_stage = false;
+        bool need_prob = false;
+        for (const auto & stage : params.stages) {
+            if (stage.type == COMMON_SPECULATIVE_TYPE_MTP) {
+                has_mtp_stage = true;
+                const float eff_p_min = stage.has_p_min_override() ? stage.p_min : params.p_min;
+                need_prob = need_prob || eff_p_min > 0.0f;
+            }
+        }
+        mtp_state->need_draft_prob = has_mtp_stage ? need_prob : (params.p_min > 0.0f);
+    }
 
     auto draft_result = common_speculative_draft_ex(
         spec,

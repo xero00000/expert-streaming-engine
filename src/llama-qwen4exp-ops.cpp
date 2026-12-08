@@ -56,6 +56,10 @@ ggml_tensor * qwen4exp_build_cache_rows(
 ggml_tensor * qwen4exp_build_recurrent_output_gate(
         ggml_context * ctx, ggml_tensor * normalized, ggml_tensor * gate) {
     GGML_ASSERT(ctx && normalized && gate && ggml_are_same_shape(normalized, gate));
+    if (normalized->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(normalized) && ggml_is_contiguous(gate)) {
+        return ggml_fused_mul_unary(ctx, gate, normalized, GGML_UNARY_OP_SIGMOID);
+    }
     return ggml_mul(ctx, normalized, ggml_sigmoid(ctx, gate));
 }
 
@@ -97,6 +101,10 @@ static ggml_tensor * qwen4exp_grouped_rms_norm(
     const int64_t n_tokens = input->ne[1];
     GGML_ASSERT(input->ne[0] == hidden_size * stream_count);
     GGML_ASSERT(ggml_nelements(weight) == hidden_size * stream_count);
+    if (weight->type == GGML_TYPE_F32 && ggml_nrows(weight) == 1 && ggml_is_contiguous(input) &&
+        (input->type == GGML_TYPE_F32 || input->type == GGML_TYPE_F16 || input->type == GGML_TYPE_BF16)) {
+        return ggml_fused_grouped_rms_norm(ctx, input, weight, rms_eps, (int) stream_count);
+    }
     ggml_tensor * grouped = ggml_reshape_3d(ctx, input, hidden_size, stream_count, n_tokens);
     grouped = ggml_rms_norm(ctx, grouped, rms_eps);
     ggml_tensor * flattened = ggml_reshape_2d(
@@ -167,26 +175,66 @@ qwen4exp_gated_residual_result qwen4exp_build_gated_residual(
     ggml_tensor * normed_3d = ggml_reshape_3d(ctx, normed, hidden_size, stream_count, n_tokens);
 
     // silu(down(normed) / stream_count) -> sigmoid(up(...)).
+    // When the GGUF ships a merged [down | inject] weight, project both in one GEMM.
     const bool explicit_f32 = qwen4exp_explicit_f32_enabled();
-    ggml_tensor * mix = ggml_mul_mat(ctx, mix_down, normed);
-    if (explicit_f32) ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
-    mix = ggml_silu(ctx, ggml_scale(ctx, mix, 1.0f / float(stream_count)));
-    mix = ggml_mul_mat(ctx, mix_up, mix);
-    if (explicit_f32) ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
-    mix = ggml_sigmoid(ctx, mix);
-    mix = ggml_reshape_3d(ctx, mix, hidden_size, stream_count, n_tokens);
+    ggml_tensor * merged_down_inject = nullptr;
+    if (inject != nullptr &&
+        mix_down->view_src != nullptr &&
+        mix_down->view_src == inject->view_src &&
+        mix_down->view_offs == 0 &&
+        inject->view_offs == size_t(mix_down->ne[1]) * mix_down->nb[1] &&
+        mix_down->view_src->ne[0] == mix_down->ne[0] &&
+        mix_down->view_src->ne[1] == mix_down->ne[1] + inject->ne[1]) {
+        merged_down_inject = mix_down->view_src;
+    }
 
-    ggml_tensor * weighted = ggml_mul(ctx, mix, normed_3d);
-    ggml_tensor * mixed_input = ggml_sum_rows_ext(ctx, weighted, 1);
-    mixed_input = ggml_scale(ctx, ggml_reshape_2d(ctx, mixed_input, hidden_size, n_tokens),
-            1.0f / float(stream_count));
-
+    ggml_tensor * mix = nullptr;
     ggml_tensor * injection_weights = nullptr;
-    if (inject != nullptr) {
-        injection_weights = ggml_mul_mat(ctx, inject, normed);
-        if (explicit_f32) ggml_mul_mat_set_prec(injection_weights, GGML_PREC_F32);
+    if (merged_down_inject != nullptr) {
+        ggml_tensor * lo_inject = ggml_mul_mat(ctx, merged_down_inject, normed);
+        if (explicit_f32) ggml_mul_mat_set_prec(lo_inject, GGML_PREC_F32);
+        mix = ggml_view_2d(ctx, lo_inject, mix_down->ne[1], n_tokens, lo_inject->nb[1], 0);
+        if (!ggml_is_contiguous(mix)) {
+            mix = ggml_cont(ctx, mix);
+        }
+        mix = ggml_scale(ctx, mix, 1.0f / float(stream_count));
+        injection_weights = ggml_view_2d(ctx, lo_inject, inject->ne[1], n_tokens,
+                lo_inject->nb[1], size_t(mix_down->ne[1]) * lo_inject->nb[0]);
+        if (!ggml_is_contiguous(injection_weights)) {
+            injection_weights = ggml_cont(ctx, injection_weights);
+        }
         injection_weights = ggml_scale(ctx, injection_weights, 1.0f / float(stream_count));
         injection_weights = ggml_scale(ctx, ggml_sigmoid(ctx, injection_weights), 2.0f);
+    } else {
+        mix = ggml_mul_mat(ctx, mix_down, normed);
+        if (explicit_f32) ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
+        mix = ggml_scale(ctx, mix, 1.0f / float(stream_count));
+        if (inject != nullptr) {
+            injection_weights = ggml_mul_mat(ctx, inject, normed);
+            if (explicit_f32) ggml_mul_mat_set_prec(injection_weights, GGML_PREC_F32);
+            injection_weights = ggml_scale(ctx, injection_weights, 1.0f / float(stream_count));
+            injection_weights = ggml_scale(ctx, ggml_sigmoid(ctx, injection_weights), 2.0f);
+        }
+    }
+    mix = ggml_silu(ctx, mix);
+    mix = ggml_mul_mat(ctx, mix_up, mix);
+    if (explicit_f32) ggml_mul_mat_set_prec(mix, GGML_PREC_F32);
+
+    ggml_tensor * mixed_input = nullptr;
+    if (mix->type == GGML_TYPE_F32 && normed->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(mix) && ggml_is_contiguous(normed) &&
+        stream_count > 1 && (hidden_size % 64) == 0) {
+        mixed_input = ggml_multi_add_unary_scale(ctx, mix, normed, (int) stream_count,
+                1.0f / float(stream_count), GGML_UNARY_OP_SIGMOID);
+    } else {
+        ggml_tensor * weighted = (mix->type == GGML_TYPE_F32 && normed->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(mix) && ggml_is_contiguous(normed))
+            ? ggml_reshape_3d(ctx, ggml_fused_mul_unary(ctx, mix, normed, GGML_UNARY_OP_SIGMOID),
+                    hidden_size, stream_count, n_tokens)
+            : ggml_mul(ctx, ggml_reshape_3d(ctx, ggml_sigmoid(ctx, mix), hidden_size, stream_count, n_tokens), normed_3d);
+        mixed_input = ggml_sum_rows_ext(ctx, weighted, 1);
+        mixed_input = ggml_scale(ctx, ggml_reshape_2d(ctx, mixed_input, hidden_size, n_tokens),
+                1.0f / float(stream_count));
     }
 
     return { mixed_input, hyper_input, injection_weights };
@@ -207,6 +255,42 @@ ggml_tensor * qwen4exp_build_stream_injection(
     GGML_ASSERT(hyper_input->ne[0] == hidden_size * stream_count);
     GGML_ASSERT(block_output->ne[0] == hidden_size && block_output->ne[1] == n_tokens);
     GGML_ASSERT(injection_weights->ne[0] == stream_count && injection_weights->ne[1] == n_tokens);
+
+    if (hyper_input->type == GGML_TYPE_F32 && block_output->type == GGML_TYPE_F32 &&
+        injection_weights->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(hyper_input) && ggml_is_contiguous(block_output)) {
+        // If injection_weights came from qwen4exp_build_gated_residual as scale_out * sigmoid([cont/scale_in](raw)),
+        // fuse the gating directly into GGML_OP_HC_POST (2D flat [H*S, T] so output is a non-view tensor).
+        if (injection_weights->op == GGML_OP_SCALE &&
+            injection_weights->src[0] != nullptr &&
+            injection_weights->src[0]->op == GGML_OP_UNARY &&
+            ggml_get_unary_op(injection_weights->src[0]) == GGML_UNARY_OP_SIGMOID &&
+            injection_weights->src[0]->src[0] != nullptr) {
+            float scale_out = 1.0f;
+            std::memcpy(&scale_out, injection_weights->op_params, sizeof(scale_out));
+            float scale_in = 1.0f;
+            ggml_tensor * raw = injection_weights->src[0]->src[0];
+            if (raw->op == GGML_OP_CONT && raw->src[0] != nullptr && raw->src[0]->nb[0] == sizeof(float)) {
+                raw = raw->src[0];
+            }
+            if (raw->op == GGML_OP_SCALE && raw->src[0] != nullptr && raw->src[0]->nb[0] == sizeof(float)) {
+                std::memcpy(&scale_in, raw->op_params, sizeof(scale_in));
+                raw = raw->src[0];
+            }
+            if (raw->op == GGML_OP_CONT && raw->src[0] != nullptr && raw->src[0]->nb[0] == sizeof(float)) {
+                raw = raw->src[0];
+            }
+            if (raw->type == GGML_TYPE_F32 && raw->ne[0] == stream_count && raw->ne[1] == n_tokens &&
+                raw->ne[2] == 1 && raw->ne[3] == 1 && raw->nb[0] == sizeof(float)) {
+                return ggml_hc_post_gated(ctx, block_output, raw, hyper_input, scale_in, scale_out);
+            }
+        }
+        if (injection_weights->nb[0] == sizeof(float)) {
+            ggml_tensor * res_3d = ggml_reshape_3d(ctx, hyper_input, hidden_size, stream_count, n_tokens);
+            ggml_tensor * out_3d = ggml_hc_post(ctx, block_output, injection_weights, res_3d, nullptr);
+            return ggml_reshape_2d(ctx, out_3d, hidden_size * stream_count, n_tokens);
+        }
+    }
 
     ggml_tensor * output_3d = ggml_reshape_3d(ctx, block_output, hidden_size, 1, n_tokens);
     ggml_tensor * weights_3d = ggml_reshape_3d(ctx, injection_weights, 1, stream_count, n_tokens);
@@ -377,7 +461,9 @@ qwen4exp_ple_conv_result qwen4exp_build_ple_dilated_conv(
     convolution = ggml_silu(ctx, convolution);
     ggml_tensor * next_state = ggml_view_2d(ctx, history, channels, state_length,
             history->nb[1], size_t(n_tokens) * history->nb[1]);
-    next_state = ggml_cont(ctx, next_state);
+    if (!ggml_is_contiguous(next_state)) {
+        next_state = ggml_cont(ctx, next_state);
+    }
     if (prefix_states) {
         GGML_ASSERT(state_length > 0 && n_tokens > 0);
         // Use startup-initialized integer indices for all rolling windows. GGML

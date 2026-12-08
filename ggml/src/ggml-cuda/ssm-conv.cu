@@ -8,6 +8,7 @@ static __global__ void ssm_conv_single_seq_f32(
         const float * src1,
         const float * src2,
         float * dst_x,
+        float * dst_state,
         [[maybe_unused]] float * saved,
         int nc,
         int nr,
@@ -40,6 +41,8 @@ static __global__ void ssm_conv_single_seq_f32(
             break;
         }
 
+        const bool is_last = (t == n_t - 1);
+        float * dst_row = is_last ? (dst_state + (size_t) row * nc) : nullptr;
         float sumf = 0.0f;
         for (int j = 0; j < nc; ++j) {
             const int idx = t + j;
@@ -53,6 +56,9 @@ static __global__ void ssm_conv_single_seq_f32(
                     y[j-1] = x;
                 }
             }
+            if (is_last) {
+                dst_row[j] = x;
+            }
         }
 
         dst_x[row + (size_t) t * nr] = sumf;
@@ -63,13 +69,15 @@ static __global__ void ssm_conv_single_seq_f32(
     }
 }
 
-template <int split_n_t, bool save_steps>
+template <int split_n_t, bool save_steps, bool fuse_silu, bool fuse_state_cpy>
 static __global__ void ssm_conv_single_seq_f32_nc4(
         const float * src0,
         const float * src1,
         const float * src2,
         float * dst_x,
+        float * dst_state,
         [[maybe_unused]] float * saved,
+        [[maybe_unused]] float * dst_state_cpy,
         int nr,
         int n_t,
         int src0_s0,
@@ -90,7 +98,13 @@ static __global__ void ssm_conv_single_seq_f32_nc4(
         y = saved + 3*(t0*nr + row);
     }
 
+    // Preload initial conv state into registers so in-place fuse_state_cpy (n_t <= split_n_t)
+    // is race-free and repeated token steps avoid re-reading src0 from global memory.
     const float * state_row = src0 + (size_t) row * src0_s1;
+    const float s0 = state_row[0];
+    const float s1 = state_row[(size_t) src0_s0];
+    const float s2 = state_row[(size_t) 2 * src0_s0];
+
     const float * c_row = src2 + (size_t) row * 4;
     const float c0 = c_row[0];
     const float c1 = c_row[1];
@@ -109,12 +123,17 @@ static __global__ void ssm_conv_single_seq_f32_nc4(
         const int i2 = t + 2;
         const int i3 = t + 3;
 
-        const float x0 = i0 < 3 ? state_row[(size_t) i0 * src0_s0] : src1[row + (size_t) (i0 - 3) * src1_s1];
-        const float x1 = i1 < 3 ? state_row[(size_t) i1 * src0_s0] : src1[row + (size_t) (i1 - 3) * src1_s1];
-        const float x2 = i2 < 3 ? state_row[(size_t) i2 * src0_s0] : src1[row + (size_t) (i2 - 3) * src1_s1];
-        const float x3 = i3 < 3 ? state_row[(size_t) i3 * src0_s0] : src1[row + (size_t) (i3 - 3) * src1_s1];
+        const float x0 = i0 < 3 ? (i0 == 0 ? s0 : (i0 == 1 ? s1 : s2)) : src1[row + (size_t) (i0 - 3) * src1_s1];
+        const float x1 = i1 < 3 ? (i1 == 1 ? s1 : s2)                  : src1[row + (size_t) (i1 - 3) * src1_s1];
+        const float x2 = i2 < 3 ? s2                                   : src1[row + (size_t) (i2 - 3) * src1_s1];
+        const float x3 =                                                 src1[row + (size_t) (i3 - 3) * src1_s1];
 
-        dst_x[row + (size_t) t * nr] = x0 * c0 + x1 * c1 + x2 * c2 + x3 * c3;
+        const float sumf = x0 * c0 + x1 * c1 + x2 * c2 + x3 * c3;
+        if constexpr (fuse_silu) {
+            dst_x[row + (size_t) t * nr] = sumf / (1.0f + expf(-sumf));
+        } else {
+            dst_x[row + (size_t) t * nr] = sumf;
+        }
 
         if constexpr (save_steps) {
             y[0] = x1;
@@ -122,32 +141,20 @@ static __global__ void ssm_conv_single_seq_f32_nc4(
             y[2] = x3;
             y += 3*nr;
         }
-    }
-}
 
-static __global__ void ssm_conv_single_seq_final_state_f32(
-        const float * src0,
-        const float * src1,
-        float * dst_state,
-        int nc,
-        int nr,
-        int n_t,
-        int src0_s0,
-        int src0_s1,
-        int src1_s1) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= nr) {
-        return;
-    }
-
-    const float * state_row = src0 + (size_t) row * src0_s1;
-    float * dst_row = dst_state + (size_t) row * nc;
-
-    for (int j = 0; j < nc; ++j) {
-        const int idx = n_t - 1 + j;
-        dst_row[j] = idx < nc - 1
-            ? state_row[(size_t) idx * src0_s0]
-            : src1[row + (size_t) (idx - (nc - 1)) * src1_s1];
+        if (t == n_t - 1) {
+            float * dst_row = dst_state + (size_t) row * 4;
+            dst_row[0] = x0;
+            dst_row[1] = x1;
+            dst_row[2] = x2;
+            dst_row[3] = x3;
+            if constexpr (fuse_state_cpy) {
+                float * cpy_row = dst_state_cpy + (size_t) row * 3;
+                cpy_row[0] = x1;
+                cpy_row[1] = x2;
+                cpy_row[2] = x3;
+            }
+        }
     }
 }
 
@@ -450,7 +457,8 @@ static __global__ void ssm_conv_f32_kernel_nc4(
     }
 }
 
-void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        ggml_tensor * silu_dst, ggml_tensor * state_cpy_dst) {
     const ggml_tensor * src0 = dst->src[0]; // conv_state: [d_conv - 1, d_inner, n_kv]
     const ggml_tensor * src1 = dst->src[1]; // x: [d_inner, n_tokens]
     const ggml_tensor * src2 = dst->src[2]; // conv1d.weight: [d_conv, d_inner]
@@ -511,52 +519,66 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         constexpr int split_n_t = 32;
         const dim3 token_grid(row_grid.x, (n_t + split_n_t - 1) / split_n_t, 1);
 
-        if (src4) {
-            if (nc == 4) {
-                ssm_conv_single_seq_f32_nc4<split_n_t, true><<<token_grid, block_dims, 0, ctx.stream()>>>(
+        if (nc == 4) {
+            float * out_x = silu_dst ? (float *) silu_dst->data : dst_x;
+            float * cpy_d = state_cpy_dst ? (float *) state_cpy_dst->data : nullptr;
+            const bool fuse_silu = silu_dst != nullptr;
+            const bool fuse_cpy  = state_cpy_dst != nullptr;
+            GGML_ASSERT(!fuse_cpy || n_t <= split_n_t);
+            auto launch_nc4 = [&](auto save_tag, auto silu_tag, auto cpy_tag) {
+                ssm_conv_single_seq_f32_nc4<split_n_t, decltype(save_tag)::value, decltype(silu_tag)::value, decltype(cpy_tag)::value>
+                    <<<token_grid, block_dims, 0, ctx.stream()>>>(
                         (const float *) src0->data,
                         (const float *) src1->data,
                         (const float *) src2->data,
-                        dst_x, (float *)src4->data,
+                        out_x, dst_state,
+                        src4 ? (float *) src4->data : nullptr,
+                        cpy_d,
                         nr, n_t,
                         src0_s0, src0_s1, src1_s1);
+            };
+            if (src4) {
+                if (fuse_silu) {
+                    if (fuse_cpy) launch_nc4(std::true_type{}, std::true_type{}, std::true_type{});
+                    else          launch_nc4(std::true_type{}, std::true_type{}, std::false_type{});
+                } else {
+                    if (fuse_cpy) launch_nc4(std::true_type{}, std::false_type{}, std::true_type{});
+                    else          launch_nc4(std::true_type{}, std::false_type{}, std::false_type{});
+                }
             } else {
-                ssm_conv_single_seq_f32<split_n_t, true><<<token_grid, block_dims, 0, ctx.stream()>>>(
-                        (const float *) src0->data,
-                        (const float *) src1->data,
-                        (const float *) src2->data,
-                        dst_x, (float *)src4->data,
-                        nc, nr, n_t,
-                        src0_s0, src0_s1, src1_s1);
+                if (fuse_silu) {
+                    if (fuse_cpy) launch_nc4(std::false_type{}, std::true_type{}, std::true_type{});
+                    else          launch_nc4(std::false_type{}, std::true_type{}, std::false_type{});
+                } else {
+                    if (fuse_cpy) launch_nc4(std::false_type{}, std::false_type{}, std::true_type{});
+                    else          launch_nc4(std::false_type{}, std::false_type{}, std::false_type{});
+                }
             }
-        } else {
-            if (nc == 4) {
-                ssm_conv_single_seq_f32_nc4<split_n_t, false><<<token_grid, block_dims, 0, ctx.stream()>>>(
-                        (const float *) src0->data,
-                        (const float *) src1->data,
-                        (const float *) src2->data,
-                        dst_x, nullptr,
-                        nr, n_t,
-                        src0_s0, src0_s1, src1_s1);
-            } else {
-                ssm_conv_single_seq_f32<split_n_t, false><<<token_grid, block_dims, 0, ctx.stream()>>>(
-                        (const float *) src0->data,
-                        (const float *) src1->data,
-                        (const float *) src2->data,
-                        dst_x, nullptr,
-                        nc, nr, n_t,
-                        src0_s0, src0_s1, src1_s1);
-            }
+            return;
         }
 
-        ssm_conv_single_seq_final_state_f32<<<row_grid, block_dims, 0, ctx.stream()>>>(
-            (const float *) src0->data,
-            (const float *) src1->data,
-            dst_state,
-            nc, nr, n_t,
-            src0_s0, src0_s1, src1_s1);
+        GGML_ASSERT(silu_dst == nullptr && state_cpy_dst == nullptr);
+        if (src4) {
+            ssm_conv_single_seq_f32<split_n_t, true><<<token_grid, block_dims, 0, ctx.stream()>>>(
+                    (const float *) src0->data,
+                    (const float *) src1->data,
+                    (const float *) src2->data,
+                    dst_x, dst_state, (float *)src4->data,
+                    nc, nr, n_t,
+                    src0_s0, src0_s1, src1_s1);
+        } else {
+            ssm_conv_single_seq_f32<split_n_t, false><<<token_grid, block_dims, 0, ctx.stream()>>>(
+                    (const float *) src0->data,
+                    (const float *) src1->data,
+                    (const float *) src2->data,
+                    dst_x, dst_state, nullptr,
+                    nc, nr, n_t,
+                    src0_s0, src0_s1, src1_s1);
+        }
         return;
     }
+
+    GGML_ASSERT(silu_dst == nullptr && state_cpy_dst == nullptr);
 
     if (n_kv > 1) {
         const dim3 init_grid(row_grid.x, n_kv, 1);

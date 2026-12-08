@@ -23,5 +23,9 @@ struct mmvq_args {
     const uint64_t bias_nb1;
     ggml_unary_op  unary_op;
     float          limit;
+    int            n_tokens_moe;
+    uint64_t       nb1_tok;
+    uint64_t       nb2_tok;
+    uint64_t       ids_nb1;
 };
 

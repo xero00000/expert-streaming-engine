@@ -6,6 +6,40 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
+### Performance
+
+- Deliver a **2.0×–2.4× decode speedup** and **1.46×–1.56× prefill speedup**
+  over ESE 0.3.0 on Qwen4-35B-A3B GSQ IQ3_XXS 64K (with MTP, mmap Engram, and
+  vision) on a heterogeneous 3-GPU Turing + Ampere rig:
+  - Default split (`q8_0` KV): `short` `73.3` → `158.3 tok/s` (`2.16×`),
+    `vision` `80.5` → `179.4 tok/s` (`2.23×`), `btree128` `74.7` → `182.2 tok/s`
+    (`2.44×`), `mid1k` `92.5` → `206.7 tok/s` (`2.23×`), `long4k` `81.9` →
+    `160.4 tok/s` (`1.96×`, prefill `1,276` → `1,942 tok/s`), `long16k` `57.0` →
+    `113.1 tok/s` (`1.98×`, prefill `1,123` → `1,644 tok/s`).
+  - Tuned split (`q4_0` KV): `mid1k` `92.9` → `217.6 tok/s` (`2.34×`), `long4k`
+    `83.7` → `170.2 tok/s` (prefill `1,328` → `2,077 tok/s`), `long16k` `73.3` →
+    `146.8 tok/s` (`2.00×`).
+- Overhaul CUDA MMVQ and MoE kernels: multi-token MoE MMVQ batching, single-unpack
+  multi-column MMVQ, 4-warps/block small-K packing, barrier-free `Q5_K`/`Q6_K`,
+  subwarp `Q8_0` (`[256→N]`), same-expert `W=4` `IQ2`/`IQ3` MoE kernels, register
+  sign negation + shared-memory LUT caching, `Q8_1` activation cache, and producer
+  fusions (`RMS_NORM`, `HC_POST`, `MUL_SIGMOID`, `SCALE→SILU→MMVQ`).
+- Add native `Q8_0` and `Q4_0` KV FlashAttention MMA kernels for speculative
+  decode batches (`D=256, ncols2=8, ncols1={2,4}`) and fine-grained Stream-K
+  decode slicing.
+- Hoist `ROWS_PER_WARP=2` DeltaNet recurrent decode to a single `__syncthreads()`
+  and add deferred speculative SSM rank-1 replay overlapped with MTP drafting.
+- Add async multi-GPU P2P handoff in `copy_all_inputs`, GPU greedy argmax for
+  main and MTP steps, batched D2D prefix-state restore, MTP CUDA graph reuse +
+  output reservation cap, `O(1)` PLE rollback/staging, and bounded KV slot scans.
+
+### Fixed
+
+- Fix chunked Gated DeltaNet state layout (`repeat_type`, `src7`, zero-copy `v`)
+  and speculative `n_probs` restore.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

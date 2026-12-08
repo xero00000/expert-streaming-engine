@@ -36,7 +36,8 @@ typedef void (* fattn_kernel_mma_t)(
         const int nb01, const int nb02, const int nb03,
         const int nb11, const int nb12, const int nb13,
         const int nb21, const int nb22, const int nb23,
-        const int ne0, const int ne1, const int ne2, const int ne3);
+        const int ne0, const int ne1, const int ne2, const int ne3,
+        const int sk_stride);
 
 template<int D, int nwarps, int KQ_per_iter>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
@@ -125,14 +126,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_tile(
     }
 }
 
-template<int D, ggml_type type_KV>
+template<int D, ggml_type type_KV, int KQ_per_iter, int nwarps>
 static __device__ __forceinline__ void flash_attn_ext_f16_expand_tile(
         const void * KV, const int stride, const char * raw_KV, half2 * tile_KV) {
     constexpr int D2_padded = D/2 + 4;
-    const int i0 = threadIdx.y*tile_A::I + threadIdx.x/16;
+    constexpr int rows_per_warp = KQ_per_iter / nwarps;
+    static_assert(KQ_per_iter % nwarps == 0 && rows_per_warp % 2 == 0, "bad rows_per_warp");
+    const int i0 = threadIdx.y*rows_per_warp + threadIdx.x/16;
     const int offset = (uintptr_t(KV) + (threadIdx.x/16)*stride) % 16;
 #pragma unroll 1
-    for (int iw = 0; iw < tile_A::I; iw += 2) {
+    for (int iw = 0; iw < rows_per_warp; iw += 2) {
         const int i = i0 + iw;
         const char * row = raw_KV + i*fattn_mma_slot_bytes<D, type_KV> + offset;
 #pragma unroll
@@ -164,7 +167,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_tile(
             *(uint4 *) (tile_KV + i*D2_padded + k/2) = dst;
         }
     }
-    __syncwarp();
+    if constexpr (rows_per_warp < tile_A::I) {
+        __syncthreads();
+    } else {
+        __syncwarp();
+    }
 }
 #endif // CP_ASYNC_AVAILABLE
 
@@ -261,7 +268,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
     } else {
         flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, k_VKQ_0, stride_V, raw_V);
-        flash_attn_ext_f16_expand_tile<D, type_KV>(K_h2, stride_KV, raw_K, tile_K);
+        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps>(K_h2, stride_KV, raw_K, tile_K);
     }
 #else
     half2 * tile_V = tile_K;
@@ -491,7 +498,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
     if constexpr (type_KV != GGML_TYPE_F16) {
-        flash_attn_ext_f16_expand_tile<D, type_KV>(V_h2, stride_V, raw_V, tile_V);
+        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, stride_V, raw_V, tile_V);
     }
 #else
     flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
@@ -1015,7 +1022,8 @@ static __global__ void flash_attn_mma_ext_f16(
         const int nb01, const int nb02, const int nb03,
         const int nb11, const int nb12, const int nb13,
         const int nb21, const int nb22, const int nb23,
-        const int ne0, const int ne1, const int ne2, const int ne3) {
+        const int ne0, const int ne1, const int ne2, const int ne3,
+        const int sk_stride) {
 #if defined(INT8_MMA_AVAILABLE)
 
     // Skip unused kernel variants for faster compilation:
@@ -1052,10 +1060,10 @@ static __global__ void flash_attn_mma_ext_f16(
     const int stride_V    = f16_KV ? nb21 / sizeof(half2) : nb21;
     const int stride_mask = nb31 / sizeof(half2);
 
-    const int iter_k = ne11 / FATTN_KQ_STRIDE;
+    const int iter_k = ne11 / sk_stride;
     const int iter_j = (ne01 + (ncols1 - 1)) / ncols1;
 
-    constexpr int kb_niter = FATTN_KQ_STRIDE / KQ_per_iter; // Number of kernel iterations per assigned KQ slice.
+    const int kb_niter = sk_stride / KQ_per_iter; // Number of kernel iterations per assigned KQ slice.
 
     // kbc == k block continuous, current index in continuous ijk space.
     int       kbc      = (int64_t(blockIdx.x + 0)*iter_k*iter_j*(ne02/ncols2)) / gridDim.x;
@@ -1148,6 +1156,7 @@ static __global__ void flash_attn_mma_ext_f16(
     GGML_UNUSED(nb11); GGML_UNUSED(nb12); GGML_UNUSED(nb13); GGML_UNUSED(nb21);
     GGML_UNUSED(nb22); GGML_UNUSED(nb23); GGML_UNUSED(ne0); GGML_UNUSED(ne1);
     GGML_UNUSED(ne2); GGML_UNUSED(ne3);
+    GGML_UNUSED(sk_stride);
     NO_DEVICE_CODE;
 #endif // defined(INT8_MMA_AVAILABLE)
 }
@@ -1155,10 +1164,13 @@ static __global__ void flash_attn_mma_ext_f16(
 template<int D, int ncols1, int ncols2, int KQ_stride> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_mma_stream_k_fixup(
-        float * __restrict__ dst, const float2 * __restrict__ dst_fixup, const int ne01_full, const int ne02, const int ne11) {
+        float * __restrict__ dst, const float2 * __restrict__ dst_fixup, const int ne01_full, const int ne02, const int ne11,
+        const int nblocks_sk, const int sk_stride) {
     constexpr int ncols = ncols1*ncols2;
 
-    const int bidx0 = blockIdx.x;
+    const int bidx0 = gridDim.x < nblocks_sk
+        ? (int) (((int64_t(blockIdx.x) + 1) * nblocks_sk - 1) / gridDim.x)
+        : (int) blockIdx.x;
     const int j     = blockIdx.y;
     const int query_group = blockIdx.z / ncols2;
     const int c     = blockIdx.z % ncols2;
@@ -1166,18 +1178,18 @@ static __global__ void flash_attn_mma_stream_k_fixup(
     const int ne01 = gridDim.z > ncols2 ? min(ncols1, ne01_full - first_query) : ne01_full;
     if (gridDim.z > ncols2) {
         dst += int64_t(first_query)*ne02*D;
-        dst_fixup += int64_t(query_group)*gridDim.x*ncols*(2 + D/2);
+        dst_fixup += int64_t(query_group)*nblocks_sk*ncols*(2 + D/2);
     }
     const int jc    = j*ncols2 + c;
     const int tid   = threadIdx.x;
 
-    const float * dst_fixup_data = ((const float *) dst_fixup) + gridDim.x*(2*2*ncols);
+    const float * dst_fixup_data = ((const float *) dst_fixup) + nblocks_sk*(2*2*ncols);
 
-    const int iter_k = ne11 / FATTN_KQ_STRIDE;
+    const int iter_k = ne11 / sk_stride;
     const int iter_j = (ne01 + (ncols1 - 1)) / ncols1;
 
-    const int kbc0      = (int64_t(bidx0 + 0)*iter_k*iter_j*(ne02/ncols2)) / gridDim.x;
-    const int kbc0_stop = (int64_t(bidx0 + 1)*iter_k*iter_j*(ne02/ncols2)) / gridDim.x;
+    const int kbc0      = (int64_t(bidx0 + 0)*iter_k*iter_j*(ne02/ncols2)) / nblocks_sk;
+    const int kbc0_stop = (int64_t(bidx0 + 1)*iter_k*iter_j*(ne02/ncols2)) / nblocks_sk;
 
     const bool did_not_have_any_data   = kbc0 == kbc0_stop;
     const bool wrote_beginning_of_tile = kbc0 % iter_k == 0;
@@ -1213,7 +1225,7 @@ static __global__ void flash_attn_mma_stream_k_fixup(
     int bidx = bidx0 - 1;
     int kbc_stop = kbc0;
     while(true) {
-        const int kbc = bidx*iter_k*iter_j*(ne02/ncols2) / gridDim.x;
+        const int kbc = (int64_t(bidx)*iter_k*iter_j*(ne02/ncols2)) / nblocks_sk;
         if (kbc == kbc_stop) { // Did not have any data.
             bidx--;
             kbc_stop = kbc;
@@ -1222,7 +1234,7 @@ static __global__ void flash_attn_mma_stream_k_fixup(
 
         const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
 
-        const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
+        const float2 tmp = dst_fixup[(nblocks_sk + bidx)*ncols + jc];
 
         // Scale the current and new value accumulators depending on the max. values.
         const float max_val_new = fmaxf(max_val, tmp.x);
@@ -1501,13 +1513,36 @@ void launch_fattn_mma(
 
     const dim3 block_dim(warp_size, nwarps, 1);
     dim3 blocks_num;
+    int sk_stride = FATTN_KQ_STRIDE;
     if (stream_k) {
+        static const bool disable_fine_sk = []() {
+            const char * e = std::getenv("ESE_CUDA_DISABLE_FATTN_FINE_SK");
+            return e && e[0] && e[0] != '0';
+        }();
+
+        // For low-KV-head decode/spec-decode batches where 256-row Stream-K slices leave most SMs
+        // idle, subdivide Stream-K slices down to KQ_stride (32 for D=256, 64 for D<=128) and cap
+        // at 1 block/SM (nsm) so high-SMEM tiles run in a single full-SM wave with half the fixup work.
+        const bool use_fine_sk = !disable_fine_sk &&
+                                 KV_min_max.ptr == nullptr &&
+                                 Q->ne[1] <= 32 &&
+                                 partition_tiles < nsm &&
+                                 KQ_stride < FATTN_KQ_STRIDE &&
+                                 FATTN_KQ_STRIDE % KQ_stride == 0 &&
+                                 K->ne[1] % KQ_stride == 0;
+        if (use_fine_sk) {
+            sk_stride = KQ_stride;
+        }
+
         // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
-        const int max_blocks = !stable_batch && Q->ne[1] > 1 ? 2*nsm : nsm;
+        const int max_blocks = (!stable_batch && !use_fine_sk && Q->ne[1] > 1) ? 2*nsm : nsm;
         const int tiles_nwaves = (partition_tiles + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * partition_tiles / (max_blocks*tiles_nwaves);
 
-        const int nblocks_stream_k = max_blocks;
+        // Never launch more Stream-K blocks than total KQ iterations across all tiles:
+        // excess blocks sit idle (kbc0 == kbc0_stop) while inflating metadata and fixup overhead.
+        const int64_t total_iters = int64_t(K->ne[1] / sk_stride) * partition_tiles;
+        const int nblocks_stream_k = (int) std::min<int64_t>(max_blocks, std::max<int64_t>(partition_tiles, total_iters));
 
         //const bool use_stream_k = cc >= CC_ADA_LOVELACE || tiles_efficiency_percent < 75;
         //  On my RTX-4080 the above is slightly slower for PP. It would be useful to try and see what happens on Blackwell
@@ -1598,18 +1633,23 @@ void launch_fattn_mma(
         Q->nb[1], Q->nb[2], Q->nb[3],
         nb11, nb12, nb13,
         nb21, nb22, nb23,
-        KQV->ne[0], KQV->ne[1], KQV->ne[2], KQV->ne[3]
+        KQV->ne[0], KQV->ne[1], KQV->ne[2], KQV->ne[3],
+        sk_stride
     );
     CUDA_CHECK(cudaGetLastError());
 
     if (stream_k) {
         if (partition_tiles % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
+            const int nblocks_sk = (int) blocks_num.x;
+            // At most one block ends each tile when partition_tiles < nblocks_sk; index directly by tile.
+            const int fixup_x = (Q->ne[3] == 1 && partition_tiles < nblocks_sk) ? partition_tiles : nblocks_sk;
+            const int fixup_y = std::min<int>(ncols1, (int) Q->ne[1]);
             const dim3 block_dim_combine(D, 1, 1);
-            const dim3 blocks_num_combine = {blocks_num.x, ncols1, ncols2*blocks_num.y};
+            const dim3 blocks_num_combine = {(unsigned int) fixup_x, (unsigned int) fixup_y, ncols2*blocks_num.y};
 
             flash_attn_mma_stream_k_fixup<D, ncols1, ncols2, KQ_stride>
                 <<<blocks_num_combine, block_dim_combine, 0, main_stream>>>
-                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], K->ne[1]);
+                ((float *) KQV->data, dst_tmp_meta.ptr, Q->ne[1], Q->ne[2], K->ne[1], nblocks_sk, sk_stride);
         }
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(D, 1, 1);
@@ -1687,6 +1727,10 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 8, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 8, GGML_TYPE_Q4_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 8, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 8, GGML_TYPE_Q4_0)
+extern DECL_FATTN_MMA_F16_CASE_T(256, 2, 8, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 4, 8, GGML_TYPE_Q8_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 2, 8, GGML_TYPE_Q4_0);
+extern DECL_FATTN_MMA_F16_CASE_T(256, 4, 8, GGML_TYPE_Q4_0);
 
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 64,   8)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 80,   8)

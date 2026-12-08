@@ -113,6 +113,7 @@ gated_delta_net_cuda(const float * q,
                      const float * beta,
                      const float * curr_state,
                      float *       dst,
+                     float *       state_dst,
                      const int64_t H,
                      const int64_t n_tokens,
                      const int64_t n_seqs,
@@ -127,19 +128,19 @@ gated_delta_net_cuda(const float * q,
                      const int64_t sb3,
                      const int64_t rq1,
                      const int64_t rq3,
+                     const int     repeat_type,
                      const float   scale,
                      const int64_t n_tokens_dst,
                      const int64_t t_offset) {
     const int64_t h_idx    = blockIdx.x;
     const int64_t sequence = blockIdx.y;
-    const int     col      = threadIdx.x;  // each thread owns one column
+    const int     col      = threadIdx.x;  // each thread owns one value row
 
-    const int64_t iq1 = h_idx / rq1;
+    const int64_t iq1 = repeat_type == 0 ? h_idx / rq1 : h_idx % (H / rq1);
     const int64_t iq3 = sequence / rq3;
 
-    const int64_t attn_score_elems = S_v * H * n_tokens_dst * n_seqs;
     float *       attn_data        = dst;
-    float *       state            = dst + attn_score_elems;
+    float *       state            = state_dst;
 
     const int64_t state_offset = (sequence * H + h_idx) * S_v * S_v;
     state += state_offset;
@@ -154,9 +155,10 @@ gated_delta_net_cuda(const float * q,
 #else
     float s[S_v];
 #endif
+    // Canonical ESE DeltaNet state layout: state[value * S_v + key]
 #pragma unroll
     for (int i = 0; i < S_v; i++) {
-        s[i] = curr_state[i * S_v + col];
+        s[i] = curr_state[col * S_v + i];
     }
 
     for (int t = 0; t < n_tokens; t++) {
@@ -171,7 +173,7 @@ gated_delta_net_cuda(const float * q,
         const float beta_val = sigmoid_chunk(*beta_t);
 
         if constexpr (!KDA) {
-            const float g_val = expf(*g_t);
+            const float g_val = expf(fminf(*g_t, 50.0f));
 
             // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
             float kv_col = 0.0f;
@@ -188,7 +190,9 @@ gated_delta_net_cuda(const float * q,
             float attn_col = 0.0f;
 #pragma unroll
             for (int i = 0; i < S_v; i++) {
-                s[i] = g_val * s[i] + k_t[i] * delta_col;
+                float ns = g_val * s[i] + k_t[i] * delta_col;
+                ns = fminf(fmaxf(ns, -1e6f), 1e6f);
+                s[i] = ns;
                 attn_col += s[i] * q_t[i];
             }
 
@@ -198,7 +202,7 @@ gated_delta_net_cuda(const float * q,
             float kv_col = 0.0f;
 #pragma unroll
             for (int i = 0; i < S_v; i++) {
-                kv_col += expf(g_t[i]) * s[i] * k_t[i];
+                kv_col += expf(fminf(g_t[i], 50.0f)) * s[i] * k_t[i];
             }
 
             // delta[col] = (v[col] - kv[col]) * beta
@@ -209,7 +213,9 @@ gated_delta_net_cuda(const float * q,
             float attn_col = 0.0f;
 #pragma unroll
             for (int i = 0; i < S_v; i++) {
-                s[i] = expf(g_t[i]) * s[i] + k_t[i] * delta_col;
+                float ns = expf(fminf(g_t[i], 50.0f)) * s[i] + k_t[i] * delta_col;
+                ns = fminf(fmaxf(ns, -1e6f), 1e6f);
+                s[i] = ns;
                 attn_col += s[i] * q_t[i];
             }
 
@@ -219,10 +225,10 @@ gated_delta_net_cuda(const float * q,
         attn_data += S_v * H;
     }
 
-    // Write state back to global memory
+    // Write state back to global memory in canonical [key, value] layout
 #pragma unroll
     for (int i = 0; i < S_v; i++) {
-        state[i * S_v + col] = s[i];
+        state[col * S_v + i] = s[i];
     }
 }
 
@@ -239,12 +245,12 @@ template <bool KDA>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
-        float * dst_d,
+        float * dst_d, float * state_dst,
         int64_t S_v, int64_t H, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1, int64_t sq2, int64_t sq3,
         int64_t sv1, int64_t sv2, int64_t sv3,
         int64_t sb1, int64_t sb2, int64_t sb3,
-        int64_t rq1, int64_t rq3,
+        int64_t rq1, int64_t rq3, int repeat_type,
         float scale, cudaStream_t stream,
         int64_t n_tokens_dst = 0, int64_t t_offset = 0) {
 
@@ -262,27 +268,27 @@ static void launch_gated_delta_net(
             constexpr int sv = 32;
             size_t smem = calculate_smem(sv, cc);
             gated_delta_net_cuda<sv, KDA><<<grid_dims, block_dims, smem, stream>>>(
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_dst, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, rq1, rq3, scale, n_tokens_dst, t_offset);
+                sb1, sb2, sb3, rq1, rq3, repeat_type, scale, n_tokens_dst, t_offset);
             break;
         }
         case 64: {
             constexpr int sv = 64;
             size_t smem = calculate_smem(sv, cc);
             gated_delta_net_cuda<sv, KDA><<<grid_dims, block_dims, smem, stream>>>(
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_dst, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, rq1, rq3, scale, n_tokens_dst, t_offset);
+                sb1, sb2, sb3, rq1, rq3, repeat_type, scale, n_tokens_dst, t_offset);
             break;
         }
         case 128: {
             constexpr int sv = 128;
             size_t smem = calculate_smem(sv, cc);
             gated_delta_net_cuda<sv, KDA><<<grid_dims, block_dims, smem, stream>>>(
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_dst, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, rq1, rq3, scale, n_tokens_dst, t_offset);
+                sb1, sb2, sb3, rq1, rq3, repeat_type, scale, n_tokens_dst, t_offset);
             break;
         }
         default:
@@ -316,7 +322,7 @@ static __global__ void compute_kkt_cuda(float * Akk, float * Akq, const float * 
     int64_t sk1, int64_t sk2, int64_t sk3,
     int64_t sg1, int64_t sg2, int64_t sg3,
     int64_t sb1, int64_t sb2, int64_t sb3,
-    int64_t H_k,    // 2026-05-26 PATH C+D1 GQA fix: q/k have H_k heads, not H_v.
+    int64_t H_k, int64_t rq1, int repeat_type,
     float scale) {
 #if GDN_WMMA_AVAILABLE
 
@@ -324,9 +330,7 @@ static __global__ void compute_kkt_cuda(float * Akk, float * Akq, const float * 
     const int c_idx = blockIdx.y;
     const int s_idx = blockIdx.z;
 
-    // 2026-05-26 GQA: chunked grid is H_v blocks (one per v-head) but q/k only
-    // have H_k heads. Map v-head → q/k-head with modulo (ik_llama repeat_type=1).
-    const int hk_idx = h_idx % (int)H_k;
+    const int hk_idx = repeat_type == 0 ? h_idx / (int)rq1 : h_idx % (int)H_k;
 
     k    += hk_idx * sk1 + (CS * c_idx) * sk2 + s_idx * sk3;
     q    += hk_idx * sk1 + (CS * c_idx) * sk2 + s_idx * sk3;
@@ -469,15 +473,14 @@ static __global__ void compute_wu_cuda(
     const int64_t sb1, const int64_t sb2, const int64_t sb3,
     const int64_t sg1, const int64_t sg2, const int64_t sg3,
     const int64_t sd1, const int64_t sd2, const int64_t sd3,
-    const int64_t H_k) {
+    const int64_t H_k, const int64_t rq1, const int repeat_type) {
 #if GDN_WMMA_AVAILABLE
 
     const int h_idx = blockIdx.x;
     const int c_idx = blockIdx.y;
     const int s_idx = blockIdx.z;
 
-    // 2026-05-26 GQA: k has only H_k heads; map v-head → k-head via modulo.
-    const int hk_idx = h_idx % (int)H_k;
+    const int hk_idx = repeat_type == 0 ? h_idx / (int)rq1 : h_idx % (int)H_k;
 
     k       += hk_idx * sk1 + (CS * c_idx) * sk2 + s_idx * sk3;
     v       += h_idx * sv1 + (CS * c_idx) * sv2 + s_idx * sv3;
@@ -586,7 +589,7 @@ static __global__ void compute_state_fused_cuda(
     int64_t ng1, int64_t ng3,
     int64_t sd1, int64_t sd2, int64_t sd3,
     int64_t n_chunks, int64_t H,
-    int64_t H_k) {
+    int64_t H_k, int64_t rq1, int repeat_type) {
 #if GDN_WMMA_AVAILABLE
 
     constexpr int SP = BV + 1;
@@ -606,13 +609,14 @@ static __global__ void compute_state_fused_cuda(
     const int64_t hs  = (int64_t)s_idx * H + h_idx;
     const int v_start = v_block * BV;
 
+    // Canonical ESE DeltaNet state layout: state[value * K + key]
     const float * s_in = state_in + hs * K * K;
 #pragma unroll
     for (int i = 0; i < K * BV; i += blockDim.x) {
         const int i0 = i + tid;
         const int m = i0 % BV;
         const int k = i0 / BV;
-        smem_state[k * SP + m] = s_in[(v_start + m) + k * K];
+        smem_state[k * SP + m] = s_in[(v_start + m) * K + k];
     }
     __syncthreads();
 
@@ -674,8 +678,7 @@ static __global__ void compute_state_fused_cuda(
             vnew_ptr[(v_start + m) + t * K] = vd;
         }
 
-        // 2026-05-26 GQA fix: k_raw has H_k heads. compute_state_fused uses gridDim.y=H_v.
-        const int hk_idx = h_idx % (int)H_k;
+        const int hk_idx = repeat_type == 0 ? h_idx / (int)rq1 : h_idx % (int)H_k;
         const float * k_ch = k_raw + hk_idx * sk1 + s_idx * sk3 + c * (int64_t)CS * sk2;
         const float * g_ch = g_cs + h_idx * ng1 + s_idx * ng3 + c * CS;
         const float g_last = g_ch[CS - 1];
@@ -742,7 +745,7 @@ static __global__ void compute_state_fused_cuda(
         const int i0 = i + tid;
         const int m = i0 % BV;
         const int k = i0 / BV;
-        s_final[(v_start + m) + k * K] = smem_state[k * SP + m];
+        s_final[(v_start + m) * K + k] = smem_state[k * SP + m];
     }
 #endif // GDN_WMMA_AVAILABLE (compute_state_fused_cuda)
 }
@@ -759,7 +762,7 @@ static __global__ void compute_output_cuda(
     int64_t ng1, int64_t ng3,
     int64_t sd1, int64_t sd2, int64_t sd3,
     int64_t n_chunks, int64_t H, int64_t n_tokens,
-    int64_t H_k,
+    int64_t H_k, int64_t rq1, int repeat_type,
     float scale) {
 #if GDN_WMMA_AVAILABLE
 
@@ -773,8 +776,7 @@ static __global__ void compute_output_cuda(
     const float * chunk_vd = v_delta + h_idx * sd1 + c_idx * sd2 + s_idx * sd3;
     const float * chunk_akq = Akq + ((int64_t)s_idx * H * n_chunks + h_idx * n_chunks + c_idx) * CS * CS;
     const float * chunk_g = g_cs + h_idx * ng1 + s_idx * ng3 + c_idx * CS;
-    // 2026-05-26 GQA fix: q has H_k heads, not H_v. Map v-head → q-head via modulo.
-    const int hk_idx = h_idx % (int)H_k;
+    const int hk_idx = repeat_type == 0 ? h_idx / (int)rq1 : h_idx % (int)H_k;
     const float * q_base = q + hk_idx * sq1 + s_idx * sq3 + c_idx * (int64_t)CS * sq2;
     float * out_base = output + h_idx * S_v + s_idx * n_tokens * S_v * H + c_idx * (int64_t)CS * S_v * H;
 
@@ -951,10 +953,15 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t n_tail   = n_tokens - n_full;
     const int     n_chunks = n_full / CS;
 
+    const int     repeat_type = dst->op_params[0];
+    const ggml_tensor * src7  = dst->src[7];
+    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+    float *       state_dst   = src7 ? (float *)src7->data : dst_d + attn_score_elems;
+
     if (n_chunks == 0) {
-        launch_gated_delta_net<false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
+        launch_gated_delta_net<false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_dst,
             S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-            sb1, sb2, sb3, rq1, rq3, scale, ctx.stream());
+            sb1, sb2, sb3, rq1, rq3, repeat_type, scale, ctx.stream());
         return;
     }
 
@@ -983,7 +990,7 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         CUDA_SET_SHARED_MEMORY_LIMIT((compute_kkt_cuda<CS, 128>), kkt_smem_bytes);
         switch (S_v) {
             case 128:
-                compute_kkt_cuda<CS, 128><<<grid, block, kkt_smem_bytes, ctx.stream()>>>(Akk.get(), Akq.get(), k_d, q_d, gate_csum.get(), b_d, sq1, sq2, sq3, ng1, ng2, ng3, sg1, sg2, sg3, neq1, scale);
+                compute_kkt_cuda<CS, 128><<<grid, block, kkt_smem_bytes, ctx.stream()>>>(Akk.get(), Akq.get(), k_d, q_d, gate_csum.get(), b_d, sq1, sq2, sq3, ng1, ng2, ng3, sg1, sg2, sg3, neq1, rq1, repeat_type, scale);
                 break;
             default:
                 GGML_ABORT("Fatal error");
@@ -1038,27 +1045,28 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             sb1, sb2, sb3,
             ng1, ng2, ng3,
             sd1, sd2, sd3,
-            neq1);
+            neq1, rq1, repeat_type);
     }
 
     constexpr int BV = 32;
     ggml_cuda_pool_alloc<float> states(ctx.pool(), S_v * S_v * n_chunks * H * n_seqs);
-    ggml_cuda_pool_alloc<float> state_out(ctx.pool(), S_v * S_v * H * n_seqs);
+    ggml_cuda_pool_alloc<float> state_out(ctx.pool(), n_tail > 0 ? S_v * S_v * H * n_seqs : 0);
+    float * chunk_state_final = n_tail > 0 ? state_out.get() : state_dst;
 
     {
         constexpr int smem_bytes = (128 * (BV + 1) + (128 + 1) * CS + (BV + 1) * CS + 8 * 16 * 16) * sizeof(float);
         CUDA_SET_SHARED_MEMORY_LIMIT((compute_state_fused_cuda<128, BV, CS>), smem_bytes);
 
-        dim3 grid(128 / BV, H, n_seqs);  // (2, H, n_seqs)
+        dim3 grid(128 / BV, H, n_seqs);  // (4, H, n_seqs)
         compute_state_fused_cuda<128, BV, CS><<<grid, 256, smem_bytes, ctx.stream()>>>(
             k_d, v_new.get(), k_cd.get(), gate_csum.get(),
             s_d,
-            states.get(), state_out.get(),
+            states.get(), chunk_state_final,
             sq1, sq2, sq3,
             ng1, ng3,
             sd1, sd2, sd3,
             n_chunks, H,
-            neq1);
+            neq1, rq1, repeat_type);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1074,18 +1082,12 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             ng1, ng3,
             sd1, sd2, sd3,
             n_chunks, H, n_tokens,
-            neq1,
+            neq1, rq1, repeat_type,
             scale);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    if (n_tail == 0) {
-        const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
-        float * state_dst = dst_d + attn_score_elems;
-        CUDA_CHECK(cudaMemcpyAsync(state_dst, state_out.get(),
-            S_v * S_v * H * n_seqs * sizeof(float),
-            cudaMemcpyDeviceToDevice, ctx.stream()));
-    } else {
+    if (n_tail > 0) {
         const float * q_tail = q_d + n_full * sq2;
         const float * k_tail = k_d + n_full * sq2;
         const float * v_tail = v_d + n_full * sv2;
@@ -1093,9 +1095,9 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const float * b_tail = b_d + n_full * sb2;
 
         launch_gated_delta_net<false>(q_tail, k_tail, v_tail, g_tail, b_tail,
-            state_out.get(), dst_d,
+            state_out.get(), dst_d, state_dst,
             S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-            sb1, sb2, sb3, rq1, rq3, scale, ctx.stream(),
+            sb1, sb2, sb3, rq1, rq3, repeat_type, scale, ctx.stream(),
             n_tokens, n_full);
     }
 }

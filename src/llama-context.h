@@ -241,6 +241,9 @@ struct llama_kv_cache {
         std::vector<float> qwen4exp_prefix_logits;
         std::vector<int32_t> qwen4exp_prefix_tokens;
         std::vector<uint8_t> qwen4exp_prefix_active;
+        std::vector<uint8_t> qwen4exp_prefix_argmax_only;
+        llama_seq_id qwen4exp_prefix_logits_in_ctx_seq = -1;
+        int32_t qwen4exp_prefix_logits_in_ctx_n = 0;
         bool has_qwen4exp_prefix() const {
             return !qwen4exp_prefix_ssm.empty() || !qwen4exp_prefix_state.empty();
         }
@@ -361,6 +364,9 @@ struct llama_kv_cache {
             qwen4exp_prefix_logits.clear();
             qwen4exp_prefix_tokens.clear();
             qwen4exp_prefix_active.clear();
+            qwen4exp_prefix_argmax_only.clear();
+            qwen4exp_prefix_logits_in_ctx_seq = -1;
+            qwen4exp_prefix_logits_in_ctx_n = 0;
             per_step_ssm.clear();
             per_step_conv.clear();
             per_step_max_allocated = 0;
@@ -845,6 +851,8 @@ struct llama_context {
     // Latest completed output for each Qwen sequence, separate from global batch outputs.
     std::vector<float> qwen4exp_last_logits;
     std::vector<llama_pos> qwen4exp_last_logit_pos;
+    llama_seq_id qwen4exp_last_logits_deferred_seq = -1;
+    int32_t qwen4exp_last_logits_deferred_row = 0;
     struct ggml_tensor * inp_qwen4exp_prefix_columns = nullptr; // I32 fixed PLE prefix gather indices
     struct ggml_tensor * inp_qwen4exp_ple = nullptr; // F32 [n_embd, n_tokens] staged 16x160 PLE rows
     struct ggml_tensor * inp_qwen4exp_qsa_tail = nullptr; // I32 [compress_ratio-1, n_tokens]
@@ -936,6 +944,16 @@ struct llama_context {
     bool active_expert_decode = false;
     int32_t mtp_step_idx = 0;
     int32_t mtp_n_heads = 0;
+    bool mtp_argmax_only = false;
+    bool mtp_argmax_valid = false;
+    int32_t mtp_argmax_token = 0;
+    struct ggml_tensor * mtp_argmax_tensor = nullptr;
+    bool target_argmax_only = false;
+    bool target_argmax_valid = false;
+    bool target_argmax_synced = false;
+    std::vector<int32_t> target_argmax_tokens;
+    struct ggml_tensor * target_argmax_tensor = nullptr;
+    std::vector<uint8_t> qwen4exp_last_logits_argmax_only;
 
     void reset_scheduler();
     bool can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash);

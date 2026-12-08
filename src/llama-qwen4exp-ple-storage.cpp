@@ -825,18 +825,31 @@ void dequantize_iq4_nl_leases(
 struct row_store::impl {
     using owner_vector = reader_vector<std::weak_ptr<ticket::state>>;
     impl(
-            std::shared_ptr<const llama_expert_cache::source> source,
+            std::shared_ptr<const llama_expert_cache::source> source_in,
             std::function<read_span(uint64_t)> locator,
-            size_t row_bytes,
+            size_t row_bytes_in,
             size_t worker_count,
             uint64_t row_cache_bytes,
             size_t max_source_batch_width)
-        : metadata(std::make_shared<reader_metadata>()),
-          reader(std::move(source), worker_count, row_cache_bytes, max_source_batch_width),
-          cache(row_cache_bytes, row_bytes),
+        : source(source_in),
+          row_bytes(row_bytes_in),
+          metadata(std::make_shared<reader_metadata>()),
+          reader(std::move(source_in), worker_count, row_cache_bytes, max_source_batch_width),
+          cache(row_cache_bytes, row_bytes_in),
           locate(std::move(locator)),
           owners(reader_allocator<std::pair<const uint64_t,owner_vector>>(metadata)) {}
 
+    std::shared_ptr<const llama_expert_cache::source> source;
+    size_t row_bytes = 0;
+    std::atomic<uint64_t> direct_batches{0};
+    std::atomic<uint64_t> direct_logical_reads{0};
+    std::atomic<uint64_t> direct_logical_bytes{0};
+    std::atomic<uint64_t> direct_source_reads{0};
+    std::atomic<uint64_t> direct_source_bytes{0};
+    static constexpr size_t fast_cache_slots = 65536;
+    mutable std::mutex fast_cache_mutex;
+    std::vector<uint64_t> fast_cache_keys;
+    std::vector<uint8_t> fast_cache_data;
     std::shared_ptr<reader_metadata> metadata;
     async_reader reader;
     bounded_block_cache cache;
@@ -962,6 +975,118 @@ row_store::ticket row_store::submit(uint64_t owner, const uint64_t * data, size_
     return ticket(std::move(state));
 }
 
+bool row_store::read_direct_mmap(const uint64_t * global_rows, size_t count, float * output, size_t output_count) {
+    if (!impl_ || !impl_->source || impl_->source->backend() != llama_expert_cache::read_backend::mmap) {
+        return false;
+    }
+    if (count == 0) {
+        return output_count == 0;
+    }
+    if (global_rows == nullptr || output == nullptr || output_count == 0 || (output_count % count) != 0) {
+        throw std::invalid_argument("qwen4exp PLE direct mmap output geometry is invalid");
+    }
+    const size_t values_per_row = output_count / count;
+    const size_t row_bytes = impl_->row_bytes;
+    const bool use_fast_cache = row_bytes > 0 && row_bytes <= 128;
+
+    static constexpr size_t stack_rows = 64;
+    uint8_t stack_buf[stack_rows * 128];
+    llama_expert_cache::source::read_request stack_reqs[stack_rows];
+    size_t stack_miss_idx[stack_rows];
+    uint64_t stack_miss_keys[stack_rows];
+
+    std::vector<uint8_t> heap_buf;
+    std::vector<llama_expert_cache::source::read_request> heap_reqs;
+    std::vector<size_t> heap_miss_idx;
+    std::vector<uint64_t> heap_miss_keys;
+
+    uint8_t * raw_buf = stack_buf;
+    llama_expert_cache::source::read_request * reqs = stack_reqs;
+    size_t * miss_idx = stack_miss_idx;
+    uint64_t * miss_keys = stack_miss_keys;
+    if (count > stack_rows || row_bytes > 128) {
+        heap_buf.resize(count * row_bytes);
+        heap_reqs.resize(count);
+        heap_miss_idx.resize(count);
+        heap_miss_keys.resize(count);
+        raw_buf = heap_buf.data();
+        reqs = heap_reqs.data();
+        miss_idx = heap_miss_idx.data();
+        miss_keys = heap_miss_keys.data();
+    }
+
+    auto hash_slot = [](uint64_t key) -> size_t {
+        return size_t((key * 11400714819323198485ULL) >> (64 - 16));
+    };
+
+    uint64_t logical_bytes = 0;
+    uint64_t source_bytes = 0;
+    size_t n_miss = 0;
+
+    if (use_fast_cache) {
+        std::lock_guard<std::mutex> lock(impl_->fast_cache_mutex);
+        if (impl_->fast_cache_keys.empty()) {
+            impl_->fast_cache_keys.assign(impl::fast_cache_slots, UINT64_MAX);
+            impl_->fast_cache_data.resize(impl::fast_cache_slots * row_bytes);
+        }
+        uint64_t * keys = impl_->fast_cache_keys.data();
+        uint8_t * data = impl_->fast_cache_data.data();
+
+        for (size_t index = 0; index < count; ++index) {
+            const uint64_t row_id = global_rows[index];
+            const size_t slot = hash_slot(row_id);
+            if (keys[slot] == row_id) {
+                std::memcpy(raw_buf + index * row_bytes, data + slot * row_bytes, row_bytes);
+                logical_bytes += row_bytes;
+            } else {
+                const auto extent = impl_->locate(row_id);
+                if (extent.length != row_bytes) {
+                    throw std::runtime_error("qwen4exp PLE direct row size mismatch");
+                }
+                reqs[n_miss] = {extent.offset, raw_buf + index * row_bytes, row_bytes};
+                miss_idx[n_miss] = index;
+                miss_keys[n_miss] = row_id;
+                ++n_miss;
+                logical_bytes += row_bytes;
+                source_bytes += row_bytes;
+            }
+        }
+        if (n_miss > 0) {
+            impl_->source->read_many_small(reqs, n_miss);
+            for (size_t m = 0; m < n_miss; ++m) {
+                const uint64_t row_id = miss_keys[m];
+                const size_t slot = hash_slot(row_id);
+                keys[slot] = row_id;
+                std::memcpy(data + slot * row_bytes, raw_buf + miss_idx[m] * row_bytes, row_bytes);
+            }
+        }
+    } else {
+        for (size_t index = 0; index < count; ++index) {
+            const auto extent = impl_->locate(global_rows[index]);
+            if (extent.length != row_bytes) {
+                throw std::runtime_error("qwen4exp PLE direct row size mismatch");
+            }
+            reqs[index] = {extent.offset, raw_buf + index * row_bytes, row_bytes};
+            logical_bytes += row_bytes;
+            source_bytes += row_bytes;
+        }
+        n_miss = count;
+        impl_->source->read_many_small(reqs, count);
+    }
+
+    for (size_t index = 0; index < count; ++index) {
+        qwen4exp_ple_dequantize_iq4_nl(
+            raw_buf + index * row_bytes, row_bytes, output + index * values_per_row, values_per_row);
+    }
+
+    impl_->direct_batches.fetch_add(1, std::memory_order_relaxed);
+    impl_->direct_logical_reads.fetch_add(count, std::memory_order_relaxed);
+    impl_->direct_logical_bytes.fetch_add(logical_bytes, std::memory_order_relaxed);
+    impl_->direct_source_reads.fetch_add(n_miss, std::memory_order_relaxed);
+    impl_->direct_source_bytes.fetch_add(source_bytes, std::memory_order_relaxed);
+    return true;
+}
+
 size_t row_store::cancel_owner(uint64_t owner) {
     std::lock_guard<std::mutex> lock(impl_->owners_mutex);
     size_t cancelled = 0;
@@ -986,7 +1111,19 @@ bool row_store::set_metadata_allocation_budget(uint64_t bytes) {
 }
 
 row_store_stats row_store::stats() const {
-    return {impl_->reader.stats(), impl_->cache.stats(),
+    auto read_stats = impl_->reader.stats();
+    const uint64_t db = impl_->direct_batches.load(std::memory_order_relaxed);
+    const uint64_t dlr = impl_->direct_logical_reads.load(std::memory_order_relaxed);
+    const uint64_t dlb = impl_->direct_logical_bytes.load(std::memory_order_relaxed);
+    const uint64_t dsr = impl_->direct_source_reads.load(std::memory_order_relaxed);
+    const uint64_t dsb = impl_->direct_source_bytes.load(std::memory_order_relaxed);
+    read_stats.submitted_batches += db;
+    read_stats.logical_reads += dlr;
+    read_stats.logical_bytes += dlb;
+    read_stats.source_reads += dsr;
+    read_stats.source_bytes += dsb;
+    read_stats.source_batches += db;
+    return {read_stats, impl_->cache.stats(),
             provider_metadata_snapshot(impl_->owners_mutex, impl_->owners, impl_->metadata)};
 }
 

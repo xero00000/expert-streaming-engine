@@ -202,6 +202,7 @@ qwen4exp_ple_sequence_state::qwen4exp_ple_sequence_state(
         target.tokens.insert(entry.second.tokens.begin(), entry.second.tokens.end());
         target.hasher = entry.second.hasher;
         target.max_position = entry.second.max_position;
+        target.monotonic_positions = entry.second.monotonic_positions;
     }
 }
 
@@ -216,6 +217,8 @@ void qwen4exp_ple_sequence_state::swap(qwen4exp_ple_sequence_state & other) noex
     std::swap(config_, other.config_);
     memory_.swap(other.memory_);
     sequences_.swap(other.sequences_);
+    staged_sequences_.swap(other.staged_sequences_);
+    staged_tokens_.swap(other.staged_tokens_);
 }
 
 llama_memory::allocation_stats qwen4exp_ple_sequence_state::memory_stats() const {
@@ -246,13 +249,111 @@ std::array<uint64_t, 16> qwen4exp_ple_sequence_state::accept(
     return state.hasher.accept(token_id);
 }
 
-void qwen4exp_ple_sequence_state::rebuild(sequence & state) {
-    state.hasher.reset();
-    state.max_position = -1;
-    for (const auto & entry : state.tokens) {
-        (void) state.hasher.accept(entry.second.second);
-        state.max_position = std::max(state.max_position, entry.second.first);
+void qwen4exp_ple_sequence_state::stage_begin(size_t expected_tokens) {
+    if (!staged_tokens_.empty() || !staged_sequences_.empty()) {
+        stage_abort();
     }
+    if (expected_tokens > staged_tokens_.capacity()) {
+        staged_tokens_.reserve(expected_tokens);
+    }
+}
+
+std::array<uint64_t, 16> qwen4exp_ple_sequence_state::stage_accept(
+        int32_t seq_id, int64_t position, uint32_t token_id, bool allow_coincident) {
+    if (position < 0 || position == std::numeric_limits<int64_t>::max())
+        throw std::invalid_argument("qwen4exp PLE token position is invalid");
+    bool already_tracked = false;
+    for (const auto & entry : staged_sequences_) {
+        if (entry.seq_id == seq_id) {
+            already_tracked = true;
+            break;
+        }
+    }
+    auto it = sequences_.find(seq_id);
+    const bool existed = (it != sequences_.end());
+    if (!already_tracked) {
+        if (existed) {
+            staged_sequences_.push_back({
+                seq_id, false, it->second.hasher, it->second.max_position, it->second.monotonic_positions
+            });
+        } else {
+            staged_sequences_.push_back({seq_id, true, qwen4exp_ple_hasher(config_), -1, true});
+        }
+    }
+    if (!existed) {
+        try {
+            it = sequences_.try_emplace(seq_id, config_, memory_).first;
+        } catch (...) {
+            if (!already_tracked) staged_sequences_.pop_back();
+            throw;
+        }
+    }
+    sequence & state = it->second;
+    if (allow_coincident ? (position < state.max_position) : (position <= state.max_position))
+        throw std::invalid_argument("qwen4exp PLE new token position must follow retained positions");
+    if (!state.tokens.empty() && state.tokens.rbegin()->first >= std::numeric_limits<int64_t>::max() - 1)
+        throw std::invalid_argument("qwen4exp PLE chronological order overflows");
+    const int64_t order = state.tokens.empty() ? position : state.tokens.rbegin()->first + 1;
+    staged_tokens_.reserve(staged_tokens_.size() + 1);
+    state.tokens.emplace(order, token_entry{position, token_id});
+    staged_tokens_.emplace_back(seq_id, order);
+    state.max_position = position;
+    return state.hasher.accept(token_id);
+}
+
+void qwen4exp_ple_sequence_state::stage_commit() noexcept {
+    staged_tokens_.clear();
+    staged_sequences_.clear();
+}
+
+void qwen4exp_ple_sequence_state::stage_abort() noexcept {
+    for (auto it = staged_tokens_.rbegin(); it != staged_tokens_.rend(); ++it) {
+        auto seq = sequences_.find(it->first);
+        if (seq != sequences_.end()) {
+            seq->second.tokens.erase(it->second);
+        }
+    }
+    for (auto it = staged_sequences_.rbegin(); it != staged_sequences_.rend(); ++it) {
+        if (it->created) {
+            sequences_.erase(it->seq_id);
+        } else {
+            auto seq = sequences_.find(it->seq_id);
+            if (seq != sequences_.end()) {
+                seq->second.hasher = it->prev_hasher;
+                seq->second.max_position = it->prev_max_position;
+                seq->second.monotonic_positions = it->prev_monotonic_positions;
+            }
+        }
+    }
+    staged_tokens_.clear();
+    staged_sequences_.clear();
+}
+
+void qwen4exp_ple_sequence_state::rebuild_hasher(sequence & state) {
+    // qwen4exp_ple_hasher only depends on the last <= 2 tokens in chronological order.
+    state.hasher.reset();
+    if (state.tokens.empty()) return;
+    auto last = std::prev(state.tokens.end());
+    if (last != state.tokens.begin()) {
+        auto prev = std::prev(last);
+        (void) state.hasher.accept(prev->second.second);
+    }
+    (void) state.hasher.accept(last->second.second);
+}
+
+void qwen4exp_ple_sequence_state::rebuild(sequence & state) {
+    state.max_position = -1;
+    state.monotonic_positions = true;
+    int64_t prev_pos = -1;
+    for (const auto & entry : state.tokens) {
+        const int64_t pos = entry.second.first;
+        if (prev_pos >= 0 && pos < prev_pos) {
+            state.monotonic_positions = false;
+        }
+        prev_pos = pos;
+        state.max_position = std::max(state.max_position, pos);
+    }
+    rebuild_hasher(state);
 }
 
 void qwen4exp_ple_sequence_state::remove(int32_t seq_id, int64_t p0, int64_t p1) {
@@ -263,6 +364,25 @@ void qwen4exp_ple_sequence_state::remove(int32_t seq_id, int64_t p0, int64_t p1)
         if (seq_id >= 0 && it->first != seq_id) { ++it; continue; }
         auto & state = it->second;
         bool changed = false;
+        if (state.monotonic_positions && p1 == std::numeric_limits<int64_t>::max()) {
+            // Fast path for suffix truncation (e.g. speculative rollback): O(removed) + O(1) hasher rebuild.
+            while (!state.tokens.empty()) {
+                auto last = std::prev(state.tokens.end());
+                if (last->second.first < p0) break;
+                state.tokens.erase(last);
+                changed = true;
+            }
+            if (state.tokens.empty()) {
+                it = sequences_.erase(it);
+            } else {
+                if (changed) {
+                    state.max_position = state.tokens.rbegin()->second.first;
+                    rebuild_hasher(state);
+                }
+                ++it;
+            }
+            continue;
+        }
         for (auto token = state.tokens.begin(); token != state.tokens.end();) {
             const auto position = token->second.first;
             if (p0 <= position && position < p1) { token = state.tokens.erase(token); changed = true; }
@@ -329,11 +449,18 @@ void qwen4exp_ple_sequence_state::add(int32_t seq_id, int64_t p0, int64_t p1, in
         auto & state = seq->second;
         bool removed = false;
         state.max_position = -1;
+        state.monotonic_positions = true;
+        int64_t prev_pos = -1;
         for (auto entry = state.tokens.begin(); entry != state.tokens.end();) {
             auto & pos = entry->second.first;
             if (p0 <= pos && pos < p1) pos += delta;
             if (pos < 0) { entry = state.tokens.erase(entry); removed = true; }
-            else { state.max_position = std::max(state.max_position, pos); ++entry; }
+            else {
+                if (prev_pos >= 0 && pos < prev_pos) state.monotonic_positions = false;
+                prev_pos = pos;
+                state.max_position = std::max(state.max_position, pos);
+                ++entry;
+            }
         }
         if (state.tokens.empty()) seq = sequences_.erase(seq);
         else { if (removed) rebuild(state); ++seq; }
@@ -348,9 +475,13 @@ void qwen4exp_ple_sequence_state::divide(int32_t seq_id, int64_t p0, int64_t p1,
     for (auto & seq : sequences_) {
         if (seq_id >= 0 && seq.first != seq_id) continue;
         seq.second.max_position = -1;
+        seq.second.monotonic_positions = true;
+        int64_t prev_pos = -1;
         for (auto & entry : seq.second.tokens) {
             auto & pos = entry.second.first;
             if (p0 <= pos && pos < p1) pos /= divisor;
+            if (prev_pos >= 0 && pos < prev_pos) seq.second.monotonic_positions = false;
+            prev_pos = pos;
             seq.second.max_position = std::max(seq.second.max_position, pos);
         }
     }

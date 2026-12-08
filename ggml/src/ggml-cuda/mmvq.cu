@@ -13,7 +13,8 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
         const char * src0_dd_u, const char * src0_dd_g, const char * src1_ddq_i, float * dst_dd_i, const char * ids_data,
         const void * bias_u, const void * bias_g,
         const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
-        const int64_t src1_padded_row_size, ggml_unary_op unary_op, float limit, cudaStream_t stream) {
+        const int64_t src1_padded_row_size, ggml_unary_op unary_op, float limit, cudaStream_t stream,
+        int n_tokens_moe = 0, uint64_t nb1_tok = 0, uint64_t nb2_tok = 0, uint64_t ids_nb1 = 0) {
 
     const int64_t row_diff = row_high - row_low;
 
@@ -53,7 +54,11 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
                    /* ids_nb0  */ uint64_t(ids_nb0),
                    /* bias_nb1 */ uint64_t(bias_nb1),
                    /* unary_op */ unary_op,
-                   /* limit    */ limit > 1e-6f ? limit : INFINITY
+                   /* limit    */ limit > 1e-6f ? limit : INFINITY,
+                   /* n_tokens_moe */ n_tokens_moe,
+                   /* nb1_tok  */ nb1_tok,
+                   /* nb2_tok  */ nb2_tok,
+                   /* ids_nb1  */ ids_nb1
     };
 
     switch (type) {
@@ -336,18 +341,123 @@ void ggml_cuda_op_fused_mul_mat_vec_q_id(ggml_backend_cuda_context & ctx,
 
     const int64_t ne0 = dst->ne[0];
 
+    static const bool scalar_fused_vectors = [] {
+        const char * value = std::getenv("ESE_CUDA_FUSED_BATCH_VECTOR");
+        return value && strcmp(value, "1") == 0;
+    }();
+    const bool dense_scalar = dense_batch && (scalar_fused_vectors || !ggml_cuda_mmvq_moe_batched_supported(src0->type));
+
     ggml_cuda_op_mul_mat_vec_q_impl(ctx, src0->type,
-        ne00, ne0, dense_batch ? src1->ne[1] : dst->ne[2],
-        dense_batch ? 0 : src0->nb[2],
-        dense_batch ? ggml_row_size(GGML_TYPE_Q8_1, src1_padded_row_size) : src1->nb[2],
-        dense_batch ? dst->nb[1] : dst->nb[2],
+        ne00, ne0, dense_scalar ? src1->ne[1] : dst->ne[2],
+        dense_scalar ? 0 : src0->nb[2],
+        dense_scalar ? ggml_row_size(GGML_TYPE_Q8_1, src1_padded_row_size) : src1->nb[2],
+        dense_scalar ? dst->nb[1] : dst->nb[2],
         ids ? ids->nb[0] : 0, bias_u ? bias_u->nb[1] : 0,
         src0_dd_u, src0_dd_g, src1_ddq_i, dst_dd_i, ids ? (const char *)ids->data : nullptr,
         bias_u ? bias_u->data : nullptr, bias_g ? bias_g->data : nullptr,
-        row_low, row_high, dense_batch ? 1 : src1_ncols,
+        row_low, row_high, dense_scalar ? 1 : src1_ncols,
         src1_padded_row_size, unary_op, limit, stream);
 
     GGML_UNUSED(src1_ddf_i);
+}
+
+bool ggml_cuda_mmvq_moe_batched_supported(ggml_type src0_type) {
+    switch (src0_type) {
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q6_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void ggml_cuda_op_mul_mat_vec_q_id_batched(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+    const ggml_tensor * bias,
+    const char * src0_dd_i, const char * src1_ddq_i, float * dst_dd_i,
+    int64_t n_tokens, int64_t nb12, int64_t nb1_tok, int64_t nb2, int64_t nb2_tok,
+    int64_t src1_padded_row_size, cudaStream_t stream) {
+
+    GGML_ASSERT(ggml_cuda_mmvq_moe_batched_supported(src0->type));
+    GGML_ASSERT(src1->ne[0] % QK8_1 == 0);
+    GGML_ASSERT(n_tokens >= 1 && n_tokens <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(ids != nullptr);
+
+    if (bias) {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32);
+        GGML_ASSERT(bias->ne[0] == dst->ne[0]);
+        GGML_ASSERT(bias->ne[2] == 1 && bias->ne[3] == 1);
+    }
+
+    ggml_cuda_op_mul_mat_vec_q_impl(ctx, src0->type,
+        src0->ne[0], dst->ne[0], ids->ne[0],
+        src0->nb[2], nb12, nb2, ids->nb[0], bias ? bias->nb[1] : 0,
+        src0_dd_i, nullptr, src1_ddq_i, dst_dd_i, (const char *)ids->data,
+        bias ? bias->data : nullptr, nullptr,
+        0, src0->ne[1], 1, src1_padded_row_size,
+        GGML_UNARY_OP_COUNT, 0.0f, stream,
+        (int)n_tokens, (uint64_t)nb1_tok, (uint64_t)nb2_tok, (uint64_t)ids->nb[1]);
+}
+
+void ggml_cuda_op_fused_mul_mat_vec_q_id_batched(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+    const ggml_tensor * bias_u, const ggml_tensor * bias_g,
+    const char * src0_dd_u, const char * src0_dd_g, const char * src1_ddq_i, float * dst_dd_i,
+    int64_t n_tokens, int64_t nb1_tok, int64_t nb2, int64_t nb2_tok,
+    int64_t src1_padded_row_size, ggml_unary_op unary_op, float limit, cudaStream_t stream) {
+
+    GGML_ASSERT(ggml_cuda_mmvq_moe_batched_supported(src0->type));
+    GGML_ASSERT(src1->ne[0] % QK8_1 == 0);
+    GGML_ASSERT(n_tokens >= 1 && n_tokens <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(ids != nullptr);
+    GGML_ASSERT(src0_dd_u && src0_dd_g);
+    if (!bias_u && !bias_g) {
+        GGML_ASSERT(unary_op == GGML_UNARY_OP_SILU ||
+                    unary_op == GGML_UNARY_OP_RELU ||
+                    unary_op == GGML_UNARY_OP_GELU ||
+                    unary_op == GGML_UNARY_OP_SWIGLU_OAI);
+    } else {
+        GGML_ASSERT(unary_op == GGML_UNARY_OP_SWIGLU_OAI);
+        GGML_ASSERT(bias_u && bias_g && bias_u->data && bias_g->data);
+        GGML_ASSERT(bias_u->nb[1] == bias_g->nb[1]);
+        GGML_ASSERT(bias_u->ne[0] == dst->ne[0] && bias_g->ne[0] == dst->ne[0]);
+    }
+
+    ggml_cuda_op_mul_mat_vec_q_impl(ctx, src0->type,
+        src0->ne[0], dst->ne[0], ids->ne[0],
+        src0->nb[2], 0, nb2, ids->nb[0], bias_u ? bias_u->nb[1] : 0,
+        src0_dd_u, src0_dd_g, src1_ddq_i, dst_dd_i, (const char *)ids->data,
+        bias_u ? bias_u->data : nullptr, bias_g ? bias_g->data : nullptr,
+        0, src0->ne[1], 1, src1_padded_row_size,
+        unary_op, limit, stream,
+        (int)n_tokens, (uint64_t)nb1_tok, (uint64_t)nb2_tok, (uint64_t)ids->nb[1]);
 }
 
 

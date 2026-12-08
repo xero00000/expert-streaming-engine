@@ -2867,6 +2867,14 @@ extern "C" {
             struct ggml_tensor  * res,
             struct ggml_tensor  * comb);
 
+    GGML_API struct ggml_tensor * ggml_hc_post_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * res,
+            float                 gate_scale_in,
+            float                 gate_scale_out);
+
     GGML_API struct ggml_tensor * ggml_mask_to_index(
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
