@@ -3441,6 +3441,40 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.cache_ram_n_min = std::stoi(argv[i]);
         return true;
     }
+    if (arg == "--flash-kv-dir") {
+        CHECK_ARG
+        params.flash_kv_dir = argv[i];
+        return true;
+    }
+    if (arg == "--flash-kv-ram-mib") {
+        CHECK_ARG
+        params.flash_kv_ram_mib = std::stoull(argv[i]);
+        params.flash_kv_ram_explicit = true;
+        return true;
+    }
+    if (arg == "--flash-kv-disk-mib") {
+        CHECK_ARG
+        params.flash_kv_disk_mib = std::stoull(argv[i]);
+        return true;
+    }
+    if (arg == "--flash-kv-page-tokens") {
+        CHECK_ARG
+        params.flash_kv_page_tokens = uint32_t(std::stoul(argv[i]));
+        return true;
+    }
+    if (arg == "--flash-kv-queue-depth") {
+        CHECK_ARG
+        params.flash_kv_queue_depth = uint32_t(std::stoul(argv[i]));
+        return true;
+    }
+    if (arg == "--flash-kv-no-persist") {
+        params.flash_kv_persist = false;
+        return true;
+    }
+    if (arg == "--flash-kv-no-direct") {
+        params.flash_kv_direct_io = false;
+        return true;
+    }
     if (arg == "--pos") {
         CHECK_ARG
         params.i_pos = std::stoi(argv[i]);
@@ -3643,6 +3677,13 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-cram, --cache-ram N",          "set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)",params.cache_ram_mib });
     options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable (default: %.2f).",params.cache_ram_similarity });
     options.push_back({ "*",           "-cram-n-min N, --cache-ram-n-min N",           "minimum number of the cached tokens that triggers prompt cache (default: %d).", params.cache_ram_n_min });
+    options.push_back({ "*",           "       --flash-kv-dir PATH",       "enable ESE FlashKV 4 KiB-aligned NVMe paged KV prefix cache in PATH" });
+    options.push_back({ "*",           "       --flash-kv-ram-mib N",     "ESE FlashKV warm RAM page pool size in MiB (default: 2048 when --flash-kv-dir is set)" });
+    options.push_back({ "*",           "       --flash-kv-disk-mib N",    "ESE FlashKV NVMe pool capacity in MiB (default: %llu)", (unsigned long long) params.flash_kv_disk_mib });
+    options.push_back({ "*",           "       --flash-kv-page-tokens N", "ESE FlashKV tokens per KV page (default: %u)", params.flash_kv_page_tokens });
+    options.push_back({ "*",           "       --flash-kv-queue-depth N", "ESE FlashKV NVMe io_uring target queue depth (default: %u)", params.flash_kv_queue_depth });
+    options.push_back({ "*",           "       --flash-kv-no-persist",    "do not reload/save flashkv.index across restarts" });
+    options.push_back({ "*",           "       --flash-kv-no-direct",     "disable O_DIRECT for ESE FlashKV NVMe pool" });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
     options.push_back({ "*",           "-ub,   --ubatch-size N",        "physical maximum batch size (default: %d)", params.n_ubatch });

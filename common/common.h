@@ -630,6 +630,16 @@ struct gpt_params {
     int32_t cache_ram_n_min = 0;     // min number of tokens required to save in the ram
     float cache_ram_similarity = 0.5f; // similarity of tokens to cached tokens
 
+    // ESE FlashKV 3-tier paged NVMe/Pinned-RAM KV prefix store
+    std::string flash_kv_dir = "";         // empty => disabled unless flash_kv_ram_mib > 0
+    uint64_t flash_kv_ram_mib = 0;         // 0 => default 2048 when flash_kv_dir is set, disabled otherwise
+    uint64_t flash_kv_disk_mib = 16384;    // cold NVMe pool capacity in MiB
+    uint32_t flash_kv_page_tokens = 16;    // tokens per 4 KiB-aligned KV page
+    uint32_t flash_kv_queue_depth = 32;    // NVMe io_uring target queue depth
+    bool flash_kv_persist = true;          // persist flashkv.index across restarts
+    bool flash_kv_direct_io = true;        // prefer O_DIRECT + btrfs NOCOW
+    bool flash_kv_ram_explicit = false;    // set when --flash-kv-ram-mib was passed explicitly
+
     // batched-bench params
     bool is_pp_shared = false;
 

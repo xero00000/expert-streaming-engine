@@ -1268,6 +1268,70 @@ extern "C" {
     // reports the new active graph/KV geometry.
     LLAMA_API bool llama_kv_cache_resize(struct llama_context * ctx, uint32_t size);
 
+    // ESE FlashKV: 4 KiB-aligned 3-tier paged KV prefix store (VRAM <-> Pinned RAM <-> NVMe io_uring).
+    struct llama_flash_kv_params {
+        const char * dir;             // NVMe pool directory (NULL or "" for RAM-only paged cache)
+        uint64_t     ram_mib;         // warm RAM page pool in MiB (default: 2048)
+        uint64_t     disk_mib;        // cold NVMe pool in MiB (default: 16384)
+        uint32_t     page_tokens;     // tokens per KV page (default: 16)
+        uint32_t     queue_depth;     // NVMe io_uring target queue depth (default: 32)
+        uint32_t     staging_mib;     // double-buffered pinned staging MiB (default: 64)
+        bool         persist_index;   // persist flashkv.index across restarts (default: true)
+        bool         use_direct_io;   // prefer O_DIRECT + btrfs NOCOW (default: true)
+        bool         verify_crc;      // CRC32C verify NVMe page reads (default: true)
+    };
+
+    struct llama_flash_kv_stats {
+        bool     enabled;
+        bool     nvme_enabled;
+        bool     direct_io_active;
+        bool     nocow_enabled;
+        bool     staging_cuda_pinned;
+        uint32_t page_tokens;
+        uint64_t page_stride_bytes;
+        uint64_t ram_capacity_pages;
+        uint64_t ram_resident_pages;
+        uint64_t disk_capacity_pages;
+        uint64_t disk_resident_pages;
+        uint64_t ram_hits;
+        uint64_t disk_hits;
+        uint64_t pages_saved;
+        uint64_t pages_dedup_skipped;
+        uint64_t pages_restored;
+        uint64_t tokens_restored;
+        uint64_t restore_calls;
+        uint64_t save_calls;
+        uint64_t restore_total_ns;
+        uint64_t save_d2h_total_ns;
+        uint64_t nvme_read_bytes;
+        uint64_t nvme_write_bytes;
+        uint64_t nvme_read_ns;
+        uint64_t nvme_write_ns;
+        uint64_t crc_errors;
+        uint64_t pending_writes;
+    };
+
+    LLAMA_API struct llama_flash_kv_params llama_flash_kv_default_params(void);
+    LLAMA_API bool     llama_flash_kv_init(struct llama_context * ctx, struct llama_flash_kv_params params);
+    LLAMA_API void     llama_flash_kv_free(struct llama_context * ctx);
+    LLAMA_API bool     llama_flash_kv_is_enabled(const struct llama_context * ctx);
+    LLAMA_API uint32_t llama_flash_kv_page_tokens(const struct llama_context * ctx);
+    LLAMA_API size_t   llama_flash_kv_save_seq(
+            struct llama_context * ctx,
+            llama_seq_id           seq_id,
+            const llama_token    * tokens,
+            size_t                 n_tokens);
+    LLAMA_API bool     llama_flash_kv_restore_prefix(
+            struct llama_context * ctx,
+            llama_seq_id           seq_id,
+            const llama_token    * tokens,
+            size_t                 n_tokens,
+            size_t                 max_restore_tokens,
+            size_t                 vram_matched_tokens,
+            size_t               * out_restored_tokens);
+    LLAMA_API void     llama_flash_kv_flush(struct llama_context * ctx);
+    LLAMA_API bool     llama_flash_kv_get_stats(const struct llama_context * ctx, struct llama_flash_kv_stats * out);
+
     struct llama_expert_cache_transaction;
     typedef struct llama_expert_cache_transaction * llama_expert_cache_transaction_t;
 

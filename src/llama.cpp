@@ -35,6 +35,7 @@
 #include "llama-quantize.h"
 #include "llama-kv-padding.h"
 #include "llama-kv-tier-policy.h"
+#include "llama-flash-kv.h"
 #include "llama-mapped-draft.h"
 #include "llama-qwen4exp-ple.h"
 #include "llama-qwen4exp-ple-storage.h"
@@ -1891,6 +1892,9 @@ void llama_context::set_mtp_n_heads(int32_t value) {
 }
 
 llama_context::~llama_context() {
+    if (flash_kv) {
+        llama_flash_kv_free(this);
+    }
     if (qwen4exp_ple_store || qwen4exp_ple_row_store) {
         qwen4exp_ple_storage::two_tier_store_stats stats = {};
         if (qwen4exp_ple_store) {
@@ -16097,7 +16101,12 @@ llama_kv_cache_transaction_t llama_kv_cache_prepare_resize(
 
 bool llama_kv_cache_transaction_publish(llama_kv_cache_transaction_t transaction) {
     try {
-        return transaction != nullptr && transaction->publish();
+        const bool ok = transaction != nullptr && transaction->publish();
+        if (ok && transaction->ctx != nullptr && transaction->ctx->flash_kv) {
+            // KV buffers/types changed; retire stale tensor bindings cleanly.
+            llama_flash_kv_free(transaction->ctx);
+        }
+        return ok;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: publication exception: %s\n", __func__, err.what());
     } catch (...) {
@@ -16185,6 +16194,425 @@ bool llama_kv_cache_resize(struct llama_context * ctx, uint32_t size) {
         LLAMA_LOG_ERROR("%s: unknown exception while constructing target layer map\n", __func__);
     }
     return false;
+}
+
+// ============================================================================
+// ESE FlashKV C API
+// ============================================================================
+
+struct llama_flash_kv_params llama_flash_kv_default_params(void) {
+    struct llama_flash_kv_params p = {};
+    p.dir           = nullptr;
+    p.ram_mib       = 2048;
+    p.disk_mib      = 16384;
+    p.page_tokens   = 16;
+    p.queue_depth   = 32;
+    p.staging_mib   = 64;
+    p.persist_index = true;
+    p.use_direct_io = true;
+    p.verify_crc    = true;
+    return p;
+}
+
+static ggml_backend_t llama_flash_kv_find_backend(const struct llama_context * ctx, const struct ggml_tensor * tensor) {
+    if (!ctx || !tensor || !tensor->buffer) return nullptr;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tensor->buffer);
+    for (ggml_backend_t bk : ctx->backends) {
+        if (bk && ggml_backend_get_default_buffer_type(bk) == buft) {
+            return bk;
+        }
+    }
+    for (ggml_backend_t bk : ctx->backends) {
+        if (bk && ggml_backend_supports_buft(bk, buft)) {
+            return bk;
+        }
+    }
+    return nullptr;
+}
+
+static uint64_t llama_flash_kv_model_fingerprint(const struct llama_context * ctx) {
+    const auto & m = ctx->model;
+    const auto & h = m.hparams;
+    const auto & c = ctx->cparams;
+    auto mix = [](uint64_t a, uint64_t b) -> uint64_t {
+        uint64_t z = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    uint64_t fp = 0x464B564D4F44454CULL;
+    fp = mix(fp, uint64_t(m.arch));
+    fp = mix(fp, uint64_t(m.ftype));
+    fp = mix(fp, uint64_t(h.n_vocab));
+    fp = mix(fp, uint64_t(h.n_layer));
+    fp = mix(fp, uint64_t(h.n_embd));
+    fp = mix(fp, uint64_t(h.n_head()));
+    fp = mix(fp, uint64_t(h.n_head_kv()));
+    fp = mix(fp, uint64_t(h.n_rot));
+    fp = mix(fp, uint64_t(h.n_lora_kv));
+    fp = mix(fp, uint64_t(h.n_swa));
+    fp = mix(fp, uint64_t(c.flash_attn ? 1 : 0));
+    fp = mix(fp, uint64_t(c.mla_attn));
+    fp = mix(fp, uint64_t(c.k_cache_hadamard ? 1 : 0));
+    fp = mix(fp, uint64_t(c.v_cache_hadamard ? 1 : 0));
+    uint32_t fb_bits = 0, fs_bits = 0;
+    std::memcpy(&fb_bits, &c.rope_freq_base, sizeof(fb_bits));
+    std::memcpy(&fs_bits, &c.rope_freq_scale, sizeof(fs_bits));
+    fp = mix(fp, (uint64_t(fb_bits) << 32) | fs_bits);
+    if (!m.name.empty()) {
+        fp = mix(fp, uint64_t(llama_flash_kv::crc32c(m.name.data(), m.name.size())));
+    }
+    fp = mix(fp, llama_model_n_params(&m));
+    fp = mix(fp, llama_model_size(&m));
+    return fp;
+}
+
+bool llama_flash_kv_init(struct llama_context * ctx, struct llama_flash_kv_params params) {
+    if (!ctx) return false;
+    llama_flash_kv_free(ctx);
+
+    const auto & kv = ctx->kv_self;
+    const auto & hparams = ctx->model.hparams;
+
+    if (kv.v_trans) {
+        LLAMA_LOG_WARN("%s: FlashKV requires non-transposed V cache (enable Flash Attention `-fa 1`)\n", __func__);
+        return false;
+    }
+    if (kv.any_compacted()) {
+        LLAMA_LOG_WARN("%s: FlashKV is not supported with `--swa-compress` compacted SWA rings\n", __func__);
+        return false;
+    }
+    if (kv.recurrent || ctx->model.arch == LLM_ARCH_OPENPANGU || ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+        LLAMA_LOG_WARN("%s: FlashKV is not enabled for this architecture's private cache layout\n", __func__);
+        return false;
+    }
+
+    const uint32_t page_tokens = params.page_tokens > 0 ? params.page_tokens : 16u;
+    llama_flash_kv::kv_layout lay;
+    lay.model_fingerprint = llama_flash_kv_model_fingerprint(ctx);
+    lay.page_tokens = page_tokens;
+
+    for (ggml_backend_t bk : ctx->backends) {
+        if (bk && bk != ctx->backend_cpu) {
+            lay.split_backends.push_back(bk);
+        }
+    }
+
+    const uint32_t n_layer = uint32_t(kv.k_l.size());
+    const uint32_t kv_lora_rank = hparams.n_lora_kv;
+    const uint32_t n_embd_head_qk_rope = hparams.n_rot;
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const bool is_std_conv = il < (uint32_t) hparams.n_layer &&
+                hparams.is_recurrent(il) && !hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0;
+        if (kv.k_l[il] != nullptr) {
+            if (is_std_conv) {
+                const uint32_t row_b = uint32_t(ggml_row_size(kv.k_l[il]->type, kv.k_l[il]->ne[0]));
+                lay.recurrent_bindings.push_back({
+                    kv.k_l[il], llama_flash_kv_find_backend(ctx, kv.k_l[il]), il, 1u, row_b, 0u
+                });
+            } else {
+                const size_t k_row = (ctx->cparams.mla_attn == 0)
+                    ? ggml_row_size(kv.k_l[il]->type, kv.k_l[il]->ne[0]) * hparams.n_head_kv(il)
+                    : ggml_row_size(kv.k_l[il]->type, kv_lora_rank + n_embd_head_qk_rope);
+                lay.kv_bindings.push_back({
+                    kv.k_l[il], llama_flash_kv_find_backend(ctx, kv.k_l[il]),
+                    il, 0u, uint32_t(k_row), kv.rows(int(il)), 0u
+                });
+            }
+        }
+        if (il < kv.v_l.size() && kv.v_l[il] != nullptr) {
+            const size_t v_row = ggml_row_size(kv.v_l[il]->type, kv.v_l[il]->ne[0] / kv.rows(int(il)));
+            lay.kv_bindings.push_back({
+                kv.v_l[il], llama_flash_kv_find_backend(ctx, kv.v_l[il]),
+                il, 1u, uint32_t(v_row), kv.rows(int(il)), 0u
+            });
+        }
+        if (il < kv.kr_l.size() && kv.kr_l[il] != nullptr) {
+            const size_t kr_row = ggml_row_size(kv.kr_l[il]->type, kv.kr_l[il]->ne[0]);
+            lay.kv_bindings.push_back({
+                kv.kr_l[il], llama_flash_kv_find_backend(ctx, kv.kr_l[il]),
+                il, 2u, uint32_t(kr_row), kv.rows(int(il)), 0u
+            });
+        }
+        if (il < kv.s_l.size() && kv.s_l[il] != nullptr) {
+            const uint32_t s_row = uint32_t(ggml_row_size(kv.s_l[il]->type, kv.s_l[il]->ne[0]));
+            lay.recurrent_bindings.push_back({
+                kv.s_l[il], llama_flash_kv_find_backend(ctx, kv.s_l[il]), il, 0u, s_row, 0u
+            });
+        }
+    }
+
+    if (lay.kv_bindings.empty()) {
+        LLAMA_LOG_WARN("%s: model has no attention KV bindings for FlashKV\n", __func__);
+        return false;
+    }
+
+    lay.finalize();
+
+    llama_flash_kv::kv_store_config cfg;
+    cfg.dir               = params.dir ? std::string(params.dir) : std::string();
+    cfg.ram_budget_bytes  = params.ram_mib << 20;
+    cfg.disk_budget_bytes = params.disk_mib << 20;
+    cfg.page_tokens       = page_tokens;
+    cfg.queue_depth       = params.queue_depth > 0 ? params.queue_depth : 32u;
+    cfg.staging_mib       = params.staging_mib > 0 ? params.staging_mib : 64u;
+    cfg.persist_index     = params.persist_index;
+    cfg.use_direct_io     = params.use_direct_io;
+    cfg.verify_crc        = params.verify_crc;
+    cfg.backend           = llama_flash_kv::io_backend::auto_select;
+
+    try {
+        ctx->flash_kv = std::make_unique<llama_flash_kv::kv_page_store>(cfg, std::move(lay));
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to initialize FlashKV: %s\n", __func__, err.what());
+        ctx->flash_kv.reset();
+        return false;
+    }
+
+    const auto st = ctx->flash_kv->stats();
+    LLAMA_LOG_INFO("%s: enabled (dir=%s, page_tokens=%u, page_stride=%.1f KiB, "
+                   "ram=%llu pages [%.0f MiB], disk=%llu pages [%.0f MiB], persisted=%llu pages, "
+                   "io=%s direct=%d nocow=%d fixed_file=%d fixed_buf=%d staging_pinned=%d, hybrid=%d)\n",
+            __func__,
+            cfg.dir.empty() ? "<ram-only>" : cfg.dir.c_str(),
+            st.page_tokens,
+            double(st.page_stride_bytes) / 1024.0,
+            (unsigned long long) st.ram_capacity_pages,
+            double(st.ram_capacity_pages * st.page_stride_bytes) / (1024.0 * 1024.0),
+            (unsigned long long) st.disk_capacity_pages,
+            double(st.disk_capacity_pages * st.page_stride_bytes) / (1024.0 * 1024.0),
+            (unsigned long long) st.disk_resident_pages,
+            llama_flash_kv::io_backend_name(st.io.active_backend),
+            int(st.io.direct_io_active),
+            int(st.io.nocow_enabled),
+            int(st.io.fixed_file_reg),
+            int(st.io.fixed_bufs_reg),
+            int(st.staging_cuda_pinned),
+            int(ctx->flash_kv->layout().has_recurrent()));
+    return true;
+}
+
+void llama_flash_kv_free(struct llama_context * ctx) {
+    if (!ctx || !ctx->flash_kv) return;
+    const auto st = ctx->flash_kv->stats();
+    if (st.save_calls > 0 || st.restore_calls > 0) {
+        LLAMA_LOG_INFO("llama_flash_kv_stats: {\"ram_hits\":%" PRIu64 ",\"disk_hits\":%" PRIu64
+                ",\"pages_saved\":%" PRIu64 ",\"pages_dedup\":%" PRIu64
+                ",\"pages_restored\":%" PRIu64 ",\"tokens_restored\":%" PRIu64
+                ",\"restore_ms\":%.2f,\"save_d2h_ms\":%.2f"
+                ",\"nvme_read_bytes\":%" PRIu64 ",\"nvme_write_bytes\":%" PRIu64
+                ",\"crc_errors\":%" PRIu64 "}\n",
+                st.ram_hits, st.disk_hits, st.pages_saved, st.pages_dedup_skipped,
+                st.pages_restored, st.tokens_restored,
+                double(st.restore_total_ns) / 1e6, double(st.save_d2h_total_ns) / 1e6,
+                st.io.read_bytes, st.io.write_bytes, st.crc_errors);
+    }
+    ctx->flash_kv.reset();
+}
+
+bool llama_flash_kv_is_enabled(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->flash_kv != nullptr;
+}
+
+uint32_t llama_flash_kv_page_tokens(const struct llama_context * ctx) {
+    return (ctx && ctx->flash_kv) ? ctx->flash_kv->layout().page_tokens : 0u;
+}
+
+size_t llama_flash_kv_save_seq(
+        struct llama_context * ctx,
+        llama_seq_id           seq_id,
+        const llama_token    * tokens,
+        size_t                 n_tokens) {
+    if (!ctx || !ctx->flash_kv || !tokens || seq_id < 0) return 0;
+    const auto & lay = ctx->flash_kv->layout();
+    const uint32_t pt = lay.page_tokens;
+    if (n_tokens < pt) return 0;
+
+    auto & kv = ctx->kv_self;
+    if (kv.do_copy || kv.do_defrag || kv.has_shift) {
+        llama_kv_cache_update(ctx);
+    }
+
+    std::vector<uint32_t> cell_indices(n_tokens, UINT32_MAX);
+    llama_pos max_pos_in_seq = -1;
+    for (uint32_t c = 0; c < kv.size; ++c) {
+        const auto & cell = kv.cells[c];
+        if (!cell.has_seq_id(seq_id) || cell.pos < 0) continue;
+        if (cell.pos > max_pos_in_seq) max_pos_in_seq = cell.pos;
+        if (size_t(cell.pos) < n_tokens) {
+            cell_indices[size_t(cell.pos)] = c;
+        }
+    }
+
+    size_t valid_tokens = 0;
+    while (valid_tokens < n_tokens && cell_indices[valid_tokens] != UINT32_MAX) {
+        ++valid_tokens;
+    }
+    const size_t full_tokens = (valid_tokens / pt) * pt;
+    if (full_tokens < pt) return 0;
+
+    int32_t recurrent_slot = -1;
+    if (lay.has_recurrent()) {
+        if (valid_tokens == n_tokens && (n_tokens % pt) == 0 &&
+                max_pos_in_seq == llama_pos(n_tokens - 1) &&
+                uint32_t(seq_id) < kv.size) {
+            const llama_seq_id src_slot = kv.cells[seq_id].src;
+            if (llama_kv_qnext_seq_id_in_range(kv, src_slot)) {
+                recurrent_slot = int32_t(src_slot);
+            }
+        }
+    }
+
+    return ctx->flash_kv->save_from_tensors(
+            tokens, full_tokens, cell_indices.data(), 0u, recurrent_slot);
+}
+
+bool llama_flash_kv_restore_prefix(
+        struct llama_context * ctx,
+        llama_seq_id           seq_id,
+        const llama_token    * tokens,
+        size_t                 n_tokens,
+        size_t                 max_restore_tokens,
+        size_t                 vram_matched_tokens,
+        size_t               * out_restored_tokens) {
+    if (out_restored_tokens) *out_restored_tokens = vram_matched_tokens;
+    if (!ctx || !ctx->flash_kv || !tokens || seq_id < 0) return false;
+
+    const auto & lay = ctx->flash_kv->layout();
+    const uint32_t pt = lay.page_tokens;
+    const size_t limit = std::min(n_tokens, max_restore_tokens);
+    if (limit < pt) return false;
+
+    auto match = ctx->flash_kv->match_prefix(tokens, limit, 0u);
+    const size_t matched_tokens = size_t(match.matched_pages) * pt;
+    if (matched_tokens <= vram_matched_tokens || matched_tokens == 0) {
+        return false;
+    }
+
+    auto & kv = ctx->kv_self;
+    if (kv.do_copy || kv.do_defrag || kv.has_shift) {
+        llama_kv_cache_update(ctx);
+    }
+
+    uint32_t start_page = 0;
+    if (!lay.has_recurrent() && vram_matched_tokens >= pt) {
+        start_page = uint32_t(vram_matched_tokens / pt);
+        const llama_pos keep_tokens = llama_pos(size_t(start_page) * pt);
+        llama_kv_cache_seq_rm(kv, seq_id, keep_tokens, -1);
+    } else {
+        llama_kv_cache_seq_rm(kv, seq_id, -1, -1);
+    }
+
+    uint32_t delta_tokens = uint32_t(match.matched_pages - start_page) * pt;
+    if (delta_tokens == 0) return false;
+
+    auto try_alloc = [&](uint32_t n_alloc, uint32_t pos_base) -> bool {
+        llama_batch batch = llama_batch_init(int32_t(n_alloc), 0, 1);
+        batch.n_tokens = int32_t(n_alloc);
+        for (uint32_t i = 0; i < n_alloc; ++i) {
+            batch.token[i]     = -1;
+            batch.pos[i]       = llama_pos(pos_base + i);
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = seq_id;
+        }
+        const bool ok = llama_kv_cache_find_slot(kv, batch);
+        llama_batch_free(batch);
+        return ok;
+    };
+
+    const uint32_t pos_base = start_page * pt;
+    if (!try_alloc(delta_tokens, pos_base)) {
+        llama_kv_cache_defrag(kv);
+        llama_kv_cache_update(ctx);
+        if (!try_alloc(delta_tokens, pos_base)) {
+            return false;
+        }
+    }
+
+    const uint32_t dst_cell_base = kv.head;
+    if (kv.qwen4exp_ordered) {
+        for (uint32_t i = 0; i < delta_tokens; ++i) {
+            kv.cells[dst_cell_base + i].qwen4exp_order = int64_t(pos_base + i);
+        }
+    }
+
+    int32_t recurrent_slot = -1;
+    if (lay.has_recurrent()) {
+        if (!llama_kv_qnext_seq_id_in_range(kv, seq_id) || uint32_t(seq_id) >= kv.size) {
+            llama_kv_cache_seq_rm(kv, seq_id, llama_pos(pos_base), -1);
+            return false;
+        }
+        kv.cells[seq_id].src = seq_id;
+        recurrent_slot = int32_t(seq_id);
+    }
+
+    llama_spec_ckpt_discard_seq(ctx, seq_id);
+
+    if (!ctx->flash_kv->restore_to_tensors(match, start_page, dst_cell_base, recurrent_slot)) {
+        llama_kv_cache_seq_rm(kv, seq_id, llama_pos(pos_base), -1);
+        return false;
+    }
+
+    // Mark QSA pooled block keys stale so the next graph pools restored kr_l blocks.
+    if (!kv.kp_l.empty()) {
+        ctx->qsa_pooled_stale = true;
+    }
+
+    // Reconstruct Qwen4Exp PLE rolling n-gram token history directly from restored tokens.
+    if (ctx->model.arch == LLM_ARCH_QWEN4EXP && ctx->qwen4exp_ple_sequences) {
+        std::vector<qwen4exp_ple_sequence_state::history_entry> ple_hist(matched_tokens);
+        for (size_t i = 0; i < matched_tokens; ++i) {
+            ple_hist[i] = { int64_t(i), int64_t(i), uint32_t(tokens[i]) };
+        }
+        ctx->qwen4exp_ple_sequences->restore_history(int32_t(seq_id), ple_hist);
+    }
+
+    if (out_restored_tokens) {
+        *out_restored_tokens = matched_tokens;
+    }
+    return true;
+}
+
+void llama_flash_kv_flush(struct llama_context * ctx) {
+    if (ctx && ctx->flash_kv) {
+        ctx->flash_kv->flush();
+    }
+}
+
+bool llama_flash_kv_get_stats(const struct llama_context * ctx, struct llama_flash_kv_stats * out) {
+    if (!out) return false;
+    std::memset(out, 0, sizeof(*out));
+    if (!ctx || !ctx->flash_kv) return false;
+    const auto st = ctx->flash_kv->stats();
+    out->enabled              = true;
+    out->nvme_enabled         = st.nvme_enabled;
+    out->direct_io_active     = st.io.direct_io_active;
+    out->nocow_enabled        = st.io.nocow_enabled;
+    out->staging_cuda_pinned  = st.staging_cuda_pinned;
+    out->page_tokens          = st.page_tokens;
+    out->page_stride_bytes    = st.page_stride_bytes;
+    out->ram_capacity_pages   = st.ram_capacity_pages;
+    out->ram_resident_pages   = st.ram_resident_pages;
+    out->disk_capacity_pages  = st.disk_capacity_pages;
+    out->disk_resident_pages  = st.disk_resident_pages;
+    out->ram_hits             = st.ram_hits;
+    out->disk_hits            = st.disk_hits;
+    out->pages_saved          = st.pages_saved;
+    out->pages_dedup_skipped  = st.pages_dedup_skipped;
+    out->pages_restored       = st.pages_restored;
+    out->tokens_restored      = st.tokens_restored;
+    out->restore_calls        = st.restore_calls;
+    out->save_calls           = st.save_calls;
+    out->restore_total_ns     = st.restore_total_ns;
+    out->save_d2h_total_ns    = st.save_d2h_total_ns;
+    out->nvme_read_bytes      = st.io.read_bytes;
+    out->nvme_write_bytes     = st.io.write_bytes;
+    out->nvme_read_ns         = st.io.read_ns;
+    out->nvme_write_ns        = st.io.write_ns;
+    out->crc_errors           = st.crc_errors;
+    out->pending_writes       = st.pending_writes;
+    return true;
 }
 
 enum class llama_expert_cache_transaction_state : uint8_t {

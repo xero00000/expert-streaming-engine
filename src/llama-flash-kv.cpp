@@ -16,11 +16,15 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#if defined(__SSE4_2__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <nmmintrin.h>
-#define FLASH_KV_HAVE_HW_CRC32C 1
+#define FLASH_KV_HAVE_RUNTIME_SSE42 1
 #else
-#define FLASH_KV_HAVE_HW_CRC32C 0
+#define FLASH_KV_HAVE_RUNTIME_SSE42 0
 #endif
 
 namespace llama_flash_kv {
@@ -331,38 +335,77 @@ struct index_lru {
     }
 };
 
-} // namespace
-
-uint32_t crc32c(const void * data, size_t len, uint32_t seed) {
+#if FLASH_KV_HAVE_RUNTIME_SSE42
+__attribute__((target("sse4.2")))
+static uint32_t crc32c_hw_sse42(const void * data, size_t len, uint32_t seed) {
     const uint8_t * p = static_cast<const uint8_t *>(data);
-    uint32_t crc = ~seed;
-#if FLASH_KV_HAVE_HW_CRC32C
-    uint64_t crc64 = crc;
+    uint64_t crc = uint32_t(~seed);
+    while (len >= 32) {
+        uint64_t v0, v1, v2, v3;
+        std::memcpy(&v0, p,      8);
+        std::memcpy(&v1, p + 8,  8);
+        std::memcpy(&v2, p + 16, 8);
+        std::memcpy(&v3, p + 24, 8);
+        crc = _mm_crc32_u64(crc, v0);
+        crc = _mm_crc32_u64(crc, v1);
+        crc = _mm_crc32_u64(crc, v2);
+        crc = _mm_crc32_u64(crc, v3);
+        p += 32;
+        len -= 32;
+    }
     while (len >= 8) {
         uint64_t v;
-        std::memcpy(&v, p, sizeof(v));
-        crc64 = _mm_crc32_u64(crc64, v);
+        std::memcpy(&v, p, 8);
+        crc = _mm_crc32_u64(crc, v);
         p += 8;
         len -= 8;
     }
-    crc = uint32_t(crc64);
+    uint32_t crc32 = uint32_t(crc);
     while (len >= 4) {
         uint32_t v;
-        std::memcpy(&v, p, sizeof(v));
-        crc = _mm_crc32_u32(crc, v);
+        std::memcpy(&v, p, 4);
+        crc32 = _mm_crc32_u32(crc32, v);
         p += 4;
         len -= 4;
     }
     while (len > 0) {
-        crc = _mm_crc32_u8(crc, *p++);
+        crc32 = _mm_crc32_u8(crc32, *p++);
         --len;
     }
-#else
+    return ~crc32;
+}
+#endif
+
+// Split a large contiguous sidecar buffer into 256 KiB QD=32 io_requests to saturate NVMe.
+static void append_chunked_io(
+        std::vector<io_request> & out,
+        uint64_t base_offset,
+        uint8_t * base_buf,
+        uint64_t total_bytes,
+        uint32_t chunk_bytes = 262144u) {
+    uint64_t pos = 0;
+    while (pos < total_bytes) {
+        const uint32_t len = uint32_t(std::min<uint64_t>(chunk_bytes, total_bytes - pos));
+        out.push_back({ base_offset + pos, base_buf + pos, len });
+        pos += len;
+    }
+}
+
+} // namespace
+
+uint32_t crc32c(const void * data, size_t len, uint32_t seed) {
+#if FLASH_KV_HAVE_RUNTIME_SSE42
+    static const bool has_sse42 = __builtin_cpu_supports("sse4.2");
+    if (has_sse42) {
+        return crc32c_hw_sse42(data, len, seed);
+    }
+#endif
+    const uint8_t * p = static_cast<const uint8_t *>(data);
+    uint32_t crc = ~seed;
     const uint32_t * tbl = crc32c_table();
     for (size_t i = 0; i < len; ++i) {
         crc = tbl[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
     }
-#endif
     return ~crc;
 }
 
@@ -492,6 +535,8 @@ struct kv_page_store::impl {
     //   NVMe io_uring -> nvme_stage[c&1] -> CPU repack -> dma_stage[c&1] -> Multi-GPU Async H2D
     pinned_buffer nvme_stage[2];
     pinned_buffer dma_stage[2];
+    // Pre-allocated CUDA-pinned staging for hybrid recurrent sidecars (avoids cudaHostAlloc on hot path!)
+    pinned_buffer sidecar_dma_stage;
     uint32_t      chunk_max_pages = 1;
     std::mutex    transfer_mutex; // serializes staging buffer use across concurrent slots
 
@@ -541,6 +586,9 @@ struct kv_page_store::impl {
             nvme_stage[b] = pinned_buffer(stage_bytes, true);
             dma_stage[b]  = pinned_buffer(stage_bytes, true);
         }
+        if (lay.has_recurrent() && lay.sidecar_stride_bytes > 0) {
+            sidecar_dma_stage = pinned_buffer(size_t(lay.sidecar_stride_bytes), true);
+        }
 
         // 2. Allocate Warm RAM slab (4 KiB-aligned; CUDA-pinned directly if <= 256 MiB for fast init).
         if (cfg.ram_budget_bytes >= lay.page_stride_bytes) {
@@ -551,6 +599,11 @@ struct kv_page_store::impl {
             const size_t ram_bytes = size_t(n_ram_slots) * size_t(lay.page_stride_bytes);
             const bool pin_ram = (ram_bytes <= (256ULL << 20));
             ram_arena = pinned_buffer(ram_bytes, pin_ram);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            if (!pin_ram && ram_arena) {
+                ::madvise(ram_arena.data(), ram_arena.size(), MADV_HUGEPAGE);
+            }
+#endif
             ram_meta.resize(n_ram_slots);
             ram_free.reserve(n_ram_slots);
             for (uint32_t i = n_ram_slots; i > 0; --i) {
@@ -803,11 +856,10 @@ struct kv_page_store::impl {
             reqs.clear();
             for (const auto & j : batch) {
                 if (j.is_sidecar) {
-                    reqs.push_back({
-                        disk_sidecar_offset(j.disk_slot),
-                        j.sidecar_buf->data(),
-                        uint32_t(lay.sidecar_stride_bytes),
-                    });
+                    append_chunked_io(reqs,
+                            disk_sidecar_offset(j.disk_slot),
+                            j.sidecar_buf->data(),
+                            lay.sidecar_stride_bytes);
                 } else {
                     reqs.push_back({
                         disk_page_offset(j.disk_slot),
@@ -1165,7 +1217,7 @@ struct kv_page_store::impl {
         }
 
         // Save recurrent sidecar snapshot at the final full page boundary for hybrid models.
-        if (lay.has_recurrent() && recurrent_seq_slot >= 0) {
+        if (lay.has_recurrent() && recurrent_seq_slot >= 0 && sidecar_dma_stage) {
             const page_key end_key = keys[total_pages - 1];
             bool need_sidecar = false;
             {
@@ -1173,16 +1225,22 @@ struct kv_page_store::impl {
                 need_sidecar = !has_sidecar_locked(end_key);
             }
             if (need_sidecar) {
-                auto sc_buf = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), true);
+                // D2H into pre-allocated CUDA-pinned sidecar_dma_stage (zero cudaHostAlloc on hot path!),
+                // then copy into a cheap 4 KiB-aligned host buffer for RAM cache & async NVMe write-behind.
                 touched.clear();
                 for (const auto & rb : lay.recurrent_bindings) {
                     recurrent_get_async(rb, recurrent_seq_slot,
-                            sc_buf->data() + size_t(rb.sidecar_offset),
+                            sidecar_dma_stage.data() + size_t(rb.sidecar_offset),
                             split_scratch, touched);
                 }
                 for (auto * bk : touched) {
                     ggml_backend_synchronize(bk);
                 }
+                auto sc_buf = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), false);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                ::madvise(sc_buf->data(), sc_buf->size(), MADV_HUGEPAGE);
+#endif
+                std::memcpy(sc_buf->data(), sidecar_dma_stage.data(), size_t(lay.recurrent_payload_bytes));
                 admit_sidecar(end_key, std::move(sc_buf));
             }
         }
@@ -1301,9 +1359,47 @@ struct kv_page_store::impl {
             }
         };
 
+        // Look up hybrid recurrent sidecar BEFORE starting KV chunk loop so cold NVMe
+        // sidecar reads overlap directly with KV page GPU H2D DMA!
+        std::shared_ptr<pinned_buffer> sc_ram_buf;
+        uint32_t sc_disk_slot = UINT32_MAX;
+        page_key sc_end_key;
+        std::vector<io_request> sc_nvme_reqs;
+        io_batch_handle sc_nvme_handle;
+        if (lay.has_recurrent() && recurrent_seq_slot >= 0) {
+            sc_end_key = match.keys[match.matched_pages - 1];
+            std::lock_guard<std::mutex> lock(index_mutex);
+            auto rit = ram_sidecars.find(sc_end_key);
+            if (rit != ram_sidecars.end()) {
+                sc_ram_buf = rit->second;
+            } else {
+                auto dit = disk_sidecar_index.find(sc_end_key);
+                if (dit != disk_sidecar_index.end() && disk_sidecar_meta[dit->second].committed) {
+                    sc_disk_slot = dit->second;
+                    disk_sidecar_lru.touch_mru(sc_disk_slot);
+                }
+            }
+        }
+
         // Kick off lookahead NVMe read for chunk 0 immediately!
         if (!chunks.empty()) {
             submit_chunk_nvme(0);
+        }
+        // If hybrid sidecar is cold on NVMe and only 1 KV chunk exists, kick it off now too!
+        bool sc_submitted = false;
+        auto maybe_submit_sidecar_nvme = [&]() {
+            if (!sc_submitted && !sc_ram_buf && sc_disk_slot != UINT32_MAX && nvme && sidecar_dma_stage) {
+                sc_nvme_reqs.clear();
+                append_chunked_io(sc_nvme_reqs,
+                        disk_sidecar_offset(sc_disk_slot),
+                        sidecar_dma_stage.data(),
+                        lay.sidecar_stride_bytes);
+                sc_nvme_handle = nvme->submit_read(sc_nvme_reqs);
+                sc_submitted = true;
+            }
+        };
+        if (chunks.size() <= 1) {
+            maybe_submit_sidecar_nvme();
         }
 
         std::vector<uint8_t> split_scratch;
@@ -1316,11 +1412,13 @@ struct kv_page_store::impl {
             auto & ch = chunks[c];
             const size_t slot_parity = c & 1;
 
-            // 1. Wait for this chunk's NVMe read (if any) BEFORE kicking off chunk c+1?
-            //    NO! Kick off chunk c+1 into the OTHER buffer ((c+1)&1) RIGHT NOW so
-            //    NVMe reads chunk c+1 in parallel while we repack & DMA chunk c!
+            // 1. Kick off chunk c+1 NVMe read into the other parity buffer RIGHT NOW
+            //    so NVMe reads chunk c+1 in parallel while we repack & DMA chunk c!
             if (c + 1 < chunks.size() && ok) {
                 submit_chunk_nvme(c + 1);
+            } else if (ok) {
+                // Last KV chunk already in flight: overlap cold hybrid sidecar NVMe read with chunk c GPU DMA!
+                maybe_submit_sidecar_nvme();
             }
 
             // 2. Finish chunk c's NVMe read.
@@ -1333,7 +1431,7 @@ struct kv_page_store::impl {
             }
             if (!ok) continue;
 
-            // 3. Verify integrity of cold NVMe pages and promote them into Warm RAM!
+            // 3. Verify integrity of cold NVMe pages (hardware SSE4.2 CRC32C @ >20 GB/s).
             const uint8_t * nvme_buf = nvme_stage[slot_parity].data();
             for (auto & pp : ch.pages) {
                 if (pp.nvme_idx != UINT32_MAX) {
@@ -1357,14 +1455,17 @@ struct kv_page_store::impl {
             }
             prev_touched[slot_parity].clear();
 
-            // 5. Repack chunk pages into per-layer contiguous strips inside CUDA-pinned dma_stage[slot_parity]!
+            // 5. Repack each layer strip into CUDA-pinned dma_stage[slot_parity] and
+            //    IMMEDIATELY fire async H2D so all GPUs start DMAing during CPU repack!
             const uint32_t n_ch_pages = uint32_t(ch.pages.size());
             const uint32_t n_ch_rows  = n_ch_pages * lay.page_tokens;
+            const uint32_t dst_cell   = dst_cell_base + ch.first_rel_page * lay.page_tokens;
             uint8_t * dma_buf = dma_stage[slot_parity].data();
 
             size_t strip_off = 0;
             for (const auto & b : lay.kv_bindings) {
                 const size_t page_slice = size_t(b.row_bytes) * lay.page_tokens;
+                const size_t strip_bytes = size_t(b.row_bytes) * n_ch_rows;
                 for (uint32_t j = 0; j < n_ch_pages; ++j) {
                     const auto & pp = ch.pages[j];
                     const uint8_t * src_page = (pp.ram_slot != UINT32_MAX)
@@ -1374,20 +1475,12 @@ struct kv_page_store::impl {
                             src_page + size_t(b.page_offset),
                             page_slice);
                 }
-                strip_off += size_t(b.row_bytes) * n_ch_rows;
-            }
-
-            // 6. Fire concurrent async H2D across ALL GPUs for chunk c!
-            const uint32_t dst_cell = dst_cell_base + ch.first_rel_page * lay.page_tokens;
-            strip_off = 0;
-            for (const auto & b : lay.kv_bindings) {
-                const size_t strip_bytes = size_t(b.row_bytes) * n_ch_rows;
                 tensor_set_rows_async(b, lay.split_backends, dst_cell, n_ch_rows,
                         dma_buf + strip_off, split_scratch, prev_touched[slot_parity]);
                 strip_off += strip_bytes;
             }
 
-            // 7. Promote cold NVMe pages into Warm RAM while GPU H2D runs asynchronously!
+            // 6. Promote cold NVMe pages into Warm RAM while GPU H2D runs asynchronously!
             if (n_ram_slots > 0) {
                 std::lock_guard<std::mutex> lock(index_mutex);
                 for (const auto & pp : ch.pages) {
@@ -1404,72 +1497,70 @@ struct kv_page_store::impl {
             }
         }
 
-        // Wait for any remaining GPU H2D DMA on both parity buffers.
+        // Finish any overlapped cold hybrid sidecar NVMe read & launch its multi-GPU H2D!
+        std::vector<ggml_backend_t> sc_touched;
+        if (sc_nvme_handle.valid()) {
+            try {
+                nvme->finish(sc_nvme_handle);
+            } catch (...) {
+                ok = false;
+            }
+        }
+        if (ok && lay.has_recurrent() && recurrent_seq_slot >= 0) {
+            const uint8_t * sc_pinned_src = nullptr;
+            if (sc_ram_buf) {
+                if (sidecar_dma_stage) {
+                    // Copy from warm RAM into CUDA-pinned sidecar_dma_stage for 22 GB/s async H2D!
+                    std::memcpy(sidecar_dma_stage.data(), sc_ram_buf->data(), size_t(lay.recurrent_payload_bytes));
+                    sc_pinned_src = sidecar_dma_stage.data();
+                } else {
+                    sc_pinned_src = sc_ram_buf->data();
+                }
+            } else if (sc_submitted && sidecar_dma_stage) {
+                if (verify_footer(sidecar_dma_stage.data(), lay.sidecar_stride_bytes,
+                        lay.recurrent_payload_bytes, sc_end_key, k_flag_sidecar)) {
+                    sc_pinned_src = sidecar_dma_stage.data();
+                } else {
+                    stat_crc_errors.fetch_add(1, std::memory_order_relaxed);
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+
+            if (ok && sc_pinned_src) {
+                for (const auto & rb : lay.recurrent_bindings) {
+                    recurrent_set_async(rb, recurrent_seq_slot,
+                            sc_pinned_src + size_t(rb.sidecar_offset),
+                            split_scratch, sc_touched);
+                }
+                // While sidecar async H2D runs on GPUs, promote cold sidecar into Warm RAM!
+                if (!sc_ram_buf && sc_submitted) {
+                    auto warm = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), false);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                    ::madvise(warm->data(), warm->size(), MADV_HUGEPAGE);
+#endif
+                    std::memcpy(warm->data(), sidecar_dma_stage.data(), size_t(lay.sidecar_stride_bytes));
+                    std::lock_guard<std::mutex> lock(index_mutex);
+                    if (ram_sidecars.size() >= max_ram_sidecars && !ram_sidecar_fifo.empty()) {
+                        ram_sidecars.erase(ram_sidecar_fifo.front());
+                        ram_sidecar_fifo.pop_front();
+                    }
+                    ram_sidecars[sc_end_key] = std::move(warm);
+                    ram_sidecar_fifo.push_back(sc_end_key);
+                }
+                stat_sidecars_restored.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        // Wait for any remaining GPU H2D DMA (both KV parity buffers and sidecar).
         for (int p = 0; p < 2; ++p) {
             for (auto * bk : prev_touched[p]) {
                 ggml_backend_synchronize(bk);
             }
         }
-
-        // Restore hybrid recurrent state snapshot if applicable.
-        if (ok && lay.has_recurrent() && recurrent_seq_slot >= 0) {
-            const page_key end_key = match.keys[match.matched_pages - 1];
-            std::shared_ptr<pinned_buffer> sc_buf;
-            uint32_t sc_disk_slot = UINT32_MAX;
-            {
-                std::lock_guard<std::mutex> lock(index_mutex);
-                auto rit = ram_sidecars.find(end_key);
-                if (rit != ram_sidecars.end()) {
-                    sc_buf = rit->second;
-                } else {
-                    auto dit = disk_sidecar_index.find(end_key);
-                    if (dit != disk_sidecar_index.end() && disk_sidecar_meta[dit->second].committed) {
-                        sc_disk_slot = dit->second;
-                        disk_sidecar_lru.touch_mru(sc_disk_slot);
-                    }
-                }
-            }
-            if (!sc_buf && sc_disk_slot != UINT32_MAX && nvme) {
-                auto tmp = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), true);
-                io_request req = {
-                    disk_sidecar_offset(sc_disk_slot),
-                    tmp->data(),
-                    uint32_t(lay.sidecar_stride_bytes),
-                };
-                try {
-                    nvme->read_sync(&req, 1);
-                    if (verify_footer(tmp->data(), lay.sidecar_stride_bytes,
-                            lay.recurrent_payload_bytes, end_key, k_flag_sidecar)) {
-                        sc_buf = std::move(tmp);
-                        std::lock_guard<std::mutex> lock(index_mutex);
-                        if (ram_sidecars.size() >= max_ram_sidecars && !ram_sidecar_fifo.empty()) {
-                            ram_sidecars.erase(ram_sidecar_fifo.front());
-                            ram_sidecar_fifo.pop_front();
-                        }
-                        ram_sidecars[end_key] = sc_buf;
-                        ram_sidecar_fifo.push_back(end_key);
-                    } else {
-                        stat_crc_errors.fetch_add(1, std::memory_order_relaxed);
-                        ok = false;
-                    }
-                } catch (...) {
-                    ok = false;
-                }
-            }
-            if (!sc_buf) {
-                ok = false;
-            } else {
-                std::vector<ggml_backend_t> sc_touched;
-                for (const auto & rb : lay.recurrent_bindings) {
-                    recurrent_set_async(rb, recurrent_seq_slot,
-                            sc_buf->data() + size_t(rb.sidecar_offset),
-                            split_scratch, sc_touched);
-                }
-                for (auto * bk : sc_touched) {
-                    ggml_backend_synchronize(bk);
-                }
-                stat_sidecars_restored.fetch_add(1, std::memory_order_relaxed);
-            }
+        for (auto * bk : sc_touched) {
+            ggml_backend_synchronize(bk);
         }
 
         if (ok) {

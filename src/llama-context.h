@@ -13,6 +13,7 @@ class llama_moe_cache;
 struct llama_expert_prefetch_worker;
 class qwen4exp_ple_sequence_state;
 namespace qwen4exp_ple_storage { class row_store; class two_tier_store; }
+namespace llama_flash_kv { class kv_page_store; }
 
 #include <vector>
 #include <map>
@@ -490,6 +491,7 @@ struct llama_context {
 
     std::vector<ggml_backend_t> backends;
     std::unique_ptr<llama_moe_cache> moe_cache;
+    std::unique_ptr<llama_flash_kv::kv_page_store> flash_kv;
 #ifdef GGML_USE_METAL
     ggml_backend_t backend_metal = nullptr;
 #endif
