@@ -5498,9 +5498,11 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             int delta = 2;
             if (hada) {
                 delta = 3;
-                ggml_cuda_op_hadamard(ctx, hada);
-                quantize_row_q8_1_cuda((const float *)hada->data, (void *)dst_quantized.get(), dst->ne[0], n_ids*Ny, 1,
-                        dst_padded_col_size, next->src[0]->type, stream);
+                if (!(dst->ne[0] == dst_padded_col_size && ggml_cuda_op_hadamard_q8_1(ctx, hada, dst_quantized.get(), /*write_f32=*/false))) {
+                    ggml_cuda_op_hadamard(ctx, hada);
+                    quantize_row_q8_1_cuda((const float *)hada->data, (void *)dst_quantized.get(), dst->ne[0], n_ids*Ny, 1,
+                            dst_padded_col_size, next->src[0]->type, stream);
+                }
             } else {
                 quantize_row_q8_1_cuda((const float *)dst->data, (void *)dst_quantized.get(), dst->ne[0], n_ids*Ny, 1,
                         dst_padded_col_size, next->src[0]->type, stream);
@@ -6459,9 +6461,31 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
             break;
-        case GGML_OP_HADAMARD:
-            ggml_cuda_op_hadamard(ctx, dst);
+        case GGML_OP_HADAMARD: {
+            bool emitted_q8 = false;
+            static const bool disable_hada_q8 = []() {
+                const char * e = std::getenv("ESE_CUDA_DISABLE_HADA_Q8_FUSE");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
+            if (fusion && !disable_hada_q8) {
+                const ggml_tensor * q8_consumer = ggml_cuda_has_upcoming_mmvq_consumer(ctx, cgraph, i, dst)
+                    ? dst
+                    : ggml_cuda_find_upcoming_mmvq_reshaped_consumer(ctx, cgraph, i, dst);
+                if (q8_consumer) {
+                    ggml_cuda_q8_1_cache * cache = nullptr;
+                    void * q8_buf = nullptr;
+                    const int slot_idx = ggml_cuda_q8_1_cache_reserve_producer(ctx, q8_consumer, cache, q8_buf);
+                    if (slot_idx >= 0 && ggml_cuda_op_hadamard_q8_1(ctx, dst, q8_buf, /*write_f32=*/true)) {
+                        ggml_cuda_q8_1_cache_commit_producer(cache, slot_idx, q8_consumer, i);
+                        emitted_q8 = true;
+                    }
+                }
+            }
+            if (!emitted_q8) {
+                ggml_cuda_op_hadamard(ctx, dst);
+            }
             break;
+        }
         case GGML_OP_REPEAT:
             ggml_cuda_op_repeat(ctx, dst);
             break;
