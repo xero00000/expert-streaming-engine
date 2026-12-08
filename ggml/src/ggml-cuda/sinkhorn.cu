@@ -573,3 +573,278 @@ bool ggml_cuda_op_hc_post_ffn_fused(ggml_backend_cuda_context & ctx,
             nr1, nr2, nd1, nd2, gate_scale_in, gate_scale_out);
     return true;
 }
+
+template <int vecs_per_thread, bool is_ffn, bool gated, bool emit_q8_1>
+static __global__ void k_hc_post_identity_rms_vec4(
+        const int     S,
+        const float * __restrict__ x_or_routed,
+        const float * __restrict__ shared,
+        const float * __restrict__ shared_gate,
+        const float * __restrict__ post,
+        const float * __restrict__ res,
+        float       * __restrict__ hc_dst,
+        const float * __restrict__ rms_y,
+        float       * __restrict__ rms_dst,
+        block_q8_1  * __restrict__ q8_1_dst,
+        const size_t nx1, const size_t nsh1, const size_t np1,
+        const size_t nr1, const size_t nr2,
+        const size_t nd1, const size_t nd2,
+        const float gate_scale_in, const float gate_scale_out,
+        const float eps) {
+    constexpr int block_size = 256;
+    constexpr int ncols = block_size * vecs_per_thread * 4;
+
+    const int s   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    const float * post_t = (const float *)((const char *)post + (size_t)t * np1);
+    float w = post_t[s];
+    if constexpr (gated) {
+        w = gate_scale_out / (1.0f + expf(-(gate_scale_in * w)));
+    }
+    float sg = 0.0f;
+    if constexpr (is_ffn) {
+        sg = 1.0f / (1.0f + expf(-shared_gate[t]));
+    }
+
+    const float4 * x4   = reinterpret_cast<const float4 *>((const char *)x_or_routed + (size_t)t * nx1);
+    const float4 * sh4  = is_ffn ? reinterpret_cast<const float4 *>((const char *)shared + (size_t)t * nsh1) : nullptr;
+    const float4 * res4 = reinterpret_cast<const float4 *>((const char *)res + (size_t)t * nr2 + (size_t)s * nr1);
+    float4       * hc4  = reinterpret_cast<float4 *>((char *)hc_dst + (size_t)t * nd2 + (size_t)s * nd1);
+
+    float4 v_out[vecs_per_thread];
+    float tmp = 0.0f;
+#pragma unroll
+    for (int v = 0; v < vecs_per_thread; ++v) {
+        const int h4 = tid + v * block_size;
+        float4 xv;
+        if constexpr (is_ffn) {
+            const float4 ro = x4[h4];
+            const float4 sh = sh4[h4];
+            xv.x = fmaf(sh.x, sg, ro.x);
+            xv.y = fmaf(sh.y, sg, ro.y);
+            xv.z = fmaf(sh.z, sg, ro.z);
+            xv.w = fmaf(sh.w, sg, ro.w);
+        } else {
+            xv = x4[h4];
+        }
+        const float4 rv = res4[h4];
+        float4 out;
+        out.x = fmaf(xv.x, w, rv.x);
+        out.y = fmaf(xv.y, w, rv.y);
+        out.z = fmaf(xv.z, w, rv.z);
+        out.w = fmaf(xv.w, w, rv.w);
+        hc4[h4] = out;
+        v_out[v] = out;
+        tmp = fmaf(out.x, out.x, tmp);
+        tmp = fmaf(out.y, out.y, tmp);
+        tmp = fmaf(out.z, out.z, tmp);
+        tmp = fmaf(out.w, out.w, tmp);
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    __shared__ float s_sum[32];
+    const int warp_id = tid / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+    if (lane_id == 0) {
+        s_sum[warp_id] = tmp;
+    }
+    __syncthreads();
+    tmp = lane_id < block_size / WARP_SIZE ? s_sum[lane_id] : 0.0f;
+    tmp = warp_reduce_sum(tmp);
+
+    const float scale = rsqrtf(tmp / ncols + eps);
+    const int64_t row = (int64_t)t * S + s;
+    const float4 * y4 = reinterpret_cast<const float4 *>(rms_y + (size_t)s * ncols);
+    float4 * dst4     = reinterpret_cast<float4 *>(rms_dst + (size_t)row * ncols);
+    const int lane8 = tid & 7;
+    const int64_t row_ib_base = row * (ncols / QK8_1);
+
+#pragma unroll
+    for (int v = 0; v < vecs_per_thread; ++v) {
+        const int col4 = tid + v * block_size;
+        const float4 yi = y4[col4];
+        float4 out;
+        out.x = scale * yi.x * v_out[v].x;
+        out.y = scale * yi.y * v_out[v].y;
+        out.z = scale * yi.z * v_out[v].z;
+        out.w = scale * yi.w * v_out[v].w;
+        dst4[col4] = out;
+        if constexpr (emit_q8_1) {
+            float amax = fmaxf(fmaxf(fabsf(out.x), fabsf(out.y)), fmaxf(fabsf(out.z), fabsf(out.w)));
+            float qsum = (out.x + out.y) + (out.z + out.w);
+#pragma unroll
+            for (int mask = 4; mask >= 1; mask >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, mask, 8));
+                qsum += __shfl_xor_sync(0xffffffff, qsum, mask, 8);
+            }
+            const float d = amax / 127.0f;
+            const int64_t ib = row_ib_base + (col4 >> 3);
+            const int base_q = lane8 << 2;
+            q8_1_dst[ib].qs[base_q + 0] = amax == 0.0f ? 0 : (int8_t)roundf(out.x / d);
+            q8_1_dst[ib].qs[base_q + 1] = amax == 0.0f ? 0 : (int8_t)roundf(out.y / d);
+            q8_1_dst[ib].qs[base_q + 2] = amax == 0.0f ? 0 : (int8_t)roundf(out.z / d);
+            q8_1_dst[ib].qs[base_q + 3] = amax == 0.0f ? 0 : (int8_t)roundf(out.w / d);
+            if (lane8 == 0) {
+                reinterpret_cast<half &>(q8_1_dst[ib].ds.x) = d;
+                reinterpret_cast<half &>(q8_1_dst[ib].ds.y) = qsum;
+            }
+        }
+    }
+}
+
+static bool hc_post_rms_check_rms(const ggml_tensor * hc_post, const ggml_tensor * rms_node,
+        int64_t H, int S, int64_t T, float & eps_out) {
+    if (!rms_node || rms_node->op != GGML_OP_FUSED_RMS_NORM) return false;
+    if (rms_node->op_params[1] != S || S <= 1) return false;
+    const ggml_tensor * r_src = rms_node->src[0];
+    const ggml_tensor * r_y   = rms_node->src[1];
+    if (!r_src || !r_y) return false;
+    if (r_src->data != hc_post->data) return false;
+    if (r_src->type != GGML_TYPE_F32 || r_y->type != GGML_TYPE_F32 || rms_node->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(r_src) || !ggml_is_contiguous(rms_node)) return false;
+    if (r_src->ne[0] != H * S || ggml_nrows(r_src) != T) return false;
+    if (r_y->ne[0] != H * S || ggml_nrows(r_y) != 1 || !ggml_are_same_shape(r_src, rms_node)) return false;
+    if (H != 1024 && H != 2048 && H != 4096) return false;
+    if ((((uintptr_t)r_y->data | (uintptr_t)rms_node->data) & 15) != 0) return false;
+    memcpy(&eps_out, rms_node->op_params, sizeof(float));
+    return true;
+}
+
+template <bool is_ffn, bool gated>
+static void launch_hc_post_rms(cudaStream_t stream, int64_t H, int S, int64_t T,
+        const float * x_or_routed, const float * shared, const float * shared_gate,
+        const float * post, const float * res, float * hc_dst,
+        const float * rms_y, float * rms_dst, void * q8_1_dst,
+        size_t nx1, size_t nsh1, size_t np1, size_t nr1, size_t nr2, size_t nd1, size_t nd2,
+        float gate_scale_in, float gate_scale_out, float eps) {
+    const dim3 grid((unsigned int)S, (unsigned int)T, 1);
+    auto dispatch = [&](auto emit_tag) {
+        constexpr bool E = decltype(emit_tag)::value;
+        block_q8_1 * q8 = (block_q8_1 *)q8_1_dst;
+        if (H == 1024) {
+            k_hc_post_identity_rms_vec4<1, is_ffn, gated, E><<<grid, 256, 0, stream>>>(
+                    S, x_or_routed, shared, shared_gate, post, res, hc_dst, rms_y, rms_dst, q8,
+                    nx1, nsh1, np1, nr1, nr2, nd1, nd2, gate_scale_in, gate_scale_out, eps);
+        } else if (H == 2048) {
+            k_hc_post_identity_rms_vec4<2, is_ffn, gated, E><<<grid, 256, 0, stream>>>(
+                    S, x_or_routed, shared, shared_gate, post, res, hc_dst, rms_y, rms_dst, q8,
+                    nx1, nsh1, np1, nr1, nr2, nd1, nd2, gate_scale_in, gate_scale_out, eps);
+        } else {
+            k_hc_post_identity_rms_vec4<4, is_ffn, gated, E><<<grid, 256, 0, stream>>>(
+                    S, x_or_routed, shared, shared_gate, post, res, hc_dst, rms_y, rms_dst, q8,
+                    nx1, nsh1, np1, nr1, nr2, nd1, nd2, gate_scale_in, gate_scale_out, eps);
+        }
+    };
+    if (q8_1_dst != nullptr) {
+        dispatch(std::true_type{});
+    } else {
+        dispatch(std::false_type{});
+    }
+}
+
+bool ggml_cuda_op_hc_post_rms_fused(ggml_backend_cuda_context & ctx,
+        ggml_tensor * hc_post, ggml_tensor * rms_node, void * q8_1_dst) {
+    if (!hc_post || !rms_node) return false;
+    if (hc_post->op != GGML_OP_HC_POST) return false;
+    if (!(hc_post->op_params[0] == 2 || hc_post->src[3] == nullptr)) return false;
+    if (hc_post->op_params[0] == 1) return false;
+    const ggml_tensor * x    = hc_post->src[0];
+    const ggml_tensor * post = hc_post->src[1];
+    const ggml_tensor * res  = hc_post->src[2];
+    if (!x || !post || !res) return false;
+    if (x->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        res->type != GGML_TYPE_F32 || hc_post->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(res) || !ggml_is_contiguous(hc_post) ||
+        x->nb[0] != sizeof(float) || post->nb[0] != sizeof(float)) return false;
+    const int64_t H = x->ne[0];
+    const int     S = (int)post->ne[0];
+    const int64_t T = x->ne[1];
+    if (H == 0 || S <= 1 || S > 8 || T == 0) return false;
+    const bool res_is_2d = res->ne[2] == 1 && res->ne[0] == H * S && res->ne[1] == T;
+    if (!res_is_2d) return false;
+
+    float eps = 0.0f;
+    if (!hc_post_rms_check_rms(hc_post, rms_node, H, S, T, eps)) return false;
+
+    const size_t nr1 = (size_t)H * sizeof(float);
+    const size_t nr2 = res->nb[1];
+    const size_t nd1 = (size_t)H * sizeof(float);
+    const size_t nd2 = hc_post->nb[1];
+    if ((((uintptr_t)x->data | (uintptr_t)res->data | (uintptr_t)hc_post->data |
+          x->nb[1] | nr1 | nr2 | nd1 | nd2) & 15) != 0) return false;
+
+    const bool gated = hc_post->op_params[0] == 2;
+    float gate_scale_in = 1.0f, gate_scale_out = 1.0f;
+    if (gated) {
+        memcpy(&gate_scale_in,  &hc_post->op_params[1], sizeof(gate_scale_in));
+        memcpy(&gate_scale_out, &hc_post->op_params[2], sizeof(gate_scale_out));
+        launch_hc_post_rms<false, true>(ctx.stream(), H, S, T,
+                (const float *)x->data, nullptr, nullptr,
+                (const float *)post->data, (const float *)res->data, (float *)hc_post->data,
+                (const float *)rms_node->src[1]->data, (float *)rms_node->data, q8_1_dst,
+                x->nb[1], 0, post->nb[1], nr1, nr2, nd1, nd2, gate_scale_in, gate_scale_out, eps);
+    } else {
+        launch_hc_post_rms<false, false>(ctx.stream(), H, S, T,
+                (const float *)x->data, nullptr, nullptr,
+                (const float *)post->data, (const float *)res->data, (float *)hc_post->data,
+                (const float *)rms_node->src[1]->data, (float *)rms_node->data, q8_1_dst,
+                x->nb[1], 0, post->nb[1], nr1, nr2, nd1, nd2, 1.0f, 1.0f, eps);
+    }
+    return true;
+}
+
+bool ggml_cuda_op_hc_post_ffn_rms_fused(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mul_unary, const ggml_tensor * add_node,
+        ggml_tensor * hc_post, ggml_tensor * rms_node, void * q8_1_dst) {
+    if (!mul_unary || !add_node || !hc_post || !rms_node) return false;
+    if (mul_unary->op != GGML_OP_FUSED_MUL_UNARY ||
+        (ggml_unary_op)mul_unary->op_params[0] != GGML_UNARY_OP_SIGMOID) return false;
+    if (add_node->op != GGML_OP_ADD || hc_post->op != GGML_OP_HC_POST || hc_post->op_params[0] != 2) return false;
+    if (hc_post->src[0] != add_node) return false;
+
+    const ggml_tensor * sh_gate = mul_unary->src[0];
+    const ggml_tensor * shared  = mul_unary->src[1];
+    const ggml_tensor * routed  = (add_node->src[0] == mul_unary) ? add_node->src[1]
+                                : (add_node->src[1] == mul_unary) ? add_node->src[0] : nullptr;
+    const ggml_tensor * post = hc_post->src[1];
+    const ggml_tensor * res  = hc_post->src[2];
+    if (!sh_gate || !shared || !routed || !post || !res) return false;
+    if (sh_gate->type != GGML_TYPE_F32 || shared->type != GGML_TYPE_F32 ||
+        routed->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        res->type != GGML_TYPE_F32 || hc_post->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(sh_gate) || !ggml_is_contiguous(shared) ||
+        !ggml_is_contiguous(routed) || !ggml_is_contiguous(res) || !ggml_is_contiguous(hc_post)) return false;
+    if (!ggml_are_same_shape(routed, shared) || routed->ne[2] != 1 || routed->ne[3] != 1) return false;
+    const int64_t H = routed->ne[0];
+    const int64_t T = routed->ne[1];
+    const int     S = (int)post->ne[0];
+    if (H == 0 || T == 0 || S <= 1 || S > 8) return false;
+    if (sh_gate->ne[0] != 1 || sh_gate->ne[1] != T || sh_gate->ne[2] != 1 || sh_gate->ne[3] != 1) return false;
+    if (post->ne[1] != T || post->nb[0] != sizeof(float)) return false;
+    const bool res_is_2d = res->ne[2] == 1 && res->ne[0] == H * S && res->ne[1] == T;
+    if (!res_is_2d) return false;
+
+    float eps = 0.0f;
+    if (!hc_post_rms_check_rms(hc_post, rms_node, H, S, T, eps)) return false;
+
+    const size_t nr1 = (size_t)H * sizeof(float);
+    const size_t nr2 = res->nb[1];
+    const size_t nd1 = (size_t)H * sizeof(float);
+    const size_t nd2 = hc_post->nb[1];
+    if ((((uintptr_t)routed->data | (uintptr_t)shared->data | (uintptr_t)res->data | (uintptr_t)hc_post->data |
+          routed->nb[1] | shared->nb[1] | nr1 | nr2 | nd1 | nd2) & 15) != 0) return false;
+
+    float gate_scale_in = 1.0f, gate_scale_out = 1.0f;
+    memcpy(&gate_scale_in,  &hc_post->op_params[1], sizeof(gate_scale_in));
+    memcpy(&gate_scale_out, &hc_post->op_params[2], sizeof(gate_scale_out));
+
+    launch_hc_post_rms<true, true>(ctx.stream(), H, S, T,
+            (const float *)routed->data, (const float *)shared->data, (const float *)sh_gate->data,
+            (const float *)post->data, (const float *)res->data, (float *)hc_post->data,
+            (const float *)rms_node->src[1]->data, (float *)rms_node->data, q8_1_dst,
+            routed->nb[1], shared->nb[1], post->nb[1], nr1, nr2, nd1, nd2,
+            gate_scale_in, gate_scale_out, eps);
+    return true;
+}

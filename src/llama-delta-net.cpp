@@ -348,6 +348,9 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
                 ggml_mul_mat_set_prec(ba, GGML_PREC_F32);
             }
             cb(ba, "linear_attn_ba_cat", il);
+            if (lctx.cparams.cb_eval == nullptr) {
+                ggml_build_forward_expand(gf, ba);
+            }
             beta = ggml_view_2d(ctx0, ba, num_v_heads, n_tok, ba->nb[1], 0);
             if (!ggml_is_contiguous(beta)) {
                 beta = ggml_cont(ctx0, beta);
@@ -379,9 +382,22 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
             cb(alpha, "alpha_reshaped", il);
         }
     }
+    static const bool disable_dn_ba = []() {
+        const char * e = std::getenv("ESE_CUDA_DISABLE_DN_BA_FUSE");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    const bool defer_ba_expand = (!disable_dn_ba && ssm_beta_alpha == nullptr && ssm_beta != nullptr && ssm_alpha != nullptr &&
+        ssm_beta->view_src != nullptr && ssm_beta->view_src == ssm_alpha->view_src &&
+        ssm_beta->view_offs == 0 &&
+        ssm_alpha->view_offs == size_t(ssm_beta->ne[1]) * ssm_beta->nb[1] &&
+        ssm_beta->view_src->ne[0] == ssm_beta->ne[0] &&
+        ssm_beta->view_src->ne[1] == ssm_beta->ne[1] + ssm_alpha->ne[1] &&
+        lctx.cparams.cb_eval == nullptr);
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
-    ggml_build_forward_expand(gf, beta);
+    if (!defer_ba_expand) {
+        ggml_build_forward_expand(gf, beta);
+    }
 
     ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, ssm_dt);
     cb(alpha_biased, "alpha_biased", il);
@@ -389,7 +405,9 @@ std::pair<ggml_tensor *, ggml_tensor *> delta_net::build_beta_gate(llama_context
     cb(alpha_softplus, "a_softplus", il);
     ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, ssm_a);
     cb(gate, "gate", il);
-    ggml_build_forward_expand(gf, gate);
+    if (!defer_ba_expand) {
+        ggml_build_forward_expand(gf, gate);
+    }
 
     return {beta, gate};
 }

@@ -31,7 +31,7 @@ __device__ __forceinline__ float reduce_sum(float x, float * s) {
     return x;
 }
 
-template <int HEAD_DIM, int block_size, int NORM_MODE = 0>
+template <int HEAD_DIM, int block_size, int NORM_MODE = 0, bool FUSED_BA = false>
 __global__ void delta_net_recurrent_f32(
     const float * __restrict__ q,         // [HEAD_DIM, n_tokens, n_heads, n_seqs]
     const float * __restrict__ k,         // [HEAD_DIM, n_tokens, n_heads, n_seqs]
@@ -52,7 +52,13 @@ __global__ void delta_net_recurrent_f32(
     size_t qnb1 = 0, size_t qnb2 = 0, size_t qnb3 = 0,
     size_t knb1 = 0, size_t knb2 = 0, size_t knb3 = 0,
     float q_eps = 0.0f, float q_out_scale = 1.0f,
-    float k_eps = 0.0f, float k_out_scale = 1.0f) {
+    float k_eps = 0.0f, float k_out_scale = 1.0f,
+    const float * __restrict__ a_raw = nullptr,
+    const float * __restrict__ dt_bias = nullptr,
+    const float * __restrict__ ssm_a = nullptr,
+    size_t anb1 = 0,
+    const float * __restrict__ b_raw = nullptr,
+    size_t bnb1 = 0) {
     constexpr int num_warps = block_size / WARP_SIZE;
     constexpr int blocks_per_head = HEAD_DIM / num_warps;
     constexpr int elems_per_lane = HEAD_DIM / WARP_SIZE;
@@ -114,6 +120,7 @@ __global__ void delta_net_recurrent_f32(
     const float scale = rsqrtf((float)HEAD_DIM);
 
     __shared__ float sum_helper[num_warps];
+    __shared__ float s_g_beta[2];
 
     // Keep this warp's state row in registers, coalesced across keys.
     // For HEAD_DIM == 128 (elems_per_lane == 4), pack 4 consecutive keys per lane for 128-bit float4 loads/stores.
@@ -160,6 +167,55 @@ __global__ void delta_net_recurrent_f32(
                 }
                 reinterpret_cast<float4 *>(sK)[lane] = make_float4(
                     kv.x * nrm, kv.y * nrm, kv.z * nrm, kv.w * nrm);
+            } else if constexpr (FUSED_BA && num_warps >= 3) {
+                if (warp_id == 2 && lane == 0) {
+                    const float av = a_raw[t * anb1 + head_idx];
+                    const float x  = av + dt_bias[head_idx];
+                    float sp;
+                    if (x > 20.0f) {
+                        sp = x;
+                    } else if (x < -86.5f) {
+                        sp = 0.0f;
+                    } else {
+                        // Exact pure-FP32 softplus (~1 ULP vs double, immune to --use_fast_math, zero FP64 reg bloat).
+                        const float k_f = rintf(x * 1.4426950408889634f);
+                        const int   k   = (int)k_f;
+                        float r = fmaf(-k_f, 0.693145751953125f, x);
+                        r = fmaf(-k_f, 1.428606765330187e-6f, r);
+                        float p = 1.98412698e-4f;
+                        p = fmaf(p, r, 1.38888889e-3f);
+                        p = fmaf(p, r, 8.33333333e-3f);
+                        p = fmaf(p, r, 4.16666667e-2f);
+                        p = fmaf(p, r, 1.66666667e-1f);
+                        p = fmaf(p, r, 5.0e-1f);
+                        p = fmaf(p, r, 1.0f);
+                        p = fmaf(p, r, 1.0f);
+                        const float u = p * __int_as_float((k + 127) << 23);
+                        float z;
+                        int m = 0;
+                        if (u < 0.41421356f) {
+                            z = __fdiv_rn(u, 2.0f + u);
+                        } else {
+                            const float y = 1.0f + u;
+                            const uint32_t yi = __float_as_uint(y);
+                            m = (int)((yi + 0x004a0000u) >> 23) - 127;
+                            const float f = __uint_as_float(yi - ((uint32_t)m << 23));
+                            z = __fdiv_rn(f - 1.0f, f + 1.0f);
+                        }
+                        const float z2 = z * z;
+                        float lp = 1.0f / 9.0f;
+                        lp = fmaf(lp, z2, 1.0f / 7.0f);
+                        lp = fmaf(lp, z2, 1.0f / 5.0f);
+                        lp = fmaf(lp, z2, 1.0f / 3.0f);
+                        lp = fmaf(lp, z2, 1.0f);
+                        const float log_f = 2.0f * z * lp;
+                        sp = fmaf((float)m, 0.693145751953125f, fmaf((float)m, 1.428606765330187e-6f, log_f));
+                    }
+                    const float gv = ssm_a[head_idx] * sp;
+                    s_g_beta[0] = expf(fminf(gv, 50.0f));
+                    const float bv = b_raw[t * bnb1 + head_idx];
+                    s_g_beta[1] = sigmoid_f(bv);
+                }
             }
             __syncthreads();
             kv4 = reinterpret_cast<const float4 *>(sK)[lane];
@@ -184,8 +240,8 @@ __global__ void delta_net_recurrent_f32(
             }
         }
 
-        const float beta_val = sigmoid_f(beta_ptr[kda ? t : t * n_heads]);
-        const float decay    = kda ? 1.0f : expf(fminf(g_ptr[t * n_heads], 50.0f));
+        const float beta_val = FUSED_BA ? s_g_beta[1] : sigmoid_f(beta_ptr[kda ? t : t * n_heads]);
+        const float decay    = FUSED_BA ? s_g_beta[0] : (kda ? 1.0f : expf(fminf(g_ptr[t * n_heads], 50.0f)));
 
         if (kda) {
             if constexpr (elems_per_lane == 4) {
@@ -777,28 +833,28 @@ void ggml_cuda_op_delta_net_fused_norm(ggml_backend_cuda_context & ctx, ggml_ten
     float * state_out = src7 ? (float *)src7->data : (float *)dst->data + output_size;
     float * saved_states = src6 ? (float *)src6->data : nullptr;
 
+    auto launch = [&](auto norm_tag, auto ba_tag) {
+        constexpr int NM = decltype(norm_tag)::value;
+        constexpr bool FB = decltype(ba_tag)::value;
+        delta_net_recurrent_f32<128, threads_per_block, NM, FB><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
+            qk_norm.q_raw, qk_norm.k_raw,
+            (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
+            (const float *)src5->data, (float *)dst->data, state_out, saved_states,
+            n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
+            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+            qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
+            qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
+            qk_norm.q_eps, qk_norm.q_out_scale,
+            qk_norm.k_eps, qk_norm.k_out_scale,
+            qk_norm.a_raw, qk_norm.dt_bias, qk_norm.ssm_a, qk_norm.anb1,
+            qk_norm.b_raw, qk_norm.bnb1);
+    };
     if (qk_norm.norm_mode == 1) {
-        delta_net_recurrent_f32<128, threads_per_block, 1><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
-            qk_norm.q_raw, qk_norm.k_raw,
-            (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
-            (const float *)src5->data, (float *)dst->data, state_out, saved_states,
-            n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
-            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
-            qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
-            qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
-            qk_norm.q_eps, qk_norm.q_out_scale,
-            qk_norm.k_eps, qk_norm.k_out_scale);
+        if (qk_norm.fuse_ba) launch(std::integral_constant<int, 1>{}, std::true_type{});
+        else                 launch(std::integral_constant<int, 1>{}, std::false_type{});
     } else {
-        delta_net_recurrent_f32<128, threads_per_block, 2><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
-            qk_norm.q_raw, qk_norm.k_raw,
-            (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
-            (const float *)src5->data, (float *)dst->data, state_out, saved_states,
-            n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
-            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
-            qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
-            qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
-            qk_norm.q_eps, qk_norm.q_out_scale,
-            qk_norm.k_eps, qk_norm.k_out_scale);
+        if (qk_norm.fuse_ba) launch(std::integral_constant<int, 2>{}, std::true_type{});
+        else                 launch(std::integral_constant<int, 2>{}, std::false_type{});
     }
     CUDA_CHECK(cudaGetLastError());
 }
