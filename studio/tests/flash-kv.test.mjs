@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildFlashKvArgs,
+  DEFAULT_FLASH_KV_SETTINGS,
+  parseFlashKvSettings,
+  sanitizeFlashKvSettings,
+  summarizeFlashKv,
+} from "../src/flash-kv.ts";
+
+test("default FlashKV settings emit no extra CLI flags so ese auto-plans overflow", () => {
+  assert.deepEqual(buildFlashKvArgs(DEFAULT_FLASH_KV_SETTINGS), []);
+  assert.equal(summarizeFlashKv(DEFAULT_FLASH_KV_SETTINGS), "FlashKV: Auto overflow");
+});
+
+test("stream modes map cleanly to ese launcher flags", () => {
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, streamMode: "all" }),
+    ["--flash-kv-stream"],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, streamMode: "budget", vramBudgetMib: 768 }),
+    ["--flash-kv-vram", "768MiB"],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, streamMode: "off" }),
+    ["--no-auto-flash-kv"],
+  );
+});
+
+test("prefix cache options are emitted only when prefixDir is configured", () => {
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, prefixDir: "   ", ramMib: 4096, diskMib: 32768 }),
+    [],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({
+      ...DEFAULT_FLASH_KV_SETTINGS,
+      streamMode: "budget",
+      vramBudgetMib: 1536,
+      prefixDir: " /var/cache/ese-flash-kv ",
+      ramMib: 0,
+      diskMib: 32768,
+    }),
+    [
+      "--flash-kv-vram", "1536MiB",
+      "--flash-kv-dir", "/var/cache/ese-flash-kv",
+      "--flash-kv-ram", "0MiB",
+      "--flash-kv-disk", "32768MiB",
+    ],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({
+      ...DEFAULT_FLASH_KV_SETTINGS,
+      prefixDir: "/tmp/kv-pool",
+      ramMib: null,
+      diskMib: null,
+    }),
+    ["--flash-kv-dir", "/tmp/kv-pool"],
+  );
+});
+
+test("parseFlashKvSettings recovers gracefully from corrupt or partial JSON", () => {
+  assert.deepEqual(parseFlashKvSettings(null), DEFAULT_FLASH_KV_SETTINGS);
+  assert.deepEqual(parseFlashKvSettings("{bad json"), DEFAULT_FLASH_KV_SETTINGS);
+  assert.deepEqual(
+    parseFlashKvSettings(JSON.stringify({
+      streamMode: "invalid-mode",
+      vramBudgetMib: -50,
+      prefixDir: "  /nvme/kv  ",
+      ramMib: -10,
+      diskMib: 0,
+    })),
+    {
+      streamMode: "auto",
+      vramBudgetMib: 1024,
+      prefixDir: "/nvme/kv",
+      ramMib: null,
+      diskMib: null,
+    },
+  );
+});
+
+test("summarizeFlashKv reflects stream mode and active prefix cache tiers", () => {
+  assert.equal(
+    summarizeFlashKv(sanitizeFlashKvSettings({
+      streamMode: "budget",
+      vramBudgetMib: 512,
+      prefixDir: "/nvme/kv",
+      ramMib: 2048,
+      diskMib: 16384,
+    })),
+    "FlashKV: 512 MiB KV budget · Prefix cache (2048 MiB RAM / 16384 MiB NVMe)",
+  );
+  assert.equal(
+    summarizeFlashKv(sanitizeFlashKvSettings({
+      streamMode: "off",
+      prefixDir: "",
+    })),
+    "FlashKV: Streaming off",
+  );
+});

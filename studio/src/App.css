@@ -102,8 +102,13 @@ nav button > svg { width: 16px; min-width: 16px; flex: 0 0 16px; }
 
 /* Settings uses a stable work area plus a compact information rail. */
 .settings-layout { grid-template-columns: minmax(440px, 1.18fr) minmax(340px, .82fr); gap: 12px; }
-.settings-models, .settings-side { min-width: 0; }
-.settings-side { display: grid; align-content: start; gap: 12px; }
+.settings-main, .settings-models, .settings-side { min-width: 0; }
+.settings-main, .settings-side { display: grid; align-content: start; gap: 12px; }
+.settings-flash-kv .config-path { margin-bottom: 0; }
+.settings-flash-kv .field input:disabled { opacity: .45; }
+.flash-kv-summary { grid-column: 2; }
+.flash-kv-link { min-height: 0; padding: 0; border: 0; background: none; color: #9ec2a8; font-size: 9px; font-weight: 400; text-align: left; }
+.flash-kv-link:hover:not(:disabled) { border: 0; background: none; color: #c4dfcb; text-decoration: underline; }
 .community-setting { grid-column: auto; }
 .settings-paths { border-bottom: 1px solid #2b2c2f; }
 .setting-row { grid-template-columns: 20px minmax(0, 1fr) auto; column-gap: 8px; }
