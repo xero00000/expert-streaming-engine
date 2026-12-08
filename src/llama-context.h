@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-cparams.h"
 #include "../ggml/src/ggml-memory-budget.h"
+#include "ggml-flash-kv-stream.h"
 #include "llama-sampling.h"
 
 #include "llama-spec-features.h"
@@ -185,6 +186,39 @@ struct llama_kv_cache {
 
     // Per-device replicas of the MLA compressed-latent KV cache (-sm graph for DEEPSEEK2/GLM_DSA/MISTRAL4).
     std::vector<llama_split_tensor> replicated_k_l;
+
+    // ESE FlashKV Phase 4: live layer-pipelined KV streaming state.
+    // Authoritative full KV for streamed layers resides in k_l/v_l (CUDA-pinned host RAM).
+    // stream.k_l[il] / stream.v_l[il] are VRAM alias headers pointing into per-device
+    // 1- or 2-slot ping-pong staging buffers owned by `bufs`.
+    struct flash_kv_stream_state {
+        std::vector<int32_t> layer_device; // -1 if resident, >=0 CUDA device id if streamed
+        std::vector<int32_t> layer_slot;   // 0 or 1 ping-pong slot on layer_device
+        std::vector<struct ggml_tensor *> k_l;
+        std::vector<struct ggml_tensor *> v_l;
+        uint32_t n_streamed_layers  = 0;
+        uint64_t staging_vram_bytes = 0;
+        uint64_t host_pinned_bytes  = 0;
+        bool active = false;
+    } stream;
+
+    bool has_streamed_layers() const { return stream.active; }
+
+    bool is_streamed(int il) const {
+        return stream.active && il >= 0 && (size_t) il < stream.layer_device.size() && stream.layer_device[il] >= 0;
+    }
+
+    struct ggml_tensor * active_k(int il) const {
+        return is_streamed(il) && (size_t) il < stream.k_l.size() && stream.k_l[il] != nullptr
+            ? stream.k_l[il]
+            : ((il >= 0 && (size_t) il < k_l.size()) ? k_l[il] : nullptr);
+    }
+
+    struct ggml_tensor * active_v(int il) const {
+        return is_streamed(il) && (size_t) il < stream.v_l.size() && stream.v_l[il] != nullptr
+            ? stream.v_l[il]
+            : ((il >= 0 && (size_t) il < v_l.size()) ? v_l[il] : nullptr);
+    }
 
     std::vector<struct ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
@@ -987,6 +1021,11 @@ struct llama_context {
     uint64_t qwen4exp_ple_input_wait_max_ns = 0;
     std::vector<CacheCopy> openpangu_cache_copies;
     std::vector<CacheCopy> openpangu_cache_copies_mtp;
+
+    // ESE FlashKV Phase 4: per-graph live streaming steps built during llama_build_graph
+    // and armed onto CUDA backends right before ggml_backend_sched_graph_compute_async.
+    std::vector<ggml_flash_kv_layer_step> flash_kv_stream_steps;
+    const struct ggml_cgraph * flash_kv_stream_graph = nullptr;
 
     // The context owns at most one open expert-cache transaction. Keeping this
     // as the final data member prevents overlapping publication candidates and

@@ -1099,9 +1099,12 @@ void llm_build_context::llm_build_kv_store(
     //        (ggml_row_size(kv.k_l[il]->type, n_embd_k_gqa))*kv_head);
     //cb(k_cache_view, "k_cache_view", il);
 
+    ggml_tensor * k_dst = kv.active_k((int) il);
+    ggml_tensor * v_dst = kv.active_v((int) il);
+
     if (k_cur) {
         GGML_ASSERT(2*il+1 < (int)lctx.cache_copies.size());
-        const int64_t cache_head_k = kv.k_l[il]->ne[0];
+        const int64_t cache_head_k = k_dst->ne[0];
         GGML_ASSERT(cache_head_k >= n_embd_head_k);
         if (cache_head_k > n_embd_head_k) {
             // k_cur is commonly flattened as [head_dim * heads, tokens].
@@ -1111,8 +1114,8 @@ void llm_build_context::llm_build_kv_store(
             k_cur = ggml_pad(ctx, k_cur, cache_head_k - n_embd_head_k, 0, 0, 0);
         }
         k_cur = ggml_reshape_2d(ctx, k_cur, cache_head_k, n_tokens*n_head_kv);
-        const size_t k_row_size = ggml_row_size(kv.k_l[il]->type, cache_head_k);
-        ggml_tensor * k_cache_view = ggml_view_2d(ctx, kv.k_l[il], cache_head_k, n_tokens*n_head_kv,
+        const size_t k_row_size = ggml_row_size(k_dst->type, cache_head_k);
+        ggml_tensor * k_cache_view = ggml_view_2d(ctx, k_dst, cache_head_k, n_tokens*n_head_kv,
                 k_row_size, k_row_size*n_head_kv*kv_head);
 
         lctx.cache_copies[2*il+0].cpy  = ggml_cpy(ctx, k_cur, k_cache_view);
@@ -1126,7 +1129,7 @@ void llm_build_context::llm_build_kv_store(
         ggml_tensor * v_cache_view = nullptr;
         if (!kv.v_trans) {
             const int64_t logical_head_v = hparams.n_embd_head_v(il);
-            const int64_t cache_v_gqa = kv.v_l[il]->ne[0] / kv.size;
+            const int64_t cache_v_gqa = v_dst->ne[0] / kv.size;
             const int64_t cache_head_v = cache_v_gqa / n_head_kv;
             GGML_ASSERT(cache_v_gqa % n_head_kv == 0 && cache_head_v >= logical_head_v);
             if (cache_head_v > logical_head_v) {
@@ -1134,16 +1137,16 @@ void llm_build_context::llm_build_kv_store(
                 v_cur = ggml_pad(ctx, v_cur, cache_head_v - logical_head_v, 0, 0, 0);
             }
             v_cur = ggml_reshape_2d(ctx, v_cur, cache_head_v, n_tokens*n_head_kv);
-            const size_t v_row_size = ggml_row_size(kv.v_l[il]->type, cache_head_v);
-            v_cache_view = ggml_view_2d(ctx, kv.v_l[il], cache_head_v, n_tokens*n_head_kv,
+            const size_t v_row_size = ggml_row_size(v_dst->type, cache_head_v);
+            v_cache_view = ggml_view_2d(ctx, v_dst, cache_head_v, n_tokens*n_head_kv,
                     v_row_size, kv_head*v_row_size*n_head_kv);
-            lctx.cache_copies[2*il+1].step = ggml_row_size(kv.v_l[il]->type, cache_v_gqa);
+            lctx.cache_copies[2*il+1].step = ggml_row_size(v_dst->type, cache_v_gqa);
         } else {
             // note: the V cache is transposed for legacy non-FA layouts
-            v_cache_view = ggml_view_2d(ctx, kv.v_l[il], n_tokens, n_embd_v_gqa,
-                    (n_cache_rows)*ggml_element_size(kv.v_l[il]),
-                    (kv_head)*ggml_element_size(kv.v_l[il]));
-            lctx.cache_copies[2*il+1].step = ggml_element_size(kv.v_l[il]);
+            v_cache_view = ggml_view_2d(ctx, v_dst, n_tokens, n_embd_v_gqa,
+                    (n_cache_rows)*ggml_element_size(v_dst),
+                    (kv_head)*ggml_element_size(v_dst));
+            lctx.cache_copies[2*il+1].step = ggml_element_size(v_dst);
 
             if (ggml_is_contiguous(v_cur)) {
                 // V may arrive as {head_dim, n_head_kv, n_tokens} (e.g. Gemma-4)
@@ -2892,12 +2895,17 @@ static ggml_tensor * llm_build_kqv(
                     int       il,
                 ggml_tensor * sinks = nullptr, int n_swa = 0, int kv_il = -1,
                 ggml_tensor ** k_cache_view = nullptr, ggml_tensor ** v_cache_view = nullptr,
-                    int32_t kv_view_offset = 0, ggml_tensor * kv_idx = nullptr) {
+                    int32_t kv_view_offset = 0, ggml_tensor * kv_idx = nullptr,
+                ggml_tensor ** out_last_kv_node = nullptr) {
     const llama_model   & model   = lctx.model;
     const llama_hparams & hparams = lctx.model.hparams;
     const llama_cparams & cparams = lctx.cparams;
 
     const int     kv_layer      = kv_il >= 0 ? kv_il : il;
+    const int     resolved_kv_l = kv_il >= 0 ? kv_layer
+                                : lctx.model.hparams.has_kv(il) ? il
+                                : lctx.model.hparams.swa_layers[il] ? (int) hparams.n_layer_kv_from_start - 2
+                                : (int) hparams.n_layer_kv_from_start - 1;
     const int64_t n_ctx         = kv.size;
     const int32_t n_cache_rows  = kv.rows(kv_layer);
     const int64_t n_head        = hparams.n_head(il);
@@ -2910,12 +2918,8 @@ static ggml_tensor * llm_build_kqv(
     struct ggml_tensor * q = ggml_permute(ctx, q_cur, 0, 2, 1, 3);
     cb(q, "q", il);
 
-    auto k_cache = kv_il >= 0 ? kv.k_l[kv_layer]
-                 : lctx.model.hparams.has_kv(il) ? kv.k_l[il]
-                 : lctx.model.hparams.swa_layers[il] ? kv.k_l[hparams.n_layer_kv_from_start-2] : kv.k_l[hparams.n_layer_kv_from_start-1];
-    auto v_cache = kv_il >= 0 ? kv.v_l[kv_layer]
-                 : lctx.model.hparams.has_kv(il) ? kv.v_l[il]
-                 : lctx.model.hparams.swa_layers[il] ? kv.v_l[hparams.n_layer_kv_from_start-2] : kv.v_l[hparams.n_layer_kv_from_start-1];
+    auto k_cache = kv.active_k(resolved_kv_l);
+    auto v_cache = kv.active_v(resolved_kv_l);
 
     GGML_ASSERT(k_cache != nullptr && "k_cache is null in llm_build_kqv");
     GGML_ASSERT(v_cache != nullptr && "v_cache is null in llm_build_kqv");
@@ -2938,6 +2942,7 @@ static ggml_tensor * llm_build_kqv(
                     ggml_row_size(v_cache->type, value_width) * n_head_kv,
                     ggml_row_size(v_cache->type, value_width), 0);
         }
+        ggml_tensor * last_seq_kv_node = nullptr;
         for (auto & input : lctx.qwen4exp_attention_inputs) {
             ggml_tensor * ordered_k = nullptr;
             ggml_tensor * ordered_v = nullptr;
@@ -2955,13 +2960,20 @@ static ggml_tensor * llm_build_kqv(
             if (!cparams.flash_attn) ordered_v = ggml_cont(ctx, ggml_transpose(ctx, ordered_v));
             auto * queries = ggml_view_3d(ctx, q_cur, q_cur->ne[0], q_cur->ne[1], input.query_count,
                     q_cur->nb[1], q_cur->nb[2], input.first_query * q_cur->nb[2]);
+            ggml_tensor * seq_kv_node = nullptr;
             auto * sequence_output = llm_build_kqv(ctx, lctx, kv, graph, nullptr, nullptr, queries,
                     input.layer_masks.at(il), input.query_count, input.key_count, kq_scale, cb, il,
-                    sinks, n_swa, kv_il, &ordered_k, &ordered_v);
+                    sinks, n_swa, kv_il, &ordered_k, &ordered_v, 0, nullptr, &seq_kv_node);
+            if (seq_kv_node) {
+                last_seq_kv_node = seq_kv_node;
+            }
             result = result ? ggml_concat(ctx, result, sequence_output, 1) : sequence_output;
         }
         GGML_ASSERT(result && result->ne[1] == n_tokens);
         ggml_build_forward_expand(graph, result);
+        if (out_last_kv_node) {
+            *out_last_kv_node = last_seq_kv_node ? last_seq_kv_node : result;
+        }
         if (wo) result = llm_build_context::llm_build_lora_mm(lctx, ctx, wo, result);
         if (wo_b) result = ggml_add(ctx, result, wo_b);
         return result;
@@ -3035,6 +3047,9 @@ static ggml_tensor * llm_build_kqv(
         cur = ggml_flash_attn_ext(ctx, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                 hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         cb(cur, "fa", il);
+        if (out_last_kv_node) {
+            *out_last_kv_node = cur;
+        }
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         if (n_swa > 0 && !kv.cells_disordered && cparams.n_seq_max == 1) {
             ((int32_t *)cur->op_params)[4] = n_swa;
@@ -3138,6 +3153,9 @@ static ggml_tensor * llm_build_kqv(
                 ggml_mul_mat_set_prec(kqv, GGML_PREC_F32);
             }
             cb(kqv, "kqv", il);
+            if (out_last_kv_node) {
+                *out_last_kv_node = kqv;
+            }
 
             struct ggml_tensor * kqv_merged = ggml_permute(ctx, kqv, 0, 2, 1, 3);
             cb(kqv_merged, "kqv_merged", il);
@@ -3185,6 +3203,9 @@ static ggml_tensor * llm_build_kqv(
                 }
             }
             ggml_tensor * kqv_merged = ggml_permute(ctx, kqv, 0, 2, 1, 3);
+            if (out_last_kv_node) {
+                *out_last_kv_node = kqv;
+            }
             cb(kqv_merged, "kqv_merged", il);
             cur = ggml_cont_2d(ctx, kqv_merged, n_embd_head_v*n_head, n_tokens);
             cb(cur, "kqv_merged_cont", il);
@@ -3265,13 +3286,115 @@ ggml_tensor * llm_build_context::llm_build_kv(
     const int32_t n_kv_view = use_swa_window ? (int32_t) lctx.swa_window_view.w_view : n_kv;
     const int32_t kv_view_offset = use_swa_window ? (int32_t) lctx.swa_window_view.win_off : 0;
 
+    const bool using_external_views =
+            (k_cache_view != nullptr && *k_cache_view != nullptr) ||
+            (v_cache_view != nullptr && *v_cache_view != nullptr);
+    const int resolved_kv_l = kv_il >= 0 ? kv_il
+            : hparams.has_kv(il) ? il
+            : (hparams.swa_layers[il] ? (int) hparams.n_layer_kv_from_start - 2
+                                      : (int) hparams.n_layer_kv_from_start - 1);
+
+    if (2*il+1 < (int) lctx.cache_copies.size()) {
+        lctx.cache_copies[2*il+0].cpy = nullptr;
+        lctx.cache_copies[2*il+1].cpy = nullptr;
+    }
+
     if (k_cur || v_cur) {
         llm_build_kv_store(lctx, ctx, hparams, cparams, kv, graph, k_cur, v_cur, n_tokens, store_head, cb, il);
     }
 
+    ggml_tensor * last_kv_node = nullptr;
     auto cur = llm_build_kqv(ctx, lctx, kv, graph, wo, wo_b, q_cur, kq_mask, n_tokens, n_kv_view, kq_scale, cb, il, sinks, n_swa, kv_il,
-            k_cache_view, v_cache_view, kv_view_offset, kv_idx);
+            k_cache_view, v_cache_view, kv_view_offset, kv_idx, &last_kv_node);
     cb(cur, "kqv_out", il);
+
+    if (kv.is_streamed(resolved_kv_l) && !using_external_views && last_kv_node != nullptr && !compacted) {
+        ggml_tensor * hk = kv.k_l[resolved_kv_l];
+        ggml_tensor * sk = kv.stream.k_l[resolved_kv_l];
+        ggml_tensor * hv = (size_t) resolved_kv_l < kv.v_l.size() ? kv.v_l[resolved_kv_l] : nullptr;
+        ggml_tensor * sv = (size_t) resolved_kv_l < kv.stream.v_l.size() ? kv.stream.v_l[resolved_kv_l] : nullptr;
+
+        const int64_t n_head_kv = hparams.n_head_kv(resolved_kv_l);
+        const size_t k_tok_bytes = hk ? ggml_row_size(hk->type, hk->ne[0]) * (size_t) n_head_kv : 0;
+        const int64_t cache_v_gqa = (hv && kv.size > 0) ? (hv->ne[0] / kv.size) : 0;
+        const size_t v_tok_bytes = hv ? ggml_row_size(hv->type, cache_v_gqa) : 0;
+
+        const int32_t layer_rows = (int32_t) kv.rows(resolved_kv_l);
+        const int32_t max_rows   = std::min<int32_t>(std::max<int32_t>(0, n_kv_view), layer_rows);
+        int32_t prior_start = 0;
+        int32_t prior_end   = 0;
+        if (!kv.cells.empty()) {
+            const int32_t scan_limit = std::min<int32_t>(max_rows, (int32_t) kv.cells.size());
+            for (int32_t r = scan_limit - 1; r >= 0; --r) {
+                if ((k_cur || v_cur) && r >= store_head && r < store_head + n_tokens) {
+                    continue;
+                }
+                if (!kv.cells[r].is_empty()) {
+                    prior_end = r + 1;
+                    break;
+                }
+            }
+            // SWA-windowed H2D optimization: for sliding-window layers, skip uploading
+            // leading rows guaranteed strictly older than the SWA window (KQ_mask == -inf);
+            // copy_stream zeros [0 .. h2d_off) in VRAM so FlashAttention remains bit-exact
+            // while cutting PCIe H2D traffic by 5x-10x+ at long contexts.
+            if (n_swa > 0 && !hparams.n_attn_chunk && prior_end > 0 &&
+                (k_cur || v_cur) && store_head >= 0 && store_head + n_tokens <= (int32_t) kv.cells.size()) {
+                llama_pos min_q_pos = INT32_MAX;
+                bool valid_q_pos = false;
+                for (int32_t r = store_head; r < store_head + n_tokens; ++r) {
+                    if (!kv.cells[r].is_empty() && kv.cells[r].pos >= 0) {
+                        min_q_pos = std::min(min_q_pos, kv.cells[r].pos);
+                        valid_q_pos = true;
+                    }
+                }
+                if (valid_q_pos && min_q_pos > (llama_pos) n_swa + 2) {
+                    const llama_pos keep_floor = min_q_pos - (llama_pos) n_swa - 2;
+                    while (prior_start < prior_end) {
+                        const auto & cell = kv.cells[prior_start];
+                        if (!cell.is_empty() && cell.pos >= keep_floor) {
+                            break;
+                        }
+                        ++prior_start;
+                    }
+                }
+            }
+        }
+
+        const size_t hk_nbytes = hk ? ggml_nbytes(hk) : 0;
+        const size_t hv_nbytes = hv ? ggml_nbytes(hv) : 0;
+        const size_t wr_k_off   = (k_cur && store_head >= 0) ? (size_t) store_head * k_tok_bytes : 0;
+        const size_t wr_k_bytes = (k_cur && store_head >= 0 && n_tokens > 0) ? (size_t) n_tokens * k_tok_bytes : 0;
+        const size_t wr_v_off   = (v_cur && store_head >= 0) ? (size_t) store_head * v_tok_bytes : 0;
+        const size_t wr_v_bytes = (v_cur && store_head >= 0 && n_tokens > 0) ? (size_t) n_tokens * v_tok_bytes : 0;
+        const size_t h2d_k_off_b = std::min(hk_nbytes, (size_t) prior_start * k_tok_bytes);
+        const size_t h2d_v_off_b = std::min(hv_nbytes, (size_t) prior_start * v_tok_bytes);
+        const size_t h2d_k_end_b = std::min(hk_nbytes, (size_t) prior_end   * k_tok_bytes);
+        const size_t h2d_v_end_b = std::min(hv_nbytes, (size_t) prior_end   * v_tok_bytes);
+
+        ggml_flash_kv_layer_step step = {};
+        step.layer_idx     = resolved_kv_l;
+        step.device        = kv.stream.layer_device[resolved_kv_l];
+        step.slot          = kv.stream.layer_slot[resolved_kv_l];
+        step.k_cpy_node    = (k_cur && 2*il+0 < (int) lctx.cache_copies.size()) ? lctx.cache_copies[2*il+0].cpy : nullptr;
+        step.v_cpy_node    = (v_cur && 2*il+1 < (int) lctx.cache_copies.size()) ? lctx.cache_copies[2*il+1].cpy : nullptr;
+        step.last_node     = last_kv_node;
+        step.host_k        = hk ? hk->data : nullptr;
+        step.stage_k       = sk ? sk->data : nullptr;
+        step.host_v        = hv ? hv->data : nullptr;
+        step.stage_v       = sv ? sv->data : nullptr;
+        step.h2d_k_off     = h2d_k_off_b;
+        step.h2d_k_bytes   = (h2d_k_end_b > h2d_k_off_b) ? (h2d_k_end_b - h2d_k_off_b) : 0;
+        step.h2d_v_off     = h2d_v_off_b;
+        step.h2d_v_bytes   = (h2d_v_end_b > h2d_v_off_b) ? (h2d_v_end_b - h2d_v_off_b) : 0;
+        step.clear_k_end   = std::min(hk_nbytes, std::max((size_t) max_rows * k_tok_bytes, wr_k_off + wr_k_bytes));
+        step.clear_v_end   = std::min(hv_nbytes, std::max((size_t) max_rows * v_tok_bytes, wr_v_off + wr_v_bytes));
+        step.write_k_off   = wr_k_off;
+        step.write_k_bytes = (wr_k_off + wr_k_bytes <= hk_nbytes) ? wr_k_bytes : 0;
+        step.write_v_off   = wr_v_off;
+        step.write_v_bytes = (wr_v_off + wr_v_bytes <= hv_nbytes) ? wr_v_bytes : 0;
+        lctx.flash_kv_stream_steps.push_back(step);
+    }
 
     return cur;
 }
@@ -3704,6 +3827,9 @@ ggml_cgraph * llm_build_context::llama_build_graph(
 
     struct ggml_cgraph * result = NULL;
 
+    lctx.flash_kv_stream_steps.clear();
+    lctx.flash_kv_stream_graph = nullptr;
+
     struct llm_build_context llm(lctx, batch, cb, worst_case, lctx.cparams.warmup, n_outputs);
 
     llm.init();
@@ -4105,6 +4231,8 @@ ggml_cgraph * llm_build_context::llama_build_graph(
     }
 
     if (result == nullptr) {
+        lctx.flash_kv_stream_steps.clear();
+        lctx.flash_kv_stream_graph = nullptr;
         llm.free();
         return nullptr;
     }
@@ -4165,6 +4293,13 @@ ggml_cgraph * llm_build_context::llama_build_graph(
                 }
             }
         }
+    }
+
+    if (!worst_case && result != nullptr && !lctx.flash_kv_stream_steps.empty()) {
+        lctx.flash_kv_stream_graph = result;
+    } else {
+        lctx.flash_kv_stream_steps.clear();
+        lctx.flash_kv_stream_graph = nullptr;
     }
 
     llm.free();

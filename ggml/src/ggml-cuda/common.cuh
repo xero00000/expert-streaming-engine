@@ -1019,6 +1019,16 @@ struct ggml_backend_cuda_context {
     void * copy_buffer = nullptr;
     size_t copy_size   = 0;
 
+    // ESE FlashKV live layer-pipelined KV streaming state (Phase 4)
+    std::vector<ggml_flash_kv_layer_step> flash_kv_steps;
+    size_t flash_kv_next_step  = 0;
+    size_t flash_kv_next_prime = 0;
+    bool   flash_kv_step_waited = false;
+    bool   flash_kv_primed      = false;
+    cudaEvent_t flash_kv_h2d_ready[2]    = { nullptr, nullptr };
+    cudaEvent_t flash_kv_compute_done[2] = { nullptr, nullptr };
+    cudaEvent_t flash_kv_d2h_done        = nullptr;
+
     explicit ggml_backend_cuda_context(int device, const void * model);
 
     ~ggml_backend_cuda_context();

@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-flash-kv-stream.h"
 
 #ifdef GGML_USE_HIPBLAS
 #define GGML_CUDA_NAME "ROCm"
@@ -56,6 +57,17 @@ GGML_API GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, co
 
 GGML_CALL bool ggml_backend_cuda_copy_all_inputs_to_cpu(ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,
         ggml_tensor ** inputs, ggml_tensor ** input_copies, const ggml_tensor * node0, bool has_lru_cache);
+
+// ESE FlashKV live streaming (Phase 4)
+// Probe pinned host->device PCIe bandwidth in GB/s for `device` (cached per device).
+GGML_API GGML_CALL float ggml_backend_cuda_probe_h2d_gbps(int device);
+
+// Arm (n_steps > 0) or disarm (n_steps == 0) the live layer-pipelined KV streaming
+// plan for the upcoming graph compute on `backend`.
+GGML_API GGML_CALL void ggml_backend_cuda_set_flash_kv_plan(
+        ggml_backend_t backend,
+        const struct ggml_flash_kv_layer_step * steps,
+        int n_steps);
 
 #ifdef  __cplusplus
 }

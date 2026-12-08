@@ -616,6 +616,12 @@ extern "C" {
         // 0 uses current CUDA free memory minus expert_vram_reserve_bytes;
         // CPU/other backends remain unlimited. This is not a total context cap.
         uint64_t compute_buffer_budget_bytes;
+        // ESE FlashKV live layer-pipelined KV streaming VRAM budget in MiB.
+        // 0 disables live streaming (all KV stays resident on GPU as usual).
+        // 1 (--flash-kv-stream) streams all eligible attention layers through
+        // per-GPU 1- or 2-slot ping-pong VRAM staging; >1 keeps slow-PCIe GPUs
+        // resident first and streams overflow layers from fastest-PCIe GPUs.
+        uint64_t flash_kv_vram_mib;
     };
 
     enum llama_expert_hybrid_guard_status {
@@ -1331,6 +1337,8 @@ extern "C" {
             size_t               * out_restored_tokens);
     LLAMA_API void     llama_flash_kv_flush(struct llama_context * ctx);
     LLAMA_API bool     llama_flash_kv_get_stats(const struct llama_context * ctx, struct llama_flash_kv_stats * out);
+    LLAMA_API uint32_t llama_flash_kv_stream_layer_count(const struct llama_context * ctx);
+    LLAMA_API uint64_t llama_flash_kv_stream_vram_bytes(const struct llama_context * ctx);
 
     struct llama_expert_cache_transaction;
     typedef struct llama_expert_cache_transaction * llama_expert_cache_transaction_t;

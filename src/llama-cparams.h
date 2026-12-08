@@ -78,6 +78,7 @@ struct llama_cparams {
     uint64_t expert_hybrid_upload_ns_per_expert;
     uint32_t expert_hybrid_maximum_drift_ppm;
     uint32_t expert_hybrid_minimum_cpu_calls;
+    uint64_t flash_kv_vram_mib = 0;
 
     enum ggml_type reduce_type;
     enum ggml_type graph_attn_precision;
