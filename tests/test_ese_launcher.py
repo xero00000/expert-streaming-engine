@@ -25,6 +25,8 @@ from tools.ese import (
     detect_nvidia_gpus,
     build_launch_plan,
     discover_model_shards,
+    estimate_kv_bytes,
+    flash_kv_stream_eligible,
     inspect_expert_geometry,
     inspect_expert_geometries,
     inspect_expert_layer_formats,
@@ -1206,6 +1208,191 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("--resource-preference", plan.arguments)
         index = plan.arguments.index("-ngl")
         self.assertEqual(plan.arguments[index + 1], "18")
+
+    def test_estimate_kv_bytes_handles_dense_hybrid_and_gemma4_swa(self) -> None:
+        qwen_hybrid = ModelInfo(
+            requested_path=Path("/qwen.gguf"),
+            shards=(Path("/qwen.gguf"),),
+            total_bytes=16 * GIB,
+            metadata={
+                "general.architecture": "qwen35",
+                "qwen35.block_count": 65,
+                "qwen35.nextn_predict_layers": 1,
+                "qwen35.full_attention_interval": 4,
+                "qwen35.attention.head_count": 24,
+                "qwen35.attention.head_count_kv": 4,
+                "qwen35.attention.key_length": 256,
+                "qwen35.attention.value_length": 256,
+            },
+        )
+        # 16 attention layers * 32768 * 4 * 512 * 2B = 2 GiB exact
+        self.assertEqual(estimate_kv_bytes(qwen_hybrid, 32_768, "f16"), 2 * GIB)
+        self.assertTrue(flash_kv_stream_eligible(qwen_hybrid))
+
+        gemma4 = ModelInfo(
+            requested_path=Path("/gemma4.gguf"),
+            shards=(Path("/gemma4.gguf"),),
+            total_bytes=13 * GIB,
+            metadata={
+                "general.architecture": "gemma4",
+                "gemma4.block_count": 30,
+                "gemma4.attention.head_count": 16,
+                "gemma4.attention.head_count_kv": [8 if (i + 1) % 6 != 0 else 2 for i in range(30)],
+                "gemma4.attention.key_length": 512,
+                "gemma4.attention.value_length": 512,
+                "gemma4.attention.key_length_swa": 256,
+                "gemma4.attention.value_length_swa": 256,
+                "gemma4.attention.sliding_window_pattern": [(i + 1) % 6 != 0 for i in range(30)],
+            },
+        )
+        # 25 SWA (256 MiB each) + 5 Full (128 MiB each) = 7,040 MiB exact
+        self.assertEqual(estimate_kv_bytes(gemma4, 32_768, "f16"), 7040 * 1024**2)
+
+        mla = ModelInfo(
+            requested_path=Path("/deepseek.gguf"),
+            shards=(Path("/deepseek.gguf"),),
+            total_bytes=16 * GIB,
+            metadata={
+                "general.architecture": "deepseek2",
+                "deepseek2.block_count": 60,
+                "deepseek2.attention.kv_lora_rank": 512,
+            },
+        )
+        self.assertFalse(flash_kv_stream_eligible(mla))
+
+    def test_auto_flash_kv_enables_budget_or_stream_on_vram_overflow(self) -> None:
+        model = ModelInfo(
+            requested_path=Path("/qwen.gguf"),
+            shards=(Path("/qwen.gguf"),),
+            total_bytes=16 * GIB,
+            metadata={
+                "general.architecture": "qwen35",
+                "qwen35.block_count": 65,
+                "qwen35.nextn_predict_layers": 1,
+                "qwen35.full_attention_interval": 4,
+                "qwen35.attention.head_count": 24,
+                "qwen35.attention.head_count_kv": 4,
+                "qwen35.attention.key_length": 256,
+                "qwen35.attention.value_length": 256,
+            },
+        )
+        # 20 GiB free VRAM, 16 GiB model, 1 GiB reserve, 512 MiB headroom => ~2.5 GiB KV headroom.
+        # At 64K F16 KV = 4 GiB > 2.5 GiB => auto-enables --flash-kv-vram-mib!
+        plan = build_launch_plan(
+            model=model,
+            hardware=hardware(20, ram_available=64),
+            binary=Path("/server"),
+            policy="resident",
+            context=65_536,
+            kv_type="f16",
+        )
+        self.assertIn("--flash-kv-vram-mib", plan.arguments)
+        self.assertEqual(plan.flash_kv_stream_mode, "auto")
+        self.assertEqual(plan.as_dict()["flash_kv"]["stream_mode"], "auto")
+        self.assertGreater(plan.flash_kv_vram_mib or 0, 256)
+
+        # At 16K F16 KV = 1 GiB <= 2.5 GiB headroom => stays resident!
+        fits = build_launch_plan(
+            model=model,
+            hardware=hardware(20, ram_available=64),
+            binary=Path("/server"),
+            policy="resident",
+            context=16_384,
+            kv_type="f16",
+        )
+        self.assertNotIn("--flash-kv-vram-mib", fits.arguments)
+        self.assertNotIn("--flash-kv-stream", fits.arguments)
+        self.assertEqual(fits.flash_kv_stream_mode, "off")
+
+        # When free VRAM headroom <= 256 MiB => auto-enables --flash-kv-stream!
+        tight = build_launch_plan(
+            model=model,
+            hardware=hardware(17, ram_available=64),
+            binary=Path("/server"),
+            policy="resident",
+            context=65_536,
+            kv_type="f16",
+        )
+        self.assertIn("--flash-kv-stream", tight.arguments)
+        self.assertEqual(tight.flash_kv_stream_mode, "auto")
+
+    def test_auto_flash_kv_respects_opt_out_nkvo_cpu_and_tight_ram(self) -> None:
+        model = ModelInfo(
+            requested_path=Path("/qwen.gguf"),
+            shards=(Path("/qwen.gguf"),),
+            total_bytes=16 * GIB,
+            metadata={
+                "general.architecture": "qwen35",
+                "qwen35.block_count": 65,
+                "qwen35.nextn_predict_layers": 1,
+                "qwen35.full_attention_interval": 4,
+                "qwen35.attention.head_count": 24,
+                "qwen35.attention.head_count_kv": 4,
+                "qwen35.attention.key_length": 256,
+                "qwen35.attention.value_length": 256,
+            },
+        )
+        # Opt-out via auto_flash_kv=False or flash_kv_vram=0
+        for kwargs in ({"auto_flash_kv": False}, {"flash_kv_vram": 0}, {"extra_args": ("-nkvo",)}):
+            p = build_launch_plan(
+                model=model,
+                hardware=hardware(20, ram_available=64),
+                binary=Path("/server"),
+                policy="resident",
+                context=65_536,
+                kv_type="f16",
+                **kwargs,
+            )
+            self.assertNotIn("--flash-kv-vram-mib", p.arguments)
+            self.assertNotIn("--flash-kv-stream", p.arguments)
+
+        # CPU-only never emits CUDA live KV streaming
+        cpu_hw = HardwareInfo(HostMemory(64 * GIB, 48 * GIB), (), 16)
+        p_cpu = build_launch_plan(
+            model=model, hardware=cpu_hw, binary=Path("/server"),
+            policy="resident", context=65_536, kv_type="f16",
+        )
+        self.assertNotIn("--flash-kv-vram-mib", p_cpu.arguments)
+        self.assertNotIn("--flash-kv-stream", p_cpu.arguments)
+
+        # Tight host RAM (< KV + 1 GiB) refuses to auto-pin 4 GiB KV in RAM
+        p_tight_ram = build_launch_plan(
+            model=model, hardware=hardware(20, ram_available=3), binary=Path("/server"),
+            policy="resident", context=65_536, kv_type="f16",
+        )
+        self.assertNotIn("--flash-kv-vram-mib", p_tight_ram.arguments)
+        self.assertNotIn("--flash-kv-stream", p_tight_ram.arguments)
+
+    def test_explicit_flash_kv_prefix_and_stream_flags(self) -> None:
+        plan = build_launch_plan(
+            model=dense_model(8 * GIB),
+            hardware=hardware(16, ram_available=64),
+            binary=Path("/server"),
+            policy="resident",
+            flash_kv_dir=Path("/nvme/flashkv"),
+            flash_kv_ram=4 * GIB,
+            flash_kv_disk=32 * GIB,
+            flash_kv_stream=True,
+        )
+        self.assertIn("--flash-kv-dir", plan.arguments)
+        self.assertEqual(plan.arguments[plan.arguments.index("--flash-kv-dir") + 1], "/nvme/flashkv")
+        self.assertEqual(plan.arguments[plan.arguments.index("--flash-kv-ram-mib") + 1], "4096")
+        self.assertEqual(plan.arguments[plan.arguments.index("--flash-kv-disk-mib") + 1], "32768")
+        self.assertIn("--flash-kv-stream", plan.arguments)
+        fk = plan.as_dict()["flash_kv"]
+        self.assertEqual(fk["prefix_dir"], "/nvme/flashkv")
+        self.assertEqual(fk["ram_mib"], 4096)
+        self.assertEqual(fk["disk_mib"], 32768)
+        self.assertEqual(fk["stream_mode"], "all")
+
+        with self.assertRaisesRegex(ESEError, "CUDA GPU"):
+            build_launch_plan(
+                model=dense_model(8 * GIB),
+                hardware=HardwareInfo(HostMemory(64 * GIB, 48 * GIB), (), 16),
+                binary=Path("/server"),
+                policy="resident",
+                flash_kv_stream=True,
+            )
 
 
 if __name__ == "__main__":

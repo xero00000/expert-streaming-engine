@@ -371,6 +371,13 @@ class LaunchPlan:
     slots: int = 1
     hybrid_gpu_experts: int = 0
     hybrid_selection: str = "automatic hybrid routing was not evaluated"
+    flash_kv_dir: Path | None = None
+    flash_kv_ram_mib: int | None = None
+    flash_kv_disk_mib: int | None = None
+    flash_kv_stream_mode: str = "off"
+    flash_kv_vram_mib: int | None = None
+    estimated_kv_bytes: int | None = None
+    flash_kv_selection: str = "not evaluated"
 
     def command(self) -> tuple[str, ...]:
         return (str(self.binary), *self.arguments)
@@ -417,6 +424,20 @@ class LaunchPlan:
                 "context_per_slot": self.context // self.slots,
                 "adaptive_expert_cache": "--expert-vram-cache-mib" in self.arguments,
                 "kqv_offload": "-nkvo" not in self.arguments,
+            },
+            "flash_kv": {
+                "prefix_dir": str(self.flash_kv_dir) if self.flash_kv_dir is not None else None,
+                "ram_mib": self.flash_kv_ram_mib,
+                "disk_mib": self.flash_kv_disk_mib,
+                "stream_mode": self.flash_kv_stream_mode,
+                "vram_budget_mib": self.flash_kv_vram_mib,
+                "estimated_kv_bytes": self.estimated_kv_bytes,
+                "estimated_kv_human": (
+                    human_bytes(self.estimated_kv_bytes)
+                    if self.estimated_kv_bytes is not None
+                    else None
+                ),
+                "selection": self.flash_kv_selection,
             },
             "arguments": list(self.arguments),
             "command": list(self.command()),
@@ -880,7 +901,11 @@ def _read_gguf_value(handle: BinaryIO, value_type: int, *, depth: int = 0) -> An
             raise ESEError(f"unreasonable GGUF array length: {length}")
         scalar_format = _GGUF_SCALARS.get(element_type)
         if scalar_format:
-            handle.seek(struct.calcsize(scalar_format) * length, os.SEEK_CUR)
+            elem_size = struct.calcsize(scalar_format)
+            if 0 < length <= 256:
+                raw = _read_exact(handle, elem_size * length)
+                return list(struct.unpack(f"<{length}{scalar_format[1:]}", raw))
+            handle.seek(elem_size * length, os.SEEK_CUR)
         elif element_type == _GGUF_STRING:
             for _ in range(length):
                 _read_gguf_string(handle, decode=False)
@@ -1249,6 +1274,157 @@ def _default_expert_vram_cache(hardware: HardwareInfo, reserve_vram: int) -> int
     return candidate if candidate >= 64 * MIB else 0
 
 
+_KV_BYTES_PER_ELEMENT: dict[str, float] = {
+    "f32": 4.0,
+    "f16": 2.0,
+    "bf16": 2.0,
+    "q8_0": 34.0 / 32.0,
+    "q5_1": 24.0 / 32.0,
+    "q5_0": 22.0 / 32.0,
+    "q4_1": 20.0 / 32.0,
+    "q4_0": 18.0 / 32.0,
+    "iq4_nl": 18.0 / 32.0,
+}
+
+_FLASH_KV_INELIGIBLE_ARCHES = frozenset({
+    "mamba", "mamba2", "rwkv6", "rwkv7", "deepseek2", "glm_dsa", "glm5next",
+    "openpangu", "t5", "t5encoder", "inkling2_loop", "deepseek4", "deepseek41",
+})
+
+
+def _meta_value(metadata: dict[str, Any], keys: Sequence[str]) -> Any:
+    for key in keys:
+        if key in metadata:
+            return metadata[key]
+    return None
+
+
+def _meta_per_layer_int(value: Any, n_layers: int) -> list[int] | None:
+    if isinstance(value, (list, tuple)):
+        if len(value) >= n_layers and all(isinstance(v, int) and not isinstance(v, bool) for v in value[:n_layers]):
+            return [int(v) for v in value[:n_layers]]
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return [int(value)] * n_layers
+    return None
+
+
+def _meta_per_layer_bool(value: Any, n_layers: int) -> list[bool] | None:
+    if isinstance(value, (list, tuple)) and len(value) >= n_layers:
+        return [bool(v) for v in value[:n_layers]]
+    if isinstance(value, (bool, int)):
+        return [bool(value)] * n_layers
+    return None
+
+
+def flash_kv_stream_eligible(model: ModelInfo) -> bool:
+    arch = model.architecture
+    if arch in _FLASH_KV_INELIGIBLE_ARCHES:
+        return False
+    lora_kv = _first_positive_int(
+        model.metadata,
+        (f"{arch}.attention.kv_lora_rank", "llama.attention.kv_lora_rank"),
+    )
+    if lora_kv:
+        return False
+    blocks = model.block_count
+    if not blocks or blocks < 2:
+        return False
+    return True
+
+
+def estimate_kv_bytes(model: ModelInfo, context: int, kv_type: str) -> int | None:
+    """Estimate total K+V cache bytes across attention layers from GGUF metadata."""
+    if context <= 0:
+        return None
+    bpe = _KV_BYTES_PER_ELEMENT.get(kv_type.lower())
+    if bpe is None:
+        return None
+    arch = model.architecture
+    blocks = model.block_count
+    if not blocks or blocks <= 0:
+        return None
+
+    n_head = _meta_per_layer_int(
+        _meta_value(model.metadata, (f"{arch}.attention.head_count", "llama.attention.head_count")),
+        blocks,
+    )
+    n_head_kv = _meta_per_layer_int(
+        _meta_value(model.metadata, (f"{arch}.attention.head_count_kv", "llama.attention.head_count_kv")),
+        blocks,
+    )
+    if n_head_kv is None:
+        n_head_kv = n_head
+    if n_head_kv is None:
+        return None
+
+    n_embd = _first_positive_int(
+        model.metadata,
+        (f"{arch}.embedding_length", "llama.embedding_length"),
+    )
+    key_len = _meta_per_layer_int(
+        _meta_value(model.metadata, (f"{arch}.attention.key_length", "llama.attention.key_length")),
+        blocks,
+    )
+    if key_len is None:
+        if n_embd and n_head and all(h > 0 for h in n_head):
+            key_len = [max(1, n_embd // h) for h in n_head]
+        else:
+            return None
+    val_len = _meta_per_layer_int(
+        _meta_value(model.metadata, (f"{arch}.attention.value_length", "llama.attention.value_length")),
+        blocks,
+    )
+    if val_len is None:
+        val_len = key_len
+
+    swa_key_len = _first_positive_int(
+        model.metadata,
+        (f"{arch}.attention.key_length_swa", "llama.attention.key_length_swa"),
+    )
+    swa_val_len = _first_positive_int(
+        model.metadata,
+        (f"{arch}.attention.value_length_swa", "llama.attention.value_length_swa"),
+    ) or swa_key_len
+    swa_pattern = _meta_per_layer_bool(
+        _meta_value(model.metadata, (f"{arch}.attention.sliding_window_pattern",)),
+        blocks,
+    )
+
+    # Hybrid recurrent/attention models (e.g. Qwen3.5/3.8/Qwen4) only allocate KV on full_attention_interval layers.
+    full_interval = _first_positive_int(
+        model.metadata,
+        (f"{arch}.full_attention_interval", "llama.full_attention_interval"),
+    )
+    nextn = _first_positive_int(
+        model.metadata,
+        (f"{arch}.nextn_predict_layers", "llama.nextn_predict_layers"),
+    ) or 0
+    main_blocks = blocks - nextn if (0 < nextn < blocks) else blocks
+    n_shared_kv = _first_positive_int(
+        model.metadata,
+        (f"{arch}.attention.shared_kv_layers",),
+    ) or 0
+    kv_layer_limit = main_blocks - n_shared_kv if (0 < n_shared_kv < main_blocks) else main_blocks
+
+    total = 0.0
+    attn_layers = 0
+    for il in range(kv_layer_limit):
+        if full_interval and full_interval > 1 and ((il + 1) % full_interval != 0):
+            continue
+        hk = n_head_kv[il]
+        if hk <= 0:
+            continue
+        attn_layers += 1
+        is_swa = bool(swa_pattern[il]) if swa_pattern is not None else False
+        dk = swa_key_len if (is_swa and swa_key_len) else key_len[il]
+        dv = swa_val_len if (is_swa and swa_val_len) else val_len[il]
+        total += float(context) * float(hk) * float(dk + dv) * bpe
+    if attn_layers == 0:
+        return None
+    return int(round(total))
+
+
 def choose_kv_type(
     requested: str,
     context: int,
@@ -1327,6 +1503,12 @@ def build_launch_plan(
     hybrid_maximum_drift_ppm: int = 4_000_000,
     hybrid_minimum_cpu_calls: int = 64,
     hybrid_selection: str = "automatic hybrid routing was not evaluated",
+    flash_kv_dir: Path | None = None,
+    flash_kv_ram: int | None = None,
+    flash_kv_disk: int | None = None,
+    flash_kv_vram: int | None = None,
+    flash_kv_stream: bool = False,
+    auto_flash_kv: bool = True,
     extra_args: Sequence[str] = (),
 ) -> LaunchPlan:
     placement = _native_placement(
@@ -1548,6 +1730,127 @@ def build_launch_plan(
 
     args.extend(placement.extra_args)
 
+    # ESE FlashKV planning: prefix cache options + automatic/explicit live CUDA KV streaming.
+    extra_set = set(placement.extra_args)
+    native_has_nkvo = "-nkvo" in extra_set or "--no-kv-offload" in extra_set
+    native_has_stream = "--flash-kv-stream" in extra_set or "--flash-kv-vram-mib" in extra_set
+
+    resolved_flash_kv_dir: Path | None = flash_kv_dir
+    resolved_flash_kv_ram_mib: int | None = None
+    resolved_flash_kv_disk_mib: int | None = None
+    if flash_kv_ram is not None:
+        if flash_kv_ram < 0:
+            raise ESEError("--flash-kv-ram cannot be negative")
+        resolved_flash_kv_ram_mib = int(_mib_nonnegative(flash_kv_ram, "--flash-kv-ram"))
+    if flash_kv_disk is not None:
+        if flash_kv_disk < MIB:
+            raise ESEError("--flash-kv-disk must be at least 1MiB")
+        resolved_flash_kv_disk_mib = int(_mib_ceil(flash_kv_disk, "--flash-kv-disk"))
+    if flash_kv_vram is not None and flash_kv_vram < 0:
+        raise ESEError("--flash-kv-vram cannot be negative")
+    if flash_kv_stream and flash_kv_vram is not None:
+        raise ESEError("--flash-kv-stream cannot be combined with --flash-kv-vram")
+
+    if resolved_flash_kv_dir is not None and "--flash-kv-dir" not in extra_set:
+        args.extend(("--flash-kv-dir", str(resolved_flash_kv_dir)))
+    if resolved_flash_kv_ram_mib is not None and "--flash-kv-ram-mib" not in extra_set:
+        args.extend(("--flash-kv-ram-mib", str(resolved_flash_kv_ram_mib)))
+    if resolved_flash_kv_disk_mib is not None and "--flash-kv-disk-mib" not in extra_set:
+        args.extend(("--flash-kv-disk-mib", str(resolved_flash_kv_disk_mib)))
+
+    estimated_kv = estimate_kv_bytes(model, context, kv)
+    flash_kv_stream_mode = "off"
+    resolved_flash_kv_vram_mib: int | None = None
+    flash_kv_selection = "live KV streaming not needed"
+
+    if native_has_stream:
+        flash_kv_stream_mode = "explicit"
+        flash_kv_selection = "configured via forwarded native FlashKV flags"
+    elif flash_kv_stream:
+        if not hardware.gpus:
+            raise ESEError("--flash-kv-stream requires at least one CUDA GPU")
+        if native_has_nkvo:
+            raise ESEError("--flash-kv-stream cannot be combined with -nkvo / --no-kv-offload")
+        flash_kv_stream_mode = "all"
+        resolved_flash_kv_vram_mib = 1
+        flash_kv_selection = "explicit --flash-kv-stream (stream all eligible attention KV layers)"
+        args.append("--flash-kv-stream")
+    elif flash_kv_vram is not None:
+        if flash_kv_vram == 0:
+            flash_kv_stream_mode = "off"
+            flash_kv_selection = "live KV streaming disabled by --flash-kv-vram 0"
+        else:
+            if not hardware.gpus:
+                raise ESEError("--flash-kv-vram requires at least one CUDA GPU")
+            if native_has_nkvo:
+                raise ESEError("--flash-kv-vram cannot be combined with -nkvo / --no-kv-offload")
+            mib = int(_mib_ceil(flash_kv_vram, "--flash-kv-vram"))
+            flash_kv_stream_mode = "budget"
+            resolved_flash_kv_vram_mib = mib
+            flash_kv_selection = f"explicit --flash-kv-vram-mib {mib} (PCIe-speed-aware overflow streaming)"
+            args.extend(("--flash-kv-vram-mib", str(mib)))
+    elif not auto_flash_kv:
+        flash_kv_selection = "automatic live KV streaming disabled by --no-auto-flash-kv"
+    elif native_has_nkvo:
+        flash_kv_selection = "disabled because -nkvo / --no-kv-offload was requested"
+    elif not hardware.gpus:
+        flash_kv_selection = "CPU-only execution; CUDA live KV streaming unavailable"
+    elif placement.split_mode in ("graph", "attn"):
+        flash_kv_selection = f"disabled under --split-mode {placement.split_mode}"
+    elif not flash_kv_stream_eligible(model):
+        flash_kv_selection = "model architecture uses resident MLA/recurrent KV"
+    elif estimated_kv is not None:
+        n_gpus = len(hardware.gpus)
+        compute_headroom = sum(min(512 * MIB, g.total_bytes // 16) for g in hardware.gpus)
+        if selected_policy == "resident":
+            weights_vram = model.total_bytes
+            extra_vram = 0
+        else:
+            # Hybrid/cache/stream keep non-expert weights on GPU (~25% conservative estimate) + adaptive expert cache.
+            weights_vram = min(model.total_bytes, max(model.total_bytes // 4, 256 * MIB))
+            extra_vram = (
+                (expert_vram_cache if expert_vram_cache is not None else _default_expert_vram_cache(hardware, reserve_vram))
+                * n_gpus
+                if selected_policy in ("cache", "stream")
+                else 0
+            )
+        available_kv_vram = max(
+            0,
+            hardware.free_vram - weights_vram - extra_vram - reserve_vram * n_gpus - compute_headroom,
+        )
+        if estimated_kv > available_kv_vram:
+            host_ok = hardware.host.available_bytes >= estimated_kv + GIB
+            if host_ok:
+                if available_kv_vram <= 256 * MIB:
+                    flash_kv_stream_mode = "auto"
+                    resolved_flash_kv_vram_mib = 1
+                    flash_kv_selection = (
+                        f"auto-enabled --flash-kv-stream: estimated KV ({human_bytes(estimated_kv)}) "
+                        f"exceeds free KV VRAM headroom ({human_bytes(available_kv_vram)})"
+                    )
+                    args.append("--flash-kv-stream")
+                else:
+                    budget_mib = max(256, available_kv_vram // MIB)
+                    flash_kv_stream_mode = "auto"
+                    resolved_flash_kv_vram_mib = budget_mib
+                    flash_kv_selection = (
+                        f"auto-enabled --flash-kv-vram-mib {budget_mib}: estimated KV "
+                        f"({human_bytes(estimated_kv)}) exceeds free KV VRAM headroom "
+                        f"({human_bytes(available_kv_vram)}); keeping slow-PCIe GPUs resident first"
+                    )
+                    args.extend(("--flash-kv-vram-mib", str(budget_mib)))
+            else:
+                flash_kv_selection = (
+                    f"estimated KV ({human_bytes(estimated_kv)}) exceeds VRAM headroom "
+                    f"({human_bytes(available_kv_vram)}), but available host RAM "
+                    f"({human_bytes(hardware.host.available_bytes)}) is too tight for pinned streaming"
+                )
+        else:
+            flash_kv_selection = (
+                f"estimated KV ({human_bytes(estimated_kv)}) fits within KV VRAM headroom "
+                f"({human_bytes(available_kv_vram)}); keeping all KV resident"
+            )
+
     return LaunchPlan(
         policy=selected_policy,
         reason=reason,
@@ -1564,6 +1867,13 @@ def build_launch_plan(
             if selected_policy in ("cache", "stream")
             else "automatic hybrid routing is not used by the selected policy"
         ),
+        flash_kv_dir=resolved_flash_kv_dir,
+        flash_kv_ram_mib=resolved_flash_kv_ram_mib,
+        flash_kv_disk_mib=resolved_flash_kv_disk_mib,
+        flash_kv_stream_mode=flash_kv_stream_mode,
+        flash_kv_vram_mib=resolved_flash_kv_vram_mib,
+        estimated_kv_bytes=estimated_kv,
+        flash_kv_selection=flash_kv_selection,
     )
 
 
@@ -2169,6 +2479,7 @@ def _print_plan(plan: LaunchPlan, as_json: bool) -> None:
     print(f"Policy : {plan.policy}")
     print(f"Reason : {plan.reason}")
     print(f"Hybrid : {plan.hybrid_selection}")
+    print(f"FlashKV: {plan.flash_kv_selection}")
     print(
         f"Slots  : {plan.slots} concurrent; "
         f"{plan.context // plan.slots} context each ({plan.context} total)"
@@ -2534,6 +2845,39 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
         default=default_hybrid_verification_path(),
         help="hardware/model/config-bound workload A/B verification evidence",
     )
+    parser.add_argument(
+        "--flash-kv-dir",
+        type=Path,
+        help="enable ESE FlashKV 4 KiB-aligned NVMe paged KV prefix cache in PATH",
+    )
+    parser.add_argument(
+        "--flash-kv-ram",
+        type=parse_size,
+        metavar="SIZE",
+        help="ESE FlashKV warm RAM prefix cache pool size (e.g. 2GiB)",
+    )
+    parser.add_argument(
+        "--flash-kv-disk",
+        type=parse_size,
+        metavar="SIZE",
+        help="ESE FlashKV NVMe prefix cache pool capacity (e.g. 16GiB)",
+    )
+    parser.add_argument(
+        "--flash-kv-vram",
+        type=parse_size,
+        metavar="SIZE",
+        help="ESE FlashKV live CUDA KV streaming VRAM budget (0 disables live streaming)",
+    )
+    parser.add_argument(
+        "--flash-kv-stream",
+        action="store_true",
+        help="stream all eligible attention KV layers via CUDA ping-pong staging",
+    )
+    parser.add_argument(
+        "--no-auto-flash-kv",
+        action="store_true",
+        help="disable automatic FlashKV live streaming when KV cache overflows VRAM",
+    )
     parser.add_argument("--json", action="store_true")
 
 
@@ -2707,6 +3051,12 @@ def _plan_from_args(
         hybrid_cpu_ns_per_expert=hybrid_cpu_ns_per_expert,
         hybrid_upload_ns_per_expert=hybrid_upload_ns_per_expert,
         hybrid_selection=hybrid_selection,
+        flash_kv_dir=getattr(args, "flash_kv_dir", None),
+        flash_kv_ram=getattr(args, "flash_kv_ram", None),
+        flash_kv_disk=getattr(args, "flash_kv_disk", None),
+        flash_kv_vram=getattr(args, "flash_kv_vram", None),
+        flash_kv_stream=getattr(args, "flash_kv_stream", False),
+        auto_flash_kv=not getattr(args, "no_auto_flash_kv", False),
         extra_args=args.extra,
     )
     plan = build_launch_plan(**plan_arguments)
