@@ -138,6 +138,182 @@ static __global__ void cpy_f32_q(const char * cx, char * cdst_direct, const int 
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
+static __device__ __forceinline__ void quantize_f32_q4_0_halfwarp(
+        const float * __restrict__ x_base, block_q4_0 * __restrict__ y_blk, const int lane, const unsigned mask) {
+    const float v0 = x_base[lane];
+    const float v1 = x_base[16 + lane];
+
+    const float a0 = fabsf(v0);
+    const float a1 = fabsf(v1);
+    float amax, vmax;
+    int best_j;
+    if (a1 > a0) {
+        amax = a1; vmax = v1; best_j = 16 + lane;
+    } else {
+        amax = a0; vmax = v0; best_j = lane;
+    }
+
+#pragma unroll
+    for (int offset = 8; offset >= 1; offset >>= 1) {
+        const float o_amax = __shfl_xor_sync(mask, amax, offset, 16);
+        const float o_vmax = __shfl_xor_sync(mask, vmax, offset, 16);
+        const int   o_j    = __shfl_xor_sync(mask, best_j, offset, 16);
+        if (o_amax > amax || (o_amax == amax && o_j < best_j)) {
+            amax   = o_amax;
+            vmax   = o_vmax;
+            best_j = o_j;
+        }
+    }
+
+    const float d  = vmax / -8.0f;
+    const float id = d ? 1.0f / d : 0.0f;
+
+    const uint8_t xi0 = min(15, (int8_t)(v0 * id + 8.5f));
+    const uint8_t xi1 = min(15, (int8_t)(v1 * id + 8.5f));
+    y_blk->qs[lane] = xi0 | (xi1 << 4);
+
+    const float q0 = (float)((int)xi0 - 8);
+    const float q1 = (float)((int)xi1 - 8);
+    const float w0 = v0 * v0;
+    const float w1 = v1 * v1;
+    float sumqx = w0 * q0 * v0 + w1 * q1 * v1;
+    float sumq2 = w0 * q0 * q0 + w1 * q1 * q1;
+
+#pragma unroll
+    for (int offset = 8; offset >= 1; offset >>= 1) {
+        sumqx += __shfl_xor_sync(mask, sumqx, offset, 16);
+        sumq2 += __shfl_xor_sync(mask, sumq2, offset, 16);
+    }
+
+    if (lane == 0) {
+        y_blk->d = (sumq2 > 0.0f) ? (sumqx / sumq2) : d;
+    }
+}
+
+static __global__ void cpy_f32_q4_0_warp(
+        const char * cx, char * cdst_direct, const int ne,
+        const int ne00, const int ne01, const int ne02, const int nb00, const int nb01, const int nb02,
+        const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+        const int nb12, const int nb13, char ** cdst_indirect, int graph_cpynode_index) {
+    const int blk  = (blockDim.x * blockIdx.x + threadIdx.x) >> 4;
+    const int i    = blk * QK4_0;
+    if (i >= ne) {
+        return;
+    }
+
+    const int lane = threadIdx.x & 15;
+    const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+
+    char * cdst = (cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index] : cdst_direct;
+
+    const int i03 = i / (ne00 * ne01 * ne02);
+    const int i02 = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
+    const int i01 = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
+    const int i00 = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
+    const int x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+
+    const int i13 = i / (ne10 * ne11 * ne12);
+    const int i12 = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
+    const int i11 = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
+    const int i10 = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
+    const int dst_offset = (i10 / QK4_0) * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+
+    quantize_f32_q4_0_halfwarp((const float *)(cx + x_offset), (block_q4_0 *)(cdst + dst_offset), lane, mask);
+}
+
+static __global__ void cpy_f32_q8_0_warp(
+        const char * cx, char * cdst_direct, const int ne,
+        const int ne00, const int ne01, const int ne02, const int nb00, const int nb01, const int nb02,
+        const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+        const int nb12, const int nb13, char ** cdst_indirect, int graph_cpynode_index) {
+    const int blk  = (blockDim.x * blockIdx.x + threadIdx.x) >> 5;
+    const int i    = blk * QK8_0;
+    if (i >= ne) {
+        return;
+    }
+
+    const int lane = threadIdx.x & 31;
+    char * cdst = (cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index] : cdst_direct;
+
+    const int i03 = i / (ne00 * ne01 * ne02);
+    const int i02 = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
+    const int i01 = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
+    const int i00 = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
+    const int x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+
+    const int i13 = i / (ne10 * ne11 * ne12);
+    const int i12 = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
+    const int i11 = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
+    const int i10 = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
+    const int dst_offset = (i10 / QK8_0) * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+
+    const float * x_base = (const float *)(cx + x_offset);
+    block_q8_0  * y_blk  = (block_q8_0  *)(cdst + dst_offset);
+
+    const float v = x_base[lane];
+    const float amax = warp_reduce_max(fabsf(v));
+    const float d  = amax / 127.0f;
+    const float id = d ? 1.0f / d : 0.0f;
+    y_blk->qs[lane] = (int8_t) roundf(v * id);
+    if (lane == 0) {
+        y_blk->d = d;
+    }
+}
+
+static __global__ void cpy_f32_q4_0_2_warp(
+        const int ne, const char * cx1, const char * cx2, char * cdst_direct1, char * cdst_direct2,
+        char ** cdst_indirect, int graph_cpynode_index) {
+    const int blk = (blockDim.x * blockIdx.x + threadIdx.x) >> 4;
+    const int nblks = ne / QK4_0;
+    if (blk >= nblks) {
+        return;
+    }
+
+    const int lane = threadIdx.x & 15;
+    const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+
+    block_q4_0 * dst1 = (block_q4_0 *)((cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index + 0] : cdst_direct1);
+    block_q4_0 * dst2 = (block_q4_0 *)((cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index + 1] : cdst_direct2);
+    const float * src1 = (const float *) cx1;
+    const float * src2 = (const float *) cx2;
+
+    quantize_f32_q4_0_halfwarp(src1 + blk * QK4_0, dst1 + blk, lane, mask);
+    quantize_f32_q4_0_halfwarp(src2 + blk * QK4_0, dst2 + blk, lane, mask);
+}
+
+static __global__ void cpy_f32_q8_0_2_warp(
+        const int ne, const char * cx1, const char * cx2, char * cdst_direct1, char * cdst_direct2,
+        char ** cdst_indirect, int graph_cpynode_index) {
+    const int blk = (blockDim.x * blockIdx.x + threadIdx.x) >> 5;
+    const int nblks = ne / QK8_0;
+    if (blk >= nblks) {
+        return;
+    }
+
+    const int lane = threadIdx.x & 31;
+    block_q8_0 * dst1 = (block_q8_0 *)((cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index + 0] : cdst_direct1);
+    block_q8_0 * dst2 = (block_q8_0 *)((cdst_indirect != nullptr) ? cdst_indirect[graph_cpynode_index + 1] : cdst_direct2);
+    const float * src1 = (const float *) cx1 + blk * QK8_0;
+    const float * src2 = (const float *) cx2 + blk * QK8_0;
+
+    {
+        const float v = src1[lane];
+        const float amax = warp_reduce_max(fabsf(v));
+        const float d  = amax / 127.0f;
+        const float id = d ? 1.0f / d : 0.0f;
+        dst1[blk].qs[lane] = (int8_t) roundf(v * id);
+        if (lane == 0) dst1[blk].d = d;
+    }
+    {
+        const float v = src2[lane];
+        const float amax = warp_reduce_max(fabsf(v));
+        const float d  = amax / 127.0f;
+        const float id = d ? 1.0f / d : 0.0f;
+        dst2[blk].qs[lane] = (int8_t) roundf(v * id);
+        if (lane == 0) dst2[blk].d = d;
+    }
+}
+
 template <cpy_kernel_t cpy_blck, int qk>
 static __global__ void cpy_q_f32(const char * cx, char * cdst_direct, const int ne,
                                  const int ne00, const int ne01, const int ne02, const int nb00, const int nb01, const int nb02,
@@ -214,6 +390,14 @@ static void ggml_cpy_f32_q8_0_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK8_0 == 0);
+    if (WARP_SIZE == 32 && nb00 == (int)sizeof(float) && nb10 == (int)sizeof(block_q8_0) &&
+            (ne00 % QK8_0) == 0 && (ne10 % QK8_0) == 0) {
+        const int n_threads  = (ne / QK8_0) * 32;
+        const int num_blocks = (n_threads + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+        cpy_f32_q8_0_warp<<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
+            (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        return;
+    }
     const int num_blocks = (ne / QK8_0 + CUDA_CPY_BLOCK_SIZE - 1)/CUDA_CPY_BLOCK_SIZE;
     cpy_f32_q<cpy_blck_f32_q8_0, QK8_0><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
@@ -247,6 +431,14 @@ static void ggml_cpy_f32_q4_0_cuda(
     const int nb03, const int ne10, const int ne11, const int ne12, const int nb10, const int nb11, const int nb12, const int nb13, cudaStream_t stream, char ** cdst_indirect, int & graph_cpynode_index) {
 
     GGML_ASSERT(ne % QK4_0 == 0);
+    if (WARP_SIZE == 32 && nb00 == (int)sizeof(float) && nb10 == (int)sizeof(block_q4_0) &&
+            (ne00 % QK4_0) == 0 && (ne10 % QK4_0) == 0) {
+        const int n_threads  = (ne / QK4_0) * 16;
+        const int num_blocks = (n_threads + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+        cpy_f32_q4_0_warp<<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
+            (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
+        return;
+    }
     const int num_blocks = (ne / QK4_0 + CUDA_CPY_BLOCK_SIZE - 1)/CUDA_CPY_BLOCK_SIZE;
     cpy_f32_q<cpy_blck_f32_q4_0, QK4_0><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, cdst_indirect, graph_cpynode_index++);
@@ -865,13 +1057,21 @@ static void ggml_cpy_flt_contiguous_cuda_2(
 bool ggml_cuda_cpy_2(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_tensor * src2,
         ggml_tensor * dst1, ggml_tensor * dst2, bool disable_indirection) {
     if (src1->type != GGML_TYPE_F32 || src2->type != GGML_TYPE_F32) return false;
-    if (dst1->type != GGML_TYPE_F16 && dst1->type != GGML_TYPE_BF16) return false;
-    if (dst2->type != GGML_TYPE_F16 && dst2->type != GGML_TYPE_BF16) return false;
-    bool fast_cpy_1 = ggml_is_contiguous(src1) && ggml_is_contiguous(dst1) && ggml_are_same_shape(src1, dst1);
-    bool fast_cpy_2 = ggml_is_contiguous(src2) && ggml_is_contiguous(dst2) && ggml_are_same_shape(src2, dst2);
-    if (!fast_cpy_1 || !fast_cpy_2) return false;
+    if (dst1->type != dst2->type) return false;
+    const bool is_flt_dst = (dst1->type == GGML_TYPE_F16 || dst1->type == GGML_TYPE_BF16);
+    const bool is_q_dst   = (WARP_SIZE == 32 && (dst1->type == GGML_TYPE_Q4_0 || dst1->type == GGML_TYPE_Q8_0));
+    if (!is_flt_dst && !is_q_dst) return false;
     auto nelem = ggml_nelements(dst1);
     if (ggml_nelements(dst2) != nelem) return false;
+    if (is_flt_dst) {
+        bool fast_cpy_1 = ggml_is_contiguous(src1) && ggml_is_contiguous(dst1) && ggml_are_same_shape(src1, dst1);
+        bool fast_cpy_2 = ggml_is_contiguous(src2) && ggml_is_contiguous(dst2) && ggml_are_same_shape(src2, dst2);
+        if (!fast_cpy_1 || !fast_cpy_2) return false;
+    } else {
+        if (!ggml_is_contiguous(src1) || !ggml_is_contiguous(dst1) ||
+            !ggml_is_contiguous(src2) || !ggml_is_contiguous(dst2)) return false;
+        if (ggml_nelements(src1) != nelem || ggml_nelements(src2) != nelem || (nelem % 32) != 0) return false;
+    }
 
     char ** dest_ptrs = nullptr;
     int graph_cpynode_index = -1;
@@ -887,9 +1087,23 @@ bool ggml_cuda_cpy_2(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, 
     if (dst1->type == GGML_TYPE_F16) {
         ggml_cpy_flt_contiguous_cuda_2<float, half>((const char *)src1->data, (const char *)src2->data,
                 (char *)dst1->data, (char *)dst2->data, nelem, ctx.stream(), dest_ptrs, graph_cpynode_index);
-    } else {
+    } else if (dst1->type == GGML_TYPE_BF16) {
         ggml_cpy_flt_contiguous_cuda_2<float, nv_bfloat16>((const char *)src1->data, (const char *)src2->data,
                 (char *)dst1->data, (char *)dst2->data, nelem, ctx.stream(), dest_ptrs, graph_cpynode_index);
+    } else if (dst1->type == GGML_TYPE_Q4_0) {
+        const int n_threads  = (int)(nelem / QK4_0) * 16;
+        const int num_blocks = (n_threads + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+        cpy_f32_q4_0_2_warp<<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, ctx.stream()>>>
+            ((int)nelem, (const char *)src1->data, (const char *)src2->data,
+             (char *)dst1->data, (char *)dst2->data, dest_ptrs, graph_cpynode_index);
+        graph_cpynode_index += 2;
+    } else {
+        const int n_threads  = (int)(nelem / QK8_0) * 32;
+        const int num_blocks = (n_threads + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+        cpy_f32_q8_0_2_warp<<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, ctx.stream()>>>
+            ((int)nelem, (const char *)src1->data, (const char *)src2->data,
+             (char *)dst1->data, (char *)dst2->data, dest_ptrs, graph_cpynode_index);
+        graph_cpynode_index += 2;
     }
 
 #if defined(GGML_CUDA_USE_GRAPHS) || defined(GGML_HIP_GRAPHS) || defined(GGML_MUSA_GRAPHS)
