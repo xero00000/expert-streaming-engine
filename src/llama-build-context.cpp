@@ -3704,6 +3704,8 @@ ggml_cgraph * llm_build_context::llama_build_graph(
     llm.init();
 
     lctx.cvec.graph = nullptr; // set by new_graph_custom; builders using their own graph get the plain add
+    lctx.mtp_argmax_tensor = nullptr;
+    lctx.target_argmax_tensor = nullptr;
 
     switch (model.arch) {
         case LLM_ARCH_LLAMA:
@@ -4108,6 +4110,56 @@ ggml_cgraph * llm_build_context::llama_build_graph(
     if (lctx.cparams.mtp_op_type == MTP_OP_NONE && (lctx.cparams.embeddings ||
         (lctx.model.hparams.nextn_predict_layers > 0 || lctx.model.mtp))) {
         result = llm.append_pooling(result);
+    }
+
+    // Universal GPU greedy argmax: attach ggml_argmax to result_output for any
+    // architecture when the caller requested argmax-only output (avoids copying
+    // 1-3 MB FP32 logits D2H over PCIe on every greedy decode / MTP step).
+    if (!worst_case && !lctx.cparams.embeddings &&
+        lctx.cparams.mtp_op_type != MTP_OP_WARMUP &&
+        (lctx.mtp_argmax_only || lctx.target_argmax_only) &&
+        result->n_nodes > 0) {
+        static const bool disable_univ_argmax = []() {
+            const char * e = std::getenv("ESE_CUDA_DISABLE_UNIV_ARGMAX");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
+        if (!disable_univ_argmax) {
+            ggml_tensor * out = nullptr;
+            for (int i = result->n_nodes - 1; i >= 0; --i) {
+                if (std::strcmp(result->nodes[i]->name, "result_output") == 0) {
+                    out = result->nodes[i];
+                    break;
+                }
+            }
+            const bool valid_out = out != nullptr &&
+                out->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(out) &&
+                out->ne[0] == (int64_t) model.hparams.n_vocab &&
+                out->ne[2] == 1 && out->ne[3] == 1;
+            if (valid_out) {
+                if (lctx.cparams.mtp_op_type != MTP_OP_NONE &&
+                    lctx.mtp_argmax_only &&
+                    lctx.mtp_argmax_tensor == nullptr &&
+                    llm.n_outputs == 1 &&
+                    out->ne[1] == 1) {
+                    ggml_tensor * argmax = ggml_argmax(llm.ctx0, out);
+                    cb(argmax, "result_mtp_argmax", -1);
+                    ggml_set_output(argmax);
+                    ggml_build_forward_expand(result, argmax);
+                    lctx.mtp_argmax_tensor = argmax;
+                } else if (lctx.cparams.mtp_op_type == MTP_OP_NONE &&
+                           lctx.target_argmax_only &&
+                           lctx.target_argmax_tensor == nullptr &&
+                           llm.n_outputs >= 1 && llm.n_outputs <= 8 &&
+                           out->ne[1] == llm.n_outputs) {
+                    ggml_tensor * argmax = ggml_argmax(llm.ctx0, out);
+                    cb(argmax, "result_target_argmax", -1);
+                    ggml_set_output(argmax);
+                    ggml_build_forward_expand(result, argmax);
+                    lctx.target_argmax_tensor = argmax;
+                }
+            }
+        }
     }
 
     llm.free();
