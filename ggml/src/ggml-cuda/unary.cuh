@@ -92,6 +92,8 @@ void ggml_swiglu_oai_cuda_f32(const float * x, const float * g, float * dst, con
 
 void ggml_cuda_op_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+bool ggml_cuda_op_fused_mul_sigmoid_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst);
+
 void ggml_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_unary_op op,
         int64_t nelements, const float * x, const float * y, float * z, float limit = 0);
 

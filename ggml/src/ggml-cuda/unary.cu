@@ -111,6 +111,29 @@ static __global__ void fused_mul_sigmoid_f32(const float * x, const float * y, f
     dst[i] = y[i] / (1.0f + expf(-x[i]));
 }
 
+static __global__ void fused_mul_sigmoid_f32_q8_1(
+        const float * __restrict__ x, const float * __restrict__ y,
+        float * __restrict__ dst, block_q8_1 * __restrict__ q8_1_dst, const int64_t nelem) {
+    const int64_t i = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= nelem) {
+        return;
+    }
+    const float xi = y[i] / (1.0f + expf(-x[i]));
+    dst[i] = xi;
+
+    const float amax = warp_reduce_max(fabsf(xi));
+    const float qsum = warp_reduce_sum(xi);
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t)roundf(xi / d);
+    const int64_t ib  = i / QK8_1;
+    const int64_t iqs = i % QK8_1;
+    q8_1_dst[ib].qs[iqs] = q;
+    if (iqs == 0) {
+        reinterpret_cast<half &>(q8_1_dst[ib].ds.x) = d;
+        reinterpret_cast<half &>(q8_1_dst[ib].ds.y) = qsum;
+    }
+}
+
 static __global__ void fused_mul_silu_f32(int ne0, const float * x, const float * y, float * dst, const int k, float limit) {
     const int i = blockDim.x*blockIdx.x + threadIdx.x;
 
@@ -523,6 +546,31 @@ void ggml_cuda_op_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_tensor *
         GGML_ASSERT(src0->ne[0] == 2*dst->ne[0] && src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3]);
         ggml_fused_mul_unary(ctx, op, ggml_nelements(dst), dst->ne[0], (const float *)src0->data, (float *)dst->data, limit);
     }
+}
+
+bool ggml_cuda_op_fused_mul_sigmoid_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8_1_dst) {
+    if (!q8_1_dst || WARP_SIZE != QK8_1 || !dst || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (!src0 || !src1 || (ggml_unary_op)dst->op_params[0] != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
+        !ggml_are_same_shape(src0, src1) || !ggml_are_same_shape(src1, dst)) {
+        return false;
+    }
+    const int64_t nelem = ggml_nelements(dst);
+    if (nelem <= 0 || (nelem % QK8_1) != 0) {
+        return false;
+    }
+    const int num_blocks = (int)((nelem + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE);
+    fused_mul_sigmoid_f32_q8_1<<<num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream()>>>(
+            (const float *)src0->data, (const float *)src1->data,
+            (float *)dst->data, (block_q8_1 *)q8_1_dst, nelem);
+    return true;
 }
 
 void ggml_cuda_op_gelu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

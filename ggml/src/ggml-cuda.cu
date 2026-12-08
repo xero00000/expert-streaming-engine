@@ -4055,20 +4055,23 @@ static __global__ void k_strided_scaled_silu_quantize_q8_1(
 }
 
 static int ggml_cuda_try_fuse_cont_scale_silu_mmvq(
-        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, bool has_cont = true) {
     static const bool batch_vectors = std::getenv("ESE_CUDA_DENSE_BATCH_VECTOR") != nullptr;
-    if (batch_vectors || !cgraph || i + 3 >= cgraph->n_nodes) return -1;
+    const int min_nodes = has_cont ? 3 : 2;
+    if (batch_vectors || !cgraph || i + min_nodes >= cgraph->n_nodes) return -1;
 
-    const ggml_tensor * cont_node  = cgraph->nodes[i];
-    const ggml_tensor * scale_node = cgraph->nodes[i + 1];
-    const ggml_tensor * silu_node  = cgraph->nodes[i + 2];
-    if (!cont_node || !scale_node || !silu_node) return -1;
-    if (cont_node->op != GGML_OP_CONT || scale_node->op != GGML_OP_SCALE || silu_node->op != GGML_OP_UNARY) return -1;
-    if (scale_node->src[0] != cont_node || silu_node->src[0] != scale_node) return -1;
+    const ggml_tensor * cont_node  = has_cont ? cgraph->nodes[i] : nullptr;
+    const ggml_tensor * scale_node = cgraph->nodes[has_cont ? i + 1 : i];
+    const ggml_tensor * silu_node  = cgraph->nodes[has_cont ? i + 2 : i + 1];
+    if ((has_cont && !cont_node) || !scale_node || !silu_node) return -1;
+    if (has_cont && cont_node->op != GGML_OP_CONT) return -1;
+    if (scale_node->op != GGML_OP_SCALE || silu_node->op != GGML_OP_UNARY) return -1;
+    if (has_cont && scale_node->src[0] != cont_node) return -1;
+    if (silu_node->src[0] != scale_node) return -1;
     if ((ggml_unary_op)silu_node->op_params[0] != GGML_UNARY_OP_SILU) return -1;
-    if ((cont_node->flags | scale_node->flags | silu_node->flags) & GGML_TENSOR_FLAG_OUTPUT) return -1;
+    if (((cont_node ? cont_node->flags : 0) | scale_node->flags | silu_node->flags) & GGML_TENSOR_FLAG_OUTPUT) return -1;
 
-    const ggml_tensor * src_strided = cont_node->src[0];
+    const ggml_tensor * src_strided = has_cont ? cont_node->src[0] : scale_node->src[0];
     if (!src_strided || src_strided->type != GGML_TYPE_F32 || silu_node->type != GGML_TYPE_F32) return -1;
     if (src_strided->ne[2] != 1 || src_strided->ne[3] != 1 || src_strided->nb[0] != sizeof(float)) return -1;
     if (!ggml_is_contiguous(silu_node)) return -1;
@@ -4078,7 +4081,7 @@ static int ggml_cuda_try_fuse_cont_scale_silu_mmvq(
     memcpy(&bias,  (const float *)scale_node->op_params + 1, sizeof(float));
     if (bias != 0.0f) return -1;
 
-    int mm_idx = i + 3;
+    int mm_idx = has_cont ? i + 3 : i + 2;
     while (mm_idx < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[mm_idx])) ++mm_idx;
     if (mm_idx >= cgraph->n_nodes) return -1;
 
@@ -4100,7 +4103,7 @@ static int ggml_cuda_try_fuse_cont_scale_silu_mmvq(
         if (!b || !ggml_backend_buffer_is_cuda(b) || ggml_backend_buft_is_cuda_split(b->buft)) return false;
         return ((const ggml_backend_cuda_buffer_context *)b->context)->device == ctx.device;
     };
-    if (!on_ctx_dev(src_strided) || !on_ctx_dev(cont_node) || !on_ctx_dev(scale_node) ||
+    if (!on_ctx_dev(src_strided) || (has_cont && !on_ctx_dev(cont_node)) || !on_ctx_dev(scale_node) ||
         !on_ctx_dev(silu_node) || !on_ctx_dev(src0) || !on_ctx_dev(mm_node)) {
         return -1;
     }
@@ -4112,10 +4115,10 @@ static int ggml_cuda_try_fuse_cont_scale_silu_mmvq(
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = n->src[s];
             if (!src) continue;
-            if (src == cont_node  && n == scale_node) continue;
+            if (cont_node && src == cont_node && n == scale_node) continue;
             if (src == scale_node && n == silu_node)  continue;
             if (src == silu_node  && n == mm_node)    continue;
-            if (src == cont_node || src == scale_node || src == silu_node) return -1;
+            if ((cont_node && src == cont_node) || src == scale_node || src == silu_node) return -1;
         }
     }
 
@@ -6704,7 +6707,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_FMA:
             ggml_cuda_op_fma(ctx, dst);
             break;
-        case GGML_OP_FUSED_MUL_UNARY:
+        case GGML_OP_FUSED_MUL_UNARY: {
+            bool fused_hc = false;
             if (fusion &&
                 (ggml_unary_op) dst->op_params[0] == GGML_UNARY_OP_SIGMOID &&
                 !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
@@ -6716,7 +6720,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 while (k < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[k])) {
                     ++k;
                 }
-                bool fused_hc = false;
                 if (k < cgraph->n_nodes &&
                     cgraph->nodes[k]->op == GGML_OP_HC_POST &&
                     cgraph->nodes[k]->op_params[0] == 2 &&
@@ -6802,13 +6805,29 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                         }
                     }
                 }
-                if (!fused_hc) {
+            }
+            if (!fused_hc) {
+                bool emitted_q8 = false;
+                if (fusion && WARP_SIZE == QK8_1 &&
+                        (ggml_unary_op)dst->op_params[0] == GGML_UNARY_OP_SIGMOID &&
+                        dst->src[1] && ggml_are_same_shape(dst->src[0], dst->src[1])) {
+                    const ggml_tensor * q8_consumer = ggml_cuda_find_upcoming_mmvq_reshaped_consumer(ctx, cgraph, i, dst);
+                    if (q8_consumer) {
+                        ggml_cuda_q8_1_cache * cache = nullptr;
+                        void * q8_buf = nullptr;
+                        const int slot_idx = ggml_cuda_q8_1_cache_reserve_producer(ctx, q8_consumer, cache, q8_buf);
+                        if (slot_idx >= 0 && ggml_cuda_op_fused_mul_sigmoid_q8_1(ctx, dst, q8_buf)) {
+                            ggml_cuda_q8_1_cache_commit_producer(cache, slot_idx, q8_consumer, i);
+                            emitted_q8 = true;
+                        }
+                    }
+                }
+                if (!emitted_q8) {
                     ggml_cuda_op_fused_mul_unary(ctx, dst);
                 }
-            } else {
-                ggml_cuda_op_fused_mul_unary(ctx, dst);
             }
             break;
+        }
         case GGML_OP_MULTI_ADD_UNARY: {
             bool emitted_q8 = false;
             if (fusion && ggml_cuda_has_upcoming_mmvq_consumer(ctx, cgraph, i, dst)) {
@@ -7214,9 +7233,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             }
             else if (fusion && i + 1 < cgraph->n_nodes &&
                 cgraph->nodes[i+1]->op == GGML_OP_UNARY &&
-                cgraph->nodes[i+1]->src[0] == dst &&
-                ggml_cuda_op_scale_unary(ctx, cgraph->nodes[i+1])) {
-                i += 1;
+                cgraph->nodes[i+1]->src[0] == dst) {
+                const int fused_mm = ggml_cuda_try_fuse_cont_scale_silu_mmvq(ctx, cgraph, i, /*has_cont=*/false);
+                if (fused_mm >= 0) {
+                    i = fused_mm;
+                } else if (ggml_cuda_op_scale_unary(ctx, cgraph->nodes[i+1])) {
+                    i += 1;
+                } else {
+                    ggml_cuda_op_scale(ctx, dst);
+                }
             } else {
                 ggml_cuda_op_scale(ctx, dst);
             }
