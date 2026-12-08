@@ -438,6 +438,414 @@ static __global__ void fused_rms_norm_mul_sigmoid_f32(
     }
 }
 
+static bool ese_cuda_vec4_norm_enabled() {
+    static const bool enabled = []() {
+        const char * v = getenv("ESE_CUDA_DISABLE_VEC4_NORM");
+        return !(v && strcmp(v, "1") == 0);
+    }();
+    return enabled;
+}
+
+template <int block_size, int max_vecs, bool grouped, bool exact>
+static __global__ void fused_rms_norm_f32_vec4_gen(
+        const float * x, const float * __restrict__ y, float * dst,
+        const int ncols, const int ngroups, const float eps) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int nvec = ncols >> 2;
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + (size_t) row * ncols);
+    float4 vx[max_vecs];
+    float tmp = 0.0f;
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 xi = x4[col4];
+            vx[v] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        } else if (col4 < nvec) {
+            const float4 xi = x4[col4];
+            vx[v] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        }
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if constexpr (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        const int warp_id = tid / WARP_SIZE;
+        const int lane_id = tid % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float scale = rsqrtf(tmp / ncols + eps);
+    const float4 * y4 = reinterpret_cast<const float4 *>(y + (grouped ? (size_t) ncols * (row % ngroups) : 0));
+    float4 * dst4 = reinterpret_cast<float4 *>(dst + (size_t) row * ncols);
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 yi = y4[col4];
+            dst4[col4] = make_float4(scale * yi.x * vx[v].x, scale * yi.y * vx[v].y,
+                                     scale * yi.z * vx[v].z, scale * yi.w * vx[v].w);
+        } else if (col4 < nvec) {
+            const float4 yi = y4[col4];
+            dst4[col4] = make_float4(scale * yi.x * vx[v].x, scale * yi.y * vx[v].y,
+                                     scale * yi.z * vx[v].z, scale * yi.w * vx[v].w);
+        }
+    }
+}
+
+template <int block_size, int max_vecs, bool exact>
+static __global__ void fused_add_rms_norm_f32_vec4(
+        const float * a, const float * b, const float * __restrict__ c,
+        float * dst_add, float * dst, const int ncols, const float eps) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int nvec = ncols >> 2;
+
+    const float4 * a4 = reinterpret_cast<const float4 *>(a + (size_t) row * ncols);
+    const float4 * b4 = reinterpret_cast<const float4 *>(b + (size_t) row * ncols);
+    float4 * da4      = reinterpret_cast<float4 *>(dst_add + (size_t) row * ncols);
+    float4 vx[max_vecs];
+    float tmp = 0.0f;
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 ai = a4[col4];
+            const float4 bi = b4[col4];
+            const float4 xi = make_float4(ai.x + bi.x, ai.y + bi.y, ai.z + bi.z, ai.w + bi.w);
+            vx[v] = xi;
+            da4[col4] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        } else if (col4 < nvec) {
+            const float4 ai = a4[col4];
+            const float4 bi = b4[col4];
+            const float4 xi = make_float4(ai.x + bi.x, ai.y + bi.y, ai.z + bi.z, ai.w + bi.w);
+            vx[v] = xi;
+            da4[col4] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        }
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if constexpr (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        const int warp_id = tid / WARP_SIZE;
+        const int lane_id = tid % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float scale = rsqrtf(tmp / ncols + eps);
+    const float4 * c4 = reinterpret_cast<const float4 *>(c);
+    float4 * dst4     = reinterpret_cast<float4 *>(dst + (size_t) row * ncols);
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 ci = c4[col4];
+            dst4[col4] = make_float4(scale * ci.x * vx[v].x, scale * ci.y * vx[v].y,
+                                     scale * ci.z * vx[v].z, scale * ci.w * vx[v].w);
+        } else if (col4 < nvec) {
+            const float4 ci = c4[col4];
+            dst4[col4] = make_float4(scale * ci.x * vx[v].x, scale * ci.y * vx[v].y,
+                                     scale * ci.z * vx[v].z, scale * ci.w * vx[v].w);
+        }
+    }
+}
+
+template <int block_size, int max_vecs, bool exact>
+static __global__ void fused_rms_add_f32_vec4(
+        const int ncols, float * dst,
+        const float * x, const float * __restrict__ c, const float * a, const float eps) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int nvec = ncols >> 2;
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + (size_t) row * ncols);
+    float4 vx[max_vecs];
+    float tmp = 0.0f;
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 xi = x4[col4];
+            vx[v] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        } else if (col4 < nvec) {
+            const float4 xi = x4[col4];
+            vx[v] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        }
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if constexpr (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        const int warp_id = tid / WARP_SIZE;
+        const int lane_id = tid % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float scale = rsqrtf(tmp / ncols + eps);
+    const float4 * c4 = reinterpret_cast<const float4 *>(c);
+    const float4 * a4 = reinterpret_cast<const float4 *>(a + (size_t) row * ncols);
+    float4 * dst4     = reinterpret_cast<float4 *>(dst + (size_t) row * ncols);
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 ci = c4[col4];
+            const float4 ai = a4[col4];
+            dst4[col4] = make_float4(fmaf(scale * ci.x, vx[v].x, ai.x), fmaf(scale * ci.y, vx[v].y, ai.y),
+                                     fmaf(scale * ci.z, vx[v].z, ai.z), fmaf(scale * ci.w, vx[v].w, ai.w));
+        } else if (col4 < nvec) {
+            const float4 ci = c4[col4];
+            const float4 ai = a4[col4];
+            dst4[col4] = make_float4(fmaf(scale * ci.x, vx[v].x, ai.x), fmaf(scale * ci.y, vx[v].y, ai.y),
+                                     fmaf(scale * ci.z, vx[v].z, ai.z), fmaf(scale * ci.w, vx[v].w, ai.w));
+        }
+    }
+}
+
+template <int block_size, int max_vecs, bool exact>
+static __global__ void fused_rms_rms_add_f32_vec4(
+        const int ncols, float * dst,
+        const float * x1, const float * __restrict__ c1,
+        const float * x2, const float * __restrict__ c2, const float eps) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int nvec = ncols >> 2;
+
+    const float4 * x1_4 = reinterpret_cast<const float4 *>(x1 + (size_t) row * ncols);
+    const float4 * x2_4 = reinterpret_cast<const float4 *>(x2 + (size_t) row * ncols);
+    float4 vx1[max_vecs];
+    float4 vx2[max_vecs];
+    float tmp1 = 0.0f, tmp2 = 0.0f;
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 a1 = x1_4[col4];
+            const float4 a2 = x2_4[col4];
+            vx1[v] = a1;
+            vx2[v] = a2;
+            tmp1 = fmaf(a1.x, a1.x, tmp1); tmp1 = fmaf(a1.y, a1.y, tmp1);
+            tmp1 = fmaf(a1.z, a1.z, tmp1); tmp1 = fmaf(a1.w, a1.w, tmp1);
+            tmp2 = fmaf(a2.x, a2.x, tmp2); tmp2 = fmaf(a2.y, a2.y, tmp2);
+            tmp2 = fmaf(a2.z, a2.z, tmp2); tmp2 = fmaf(a2.w, a2.w, tmp2);
+        } else if (col4 < nvec) {
+            const float4 a1 = x1_4[col4];
+            const float4 a2 = x2_4[col4];
+            vx1[v] = a1;
+            vx2[v] = a2;
+            tmp1 = fmaf(a1.x, a1.x, tmp1); tmp1 = fmaf(a1.y, a1.y, tmp1);
+            tmp1 = fmaf(a1.z, a1.z, tmp1); tmp1 = fmaf(a1.w, a1.w, tmp1);
+            tmp2 = fmaf(a2.x, a2.x, tmp2); tmp2 = fmaf(a2.y, a2.y, tmp2);
+            tmp2 = fmaf(a2.z, a2.z, tmp2); tmp2 = fmaf(a2.w, a2.w, tmp2);
+        }
+    }
+
+    tmp1 = warp_reduce_sum(tmp1);
+    tmp2 = warp_reduce_sum(tmp2);
+    if constexpr (block_size > WARP_SIZE) {
+        __shared__ float s_sum[2 * 32];
+        const int warp_id = tid / WARP_SIZE;
+        const int lane_id = tid % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[2 * warp_id + 0] = tmp1;
+            s_sum[2 * warp_id + 1] = tmp2;
+        }
+        __syncthreads();
+        tmp1 = lane_id < block_size / WARP_SIZE ? s_sum[2 * lane_id + 0] : 0.0f;
+        tmp2 = lane_id < block_size / WARP_SIZE ? s_sum[2 * lane_id + 1] : 0.0f;
+        tmp1 = warp_reduce_sum(tmp1);
+        tmp2 = warp_reduce_sum(tmp2);
+    }
+
+    const float scale1 = rsqrtf(tmp1 / ncols + eps);
+    const float scale2 = rsqrtf(tmp2 / ncols + eps);
+    const float4 * c1_4 = reinterpret_cast<const float4 *>(c1);
+    const float4 * c2_4 = reinterpret_cast<const float4 *>(c2);
+    float4 * dst4       = reinterpret_cast<float4 *>(dst + (size_t) row * ncols);
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 k1 = c1_4[col4];
+            const float4 k2 = c2_4[col4];
+            dst4[col4] = make_float4(
+                fmaf(scale1 * k1.x, vx1[v].x, scale2 * k2.x * vx2[v].x),
+                fmaf(scale1 * k1.y, vx1[v].y, scale2 * k2.y * vx2[v].y),
+                fmaf(scale1 * k1.z, vx1[v].z, scale2 * k2.z * vx2[v].z),
+                fmaf(scale1 * k1.w, vx1[v].w, scale2 * k2.w * vx2[v].w));
+        } else if (col4 < nvec) {
+            const float4 k1 = c1_4[col4];
+            const float4 k2 = c2_4[col4];
+            dst4[col4] = make_float4(
+                fmaf(scale1 * k1.x, vx1[v].x, scale2 * k2.x * vx2[v].x),
+                fmaf(scale1 * k1.y, vx1[v].y, scale2 * k2.y * vx2[v].y),
+                fmaf(scale1 * k1.z, vx1[v].z, scale2 * k2.z * vx2[v].z),
+                fmaf(scale1 * k1.w, vx1[v].w, scale2 * k2.w * vx2[v].w));
+        }
+    }
+}
+
+template <int block_size, int max_vecs, bool exact>
+static __global__ void fused_rms_add_rms_f32_vec4(
+        const int ncols, float * dst1, float * dst2,
+        const float * x, const float * __restrict__ c1, const float * __restrict__ c2,
+        const float * a, const float eps1, const float eps2) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int nvec = ncols >> 2;
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + (size_t) row * ncols);
+    float4 vx[max_vecs];
+    float tmp = 0.0f;
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 xi = x4[col4];
+            vx[v] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        } else if (col4 < nvec) {
+            const float4 xi = x4[col4];
+            vx[v] = xi;
+            tmp = fmaf(xi.x, xi.x, tmp);
+            tmp = fmaf(xi.y, xi.y, tmp);
+            tmp = fmaf(xi.z, xi.z, tmp);
+            tmp = fmaf(xi.w, xi.w, tmp);
+        }
+    }
+
+    __shared__ float s_sum1[32];
+    __shared__ float s_sum2[32];
+    const int warp_id = tid / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+    tmp = warp_reduce_sum(tmp);
+    if constexpr (block_size > WARP_SIZE) {
+        if (lane_id == 0) {
+            s_sum1[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum1[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float scale1 = rsqrtf(tmp / ncols + eps1);
+    const float4 * c1_4 = reinterpret_cast<const float4 *>(c1);
+    const float4 * a4   = reinterpret_cast<const float4 *>(a + (size_t) row * ncols);
+    float4 * d1_4       = reinterpret_cast<float4 *>(dst1 + (size_t) row * ncols);
+
+    tmp = 0.0f;
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 k1 = c1_4[col4];
+            const float4 ai = a4[col4];
+            const float4 yi = make_float4(
+                fmaf(scale1 * k1.x, vx[v].x, ai.x), fmaf(scale1 * k1.y, vx[v].y, ai.y),
+                fmaf(scale1 * k1.z, vx[v].z, ai.z), fmaf(scale1 * k1.w, vx[v].w, ai.w));
+            vx[v] = yi;
+            d1_4[col4] = yi;
+            tmp = fmaf(yi.x, yi.x, tmp);
+            tmp = fmaf(yi.y, yi.y, tmp);
+            tmp = fmaf(yi.z, yi.z, tmp);
+            tmp = fmaf(yi.w, yi.w, tmp);
+        } else if (col4 < nvec) {
+            const float4 k1 = c1_4[col4];
+            const float4 ai = a4[col4];
+            const float4 yi = make_float4(
+                fmaf(scale1 * k1.x, vx[v].x, ai.x), fmaf(scale1 * k1.y, vx[v].y, ai.y),
+                fmaf(scale1 * k1.z, vx[v].z, ai.z), fmaf(scale1 * k1.w, vx[v].w, ai.w));
+            vx[v] = yi;
+            d1_4[col4] = yi;
+            tmp = fmaf(yi.x, yi.x, tmp);
+            tmp = fmaf(yi.y, yi.y, tmp);
+            tmp = fmaf(yi.z, yi.z, tmp);
+            tmp = fmaf(yi.w, yi.w, tmp);
+        }
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if constexpr (block_size > WARP_SIZE) {
+        if (lane_id == 0) {
+            s_sum2[warp_id] = tmp;
+        }
+        __syncthreads();
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum2[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+
+    const float scale2 = rsqrtf(tmp / ncols + eps2);
+    const float4 * c2_4 = reinterpret_cast<const float4 *>(c2);
+    float4 * d2_4       = reinterpret_cast<float4 *>(dst2 + (size_t) row * ncols);
+
+#pragma unroll
+    for (int v = 0; v < max_vecs; ++v) {
+        const int col4 = tid + v * block_size;
+        if constexpr (exact) {
+            const float4 k2 = c2_4[col4];
+            d2_4[col4] = make_float4(scale2 * k2.x * vx[v].x, scale2 * k2.y * vx[v].y,
+                                     scale2 * k2.z * vx[v].z, scale2 * k2.w * vx[v].w);
+        } else if (col4 < nvec) {
+            const float4 k2 = c2_4[col4];
+            d2_4[col4] = make_float4(scale2 * k2.x * vx[v].x, scale2 * k2.y * vx[v].y,
+                                     scale2 * k2.z * vx[v].z, scale2 * k2.w * vx[v].w);
+        }
+    }
+}
+
 template <int block_size, int vecs_per_thread, bool grouped, bool emit_q8_1 = false>
 static __global__ void fused_rms_norm_f32_vec4(
         const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
@@ -746,6 +1154,20 @@ static void fused_rms_norm_f32_cuda(const src_t * x, const float * y, float * ds
             if (aligned16 && ncols == 4096) {
                 fused_rms_norm_f32_vec4<256, 4, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps);
                 return;
+            }
+            if (ese_cuda_vec4_norm_enabled() && aligned16 && (ncols & 3) == 0) {
+                if constexpr (WARP_SIZE == 32) {
+                    if (ncols == 128) { fused_rms_norm_f32_vec4_gen< 32, 1, false, true><<<nrows,  32, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                }
+                if (ncols == 256)  { fused_rms_norm_f32_vec4_gen< 64, 1, false, true><<<nrows,  64, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols == 512)  { fused_rms_norm_f32_vec4_gen<128, 1, false, true><<<nrows, 128, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols == 3072) { fused_rms_norm_f32_vec4_gen<256, 3, false, true><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols == 5120) { fused_rms_norm_f32_vec4_gen<256, 5, false, true><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols > 1024 && ncols < 2048)  { fused_rms_norm_f32_vec4_gen<256, 2, false, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols > 2048 && ncols < 3072)  { fused_rms_norm_f32_vec4_gen<256, 3, false, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols > 3072 && ncols < 4096)  { fused_rms_norm_f32_vec4_gen<256, 4, false, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols > 4096 && ncols <= 6144) { fused_rms_norm_f32_vec4_gen<256, 6, false, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
+                if (ncols > 6144 && ncols <= 8192) { fused_rms_norm_f32_vec4_gen<256, 8, false, false><<<nrows, 256, 0, stream>>>(x, y, dst, ncols, 1, eps); return; }
             }
         }
         if (ncols < kBlockSize) {
@@ -1133,6 +1555,19 @@ static __global__ void fused_add_add_rms_norm_f32(const float * a1, const float 
 static void fused_add_rms_norm_f32_cuda(const float * a, const float * b, const float * c, float * dst_add, float * dst,
         const int ncols, const int nrows, const float eps, cudaStream_t stream) {
     GGML_ASSERT(ncols % WARP_SIZE == 0);
+    if (ese_cuda_vec4_norm_enabled() && (ncols & 3) == 0 &&
+            ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)c | (uintptr_t)dst_add | (uintptr_t)dst) & 15) == 0)) {
+        if (ncols == 1024) { fused_add_rms_norm_f32_vec4<256, 1, true><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols == 2048) { fused_add_rms_norm_f32_vec4<256, 2, true><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols == 3072) { fused_add_rms_norm_f32_vec4<256, 3, true><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols == 4096) { fused_add_rms_norm_f32_vec4<256, 4, true><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols == 5120) { fused_add_rms_norm_f32_vec4<256, 5, true><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols > 1024 && ncols < 2048)  { fused_add_rms_norm_f32_vec4<256, 2, false><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols > 2048 && ncols < 3072)  { fused_add_rms_norm_f32_vec4<256, 3, false><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols > 3072 && ncols < 4096)  { fused_add_rms_norm_f32_vec4<256, 4, false><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols > 4096 && ncols <= 6144) { fused_add_rms_norm_f32_vec4<256, 6, false><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+        if (ncols > 6144 && ncols <= 8192) { fused_add_rms_norm_f32_vec4<256, 8, false><<<nrows, 256, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps); return; }
+    }
     if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
         fused_add_rms_norm_f32<256><<<nrows, block_dims, 0, stream>>>(a, b, c, dst_add, dst, ncols, eps);
@@ -1354,6 +1789,18 @@ template <typename src_t>
 static void fused_rms_rms_add_f32_cuda(int ncols, int nrows, float * dst,
         const src_t * x1, const float * c1, const src_t * x2, const float * c2,
         float eps, cudaStream_t stream) {
+    if constexpr (std::is_same_v<src_t, float>) {
+        if (ese_cuda_vec4_norm_enabled() && (ncols & 3) == 0 &&
+                ((((uintptr_t)dst | (uintptr_t)x1 | (uintptr_t)c1 | (uintptr_t)x2 | (uintptr_t)c2) & 15) == 0)) {
+            if (ncols == 1024) { fused_rms_rms_add_f32_vec4<256, 1, true><<<nrows, 256, 0, stream>>>(ncols, dst, x1, c1, x2, c2, eps); return; }
+            if (ncols == 2048) { fused_rms_rms_add_f32_vec4<256, 2, true><<<nrows, 256, 0, stream>>>(ncols, dst, x1, c1, x2, c2, eps); return; }
+            if (ncols == 3072) { fused_rms_rms_add_f32_vec4<256, 3, true><<<nrows, 256, 0, stream>>>(ncols, dst, x1, c1, x2, c2, eps); return; }
+            if (ncols == 4096) { fused_rms_rms_add_f32_vec4<256, 4, true><<<nrows, 256, 0, stream>>>(ncols, dst, x1, c1, x2, c2, eps); return; }
+            if (ncols > 1024 && ncols < 2048) { fused_rms_rms_add_f32_vec4<256, 2, false><<<nrows, 256, 0, stream>>>(ncols, dst, x1, c1, x2, c2, eps); return; }
+            if (ncols > 2048 && ncols < 3072) { fused_rms_rms_add_f32_vec4<256, 3, false><<<nrows, 256, 0, stream>>>(ncols, dst, x1, c1, x2, c2, eps); return; }
+            if (ncols > 3072 && ncols < 4096) { fused_rms_rms_add_f32_vec4<256, 4, false><<<nrows, 256, 0, stream>>>(ncols, dst, x1, c1, x2, c2, eps); return; }
+        }
+    }
     if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
         fused_rms_rms_add_f32<256><<<nrows, block_dims, 0, stream>>>(ncols, nrows, dst, x1, c1, x2, c2, eps);
@@ -1460,6 +1907,20 @@ template <typename src_t>
 static void fused_rms_add_rms_f32_cuda(int ncols, int nrows, float * dst1, float * dst2,
         const src_t * x, const float * c1, const float * c2, const float * a,
         float eps1, float eps2, cudaStream_t stream) {
+    if constexpr (std::is_same_v<src_t, float>) {
+        if (ese_cuda_vec4_norm_enabled() && (ncols & 3) == 0 &&
+                ((((uintptr_t)dst1 | (uintptr_t)dst2 | (uintptr_t)x | (uintptr_t)c1 | (uintptr_t)c2 | (uintptr_t)a) & 15) == 0)) {
+            if (ncols == 1024) { fused_rms_add_rms_f32_vec4<256, 1, true><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols == 2048) { fused_rms_add_rms_f32_vec4<256, 2, true><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols == 3072) { fused_rms_add_rms_f32_vec4<256, 3, true><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols == 4096) { fused_rms_add_rms_f32_vec4<256, 4, true><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols == 5120) { fused_rms_add_rms_f32_vec4<256, 5, true><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols > 1024 && ncols < 2048)  { fused_rms_add_rms_f32_vec4<256, 2, false><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols > 2048 && ncols < 3072)  { fused_rms_add_rms_f32_vec4<256, 3, false><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols > 3072 && ncols < 4096)  { fused_rms_add_rms_f32_vec4<256, 4, false><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+            if (ncols > 4096 && ncols <= 6144) { fused_rms_add_rms_f32_vec4<256, 6, false><<<nrows, 256, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2); return; }
+        }
+    }
     if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
         fused_rms_add_rms_f32<256><<<nrows, block_dims, 0, stream>>>(ncols, dst1, dst2, x, c1, c2, a, eps1, eps2);
@@ -1544,6 +2005,21 @@ template <typename src_t>
 static void fused_rms_add_f32_cuda(int ncols, int nrows, float * dst,
         const src_t * x, const float * c, const float * a,
         float eps, cudaStream_t stream) {
+    if constexpr (std::is_same_v<src_t, float>) {
+        if (ese_cuda_vec4_norm_enabled() && (ncols & 3) == 0 &&
+                ((((uintptr_t)dst | (uintptr_t)x | (uintptr_t)c | (uintptr_t)a) & 15) == 0)) {
+            if (ncols == 1024) { fused_rms_add_f32_vec4<256, 1, true><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols == 2048) { fused_rms_add_f32_vec4<256, 2, true><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols == 3072) { fused_rms_add_f32_vec4<256, 3, true><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols == 4096) { fused_rms_add_f32_vec4<256, 4, true><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols == 5120) { fused_rms_add_f32_vec4<256, 5, true><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols > 1024 && ncols < 2048)  { fused_rms_add_f32_vec4<256, 2, false><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols > 2048 && ncols < 3072)  { fused_rms_add_f32_vec4<256, 3, false><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols > 3072 && ncols < 4096)  { fused_rms_add_f32_vec4<256, 4, false><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols > 4096 && ncols <= 6144) { fused_rms_add_f32_vec4<256, 6, false><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+            if (ncols > 6144 && ncols <= 8192) { fused_rms_add_f32_vec4<256, 8, false><<<nrows, 256, 0, stream>>>(ncols, dst, x, c, a, eps); return; }
+        }
+    }
     if (ncols < 1024) {
         const dim3 block_dims(256, 1, 1);
         fused_rms_add_f32<256><<<nrows, block_dims, 0, stream>>>(ncols, dst, x, c, a, eps);
