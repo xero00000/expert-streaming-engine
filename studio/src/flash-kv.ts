@@ -3,6 +3,8 @@ export type FlashKvStreamMode = "auto" | "all" | "budget" | "off";
 export interface FlashKvSettings {
   streamMode: FlashKvStreamMode;
   vramBudgetMib: number;
+  hostBudgetMib: number | null;
+  sparseTopKPages: number | null;
   prefixDir: string;
   ramMib: number | null;
   diskMib: number | null;
@@ -13,6 +15,8 @@ export const FLASH_KV_STORAGE_KEY = "ese-flash-kv";
 export const DEFAULT_FLASH_KV_SETTINGS: FlashKvSettings = {
   streamMode: "auto",
   vramBudgetMib: 1024,
+  hostBudgetMib: null,
+  sparseTopKPages: null,
   prefixDir: "",
   ramMib: 2048,
   diskMib: 16384,
@@ -44,6 +48,8 @@ export function sanitizeFlashKvSettings(raw: Partial<FlashKvSettings> | null | u
   return {
     streamMode: normalizeStreamMode(raw.streamMode),
     vramBudgetMib: normalizePositiveInt(raw.vramBudgetMib, DEFAULT_FLASH_KV_SETTINGS.vramBudgetMib, 1),
+    hostBudgetMib: raw.hostBudgetMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.hostBudgetMib : normalizeOptionalInt(raw.hostBudgetMib, 1),
+    sparseTopKPages: raw.sparseTopKPages === undefined ? DEFAULT_FLASH_KV_SETTINGS.sparseTopKPages : normalizeOptionalInt(raw.sparseTopKPages, 4),
     prefixDir: typeof raw.prefixDir === "string" ? raw.prefixDir.trim() : "",
     ramMib: raw.ramMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.ramMib : normalizeOptionalInt(raw.ramMib, 0),
     diskMib: raw.diskMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.diskMib : normalizeOptionalInt(raw.diskMib, 1),
@@ -72,8 +78,15 @@ export function buildFlashKvArgs(settings: FlashKvSettings): string[] {
     args.push("--no-auto-flash-kv");
   }
 
+  if (clean.sparseTopKPages !== null && clean.streamMode !== "off") {
+    args.push("--flash-kv-top-k-pages", String(clean.sparseTopKPages));
+  }
+
   if (clean.prefixDir) {
     args.push("--flash-kv-dir", clean.prefixDir);
+    if (clean.hostBudgetMib !== null && clean.streamMode !== "off") {
+      args.push("--flash-kv-host", `${clean.hostBudgetMib}MiB`);
+    }
     if (clean.ramMib !== null) {
       args.push("--flash-kv-ram", `${clean.ramMib}MiB`);
     }
@@ -94,9 +107,18 @@ export function summarizeFlashKv(settings: FlashKvSettings): string {
       : clean.streamMode === "budget"
         ? `${clean.vramBudgetMib} MiB KV budget`
         : "Streaming off";
-  if (!clean.prefixDir) return `FlashKV: ${streamLabel}`;
-  const tiers: string[] = [];
-  if (clean.ramMib !== null) tiers.push(`${clean.ramMib} MiB RAM`);
-  if (clean.diskMib !== null) tiers.push(`${clean.diskMib} MiB NVMe`);
-  return `FlashKV: ${streamLabel} · Prefix cache${tiers.length ? ` (${tiers.join(" / ")})` : ""}`;
+  const parts: string[] = [`FlashKV: ${streamLabel}`];
+  if (clean.sparseTopKPages !== null && clean.streamMode !== "off") {
+    parts.push(`Sparse Top-${clean.sparseTopKPages}`);
+  }
+  if (clean.prefixDir) {
+    if (clean.hostBudgetMib !== null && clean.streamMode !== "off") {
+      parts.push(`NVMe spill (${clean.hostBudgetMib} MiB RAM)`);
+    }
+    const tiers: string[] = [];
+    if (clean.ramMib !== null) tiers.push(`${clean.ramMib} MiB RAM`);
+    if (clean.diskMib !== null) tiers.push(`${clean.diskMib} MiB NVMe`);
+    parts.push(`Prefix cache${tiers.length ? ` (${tiers.join(" / ")})` : ""}`);
+  }
+  return parts.join(" · ");
 }

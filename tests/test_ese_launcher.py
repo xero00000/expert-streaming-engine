@@ -1462,6 +1462,63 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--flash-kv-stream", explicit_host.arguments)
         self.assertEqual(explicit_host.arguments[explicit_host.arguments.index("--flash-kv-host-mib") + 1], "1024")
 
+    def test_flash_kv_sparse_top_k_cli_and_plan(self):
+        hw = HardwareInfo(
+            HostMemory(64 * GIB, 48 * GIB),
+            (GPUInfo(0, "RTX 3080", 10 * GIB, 9 * GIB),),
+            16,
+        )
+        model = ModelInfo(
+            requested_path=Path("/qwen27b.gguf"),
+            shards=(Path("/qwen27b.gguf"),),
+            total_bytes=6 * GIB,
+            metadata={
+                "general.architecture": "llama",
+                "llama.block_count": 32,
+                "llama.attention.head_count": 32,
+                "llama.attention.head_count_kv": 8,
+                "llama.attention.key_length": 128,
+                "llama.attention.value_length": 128,
+            },
+        )
+        # When KV overflows VRAM, auto-planning keeps VRAM budget + adds sparse Top-K.
+        plan = build_launch_plan(
+            model=model,
+            hardware=hw,
+            binary=Path("/server"),
+            policy="resident",
+            context=32768,
+            flash_kv_top_k_pages=128,
+        )
+        self.assertIn("--flash-kv-vram-mib", plan.arguments)
+        self.assertEqual(plan.arguments[plan.arguments.index("--flash-kv-top-k-pages") + 1], "128")
+
+        # When KV fits in VRAM, explicit --flash-kv-top-k-pages enables --flash-kv-stream automatically.
+        plan_fit = build_launch_plan(
+            model=model,
+            hardware=hw,
+            binary=Path("/server"),
+            policy="resident",
+            context=4096,
+            flash_kv_top_k_pages=128,
+        )
+        self.assertIn("--flash-kv-stream", plan_fit.arguments)
+        self.assertEqual(plan_fit.arguments[plan_fit.arguments.index("--flash-kv-top-k-pages") + 1], "128")
+
+        with self.assertRaisesRegex(ESEError, "negative"):
+            build_launch_plan(
+                model=model,
+                hardware=hw,
+                binary=Path("/server"),
+                policy="resident",
+                flash_kv_top_k_pages=-4,
+            )
+
+        parser = _make_parser()
+        parsed = parser.parse_args(["plan", "/qwen27b.gguf", "--flash-kv-sparse"])
+        self.assertTrue(parsed.flash_kv_sparse)
+        self.assertIsNone(parsed.flash_kv_top_k_pages)
+
 
 if __name__ == "__main__":
     unittest.main()

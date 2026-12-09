@@ -6,6 +6,7 @@
 #include "../ggml/src/ggml-memory-budget.h"
 #include "ggml-flash-kv-stream.h"
 #include "llama-flash-kv-nvme-stream.h"
+#include "llama-flash-kv-sparse.h"
 #include "llama-sampling.h"
 
 #include "llama-spec-features.h"
@@ -199,6 +200,7 @@ struct llama_kv_cache {
         std::vector<struct ggml_tensor *> k_l;
         std::vector<struct ggml_tensor *> v_l;
         std::unique_ptr<llama_flash_kv::nvme_live_streamer> nvme;
+        std::unique_ptr<llama_flash_kv::sparse_page_index> sparse;
         uint32_t n_streamed_layers  = 0;
         uint32_t n_nvme_layers      = 0;
         uint64_t staging_vram_bytes = 0;
@@ -870,6 +872,9 @@ struct llama_context {
     struct ggml_tensor * inp_KQ_mask = nullptr;     // F32 [kv_size, n_batch]
     struct ggml_tensor * inp_KQ_mask_swa = nullptr; // F32 [kv_size, n_batch]
     struct ggml_tensor * inp_KQ_mask_swa_win = nullptr; // F32 [SWA W_view, n_batch]
+    struct ggml_tensor * inp_KQ_mask_flash_kv_sparse = nullptr; // F16/F32 [sparse_n_kv, pad(1)]
+    int32_t flash_kv_sparse_valid_end = 0;
+    int32_t flash_kv_sparse_prefix_checked = -1; // -1 unchecked, 0 invalid, 1 contiguous single-seq
     struct ggml_tensor * inp_K_shift = nullptr;     // I32 [kv_size]
     struct ggml_tensor * inp_mean = nullptr;        // F32 [n_batch, n_batch]
     struct ggml_tensor * inp_cls = nullptr;         // I32 [n_batch]
@@ -1036,6 +1041,7 @@ struct llama_context {
     // ESE FlashKV Phase 4: per-graph live streaming steps built during llama_build_graph
     // and armed onto CUDA backends right before ggml_backend_sched_graph_compute_async.
     std::vector<ggml_flash_kv_layer_step> flash_kv_stream_steps;
+    std::vector<llama_flash_kv::sparse_step_plan> flash_kv_sparse_steps;
     const struct ggml_cgraph * flash_kv_stream_graph = nullptr;
 
     // The context owns at most one open expert-cache transaction. Keeping this

@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml-flash-kv-stream.h"
 #include "llama-flash-kv-nvme-stream.h"
+#include "llama-flash-kv-sparse.h"
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,92 @@ namespace {
         std::exit(1); \
     } \
 } while (0)
+
+void run_sparse_index_unit_test() {
+    // Plant a strong needle key inside page 18 (out of 32 pages x 16 tok = 512 tokens)
+    // and verify Quest per-page min/max scoring recalls page 18 with 100% accuracy and
+    // emits valid coalesced spans covering sink + needle + recent pages.
+    constexpr uint32_t page_tokens = 16;
+    constexpr uint32_t n_pages     = 32;
+    constexpr uint32_t n_rows      = page_tokens * n_pages;
+    constexpr uint32_t n_hq        = 8;
+    constexpr uint32_t n_hkv       = 2;
+    constexpr uint32_t head_dim    = 64;
+    constexpr uint32_t top_k_pages = 8;
+
+    const size_t k_row_bytes = ggml_row_size(GGML_TYPE_F16, head_dim) * n_hkv;
+    const size_t v_row_bytes = ggml_row_size(GGML_TYPE_F16, head_dim * n_hkv);
+    std::vector<ggml_fp16_t> host_k(n_rows * n_hkv * head_dim, ggml_fp32_to_fp16(0.01f));
+    std::vector<ggml_fp16_t> host_v(n_rows * n_hkv * head_dim, ggml_fp32_to_fp16(0.0f));
+
+    // Plant needle at token 18*16 + 5 (page 18, KV head 1).
+    const uint32_t needle_row = 18u * page_tokens + 5u;
+    for (uint32_t d = 0; d < head_dim; ++d) {
+        const float val = (d % 2 == 0) ? 4.0f : -4.0f;
+        host_k[(size_t) needle_row * n_hkv * head_dim + 1u * head_dim + d] = ggml_fp32_to_fp16(val);
+    }
+
+    llama_flash_kv::sparse_layer_config cfg;
+    cfg.layer_idx        = 0;
+    cfg.k_type           = GGML_TYPE_F16;
+    cfg.n_head_q         = n_hq;
+    cfg.n_head_kv        = n_hkv;
+    cfg.head_dim_k       = head_dim;
+    cfg.head_dim_k_alloc = head_dim;
+    cfg.k_row_bytes      = k_row_bytes;
+    cfg.v_row_bytes      = v_row_bytes;
+    cfg.n_rows           = n_rows;
+
+    llama_flash_kv::sparse_page_index idx(page_tokens, top_k_pages, { cfg });
+    idx.rebuild_rows(0, host_k.data(), 0, n_rows - 1);
+
+    // Query matches the planted needle on query head 5 (maps to KV head 1 under 4:1 GQA).
+    std::vector<float> q_vec(n_hq * head_dim, 0.0f);
+    for (uint32_t d = 0; d < head_dim; ++d) {
+        q_vec[5u * head_dim + d] = (d % 2 == 0) ? 1.0f : -1.0f;
+    }
+
+    uint32_t sink_p = 0, recent_p = 0;
+    llama_flash_kv::sparse_page_index::compute_page_partition(top_k_pages, sink_p, recent_p);
+    llama_flash_kv::sparse_step_plan sp;
+    sp.layer_idx    = 0;
+    sp.host_k       = host_k.data();
+    sp.host_v       = host_v.data();
+    sp.write_row    = n_rows - 1u;
+    sp.write_n_rows = 0;
+    sp.use_sparse   = true;
+    sp.total_pages  = n_pages;
+    sp.top_k_pages  = top_k_pages;
+    sp.sink_pages   = sink_p;
+    sp.recent_pages = recent_p;
+    idx.begin_pass({ sp });
+
+    void * out_hk = nullptr;
+    void * out_hv = nullptr;
+    std::vector<ggml_flash_kv_copy_span> k_spans(64), v_spans(64);
+    int32_t nk = 0, nv = 0;
+    llama_flash_kv::sparse_page_index::c_select_sparse(
+            &idx, 0, q_vec.data(), q_vec.size() * sizeof(float),
+            &out_hk, &out_hv,
+            k_spans.data(), &nk, v_spans.data(), &nv, 64);
+
+    CHECK(nk > 0 && nk == nv);
+    bool found_needle_page = false;
+    size_t total_copied_rows = 0;
+    for (int32_t i = 0; i < nk; ++i) {
+        const size_t src_row0 = k_spans[i].src_off / k_row_bytes;
+        const size_t n_r      = k_spans[i].nbytes / k_row_bytes;
+        total_copied_rows += n_r;
+        if (needle_row >= src_row0 && needle_row < src_row0 + n_r) {
+            found_needle_page = true;
+        }
+    }
+    const size_t expected_prior_rows = (size_t) (top_k_pages - 1u) * page_tokens + (sp.write_row % page_tokens);
+    CHECK(found_needle_page);
+    CHECK(total_copied_rows == expected_prior_rows);
+    std::printf("PASS [sparse-unit]: needle page 18/32 recalled, %d coalesced spans, %zu/%u rows copied (%.1fx reduction)\n",
+            nk, total_copied_rows, sp.write_row, (double) sp.write_row / (double) total_copied_rows);
+}
 
 void run_nvme_streamer_unit_test() {
     const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "ese_test_nvme_live_stream";
@@ -492,13 +580,406 @@ void run_stream_parity_case(int dev, const kv_stream_test_case & tc) {
             tc.label, tc.n_layers, tc.n_slots, ggml_type_name(tc.kv_type));
 }
 
+static void run_sparse_cuda_parity_case(int dev_idx) {
+    constexpr int n_layers = 4;
+    constexpr int n_slots  = 2;
+    constexpr int n_ctx    = 512;
+    constexpr int head_dim = 128;
+    constexpr int n_head_kv = 4;
+    constexpr int n_head_q  = 8;
+    constexpr uint32_t page_tokens = 16;
+    constexpr uint32_t top_k_pages = 8;
+
+    ggml_backend_t cuda_bk = ggml_backend_cuda_init(dev_idx, nullptr, nullptr);
+    ggml_backend_t cpu_bk  = ggml_backend_cpu_init();
+    CHECK(cuda_bk != nullptr && cpu_bk != nullptr);
+
+    ggml_backend_buffer_type_t cuda_buft = ggml_backend_cuda_buffer_type(dev_idx);
+    ggml_backend_buffer_type_t host_buft = ggml_backend_cuda_host_buffer_type();
+
+    const size_t k_head_bytes = ggml_row_size(GGML_TYPE_F16, head_dim);
+    const size_t v_head_bytes = ggml_row_size(GGML_TYPE_F16, head_dim);
+    const size_t k_tok_bytes  = k_head_bytes * n_head_kv;
+    const size_t v_tok_bytes  = v_head_bytes * n_head_kv;
+
+    ggml_init_params kv_p = { ggml_tensor_overhead() * 64 + 4096, nullptr, true };
+    ggml_context * host_ctx = ggml_init(kv_p);
+    ggml_context * stg_ctx  = ggml_init(kv_p);
+    ggml_context * ref_ctx  = ggml_init(kv_p);
+
+    std::vector<ggml_tensor *> host_k(n_layers), host_v(n_layers);
+    std::vector<ggml_tensor *> stg_k(n_layers),  stg_v(n_layers);
+    std::vector<ggml_tensor *> ref_k(n_layers),  ref_v(n_layers);
+    std::vector<ggml_tensor *> full_k(n_layers), full_v(n_layers);
+
+    for (int il = 0; il < n_layers; ++il) {
+        host_k[il] = ggml_new_tensor_2d(host_ctx, GGML_TYPE_F16, head_dim, (int64_t) n_head_kv * n_ctx);
+        host_v[il] = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F16, (int64_t) head_dim * n_head_kv * n_ctx);
+        ref_k[il]  = ggml_new_tensor_2d(ref_ctx,  GGML_TYPE_F16, head_dim, (int64_t) n_head_kv * n_ctx);
+        ref_v[il]  = ggml_new_tensor_1d(ref_ctx,  GGML_TYPE_F16, (int64_t) head_dim * n_head_kv * n_ctx);
+        full_k[il] = ggml_new_tensor_2d(ref_ctx,  GGML_TYPE_F16, head_dim, (int64_t) n_head_kv * n_ctx);
+        full_v[il] = ggml_new_tensor_1d(ref_ctx,  GGML_TYPE_F16, (int64_t) head_dim * n_head_kv * n_ctx);
+    }
+    ggml_tensor * slot_k[n_slots], * slot_v[n_slots];
+    for (int s = 0; s < n_slots; ++s) {
+        slot_k[s] = ggml_new_tensor_2d(stg_ctx, GGML_TYPE_F16, head_dim, (int64_t) n_head_kv * n_ctx);
+        slot_v[s] = ggml_new_tensor_1d(stg_ctx, GGML_TYPE_F16, (int64_t) head_dim * n_head_kv * n_ctx);
+    }
+    ggml_backend_buffer_t host_buf = ggml_backend_alloc_ctx_tensors_from_buft(host_ctx, host_buft);
+    ggml_backend_buffer_t stg_buf  = ggml_backend_alloc_ctx_tensors_from_buft(stg_ctx,  cuda_buft);
+    ggml_backend_buffer_t ref_buf  = ggml_backend_alloc_ctx_tensors_from_buft(ref_ctx,  cuda_buft);
+    CHECK(host_buf && stg_buf && ref_buf);
+    ggml_backend_buffer_clear(host_buf, 0);
+    ggml_backend_buffer_clear(stg_buf,  0);
+    ggml_backend_buffer_clear(ref_buf,  0);
+
+    for (int il = 0; il < n_layers; ++il) {
+        const int s = il % n_slots;
+        stg_k[il] = ggml_view_2d(stg_ctx, slot_k[s], head_dim, (int64_t) n_head_kv * n_ctx, k_head_bytes, 0);
+        stg_v[il] = ggml_view_1d(stg_ctx, slot_v[s], (int64_t) head_dim * n_head_kv * n_ctx, 0);
+    }
+
+    std::vector<llama_flash_kv::sparse_layer_config> slayers;
+    for (int il = 0; il < n_layers; ++il) {
+        llama_flash_kv::sparse_layer_config sc;
+        sc.layer_idx        = il;
+        sc.k_type           = GGML_TYPE_F16;
+        sc.n_head_q         = n_head_q;
+        sc.n_head_kv        = n_head_kv;
+        sc.head_dim_k       = head_dim;
+        sc.head_dim_k_alloc = head_dim;
+        sc.k_row_bytes      = k_tok_bytes;
+        sc.v_row_bytes      = v_tok_bytes;
+        sc.n_rows           = n_ctx;
+        slayers.push_back(sc);
+    }
+    llama_flash_kv::sparse_page_index sparse_idx(page_tokens, top_k_pages, slayers);
+
+    ggml_backend_t bks[2] = { cuda_bk, cpu_bk };
+    ggml_backend_sched_t sched_sp  = ggml_backend_sched_new(bks, nullptr, 2, 4096, false);
+    ggml_backend_sched_t sched_ref = ggml_backend_sched_new(bks, nullptr, 2, 4096, false);
+
+    std::mt19937 rng(0x5B5B1234u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    // Step 0: dense prefill of 254 tokens (pages 0..15, with page 15 having 14 rows).
+    // Steps 1..5: sparse decode of tokens 254, 255, 256 (page boundary!), 257, 258.
+    struct step_desc { int kv_head; int n_tokens; };
+    const step_desc steps[] = {
+        { 0,   254 },
+        { 254, 1   },
+        { 255, 1   },
+        { 256, 1   },
+        { 257, 1   },
+        { 258, 1   },
+    };
+    const float kq_scale = 1.0f / std::sqrt((float) head_dim);
+
+    for (int s_idx = 0; s_idx < (int) (sizeof(steps) / sizeof(steps[0])); ++s_idx) {
+        const int kv_head  = steps[s_idx].kv_head;
+        const int n_tokens = steps[s_idx].n_tokens;
+        const int n_kv_full = (int) GGML_PAD(kv_head + n_tokens, 256);
+        const bool is_sparse = (n_tokens == 1 && ((uint32_t) (kv_head / (int) page_tokens) + 1u) > top_k_pages);
+
+        std::vector<std::vector<float>> q_data(n_layers), k_data(n_layers), v_data(n_layers);
+        for (int il = 0; il < n_layers; ++il) {
+            q_data[il].resize((size_t) head_dim * n_head_q  * n_tokens);
+            k_data[il].resize((size_t) head_dim * n_head_kv * n_tokens);
+            v_data[il].resize((size_t) head_dim * n_head_kv * n_tokens);
+            for (float & x : q_data[il]) x = dist(rng);
+            for (float & x : k_data[il]) x = dist(rng);
+            for (float & x : v_data[il]) x = dist(rng);
+            if (s_idx == 0) {
+                // Plant a needle in page 7 (row 115, KV head 2) so retrieval head locks onto page 7.
+                for (int d = 0; d < head_dim; ++d) {
+                    k_data[il][(size_t) (115 * n_head_kv + 2) * head_dim + d] = (d % 2 == 0) ? 2.5f : -2.5f;
+                }
+            } else {
+                // Query head 4 (maps to KV head 2) probes the needle.
+                for (int d = 0; d < head_dim; ++d) {
+                    q_data[il][(size_t) 4 * head_dim + d] = (d % 2 == 0) ? 2.5f : -2.5f;
+                }
+            }
+        }
+
+        // Always update full_k / full_v reference history via simple host->GPU write of exact F16 rows.
+        for (int il = 0; il < n_layers; ++il) {
+            std::vector<ggml_fp16_t> kf16(k_data[il].size()), vf16(v_data[il].size());
+            ggml_fp32_to_fp16_row(k_data[il].data(), kf16.data(), (int64_t) kf16.size());
+            ggml_fp32_to_fp16_row(v_data[il].data(), vf16.data(), (int64_t) vf16.size());
+            ggml_backend_tensor_set(full_k[il], kf16.data(), (size_t) kv_head * k_tok_bytes, (size_t) n_tokens * k_tok_bytes);
+            ggml_backend_tensor_set(full_v[il], vf16.data(), (size_t) kv_head * v_tok_bytes, (size_t) n_tokens * v_tok_bytes);
+        }
+
+        const uint32_t tpages = (uint32_t) (kv_head / (int) page_tokens) + 1u;
+        uint32_t sink_p = 0, recent_p = 0;
+        llama_flash_kv::sparse_page_index::compute_page_partition(top_k_pages, sink_p, recent_p);
+        const int eff_store = is_sparse ? (int) ((top_k_pages - 1u) * page_tokens) + (kv_head % (int) page_tokens) : kv_head;
+        const int eff_n_kv  = is_sparse ? (int) GGML_PAD((int64_t) top_k_pages * page_tokens, 256) : n_kv_full;
+
+        const int mask_rows = (int) GGML_PAD(n_tokens, GGML_KQ_MASK_PAD);
+        std::vector<ggml_fp16_t> mask_f16((size_t) eff_n_kv * mask_rows, ggml_fp32_to_fp16(-INFINITY));
+        for (int r = 0; r < n_tokens; ++r) {
+            const int valid_end = is_sparse ? (eff_store + 1) : (kv_head + r + 1);
+            for (int c = 0; c < valid_end; ++c) {
+                mask_f16[(size_t) r * eff_n_kv + c] = ggml_fp32_to_fp16(0.0f);
+            }
+        }
+
+        // 1. Run sparse-streamed CUDA graph
+        std::vector<float> sp_out;
+        std::vector<llama_flash_kv::sparse_step_plan> sp_plans;
+        {
+            ggml_backend_sched_reset(sched_sp);
+            ggml_init_params gp = { ggml_tensor_overhead() * 512 + ggml_graph_overhead_custom(4096, false) + 65536, nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 4096, false);
+
+            ggml_tensor * mask_t = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, eff_n_kv, mask_rows);
+            ggml_set_input(mask_t);
+
+            std::vector<ggml_tensor *> q_in(n_layers), k_in(n_layers), v_in(n_layers);
+            std::vector<ggml_flash_kv_layer_step> plan_steps;
+            ggml_tensor * acc = nullptr;
+
+            for (int il = 0; il < n_layers; ++il) {
+                q_in[il] = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, head_dim, n_head_q,  n_tokens);
+                k_in[il] = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, head_dim, n_head_kv, n_tokens);
+                v_in[il] = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, head_dim, n_head_kv, n_tokens);
+                ggml_set_input(q_in[il]);
+                ggml_set_input(k_in[il]);
+                ggml_set_input(v_in[il]);
+
+                // Make q_node a real CUDA op (add 0 / scale 1.0) so sparse_q_node appears in cgraph->nodes!
+                ggml_tensor * q_op = ggml_scale(gctx, q_in[il], 1.0f);
+                ggml_build_forward_expand(gf, q_op);
+
+                ggml_tensor * k_flat = ggml_reshape_2d(gctx, k_in[il], head_dim, (int64_t) n_tokens * n_head_kv);
+                ggml_tensor * k_dst  = ggml_view_2d(gctx, stg_k[il], head_dim, (int64_t) n_tokens * n_head_kv,
+                                                    k_head_bytes, (size_t) eff_store * k_tok_bytes);
+                ggml_tensor * k_cpy  = ggml_cpy(gctx, k_flat, k_dst);
+                ggml_build_forward_expand(gf, k_cpy);
+
+                ggml_tensor * v_flat = ggml_reshape_2d(gctx, v_in[il], head_dim, (int64_t) n_tokens * n_head_kv);
+                ggml_tensor * v_dst  = ggml_view_2d(gctx, stg_v[il], head_dim, (int64_t) n_tokens * n_head_kv,
+                                                    v_head_bytes, (size_t) eff_store * v_tok_bytes);
+                ggml_tensor * v_cpy  = ggml_cpy(gctx, v_flat, v_dst);
+                ggml_build_forward_expand(gf, v_cpy);
+
+                ggml_tensor * q_perm = ggml_permute(gctx, q_op, 0, 2, 1, 3);
+                ggml_tensor * k_view = ggml_view_3d(gctx, stg_k[il], head_dim, eff_n_kv, n_head_kv,
+                                                    k_tok_bytes, k_head_bytes, 0);
+                ggml_tensor * v_view = ggml_view_3d(gctx, stg_v[il], head_dim, eff_n_kv, n_head_kv,
+                                                    v_tok_bytes, v_head_bytes, 0);
+                ggml_tensor * fa = ggml_flash_attn_ext(gctx, q_perm, k_view, v_view, mask_t, kq_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+                ggml_build_forward_expand(gf, fa);
+                acc = acc ? ggml_add(gctx, acc, fa) : fa;
+                ggml_build_forward_expand(gf, acc);
+
+                llama_flash_kv::sparse_step_plan sp;
+                sp.layer_idx    = il;
+                sp.host_k       = host_k[il]->data;
+                sp.host_v       = host_v[il]->data;
+                sp.write_row    = (uint32_t) kv_head;
+                sp.write_n_rows = (uint32_t) n_tokens;
+                sp.use_sparse   = is_sparse;
+                sp.total_pages  = tpages;
+                sp.top_k_pages  = top_k_pages;
+                sp.sink_pages   = sink_p;
+                sp.recent_pages = recent_p;
+                sp_plans.push_back(sp);
+
+                ggml_flash_kv_layer_step st = {};
+                st.layer_idx     = il;
+                st.device        = dev_idx;
+                st.slot          = il % n_slots;
+                st.k_cpy_node    = k_cpy;
+                st.v_cpy_node    = v_cpy;
+                st.last_node     = fa;
+                st.host_k        = host_k[il]->data;
+                st.stage_k       = stg_k[il]->data;
+                st.host_v        = host_v[il]->data;
+                st.stage_v       = stg_v[il]->data;
+                st.h2d_k_off     = 0;
+                st.h2d_k_bytes   = is_sparse ? 0 : (size_t) kv_head * k_tok_bytes;
+                st.h2d_v_off     = 0;
+                st.h2d_v_bytes   = is_sparse ? 0 : (size_t) kv_head * v_tok_bytes;
+                st.clear_k_end   = (size_t) eff_n_kv * k_tok_bytes;
+                st.clear_v_end   = (size_t) eff_n_kv * v_tok_bytes;
+                st.write_k_off   = (size_t) kv_head * k_tok_bytes;
+                st.write_k_bytes = (size_t) n_tokens * k_tok_bytes;
+                st.write_v_off   = (size_t) kv_head * v_tok_bytes;
+                st.write_v_bytes = (size_t) n_tokens * v_tok_bytes;
+                st.io_user_data  = &sparse_idx;
+                st.io_step_idx   = il;
+                st.on_d2h_done   = llama_flash_kv::sparse_page_index::c_on_d2h_done;
+                if (is_sparse) {
+                    st.sparse_q_node        = q_op;
+                    st.sparse_stage_k_off   = (size_t) eff_store * k_tok_bytes;
+                    st.sparse_stage_v_off   = (size_t) eff_store * v_tok_bytes;
+                    st.sparse_compact_k_end = (size_t) (eff_store + 1) * k_tok_bytes;
+                    st.sparse_compact_v_end = (size_t) (eff_store + 1) * v_tok_bytes;
+                    st.select_sparse        = llama_flash_kv::sparse_page_index::c_select_sparse;
+                }
+                plan_steps.push_back(st);
+            }
+            ggml_set_output(acc);
+            CHECK(ggml_backend_sched_alloc_graph(sched_sp, gf));
+
+            ggml_backend_tensor_set(mask_t, mask_f16.data(), 0, mask_f16.size() * sizeof(ggml_fp16_t));
+            for (int il = 0; il < n_layers; ++il) {
+                ggml_backend_tensor_set(q_in[il], q_data[il].data(), 0, q_data[il].size() * sizeof(float));
+                ggml_backend_tensor_set(k_in[il], k_data[il].data(), 0, k_data[il].size() * sizeof(float));
+                ggml_backend_tensor_set(v_in[il], v_data[il].data(), 0, v_data[il].size() * sizeof(float));
+            }
+
+            sparse_idx.begin_pass(sp_plans);
+            ggml_backend_cuda_set_flash_kv_plan(cuda_bk, plan_steps.data(), (int) plan_steps.size());
+            CHECK(ggml_backend_sched_graph_compute_async(sched_sp, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_cuda_set_flash_kv_plan(cuda_bk, nullptr, 0);
+            ggml_backend_sched_synchronize(sched_sp);
+            sparse_idx.wait_pending_updates();
+
+            sp_out.resize(ggml_nelements(acc));
+            ggml_backend_tensor_get(acc, sp_out.data(), 0, sp_out.size() * sizeof(float));
+            ggml_free(gctx);
+        }
+
+        // 2. For sparse decode steps, independently reconstruct the exact compact KV from host_k/host_v
+        //    using select_sparse, run dense CUDA FlashAttention over that exact compact KV, and assert
+        //    bit-exact 0.0f parity (and verify needle page 7 was selected!).
+        if (is_sparse) {
+            std::vector<float> ref_out;
+            // Re-arm pass plans with write_n_rows=0 purely to query the exact same spans cleanly.
+            auto query_plans = sp_plans;
+            for (auto & qp : query_plans) qp.write_n_rows = 0;
+            sparse_idx.begin_pass(query_plans);
+
+            for (int il = 0; il < n_layers; ++il) {
+                void * hk = nullptr;
+                void * hv = nullptr;
+                ggml_flash_kv_copy_span k_spans[256], v_spans[256];
+                int32_t nk = 0, nv = 0;
+                llama_flash_kv::sparse_page_index::c_select_sparse(
+                        &sparse_idx, il,
+                        q_data[il].data(), q_data[il].size() * sizeof(float),
+                        &hk, &hv, k_spans, &nk, v_spans, &nv, 256);
+                CHECK(nk > 0 && nk == nv);
+                bool needle_hit = false;
+                for (int si = 0; si < nk; ++si) {
+                    const size_t r0 = k_spans[si].src_off / k_tok_bytes;
+                    const size_t r1 = r0 + k_spans[si].nbytes / k_tok_bytes;
+                    if (r0 <= 115 && 115 < r1) needle_hit = true;
+                }
+                CHECK(needle_hit);
+
+                std::vector<uint8_t> ck((size_t) eff_n_kv * k_tok_bytes, 0);
+                std::vector<uint8_t> cv((size_t) eff_n_kv * v_tok_bytes, 0);
+                for (int si = 0; si < nk; ++si) {
+                    std::memcpy(ck.data() + k_spans[si].dst_off, (const uint8_t *) hk + k_spans[si].src_off, k_spans[si].nbytes);
+                    std::memcpy(cv.data() + v_spans[si].dst_off, (const uint8_t *) hv + v_spans[si].src_off, v_spans[si].nbytes);
+                }
+                ggml_backend_tensor_set(ref_k[il], ck.data(), 0, ck.size());
+                ggml_backend_tensor_set(ref_v[il], cv.data(), 0, cv.size());
+            }
+
+            ggml_backend_sched_reset(sched_ref);
+            ggml_init_params gp = { ggml_tensor_overhead() * 512 + ggml_graph_overhead_custom(4096, false) + 65536, nullptr, true };
+            ggml_context * gctx = ggml_init(gp);
+            ggml_cgraph * gf = ggml_new_graph_custom(gctx, 4096, false);
+
+            ggml_tensor * mask_t = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, eff_n_kv, mask_rows);
+            ggml_set_input(mask_t);
+            std::vector<ggml_tensor *> q_in(n_layers), k_in(n_layers), v_in(n_layers);
+            ggml_tensor * acc = nullptr;
+            for (int il = 0; il < n_layers; ++il) {
+                q_in[il] = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, head_dim, n_head_q,  n_tokens);
+                k_in[il] = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, head_dim, n_head_kv, n_tokens);
+                v_in[il] = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, head_dim, n_head_kv, n_tokens);
+                ggml_set_input(q_in[il]);
+                ggml_set_input(k_in[il]);
+                ggml_set_input(v_in[il]);
+
+                ggml_tensor * q_op   = ggml_scale(gctx, q_in[il], 1.0f);
+                ggml_tensor * k_flat = ggml_reshape_2d(gctx, k_in[il], head_dim, (int64_t) n_tokens * n_head_kv);
+                ggml_tensor * k_dst  = ggml_view_2d(gctx, ref_k[il], head_dim, (int64_t) n_tokens * n_head_kv,
+                                                    k_head_bytes, (size_t) eff_store * k_tok_bytes);
+                ggml_build_forward_expand(gf, ggml_cpy(gctx, k_flat, k_dst));
+
+                ggml_tensor * v_flat = ggml_reshape_2d(gctx, v_in[il], head_dim, (int64_t) n_tokens * n_head_kv);
+                ggml_tensor * v_dst  = ggml_view_2d(gctx, ref_v[il], head_dim, (int64_t) n_tokens * n_head_kv,
+                                                    v_head_bytes, (size_t) eff_store * v_tok_bytes);
+                ggml_build_forward_expand(gf, ggml_cpy(gctx, v_flat, v_dst));
+
+                ggml_tensor * q_perm = ggml_permute(gctx, q_op, 0, 2, 1, 3);
+                ggml_tensor * k_view = ggml_view_3d(gctx, ref_k[il], head_dim, eff_n_kv, n_head_kv,
+                                                    k_tok_bytes, k_head_bytes, 0);
+                ggml_tensor * v_view = ggml_view_3d(gctx, ref_v[il], head_dim, eff_n_kv, n_head_kv,
+                                                    v_tok_bytes, v_head_bytes, 0);
+                ggml_tensor * fa = ggml_flash_attn_ext(gctx, q_perm, k_view, v_view, mask_t, kq_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+                acc = acc ? ggml_add(gctx, acc, fa) : fa;
+                ggml_build_forward_expand(gf, acc);
+            }
+            ggml_set_output(acc);
+            CHECK(ggml_backend_sched_alloc_graph(sched_ref, gf));
+            ggml_backend_tensor_set(mask_t, mask_f16.data(), 0, mask_f16.size() * sizeof(ggml_fp16_t));
+            for (int il = 0; il < n_layers; ++il) {
+                ggml_backend_tensor_set(q_in[il], q_data[il].data(), 0, q_data[il].size() * sizeof(float));
+                ggml_backend_tensor_set(k_in[il], k_data[il].data(), 0, k_data[il].size() * sizeof(float));
+                ggml_backend_tensor_set(v_in[il], v_data[il].data(), 0, v_data[il].size() * sizeof(float));
+            }
+            CHECK(ggml_backend_sched_graph_compute_async(sched_ref, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_sched_synchronize(sched_ref);
+            ref_out.resize(ggml_nelements(acc));
+            ggml_backend_tensor_get(acc, ref_out.data(), 0, ref_out.size() * sizeof(float));
+            ggml_free(gctx);
+
+            CHECK(sp_out.size() == ref_out.size());
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < sp_out.size(); ++i) {
+                CHECK(std::isfinite(sp_out[i]) && std::isfinite(ref_out[i]));
+                max_diff = std::max(max_diff, std::fabs(sp_out[i] - ref_out[i]));
+            }
+            CHECK(max_diff == 0.0f);
+            CHECK(std::memcmp(sp_out.data(), ref_out.data(), sp_out.size() * sizeof(float)) == 0);
+        }
+    }
+
+    // 3. Verify authoritative host_k / host_v matches full 259-token history byte-for-byte across page boundary!
+    const size_t total_k_bytes = 259u * k_tok_bytes;
+    const size_t total_v_bytes = 259u * v_tok_bytes;
+    std::vector<uint8_t> fk(total_k_bytes), fv(total_v_bytes);
+    for (int il = 0; il < n_layers; ++il) {
+        ggml_backend_tensor_get(full_k[il], fk.data(), 0, total_k_bytes);
+        ggml_backend_tensor_get(full_v[il], fv.data(), 0, total_v_bytes);
+        CHECK(std::memcmp(fk.data(), host_k[il]->data, total_k_bytes) == 0);
+        CHECK(std::memcmp(fv.data(), host_v[il]->data, total_v_bytes) == 0);
+    }
+
+    ggml_backend_sched_free(sched_sp);
+    ggml_backend_sched_free(sched_ref);
+    ggml_backend_buffer_free(ref_buf);
+    ggml_backend_buffer_free(stg_buf);
+    ggml_backend_buffer_free(host_buf);
+    ggml_free(ref_ctx);
+    ggml_free(stg_ctx);
+    ggml_free(host_ctx);
+    ggml_backend_free(cpu_bk);
+    ggml_backend_free(cuda_bk);
+
+    std::printf("PASS [4L-SparseTopK-CUDA-F16]: bit-exact sparse FA + page-boundary D2H host KV parity + needle recall\n");
+}
+
 #endif // GGML_USE_CUDA
 
 } // namespace
 
 int main() {
-    // 0. Portable Phase 5A NVMe live streamer unit test (runs on both CPU-only and CUDA builds).
+    // 0. Portable Phase 5A & 5B unit tests (run on both CPU-only and CUDA builds).
     run_nvme_streamer_unit_test();
+    run_sparse_index_unit_test();
 
 #ifdef GGML_USE_CUDA
     const int n_dev = ggml_backend_cuda_get_device_count();
@@ -536,6 +1017,9 @@ int main() {
     run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, 2, "6L-NVMe2-F16-1KiBrow" });
     run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0, 6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-Q4_0" });
     run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8, 32, 3, "6L-NVMe3-SWA32-F16" });
+
+    // 4. Phase 5B Sparse Top-K CUDA parity + needle recall + page-boundary D2H writeback parity
+    run_sparse_cuda_parity_case(best_dev);
 
     std::printf("ALL test-flash-kv-stream checks PASSED!\n");
     return 0;

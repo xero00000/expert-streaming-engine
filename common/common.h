@@ -641,6 +641,8 @@ struct gpt_params {
     bool flash_kv_ram_explicit = false;    // set when --flash-kv-ram-mib was passed explicitly
     uint64_t flash_kv_vram_mib = 0;        // live KV streaming VRAM budget in MiB (0 = off, 1 = stream all)
     uint64_t flash_kv_host_mib = 0;        // live KV streaming host RAM budget in MiB (0 = RAM-only, 1 = spill all to NVMe)
+    uint32_t flash_kv_top_k_pages = 0;     // opt-in Phase 5B sparse Top-K page budget during decode (0 = dense)
+    uint32_t flash_kv_sparse_page_tokens = 16; // tokens per sparse page (default: 16, Quest sweet spot)
 
     // batched-bench params
     bool is_pp_shared = false;

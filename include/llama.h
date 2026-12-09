@@ -629,6 +629,11 @@ extern "C" {
         uint64_t flash_kv_host_mib;
         // Directory for Phase 5A NVMe live streaming swap file (falls back to --flash-kv-dir).
         const char * flash_kv_swap_dir;
+        // Opt-in Phase 5B sparse Top-K page budget per streamed full-attention layer during decode.
+        // 0 disables sparse page selection (100% dense bit-exact default).
+        uint32_t flash_kv_top_k_pages;
+        // Tokens per sparse KV page for Phase 5B (0 = default 32).
+        uint32_t flash_kv_sparse_page_tokens;
     };
 
     enum llama_expert_hybrid_guard_status {

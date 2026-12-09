@@ -74,10 +74,59 @@ test("parseFlashKvSettings recovers gracefully from corrupt or partial JSON", ()
     {
       streamMode: "auto",
       vramBudgetMib: 1024,
+      hostBudgetMib: null,
+      sparseTopKPages: null,
       prefixDir: "/nvme/kv",
       ramMib: null,
       diskMib: null,
     },
+  );
+});
+
+test("Phase 5A host RAM spill cap and Phase 5B sparse Top-K emit expected launcher flags", () => {
+  assert.deepEqual(
+    buildFlashKvArgs({
+      ...DEFAULT_FLASH_KV_SETTINGS,
+      streamMode: "all",
+      sparseTopKPages: 128,
+      hostBudgetMib: 2048,
+      prefixDir: "/nvme/pool",
+      ramMib: 1024,
+      diskMib: 8192,
+    }),
+    [
+      "--flash-kv-stream",
+      "--flash-kv-top-k-pages", "128",
+      "--flash-kv-dir", "/nvme/pool",
+      "--flash-kv-host", "2048MiB",
+      "--flash-kv-ram", "1024MiB",
+      "--flash-kv-disk", "8192MiB",
+    ],
+  );
+  // Streaming off suppresses both sparse and live host spill flags.
+  assert.deepEqual(
+    buildFlashKvArgs({
+      ...DEFAULT_FLASH_KV_SETTINGS,
+      streamMode: "off",
+      sparseTopKPages: 128,
+      hostBudgetMib: 2048,
+      prefixDir: "/nvme/pool",
+      ramMib: null,
+      diskMib: null,
+    }),
+    ["--no-auto-flash-kv", "--flash-kv-dir", "/nvme/pool"],
+  );
+  assert.equal(
+    summarizeFlashKv({
+      ...DEFAULT_FLASH_KV_SETTINGS,
+      streamMode: "all",
+      sparseTopKPages: 128,
+      hostBudgetMib: 2048,
+      prefixDir: "/nvme/pool",
+      ramMib: 1024,
+      diskMib: 8192,
+    }),
+    "FlashKV: Stream all layers · Sparse Top-128 · NVMe spill (2048 MiB RAM) · Prefix cache (1024 MiB RAM / 8192 MiB NVMe)",
   );
 });
 

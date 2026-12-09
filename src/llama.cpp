@@ -3483,6 +3483,41 @@ static bool llama_kv_cache_init(
             }
         }
 
+        if (cparams.flash_kv_top_k_pages > 0) {
+            const uint32_t ptoks = cparams.flash_kv_sparse_page_tokens > 0 ? cparams.flash_kv_sparse_page_tokens : 16u;
+            std::vector<llama_flash_kv::sparse_layer_config> slayers;
+            for (int il = 0; il < (int) n_layer; ++il) {
+                if (!cache.is_streamed(il) || cache.is_nvme_streamed(il)) continue;
+                const bool is_swa = (size_t) il < hparams.swa_layers.size() && hparams.swa_layers[il];
+                if (is_swa) continue;
+                ggml_tensor * hk = cache.k_l[il];
+                ggml_tensor * hv = (size_t) il < cache.v_l.size() ? cache.v_l[il] : nullptr;
+                if (!hk) continue;
+                const uint32_t nh_kv = hparams.n_head_kv(il);
+                const size_t k_rb = ggml_row_size(hk->type, hk->ne[0]) * (size_t) nh_kv;
+                const size_t v_rb = (hv && cache.size > 0) ? ggml_row_size(hv->type, hv->ne[0] / cache.size) : 0;
+                llama_flash_kv::sparse_layer_config sc;
+                sc.layer_idx        = il;
+                sc.k_type           = hk->type;
+                sc.n_head_q         = hparams.n_head(il);
+                sc.n_head_kv        = nh_kv;
+                sc.head_dim_k       = hparams.n_embd_head_k(il);
+                sc.head_dim_k_alloc = (uint32_t) hk->ne[0];
+                sc.k_row_bytes      = k_rb;
+                sc.v_row_bytes      = v_rb;
+                sc.n_rows           = cache.rows(il);
+                slayers.push_back(sc);
+            }
+            if (!slayers.empty()) {
+                cache.stream.sparse = std::make_unique<llama_flash_kv::sparse_page_index>(
+                        ptoks, cparams.flash_kv_top_k_pages, slayers);
+                const auto sst = cache.stream.sparse->stats();
+                LLAMA_LOG_INFO("%s: FlashKV sparse Top-K page streaming active (opt-in): %zu full-attn layers, top_k=%u pages x %u tok (%u active tok/layer), descriptors=%.2f MiB\n",
+                        __func__, slayers.size(), cparams.flash_kv_top_k_pages, ptoks,
+                        cparams.flash_kv_top_k_pages * ptoks, sst.descriptor_bytes / (1024.0 * 1024.0));
+            }
+        }
+
         const double ratio = stream_resident_kv_mib > 0.0 ? (stream_full_kv_mib / stream_resident_kv_mib) : 1.0;
         LLAMA_LOG_INFO("%s: FlashKV live streaming active: %u/%lld layers streamed (budget=%llu MiB); KV VRAM %.2f MiB -> %.2f MiB (%.2fx reduction, staging=%.2f MiB, host_pinned=%.2f MiB, nvme_swap=%.2f MiB)\n",
                 __func__, cache.stream.n_streamed_layers, (long long) n_layer,
@@ -4540,6 +4575,9 @@ bool llama_kv_cache::per_step_restore(const llama_model & model, ggml_backend_sc
 static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     if (cache.stream.nvme) {
         cache.stream.nvme->clear_all();
+    }
+    if (cache.stream.sparse) {
+        cache.stream.sparse->clear_all();
     }
     for (int32_t i = 0; i < (int32_t) cache.size; ++i) {
         cache.cells[i].pos = -1;
@@ -8873,6 +8911,23 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         "causal attention is not supported by this model"
     );
 
+    if (lctx.inp_KQ_mask_flash_kv_sparse != nullptr) {
+        const int64_t n_cols = lctx.inp_KQ_mask_flash_kv_sparse->ne[0];
+        const int64_t n_rows = lctx.inp_KQ_mask_flash_kv_sparse->ne[1];
+        const int64_t valid_end = std::min<int64_t>(n_cols, std::max<int64_t>(0, lctx.flash_kv_sparse_valid_end));
+        if (lctx.inp_KQ_mask_flash_kv_sparse->type == GGML_TYPE_F16) {
+            const ggml_half h_zero = ggml_fp32_to_fp16(0.0f);
+            const ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
+            std::vector<ggml_half> buf((size_t) (n_cols * n_rows), h_inf);
+            std::fill(buf.begin(), buf.begin() + valid_end, h_zero);
+            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, buf.size() * sizeof(ggml_half));
+        } else {
+            std::vector<float> buf((size_t) (n_cols * n_rows), -INFINITY);
+            std::fill(buf.begin(), buf.begin() + valid_end, 0.0f);
+            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, buf.size() * sizeof(float));
+        }
+    }
+
     if (lctx.inp_KQ_mask || lctx.inp_KQ_mask_swa || lctx.inp_KQ_mask_swa_win) {
 #if IK_PRINT_TIMING == 2
         auto tim1 = ggml_time_us();
@@ -10002,6 +10057,7 @@ static ggml_status llama_graph_compute(
     struct flash_kv_stream_plan_guard {
         std::vector<ggml_backend_t> armed_backends;
         llama_flash_kv::nvme_live_streamer * nvme = nullptr;
+        llama_flash_kv::sparse_page_index * sparse = nullptr;
         bool succeeded = false;
         ~flash_kv_stream_plan_guard() {
 #ifdef GGML_USE_CUDA
@@ -10011,11 +10067,18 @@ static ggml_status llama_graph_compute(
             if (nvme && !succeeded) {
                 nvme->abort_pass();
             }
+            if (sparse && !succeeded) {
+                sparse->abort_pass();
+            }
 #endif
         }
     } flash_kv_guard;
 #ifdef GGML_USE_CUDA
     if (gf != nullptr && gf == lctx.flash_kv_stream_graph && !lctx.flash_kv_stream_steps.empty()) {
+        if (lctx.kv_self.stream.sparse && !lctx.flash_kv_sparse_steps.empty()) {
+            lctx.kv_self.stream.sparse->begin_pass(lctx.flash_kv_sparse_steps);
+            flash_kv_guard.sparse = lctx.kv_self.stream.sparse.get();
+        }
         if (lctx.kv_self.has_nvme_streamed_layers()) {
             auto * nvme = lctx.kv_self.stream.nvme.get();
             std::vector<llama_flash_kv::nvme_stream_step_plan> nvme_plans;
@@ -11557,6 +11620,18 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
 
     if (gf->n_nodes > 0) {
         llama_graph_compute(lctx, gf, lctx.cparams.n_threads);
+        if (kv_self.stream.sparse) {
+            llama_synchronize(&lctx);
+            const uint32_t new_n_kv = llama_kv_cache_cell_max(kv_self);
+            kv_self.stream.sparse->clear_all();
+            if (new_n_kv > 0) {
+                for (uint32_t il = 0; il < n_layer; ++il) {
+                    if (kv_self.stream.sparse->has_layer((int32_t) il) && kv_self.k_l[il] && kv_self.k_l[il]->data) {
+                        kv_self.stream.sparse->rebuild_rows((int32_t) il, kv_self.k_l[il]->data, 0u, new_n_kv);
+                    }
+                }
+            }
+        }
     }
 #endif
 
@@ -12061,6 +12136,8 @@ struct llama_context_params llama_context_default_params() {
         /*.flash_kv_vram_mib           =*/ 0,
         /*.flash_kv_host_mib           =*/ 0,
         /*.flash_kv_swap_dir           =*/ nullptr,
+        /*.flash_kv_top_k_pages        =*/ 0,
+        /*.flash_kv_sparse_page_tokens =*/ 16,
     };
 
     return result;
@@ -12610,6 +12687,8 @@ static struct llama_context * llama_init_from_model(
     cparams.flash_kv_vram_mib = params.flash_kv_vram_mib;
     cparams.flash_kv_host_mib = params.flash_kv_host_mib;
     cparams.flash_kv_swap_dir = params.flash_kv_swap_dir ? std::string(params.flash_kv_swap_dir) : std::string();
+    cparams.flash_kv_top_k_pages = params.flash_kv_top_k_pages;
+    cparams.flash_kv_sparse_page_tokens = params.flash_kv_sparse_page_tokens > 0 ? params.flash_kv_sparse_page_tokens : 16u;
     cparams.mla_attn         = params.mla_attn;
     cparams.attn_max_batch   = params.attn_max_batch;
     cparams.fused_moe_up_gate= params.fused_moe_up_gate;
@@ -13644,6 +13723,20 @@ void llama_free(struct llama_context * ctx) {
                 __func__, ctx->expert_prefetch_callbacks, ctx->expert_prefetch_slices,
                 ctx->expert_prefetch_tail_slices,
                 ctx->expert_prefetch_bytes / (1024.0 * 1024.0), ctx->expert_prefetch_failures);
+    }
+    if (ctx && ctx->kv_self.stream.sparse) {
+        ctx->kv_self.stream.sparse->wait_pending_updates();
+        const auto sst = ctx->kv_self.stream.sparse->stats();
+        if (sst.sparse_steps > 0) {
+            const double ratio = sst.total_pages_selected > 0
+                ? (double) sst.total_pages_possible / (double) sst.total_pages_selected : 1.0;
+            LLAMA_LOG_INFO("%s: FlashKV sparse Top-K stats: steps=%" PRIu64 " pages=%" PRIu64 "/%" PRIu64
+                    " (%.2fx PCIe reduction, avg_spans=%.1f, avg_score=%.1f us/step, update_total=%.1f ms)\n",
+                    __func__, sst.sparse_steps, sst.total_pages_selected, sst.total_pages_possible,
+                    ratio, (double) sst.total_spans_emitted / (double) sst.sparse_steps,
+                    (double) sst.score_us / (double) sst.sparse_steps,
+                    sst.update_us / 1000.0);
+        }
     }
     delete ctx;
 }
@@ -17131,6 +17224,15 @@ bool llama_flash_kv_restore_prefix(
         return false;
     }
 
+    // Rebuild Phase 5B sparse K descriptors for restored rows on indexed streamed layers.
+    if (kv.stream.sparse && delta_tokens > 0) {
+        for (size_t il = 0; il < kv.k_l.size(); ++il) {
+            if (kv.stream.sparse->has_layer((int32_t) il) && kv.k_l[il] && kv.k_l[il]->data) {
+                kv.stream.sparse->rebuild_rows((int32_t) il, kv.k_l[il]->data, dst_cell_base, delta_tokens);
+            }
+        }
+    }
+
     // Mark QSA pooled block keys stale so the next graph pools restored kr_l blocks.
     if (!kv.kp_l.empty()) {
         ctx->qsa_pooled_stale = true;
@@ -20377,6 +20479,9 @@ void llama_synchronize(struct llama_context * ctx) {
     ggml_backend_sched_synchronize(ctx->sched);
     if (ctx->kv_self.stream.nvme) {
         ctx->kv_self.stream.nvme->wait_pending_io();
+    }
+    if (ctx->kv_self.stream.sparse) {
+        ctx->kv_self.stream.sparse->wait_pending_updates();
     }
 
     const bool periodic_tg_sync_eligible = ctx->n_queued_tokens == 1 &&

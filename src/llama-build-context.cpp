@@ -129,6 +129,9 @@ void llm_build_context::init() {
         lctx.inp_KQ_mask     = nullptr;
         lctx.inp_KQ_mask_swa = nullptr;
         lctx.inp_KQ_mask_swa_win = nullptr;
+        lctx.inp_KQ_mask_flash_kv_sparse = nullptr;
+        lctx.flash_kv_sparse_valid_end = 0;
+        lctx.flash_kv_sparse_prefix_checked = -1;
         lctx.swa_window_view = {};
         lctx.inp_K_shift     = nullptr;
         lctx.inp_mean        = nullptr;
@@ -3299,12 +3302,94 @@ ggml_tensor * llm_build_context::llm_build_kv(
         lctx.cache_copies[2*il+1].cpy = nullptr;
     }
 
+    // Phase 5B: Check if opt-in sparse Top-K page streaming activates for this decode layer.
+    const bool sparse_indexed = kv.is_streamed(resolved_kv_l) && !using_external_views && !compacted &&
+            !kv.is_nvme_streamed(resolved_kv_l) && kv.stream.sparse != nullptr &&
+            kv.stream.sparse->has_layer(resolved_kv_l);
+    bool use_sparse_decode = false;
+    ggml_tensor * sparse_q_node = nullptr;
+    int32_t eff_store_head = store_head;
+    int32_t eff_n_kv_view  = n_kv_view;
+    ggml_tensor * eff_kq_mask = kq_mask;
+    uint32_t sparse_total_pages  = 0;
+    uint32_t sparse_top_k_pages  = 0;
+    uint32_t sparse_sink_pages   = 0;
+    uint32_t sparse_recent_pages = 0;
+
+    if (sparse_indexed && n_tokens == 1 && n_swa == 0 && hparams.f_max_alibi_bias == 0.0f &&
+        k_cur != nullptr && v_cur != nullptr && store_head >= 0 &&
+        store_head < (int32_t) kv.cells.size()) {
+        ggml_tensor * qn = q_cur;
+        while (qn != nullptr &&
+               (qn->op == GGML_OP_RESHAPE || qn->op == GGML_OP_PERMUTE || qn->op == GGML_OP_TRANSPOSE) &&
+               qn->src[0] != nullptr) {
+            qn = qn->src[0];
+        }
+        const int64_t expected_d = (int64_t) hparams.n_embd_head_k(resolved_kv_l);
+        const int64_t expected_h = (int64_t) hparams.n_head(resolved_kv_l);
+        const bool q_ok = qn != nullptr && qn->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(qn) && qn->ne[0] == expected_d &&
+                (qn->ne[1] * qn->ne[2] == expected_h) && qn->ne[3] == 1;
+
+        const uint32_t ptoks = kv.stream.sparse->page_tokens();
+        const uint32_t topk  = kv.stream.sparse->default_top_k_pages();
+        const uint32_t tpages = (uint32_t) (store_head / (int32_t) ptoks) + 1u;
+
+        if (q_ok && topk >= 3u && tpages > topk) {
+            if (lctx.flash_kv_sparse_prefix_checked < 0) {
+                bool prefix_ok = !kv.cells[store_head].is_empty() && kv.cells[store_head].seq_id.size() == 1;
+                if (prefix_ok) {
+                    const llama_seq_id seq0 = *kv.cells[store_head].seq_id.begin();
+                    const llama_pos q_pos = kv.cells[store_head].pos;
+                    for (int32_t r = 0; r < store_head; ++r) {
+                        const auto & c = kv.cells[r];
+                        if (c.is_empty() || c.pos < 0 || c.pos > q_pos || !c.has_seq_id(seq0)) {
+                            prefix_ok = false;
+                            break;
+                        }
+                    }
+                }
+                lctx.flash_kv_sparse_prefix_checked = prefix_ok ? 1 : 0;
+            }
+            if (lctx.flash_kv_sparse_prefix_checked == 1) {
+                const int32_t compact_store = (int32_t) ((topk - 1u) * ptoks) + (store_head % (int32_t) ptoks);
+                const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
+                const int32_t compact_n_kv = std::min<int32_t>(
+                        (int32_t) kv.rows(resolved_kv_l),
+                        (int32_t) GGML_PAD((int64_t) topk * ptoks, pad));
+                if (compact_store < compact_n_kv && compact_n_kv < n_kv_view) {
+                    if (lctx.inp_KQ_mask_flash_kv_sparse == nullptr) {
+                        lctx.inp_KQ_mask_flash_kv_sparse = ggml_new_tensor_2d(
+                                ctx,
+                                cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32,
+                                compact_n_kv,
+                                GGML_PAD(n_tokens, GGML_KQ_MASK_PAD));
+                        cb(lctx.inp_KQ_mask_flash_kv_sparse, "KQ_mask_flash_kv_sparse", -1);
+                        ggml_set_input(lctx.inp_KQ_mask_flash_kv_sparse);
+                        lctx.flash_kv_sparse_valid_end = compact_store + 1;
+                    }
+                    if (lctx.inp_KQ_mask_flash_kv_sparse->ne[0] == compact_n_kv) {
+                        use_sparse_decode   = true;
+                        sparse_q_node       = qn;
+                        eff_store_head      = compact_store;
+                        eff_n_kv_view       = compact_n_kv;
+                        eff_kq_mask         = lctx.inp_KQ_mask_flash_kv_sparse;
+                        sparse_total_pages  = tpages;
+                        sparse_top_k_pages  = topk;
+                        llama_flash_kv::sparse_page_index::compute_page_partition(
+                                topk, sparse_sink_pages, sparse_recent_pages);
+                    }
+                }
+            }
+        }
+    }
+
     if (k_cur || v_cur) {
-        llm_build_kv_store(lctx, ctx, hparams, cparams, kv, graph, k_cur, v_cur, n_tokens, store_head, cb, il);
+        llm_build_kv_store(lctx, ctx, hparams, cparams, kv, graph, k_cur, v_cur, n_tokens, eff_store_head, cb, il);
     }
 
     ggml_tensor * last_kv_node = nullptr;
-    auto cur = llm_build_kqv(ctx, lctx, kv, graph, wo, wo_b, q_cur, kq_mask, n_tokens, n_kv_view, kq_scale, cb, il, sinks, n_swa, kv_il,
+    auto cur = llm_build_kqv(ctx, lctx, kv, graph, wo, wo_b, q_cur, eff_kq_mask, n_tokens, eff_n_kv_view, kq_scale, cb, il, sinks, n_swa, kv_il,
             k_cache_view, v_cache_view, kv_view_offset, kv_idx, &last_kv_node);
     cb(cur, "kqv_out", il);
 
@@ -3320,10 +3405,10 @@ ggml_tensor * llm_build_context::llm_build_kv(
         const size_t v_tok_bytes = hv ? ggml_row_size(hv->type, cache_v_gqa) : 0;
 
         const int32_t layer_rows = (int32_t) kv.rows(resolved_kv_l);
-        const int32_t max_rows   = std::min<int32_t>(std::max<int32_t>(0, n_kv_view), layer_rows);
+        const int32_t max_rows   = std::min<int32_t>(std::max<int32_t>(0, eff_n_kv_view), layer_rows);
         int32_t prior_start = 0;
         int32_t prior_end   = 0;
-        if (!kv.cells.empty()) {
+        if (!use_sparse_decode && !kv.cells.empty()) {
             const int32_t scan_limit = std::min<int32_t>(max_rows, (int32_t) kv.cells.size());
             for (int32_t r = scan_limit - 1; r >= 0; --r) {
                 if ((k_cur || v_cur) && r >= store_head && r < store_head + n_tokens) {
@@ -3387,12 +3472,47 @@ ggml_tensor * llm_build_context::llm_build_kv(
         step.h2d_k_bytes   = (h2d_k_end_b > h2d_k_off_b) ? (h2d_k_end_b - h2d_k_off_b) : 0;
         step.h2d_v_off     = h2d_v_off_b;
         step.h2d_v_bytes   = (h2d_v_end_b > h2d_v_off_b) ? (h2d_v_end_b - h2d_v_off_b) : 0;
-        step.clear_k_end   = std::min(hk_nbytes, std::max((size_t) max_rows * k_tok_bytes, wr_k_off + wr_k_bytes));
-        step.clear_v_end   = std::min(hv_nbytes, std::max((size_t) max_rows * v_tok_bytes, wr_v_off + wr_v_bytes));
+        step.clear_k_end   = use_sparse_decode
+            ? std::min(hk_nbytes, (size_t) max_rows * k_tok_bytes)
+            : std::min(hk_nbytes, std::max((size_t) max_rows * k_tok_bytes, wr_k_off + wr_k_bytes));
+        step.clear_v_end   = use_sparse_decode
+            ? std::min(hv_nbytes, (size_t) max_rows * v_tok_bytes)
+            : std::min(hv_nbytes, std::max((size_t) max_rows * v_tok_bytes, wr_v_off + wr_v_bytes));
         step.write_k_off   = wr_k_off;
         step.write_k_bytes = (wr_k_off + wr_k_bytes <= hk_nbytes) ? wr_k_bytes : 0;
         step.write_v_off   = wr_v_off;
         step.write_v_bytes = (wr_v_off + wr_v_bytes <= hv_nbytes) ? wr_v_bytes : 0;
+
+        if (sparse_indexed) {
+            const int32_t sidx = (int32_t) lctx.flash_kv_sparse_steps.size();
+            llama_flash_kv::sparse_step_plan sp;
+            sp.layer_idx    = resolved_kv_l;
+            sp.host_k       = step.host_k;
+            sp.host_v       = step.host_v;
+            sp.write_row    = (k_cur && store_head >= 0) ? (uint32_t) store_head : 0u;
+            sp.write_n_rows = (k_cur && store_head >= 0 && n_tokens > 0) ? (uint32_t) n_tokens : 0u;
+            sp.use_sparse   = use_sparse_decode;
+            sp.total_pages  = sparse_total_pages;
+            sp.top_k_pages  = sparse_top_k_pages;
+            sp.sink_pages   = sparse_sink_pages;
+            sp.recent_pages = sparse_recent_pages;
+            lctx.flash_kv_sparse_steps.push_back(sp);
+
+            step.io_user_data = kv.stream.sparse.get();
+            step.io_step_idx  = sidx;
+            if (sp.write_n_rows > 0 && step.host_k != nullptr) {
+                step.on_d2h_done = llama_flash_kv::sparse_page_index::c_on_d2h_done;
+            }
+            if (use_sparse_decode) {
+                step.sparse_q_node        = sparse_q_node;
+                step.sparse_stage_k_off   = (size_t) eff_store_head * k_tok_bytes;
+                step.sparse_stage_v_off   = (size_t) eff_store_head * v_tok_bytes;
+                step.sparse_compact_k_end = (size_t) (eff_store_head + 1) * k_tok_bytes;
+                step.sparse_compact_v_end = (size_t) (eff_store_head + 1) * v_tok_bytes;
+                step.select_sparse        = llama_flash_kv::sparse_page_index::c_select_sparse;
+            }
+        }
+
         lctx.flash_kv_stream_steps.push_back(step);
     }
 
@@ -3828,6 +3948,7 @@ ggml_cgraph * llm_build_context::llama_build_graph(
     struct ggml_cgraph * result = NULL;
 
     lctx.flash_kv_stream_steps.clear();
+    lctx.flash_kv_sparse_steps.clear();
     lctx.flash_kv_stream_graph = nullptr;
 
     struct llm_build_context llm(lctx, batch, cb, worst_case, lctx.cparams.warmup, n_outputs);

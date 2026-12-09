@@ -199,7 +199,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '--expert-hybrid-minimum-cpu-calls', '--expert-hybrid-upload-ns-per-expert', '--expert-load-workers', '--expert-prefill-staging-mib', '--expert-ram-cache-mib',
     '--expert-ram-staging-mib', '--expert-storage-backend', '--expert-vram-cache-mib', '--expert-vram-reserve-mib', '--expiring-logit-bias-file',
     '--file', '--fit-margin', '--flash-attn', '--flash-kv-dir', '--flash-kv-disk-mib', '--flash-kv-host-mib',
-    '--flash-kv-page-tokens', '--flash-kv-queue-depth', '--flash-kv-ram-mib', '--flash-kv-vram-mib', '--frequency-penalty', '--from-chunk',
+    '--flash-kv-page-tokens', '--flash-kv-queue-depth', '--flash-kv-ram-mib', '--flash-kv-top-k-pages', '--flash-kv-vram-mib', '--frequency-penalty', '--from-chunk',
     '--fused-delta-net', '--gpu-fit-margin', '--gpu-layers', '--gpu-layers-draft', '--grammar',
     '--grammar-file', '--graph-attn-precision', '--graph-reduce-type', '--grp-attn-n', '--grp-attn-w',
     '--hellaswag-tasks', '--hf-file', '--hf-repo', '--host', '--image',
@@ -1510,6 +1510,7 @@ def build_launch_plan(
     flash_kv_disk: int | None = None,
     flash_kv_vram: int | None = None,
     flash_kv_host: int | None = None,
+    flash_kv_top_k_pages: int | None = None,
     flash_kv_stream: bool = False,
     auto_flash_kv: bool = True,
     extra_args: Sequence[str] = (),
@@ -1757,6 +1758,8 @@ def build_launch_plan(
         raise ESEError("--flash-kv-stream cannot be combined with --flash-kv-vram")
     if flash_kv_host is not None and flash_kv_host > 0 and resolved_flash_kv_dir is None and "--flash-kv-dir" not in extra_set:
         raise ESEError("--flash-kv-host requires --flash-kv-dir PATH for the NVMe swap ring")
+    if flash_kv_top_k_pages is not None and flash_kv_top_k_pages < 0:
+        raise ESEError("--flash-kv-top-k-pages cannot be negative")
 
     if resolved_flash_kv_dir is not None and "--flash-kv-dir" not in extra_set:
         args.extend(("--flash-kv-dir", str(resolved_flash_kv_dir)))
@@ -1884,6 +1887,14 @@ def build_launch_plan(
                 resolved_flash_kv_vram_mib = 1
                 args.append("--flash-kv-stream")
                 flash_kv_selection = f"enabled --flash-kv-stream with --flash-kv-host-mib {host_mib} NVMe live spill"
+
+    if flash_kv_top_k_pages is not None and flash_kv_top_k_pages > 0 and "--flash-kv-top-k-pages" not in extra_set and "--flash-kv-sparse" not in extra_set:
+        args.extend(("--flash-kv-top-k-pages", str(int(flash_kv_top_k_pages))))
+        if flash_kv_stream_mode == "off" and not native_has_stream and hardware.gpus and not native_has_nkvo:
+            flash_kv_stream_mode = "all"
+            resolved_flash_kv_vram_mib = 1
+            args.append("--flash-kv-stream")
+            flash_kv_selection = f"enabled --flash-kv-stream with opt-in sparse Top-K ({flash_kv_top_k_pages} pages)"
 
     return LaunchPlan(
         policy=selected_policy,
@@ -2910,6 +2921,17 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
         help="ESE FlashKV live streaming host RAM budget (requires --flash-kv-dir; spills overflow to NVMe)",
     )
     parser.add_argument(
+        "--flash-kv-top-k-pages",
+        type=int,
+        metavar="N",
+        help="opt-in ESE FlashKV sparse Top-K page budget per full-attention layer during decode (16 tok/page)",
+    )
+    parser.add_argument(
+        "--flash-kv-sparse",
+        action="store_true",
+        help="shorthand for --flash-kv-top-k-pages 128 (2,048 active tokens/layer during sparse live decode)",
+    )
+    parser.add_argument(
         "--flash-kv-stream",
         action="store_true",
         help="stream all eligible attention KV layers via CUDA ping-pong staging",
@@ -3097,6 +3119,11 @@ def _plan_from_args(
         flash_kv_disk=getattr(args, "flash_kv_disk", None),
         flash_kv_vram=getattr(args, "flash_kv_vram", None),
         flash_kv_host=getattr(args, "flash_kv_host", None),
+        flash_kv_top_k_pages=(
+            getattr(args, "flash_kv_top_k_pages", None)
+            if getattr(args, "flash_kv_top_k_pages", None) is not None
+            else (128 if getattr(args, "flash_kv_sparse", False) else None)
+        ),
         flash_kv_stream=getattr(args, "flash_kv_stream", False),
         auto_flash_kv=not getattr(args, "no_auto_flash_kv", False),
         extra_args=args.extra,
