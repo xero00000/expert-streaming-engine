@@ -32,26 +32,27 @@ authoritative historical record for each tag.
   `studio/src/flash-kv.ts`, `studio/src/App.tsx`):
   - Automatic `--flash-kv-vram-mib` / `--flash-kv-host-mib` overflow planning in `ese`
     plus full Settings UI controls and live CLI flag preview in ESE Studio.
-- **TurboKV × FlashKV Live Streaming Synergy** (`tests/test-flash-kv-stream.cpp`):
+- **Internal TurboKV × FlashKV Live Streaming Synergy** (`tests/test-flash-kv-stream.cpp`,
+  CLI-gated):
   - Verified bit-exact live RAM and NVMe streaming for `turbo4_0`, `turbo3_tcq`, and
     `D=256` `turbo4_0` KV caches (3.88×–4.92× lower PCIe/RAM/NVMe traffic than F16).
 
 ### Changed
 
-- **Native TurboKV CUDA Kernels (`ggml/src/ggml-cuda/turbo-kv.cu`) — 18×–104× Speedup**:
-  - Added coalesced transposed rotation tables, 7-step `O(D log D)` shared-memory FWHT
-    for TCQ formats, 128-thread parallel block quantization, ping-pong Viterbi DP,
-    4-block tiled FP16 dequantization, and zero-barrier warp-parallel, GQA-shared,
-    FlashDecoding Split-K direct Flash Attention with shared-memory codebooks and native
-    `D = 128, 256, 384, 512` support (bit-exact `memcmp == 0` encode parity and
-    `< 2.1e-6` attention parity across Turing and Ampere; end-to-end decode rises from
-    ~18–20% to 82–91% of F16).
 - **Chunked CUDA Gated DeltaNet (`ggml/src/ggml-cuda/delta-net-chunk.cu`) — +23% Speedup**:
   - Fused the 3-kernel + 2-buffer triangular solve into a single in-place shared-memory
     `invert_unit_lower_tri_cuda<64>`, added warp-parallel `cumsum`, and eliminated two
     redundant DRAM clamping round-trips in `compute_wu_cuda` (`16.59 → 13.50 ms` at
     `T=4096`; remains opt-in via `GDN_CHUNK=1` since FP32 tiled stays 3.5× faster on
     consumer Ampere).
+- **Internal TurboKV CUDA Backend (`ggml/src/ggml-cuda/turbo-kv.cu`, CLI-gated) — 82–91% of F16 End-to-End Decode**:
+  - End-to-end `test-turbo-kv-quality` decode throughput improved from ~18–20% to
+    82–91% of F16 across Turing and Ampere (isolated kernels 18.5×–104.3× faster via
+    coalesced transposed rotation tables, 7-step `O(D log D)` shared-memory FWHT,
+    128-thread parallel block quantization, ping-pong Viterbi DP, 4-block tiled FP16
+    dequantization, and FlashDecoding Split-K direct Flash Attention for
+    `D = 128, 256, 384, 512`; bit-exact `memcmp == 0` encode parity and `< 2.1e-6`
+    attention parity). Remains gated off in the CLI pending per-model VBR quality budgets.
 
 ## [0.4.0] - 2026-12-08
 
