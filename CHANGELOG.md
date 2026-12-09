@@ -6,6 +6,54 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
+### Added
+
+- **GPU-Resident Zero-Sync MoE Expert Streaming ("Phase 6 for Experts")**
+  (`ggml/include/ggml-gpu-expert-cache.h`, `ggml/src/ggml-cuda/expert-cache-gpu.{cu,cuh}`,
+  `ggml/src/ggml-cuda.cu`, `src/llama-context.h`, `src/llama-build-context.{h,cpp}`,
+  `src/graphs/build_gemma4.cpp`, `src/llama.cpp`):
+  - Moves MoE expert VRAM caching (`-cmoe --expert-vram-cache-mib N`) completely onto
+    the GPU inside CUDA Graphs (`1` decode CUDA Graph per GPU, `fused_mmad=1`),
+    eliminating per-layer CPU syncs, host `cudaMemcpyAsync` loops, and per-token CUDA
+    Graph recaptures across all MoE architectures wired through `llm_build_moe_ffn`.
+  - 1-warp (`32`-thread) zero-`__syncthreads()` `gpu_expert_resolve_kernel` with
+    routed-ID deduplication, active-step hit protection, and scan-resistant 2-tier
+    Hot/Probation **SLRU** eviction (`ESE_EXPERT_GPU_CACHE_POLICY=slru|lru`, default
+    `slru`).
+  - Fixed-grid (`64×256`) 128-bit vectorized `__ldcs` UVA miss-gather kernel
+    (`gpu_expert_gather_misses_uva_kernel`) reaching `23.39–23.45 GB/s` sustained
+    (99.8–100% of `cudaMemcpyAsync` peak) with `~1 µs` early exit on all-hit layers
+    and OS page-aligned host span coalescing + RAM headroom checks.
+  - Captured multi-stream CUDA Graph Fork/Join overlap (`GGML_CUDA_GPU_EXPERT_STREAM`)
+    overlapping PCIe UVA miss gathering with parallel Dense FFN execution in
+    `build_gemma4.cpp`, plus automatic VRAM mirroring of tiny host-overridden
+    `ffn_down_exps.scale` tensors.
+  - **Single 10 GB RTX 3080 (`Qwen4-35B-A3B`) 4K → 1M benchmarks**: reaches
+    **115.68 tok/s** at 4K (+79.0% vs v0.6.0 — **96.7% of 3-GPU 26 GB All-VRAM**),
+    **80.62 tok/s** at 60K (+61.9% vs v0.6.0, +99.6% vs stock `ik_llama.cpp`),
+    **74.52 tok/s** (**87.85 tok/s** steady-state `-n 256`) at 120K (+57.9% / +86.2%
+    vs v0.6.0, +100.9% vs stock), **57.35 tok/s** at 256K (+39.2%), **39.82 tok/s** at
+    509K (+17.7% vs v0.6.0, +43.5% vs stock), and **22.59 tok/s** at full **1M
+    (`1,007,088` tokens)** (+12.3% vs v0.6.0), with **100% NIAH recall** across all
+    lengths. On **`Gemma-4-26B-A4B IQ4_XS`**, reaches **94.02 tok/s** at 4K and
+    **67.82 tok/s** at 120K (`820.8 tok/s` PP, 100% NIAH recall).
+  - Added CUDA unit/integration test suite `tests/test-gpu-expert-cache.cpp` covering
+    `F16`/`Q4_0`, `LRU`/`SLRU`, duplicate IDs, heavy evictions, CUDA Graph replay
+    (`max_abs_diff = 0.0`), 2-component (`up_gate + down`) layout, SLRU scan
+    resistance, and `reset()`.
+
+### Changed
+
+- **Exact FlashAttention KV-Dequant Pool Reserve (`src/llama.cpp`)**: Auto-capping
+  the GPU-resident expert cache now reserves exact `K_f16 + V_f16` FlashAttention
+  prefill dequantization scratch in `ggml_cuda_pool` when `type_k != F16` or
+  `type_v != F16`, preventing mid-prefill CUDA pool allocation rejections at 509K and
+  1M contexts while keeping GPU-resident experts active.
+- **Refreshed `README.md`** with the complete v0.7.0 single-10GB-GPU 4K → 1M
+  GPU-resident Experts + FlashKV benchmark ladder.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
