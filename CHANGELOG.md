@@ -6,6 +6,59 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+### Added
+
+- **ESE FlashKV Phase 6 — GPU-Resident Per-Layer Sparse KV Page Cache**
+  (`ggml/src/ggml-cuda/flash-kv-sparse.{cu,cuh}`, `ggml/src/ggml-cuda.cu`,
+  `src/llama-build-context.cpp`, `src/llama.cpp`, `src/graphs/build_qwen4exp.cpp`):
+  - Moves the entire `--flash-kv-stream --flash-kv-sparse` decode path onto the GPU
+    inside CUDA Graphs (`1 cached graph, 1 executable` per GPU) with zero per-layer CPU
+    synchronization, zero host callbacks, and zero per-span `cudaMemcpyAsync` loops.
+  - Zero-spill compile-time templated `GQA ∈ {1, 2, 4, 6, 8, 12, 16}` vectorized
+    128-bit `uint4` Quest scoring across 32 page tiles (`181.6 → 19.2 µs/layer` median)
+    and register-resident sharpness-weighted Top-K + span-normalized peak-protected
+    sticky hysteresis + 256-thread parallel True-LRU over an oversized `2×` VRAM pool
+    (`68.3 → 27.3 µs/layer` median).
+  - Final-prefill VRAM→VRAM (D2D) warm cache seeding (`~275 µs` vs `~168 ms` cold PCIe
+    load), vectorized 128-bit zero-copy UVA direct miss gather (`99.5–99.9%` hit rate,
+    up to `101,421×` effective PCIe reduction), and 1-row UVA writeback with post-FA
+    page-boundary rotation.
+  - Native `qwen4exp` QSA integration enabling full CUDA Graph replay during sparse
+    decode (`2.16×` faster at 60K and `4.03×` faster at 250K vs All-VRAM).
+  - **1M context on a single 10 GB RTX 3080**: runs `Qwen4-35B-A3B` across
+    `1,007,088` real prompt tokens (`-c 1048576`, `q4_0` KV) at **20.11 tok/s** with
+    100% NIAH recall (`1,942 MiB` KV VRAM, 99.5% hit rate, zero host swap), where
+    upstream `ik_llama.cpp` OOMs at 250K (`f16`) and 1M (`q4_0`).
+  - **Multi-GPU long-context speedups vs All-VRAM and `-nkvo`**: `Gemma-4-26B` reaches
+    **108.25 tok/s** at 60K (+32.7% vs ESE All-VRAM, **773×** vs stock `-nkvo`),
+    **96.27 tok/s** at 120K (+65.1% vs All-VRAM), and **87.94 tok/s** at 200K where
+    All-VRAM OOMs; `Qwen3.8-27B` reaches **24.51 tok/s** at 120K in full `f16` where
+    All-VRAM `f16` OOMs (+49.7% vs stock `q4_0` All-VRAM).
+  - Added 5 Phase 6 CUDA integration tests in `tests/test-flash-kv-stream.cpp` covering
+    Ampere (`sm_86`) and Turing (`sm_75`), `F16`/`Q4_0`, `GQA=4/6/8`, `D=512`, D2D warm
+    seeding, two-needle topic switching, page rotations, invalidation recovery, and
+    bit-exact host KV parity.
+
+### Changed
+
+- **Single-Layer GPU Sparse Streaming & Mask Upload Optimization** (`src/llama.cpp`,
+  `src/llama-build-context.cpp`):
+  - Streams lone global attention layers on multi-GPU splits when `--flash-kv-sparse`
+    is active (streaming 5/5 Gemma-4 global layers and eliminating dense full-context
+    `KQ_mask` P2P transfers, +15–23 tok/s at 60K–200K).
+  - Updates only row 0 (`8 KiB`) of `inp_KQ_mask_flash_kv_sparse` on steady-state
+    single-token decode steps.
+- **Refreshed `README.md`** with v0.6.0 FlashKV + Expert Streaming overview and
+  verified single-GPU 1M and multi-GPU long-context head-to-head benchmarks.
+
+### Fixed
+
+- Fixed a pre-existing `--swa-compress` assertion crash on compacted sliding-window
+  V-caches (`kv.rows(il)` vs `kv.size` in `src/llama-build-context.cpp`), cutting
+  Gemma-4 KV VRAM by 7.5× (`7,040 → 940 MiB` at 32K).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
