@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
 /*
- * Native CUDA row codecs for the checked ESE Turbo4/Turbo8 CPU references.
+ * Native CUDA row codecs and direct Flash Attention kernels for ESE TurboKV
+ * (Turbo2/3/4/8 Gaussian-rotated + Turbo1/2/3 TCQ Walsh-Hadamard formats).
  *
- * The pinned buun CUDA kernels use a different FWHT rotation than the pinned
- * scalar reference. ESE deliberately uploads the exact accepted Gaussian
- * rotation and centroid tables instead, so CUDA storage and reconstruction
- * remain compatible with the CPU/GGUF contract established in Phase 1.
+ * Uses the exact accepted Gaussian rotation, TCQ sign/codebook, and centroid
+ * tables from the CPU/GGUF reference so CUDA storage and reconstruction remain
+ * bit-exact with CPU Phase 1 contracts while achieving full GPU throughput via:
+ *   - Coalesced transposed rotation tables (eliminating 32x stride misses)
+ *   - 128-thread parallel block quantization and multi-block tiled dequant
+ *   - O(D log D) shared-memory FWHT for TCQ formats
+ *   - Zero-barrier warp-parallel, GQA-shared, FlashDecoding split-K direct
+ *     Flash Attention supporting D = 128, 256, 384, and 512.
  */
 
 #include "turbo-kv.cuh"
@@ -13,12 +18,16 @@
 #include "ggml-turbo-kv.h"
 #include "../ggml-turbo-kv-internal.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 static __device__ float d_turbo_rotation_forward[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
 static __device__ float d_turbo_rotation_inverse[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
+static __device__ float d_turbo_rotation_forward_T[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
+static __device__ float d_turbo_rotation_inverse_T[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
 static __constant__ float d_turbo_centroids2[4];
 static __constant__ float d_turbo_centroids3[8];
 static __constant__ float d_turbo_centroids4[16];
@@ -41,76 +50,52 @@ static void ggml_cuda_turbo_kv_ensure_tables() {
         return;
     }
 
-    constexpr size_t matrix_bytes =
-        GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS * sizeof(float);
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_rotation_forward, ggml_turbo_kv_rotation_forward(), matrix_bytes));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_rotation_inverse, ggml_turbo_kv_rotation_inverse(), matrix_bytes));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_centroids2, ggml_turbo_kv_centroids2(), 4 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_centroids3, ggml_turbo_kv_centroids3(), 8 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_centroids4, ggml_turbo_kv_centroids4(), 16 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_centroids8, ggml_turbo_kv_centroids8(), 256 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_tcq_signs1, ggml_turbo_kv_tcq_signs1(), 128 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_tcq_signs2, ggml_turbo_kv_tcq_signs2(), 128 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_tcq_codebook1, ggml_turbo_kv_tcq_codebook1(), 256 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_tcq_codebook2, ggml_turbo_kv_tcq_codebook2(), 256 * sizeof(float)));
-    CUDA_CHECK(cudaMemcpyToSymbol(
-        d_turbo_tcq_codebook3, ggml_turbo_kv_tcq_codebook3(), 512 * sizeof(float)));
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    constexpr size_t matrix_bytes = qk * qk * sizeof(float);
+    const float * fwd = ggml_turbo_kv_rotation_forward();
+    const float * inv = ggml_turbo_kv_rotation_inverse();
+
+    std::vector<float> fwd_T(qk * qk);
+    std::vector<float> inv_T(qk * qk);
+    for (int r = 0; r < qk; ++r) {
+        for (int c = 0; c < qk; ++c) {
+            fwd_T[c * qk + r] = fwd[r * qk + c];
+            inv_T[c * qk + r] = inv[r * qk + c];
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_forward, fwd, matrix_bytes));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_inverse, inv, matrix_bytes));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_forward_T, fwd_T.data(), matrix_bytes));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_inverse_T, inv_T.data(), matrix_bytes));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_centroids2, ggml_turbo_kv_centroids2(), 4 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_centroids3, ggml_turbo_kv_centroids3(), 8 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_centroids4, ggml_turbo_kv_centroids4(), 16 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_centroids8, ggml_turbo_kv_centroids8(), 256 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_tcq_signs1, ggml_turbo_kv_tcq_signs1(), 128 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_tcq_signs2, ggml_turbo_kv_tcq_signs2(), 128 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_tcq_codebook1, ggml_turbo_kv_tcq_codebook1(), 256 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_tcq_codebook2, ggml_turbo_kv_tcq_codebook2(), 256 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_tcq_codebook3, ggml_turbo_kv_tcq_codebook3(), 512 * sizeof(float)));
     initialized[device] = true;
 }
 
 template<int format>
 static __device__ __forceinline__ float turbo_centroid(int index);
 
-template<>
-__device__ __forceinline__ float turbo_centroid<2>(int index) {
-    return d_turbo_centroids2[index];
-}
-
-template<>
-__device__ __forceinline__ float turbo_centroid<3>(int index) {
-    return d_turbo_centroids3[index];
-}
-
-template<>
-__device__ __forceinline__ float turbo_centroid<4>(int index) {
-    return d_turbo_centroids4[index];
-}
-
-template<>
-__device__ __forceinline__ float turbo_centroid<8>(int index) {
-    return d_turbo_centroids8[index];
-}
-
-template<>
-__device__ __forceinline__ float turbo_centroid<11>(int index) {
-    return d_turbo_tcq_codebook1[index];
-}
-
-template<>
-__device__ __forceinline__ float turbo_centroid<12>(int index) {
-    return d_turbo_tcq_codebook2[index];
-}
-
-template<>
-__device__ __forceinline__ float turbo_centroid<13>(int index) {
-    return d_turbo_tcq_codebook3[index];
-}
+template<> __device__ __forceinline__ float turbo_centroid<2>(int index)  { return d_turbo_centroids2[index]; }
+template<> __device__ __forceinline__ float turbo_centroid<3>(int index)  { return d_turbo_centroids3[index]; }
+template<> __device__ __forceinline__ float turbo_centroid<4>(int index)  { return d_turbo_centroids4[index]; }
+template<> __device__ __forceinline__ float turbo_centroid<8>(int index)  { return d_turbo_centroids8[index]; }
+template<> __device__ __forceinline__ float turbo_centroid<11>(int index) { return d_turbo_tcq_codebook1[index]; }
+template<> __device__ __forceinline__ float turbo_centroid<12>(int index) { return d_turbo_tcq_codebook2[index]; }
+template<> __device__ __forceinline__ float turbo_centroid<13>(int index) { return d_turbo_tcq_codebook3[index]; }
 
 template<int K, int L>
 static __device__ __forceinline__ int turbo_tcq_state(const uint8_t * bits, int element) {
     const int bit_position = element * K;
-    const int byte = bit_position / 8;
-    const int offset = bit_position % 8;
+    const int byte = bit_position >> 3;
+    const int offset = bit_position & 7;
     const uint16_t window = static_cast<uint16_t>(bits[byte]) |
         (static_cast<uint16_t>(bits[byte + 1]) << 8);
     return (window >> offset) & ((1 << L) - 1);
@@ -122,26 +107,26 @@ static __device__ __forceinline__ int turbo_index(const void * block, int elemen
 template<>
 __device__ __forceinline__ int turbo_index<2>(const void * block, int element) {
     const auto * value = static_cast<const ggml_turbo2_block *>(block);
-    const auto & subblock = value->subblocks[element / GGML_TURBO_KV_SUBBLOCK_ELEMENTS];
-    const int local = element % GGML_TURBO_KV_SUBBLOCK_ELEMENTS;
-    return (subblock.qs[local / 4] >> ((local % 4) * 2)) & 0x03;
+    const auto & subblock = value->subblocks[element >> 5];
+    const int local = element & 31;
+    return (subblock.qs[local >> 2] >> ((local & 3) * 2)) & 0x03;
 }
 
 template<>
 __device__ __forceinline__ int turbo_index<3>(const void * block, int element) {
     const auto * value = static_cast<const ggml_turbo3_block *>(block);
-    const auto & subblock = value->subblocks[element / GGML_TURBO_KV_SUBBLOCK_ELEMENTS];
-    const int local = element % GGML_TURBO_KV_SUBBLOCK_ELEMENTS;
-    const int low = (subblock.qs[local / 4] >> ((local % 4) * 2)) & 0x03;
-    const int high = (subblock.high[local / 8] >> (local % 8)) & 0x01;
+    const auto & subblock = value->subblocks[element >> 5];
+    const int local = element & 31;
+    const int low = (subblock.qs[local >> 2] >> ((local & 3) * 2)) & 0x03;
+    const int high = (subblock.high[local >> 3] >> (local & 7)) & 0x01;
     return low | (high << 2);
 }
 
 template<>
 __device__ __forceinline__ int turbo_index<4>(const void * block, int element) {
     const auto * value = static_cast<const ggml_turbo4_block *>(block);
-    const uint8_t packed = value->qs[element / 2];
-    return (element & 1) ? packed >> 4 : packed & 0x0f;
+    const uint8_t packed = value->qs[element >> 1];
+    return (element & 1) ? (packed >> 4) : (packed & 0x0f);
 }
 
 template<>
@@ -167,128 +152,220 @@ __device__ __forceinline__ int turbo_index<13>(const void * block, int element) 
 template<int format>
 static __device__ __forceinline__ float turbo_scale(const void * block);
 
-template<>
-__device__ __forceinline__ float turbo_scale<2>(const void * block) {
-    return __half2float(__ushort_as_half(static_cast<const ggml_turbo2_block *>(block)->subblocks[0].scale));
+template<> __device__ __forceinline__ float turbo_scale<2>(const void * block)  { return __half2float(__ushort_as_half(static_cast<const ggml_turbo2_block *>(block)->subblocks[0].scale)); }
+template<> __device__ __forceinline__ float turbo_scale<3>(const void * block)  { return __half2float(__ushort_as_half(static_cast<const ggml_turbo3_block *>(block)->subblocks[0].scale)); }
+template<> __device__ __forceinline__ float turbo_scale<4>(const void * block)  { return __half2float(__ushort_as_half(static_cast<const ggml_turbo4_block *>(block)->scale)); }
+template<> __device__ __forceinline__ float turbo_scale<8>(const void * block)  { return __half2float(__ushort_as_half(static_cast<const ggml_turbo8_block *>(block)->scale)); }
+template<> __device__ __forceinline__ float turbo_scale<11>(const void * block) { return __half2float(__ushort_as_half(static_cast<const ggml_turbo1_tcq_block *>(block)->scale)); }
+template<> __device__ __forceinline__ float turbo_scale<12>(const void * block) { return __half2float(__ushort_as_half(static_cast<const ggml_turbo2_tcq_block *>(block)->scale)); }
+template<> __device__ __forceinline__ float turbo_scale<13>(const void * block) { return __half2float(__ushort_as_half(static_cast<const ggml_turbo3_tcq_block *>(block)->scale)); }
+
+template<int format>
+static __device__ __forceinline__ constexpr int turbo_codebook_size();
+
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<0>()  { return 512; }
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<2>()  { return 4; }
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<3>()  { return 8; }
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<4>()  { return 16; }
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<8>()  { return 256; }
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<11>() { return 256; }
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<12>() { return 256; }
+template<> __device__ __forceinline__ constexpr int turbo_codebook_size<13>() { return 512; }
+
+static __device__ __forceinline__ int turbo_codebook_size_rt(int format) {
+    switch (format) {
+        case 2:  return 4;
+        case 3:  return 8;
+        case 4:  return 16;
+        case 8:  return 256;
+        case 11: return 256;
+        case 12: return 256;
+        default: return 512;
+    }
 }
 
-template<>
-__device__ __forceinline__ float turbo_scale<3>(const void * block) {
-    return __half2float(__ushort_as_half(static_cast<const ggml_turbo3_block *>(block)->subblocks[0].scale));
+static __device__ __forceinline__ float turbo_centroid_rt(int format, int index) {
+    switch (format) {
+        case 2:  return d_turbo_centroids2[index];
+        case 3:  return d_turbo_centroids3[index];
+        case 4:  return d_turbo_centroids4[index];
+        case 8:  return d_turbo_centroids8[index];
+        case 11: return d_turbo_tcq_codebook1[index];
+        case 12: return d_turbo_tcq_codebook2[index];
+        default: return d_turbo_tcq_codebook3[index];
+    }
 }
 
-template<>
-__device__ __forceinline__ float turbo_scale<4>(const void * block) {
-    return __half2float(__ushort_as_half(static_cast<const ggml_turbo4_block *>(block)->scale));
+// Cooperatively stage codebook from __constant__ into __shared__ once per CTA so divergent
+// per-lane index lookups hit 32-bank shared memory instead of serializing on the constant cache.
+template<int format>
+static __device__ __forceinline__ void turbo_load_codebook(float * __restrict__ s_cb, int tid, int n_threads) {
+    constexpr int sz = turbo_codebook_size<format>();
+    for (int i = tid; i < sz; i += n_threads) {
+        s_cb[i] = turbo_centroid<format>(i);
+    }
 }
 
-template<>
-__device__ __forceinline__ float turbo_scale<8>(const void * block) {
-    return __half2float(__ushort_as_half(static_cast<const ggml_turbo8_block *>(block)->scale));
-}
-
-template<>
-__device__ __forceinline__ float turbo_scale<11>(const void * block) {
-    return __half2float(__ushort_as_half(static_cast<const ggml_turbo1_tcq_block *>(block)->scale));
-}
-
-template<>
-__device__ __forceinline__ float turbo_scale<12>(const void * block) {
-    return __half2float(__ushort_as_half(static_cast<const ggml_turbo2_tcq_block *>(block)->scale));
-}
-
-template<>
-__device__ __forceinline__ float turbo_scale<13>(const void * block) {
-    return __half2float(__ushort_as_half(static_cast<const ggml_turbo3_tcq_block *>(block)->scale));
+static __device__ __forceinline__ void turbo_load_codebook_rt(int format, float * __restrict__ s_cb, int tid, int n_threads) {
+    const int sz = turbo_codebook_size_rt(format);
+    for (int i = tid; i < sz; i += n_threads) {
+        s_cb[i] = turbo_centroid_rt(format, i);
+    }
 }
 
 template<int format>
 static __device__ __forceinline__ size_t turbo_block_bytes();
 
-template<>
-__device__ __forceinline__ size_t turbo_block_bytes<2>() { return GGML_TURBO2_BLOCK_BYTES; }
+template<> __device__ __forceinline__ size_t turbo_block_bytes<2>()  { return GGML_TURBO2_BLOCK_BYTES; }
+template<> __device__ __forceinline__ size_t turbo_block_bytes<3>()  { return GGML_TURBO3_BLOCK_BYTES; }
+template<> __device__ __forceinline__ size_t turbo_block_bytes<4>()  { return GGML_TURBO4_BLOCK_BYTES; }
+template<> __device__ __forceinline__ size_t turbo_block_bytes<8>()  { return GGML_TURBO8_BLOCK_BYTES; }
+template<> __device__ __forceinline__ size_t turbo_block_bytes<11>() { return GGML_TURBO1_TCQ_BLOCK_BYTES; }
+template<> __device__ __forceinline__ size_t turbo_block_bytes<12>() { return GGML_TURBO2_TCQ_BLOCK_BYTES; }
+template<> __device__ __forceinline__ size_t turbo_block_bytes<13>() { return GGML_TURBO3_TCQ_BLOCK_BYTES; }
 
-template<>
-__device__ __forceinline__ size_t turbo_block_bytes<3>() { return GGML_TURBO3_BLOCK_BYTES; }
+// Unpack 4 consecutive rotated elements [lane*4 .. lane*4+3] from a 128-element Turbo block
+// using shared-memory codebook `s_cb` (zero __constant__ cache serialization!).
+template<int format>
+static __device__ __forceinline__ void turbo_unpack_4_cb(const void * block, int lane, const float * __restrict__ s_cb, float out[4]) {
+    const float sc = turbo_scale<format>(block);
+    if constexpr (format == 4) {
+        const auto * b = static_cast<const ggml_turbo4_block *>(block);
+        const uint8_t p0 = b->qs[lane * 2 + 0];
+        const uint8_t p1 = b->qs[lane * 2 + 1];
+        out[0] = s_cb[p0 & 0x0f] * sc;
+        out[1] = s_cb[p0 >> 4]   * sc;
+        out[2] = s_cb[p1 & 0x0f] * sc;
+        out[3] = s_cb[p1 >> 4]   * sc;
+    } else if constexpr (format == 8) {
+        const auto * b = static_cast<const ggml_turbo8_block *>(block);
+        const uint8_t * q = b->qs + lane * 4;
+        out[0] = s_cb[q[0]] * sc;
+        out[1] = s_cb[q[1]] * sc;
+        out[2] = s_cb[q[2]] * sc;
+        out[3] = s_cb[q[3]] * sc;
+    } else if constexpr (format == 2) {
+        const auto * b = static_cast<const ggml_turbo2_block *>(block);
+        const auto & sub = b->subblocks[lane >> 3];
+        const uint8_t p = sub.qs[lane & 7];
+        out[0] = s_cb[(p >> 0) & 3] * sc;
+        out[1] = s_cb[(p >> 2) & 3] * sc;
+        out[2] = s_cb[(p >> 4) & 3] * sc;
+        out[3] = s_cb[(p >> 6) & 3] * sc;
+    } else if constexpr (format == 3) {
+        const auto * b = static_cast<const ggml_turbo3_block *>(block);
+        const auto & sub = b->subblocks[lane >> 3];
+        const int local4 = lane & 7;
+        const uint8_t lo = sub.qs[local4];
+        const uint8_t hi = (sub.high[local4 >> 1] >> ((local4 & 1) * 4)) & 0x0f;
+        out[0] = s_cb[((lo >> 0) & 3) | (((hi >> 0) & 1) << 2)] * sc;
+        out[1] = s_cb[((lo >> 2) & 3) | (((hi >> 1) & 1) << 2)] * sc;
+        out[2] = s_cb[((lo >> 4) & 3) | (((hi >> 2) & 1) << 2)] * sc;
+        out[3] = s_cb[((lo >> 6) & 3) | (((hi >> 3) & 1) << 2)] * sc;
+    } else {
+        const int e0 = lane * 4;
+        out[0] = s_cb[turbo_index<format>(block, e0 + 0)] * sc;
+        out[1] = s_cb[turbo_index<format>(block, e0 + 1)] * sc;
+        out[2] = s_cb[turbo_index<format>(block, e0 + 2)] * sc;
+        out[3] = s_cb[turbo_index<format>(block, e0 + 3)] * sc;
+    }
+}
 
-template<>
-__device__ __forceinline__ size_t turbo_block_bytes<4>() { return GGML_TURBO4_BLOCK_BYTES; }
+static __device__ __forceinline__ void turbo_unpack_4_rt_cb(int format, const void * block, int lane, const float * __restrict__ s_cb, float out[4]) {
+    switch (format) {
+        case 2:  turbo_unpack_4_cb<2>(block, lane, s_cb, out);  break;
+        case 3:  turbo_unpack_4_cb<3>(block, lane, s_cb, out);  break;
+        case 4:  turbo_unpack_4_cb<4>(block, lane, s_cb, out);  break;
+        case 8:  turbo_unpack_4_cb<8>(block, lane, s_cb, out);  break;
+        case 11: turbo_unpack_4_cb<11>(block, lane, s_cb, out); break;
+        case 12: turbo_unpack_4_cb<12>(block, lane, s_cb, out); break;
+        default: turbo_unpack_4_cb<13>(block, lane, s_cb, out); break;
+    }
+}
 
-template<>
-__device__ __forceinline__ size_t turbo_block_bytes<8>() { return GGML_TURBO8_BLOCK_BYTES; }
+// Runtime-format variant for rare mixed D > 128 K/V pairs.
+static __device__ __forceinline__ size_t turbo_block_bytes_rt(int format) {
+    switch (format) {
+        case 2:  return GGML_TURBO2_BLOCK_BYTES;
+        case 3:  return GGML_TURBO3_BLOCK_BYTES;
+        case 4:  return GGML_TURBO4_BLOCK_BYTES;
+        case 8:  return GGML_TURBO8_BLOCK_BYTES;
+        case 11: return GGML_TURBO1_TCQ_BLOCK_BYTES;
+        case 12: return GGML_TURBO2_TCQ_BLOCK_BYTES;
+        default: return GGML_TURBO3_TCQ_BLOCK_BYTES;
+    }
+}
 
-template<>
-__device__ __forceinline__ size_t turbo_block_bytes<11>() { return GGML_TURBO1_TCQ_BLOCK_BYTES; }
+// In-place 128-element Fast Walsh-Hadamard Transform across 128 threads (O(D log D)).
+static __device__ __forceinline__ void turbo_fwht_128(float * s, int tid) {
+#pragma unroll
+    for (int width = 1; width < GGML_TURBO_KV_BLOCK_ELEMENTS; width <<= 1) {
+        if (tid < GGML_TURBO_KV_BLOCK_ELEMENTS / 2) {
+            const int index = (tid / width) * (2 * width) + (tid % width);
+            const float a = s[index];
+            const float b = s[index + width];
+            s[index]         = a + b;
+            s[index + width] = a - b;
+        }
+        __syncthreads();
+    }
+}
 
-template<>
-__device__ __forceinline__ size_t turbo_block_bytes<12>() { return GGML_TURBO2_TCQ_BLOCK_BYTES; }
+// 128-thread cooperative forward rotation: dst_s[tid] = (W_fwd * src_s)[tid] (or TCQ FWHT).
+// Input `src_s` must already be populated and synchronized; writes result to `dst_s` and syncs.
+template<bool is_tcq>
+static __device__ __forceinline__ void turbo_rotate_forward_128(
+        const float * src_s,
+        float * dst_s,
+        int tid) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    if constexpr (is_tcq) {
+        dst_s[tid] = src_s[tid] * d_turbo_tcq_signs1[tid];
+        __syncthreads();
+        turbo_fwht_128(dst_s, tid);
+        dst_s[tid] *= 0.08838834764831845f * d_turbo_tcq_signs2[tid];
+        __syncthreads();
+    } else {
+        float acc = 0.0f;
+#pragma unroll 8
+        for (int col = 0; col < qk; ++col) {
+            acc = fmaf(d_turbo_rotation_forward_T[col * qk + tid], src_s[col], acc);
+        }
+        dst_s[tid] = acc;
+        __syncthreads();
+    }
+}
 
-template<>
-__device__ __forceinline__ size_t turbo_block_bytes<13>() { return GGML_TURBO3_TCQ_BLOCK_BYTES; }
+// 128-thread cooperative inverse rotation: returns element `tid` of (W_inv * src_s) (or TCQ inv FWHT).
+// Note: for is_tcq, modifies `src_s` in place!
+template<bool is_tcq>
+static __device__ __forceinline__ float turbo_rotate_inverse_128(
+        float * src_s,
+        int tid) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    if constexpr (is_tcq) {
+        src_s[tid] *= d_turbo_tcq_signs2[tid];
+        __syncthreads();
+        turbo_fwht_128(src_s, tid);
+        return src_s[tid] * (0.08838834764831845f * d_turbo_tcq_signs1[tid]);
+    } else {
+        float acc = 0.0f;
+#pragma unroll 8
+        for (int col = 0; col < qk; ++col) {
+            acc = fmaf(d_turbo_rotation_inverse_T[col * qk + tid], src_s[col], acc);
+        }
+        return acc;
+    }
+}
 
 template<int format>
 static __device__ __forceinline__ int turbo_nearest(float value);
 
-template<int format>
-static __device__ __forceinline__ float turbo_forward_component(const float * input, int row) {
-    if constexpr (format <= 8) {
-        float result = 0.0f;
-        for (int column = 0; column < GGML_TURBO_KV_BLOCK_ELEMENTS; ++column) {
-            result += d_turbo_rotation_forward[row * GGML_TURBO_KV_BLOCK_ELEMENTS + column] * input[column];
-        }
-        return result;
-    } else {
-        float result = 0.0f;
-        for (int column = 0; column < GGML_TURBO_KV_BLOCK_ELEMENTS; ++column) {
-            const float hadamard = (__popc(static_cast<unsigned>(row & column)) & 1) ? -1.0f : 1.0f;
-            result += hadamard * d_turbo_tcq_signs1[column] * input[column];
-        }
-        return result * 0.08838834764831845f * d_turbo_tcq_signs2[row];
-    }
-}
-
-template<int format>
-static __device__ __forceinline__ float turbo_inverse_component(const float * input, int row) {
-    if constexpr (format <= 8) {
-        float result = 0.0f;
-        for (int column = 0; column < GGML_TURBO_KV_BLOCK_ELEMENTS; ++column) {
-            result += d_turbo_rotation_inverse[row * GGML_TURBO_KV_BLOCK_ELEMENTS + column] * input[column];
-        }
-        return result;
-    } else {
-        float result = 0.0f;
-        for (int column = 0; column < GGML_TURBO_KV_BLOCK_ELEMENTS; ++column) {
-            const float hadamard = (__popc(static_cast<unsigned>(row & column)) & 1) ? -1.0f : 1.0f;
-            result += hadamard * d_turbo_tcq_signs2[column] * input[column];
-        }
-        return result * 0.08838834764831845f * d_turbo_tcq_signs1[row];
-    }
-}
-
-template<int format>
-static __device__ __forceinline__ float turbo_decode_original(const void * block, int row) {
-    float result = 0.0f;
-    for (int column = 0; column < GGML_TURBO_KV_BLOCK_ELEMENTS; ++column) {
-        const float rotated = turbo_centroid<format>(turbo_index<format>(block, column));
-        if constexpr (format <= 8) {
-            result += d_turbo_rotation_inverse[row * GGML_TURBO_KV_BLOCK_ELEMENTS + column] * rotated;
-        } else {
-            const float hadamard = (__popc(static_cast<unsigned>(row & column)) & 1) ? -1.0f : 1.0f;
-            result += hadamard * d_turbo_tcq_signs2[column] * rotated;
-        }
-    }
-    if constexpr (format > 8) {
-        result *= 0.08838834764831845f * d_turbo_tcq_signs1[row];
-    }
-    return result * turbo_scale<format>(block);
-}
-
 template<>
 __device__ __forceinline__ int turbo_nearest<2>(float value) {
-    int lo = 0;
-    int hi = 3;
+    int lo = 0, hi = 3;
     while (lo < hi) {
-        const int mid = (lo + hi) / 2;
+        const int mid = (lo + hi) >> 1;
         if (value < 0.5f * (d_turbo_centroids2[mid] + d_turbo_centroids2[mid + 1])) hi = mid;
         else lo = mid + 1;
     }
@@ -297,10 +374,9 @@ __device__ __forceinline__ int turbo_nearest<2>(float value) {
 
 template<>
 __device__ __forceinline__ int turbo_nearest<3>(float value) {
-    int lo = 0;
-    int hi = 7;
+    int lo = 0, hi = 7;
     while (lo < hi) {
-        const int mid = (lo + hi) / 2;
+        const int mid = (lo + hi) >> 1;
         if (value < 0.5f * (d_turbo_centroids3[mid] + d_turbo_centroids3[mid + 1])) hi = mid;
         else lo = mid + 1;
     }
@@ -309,12 +385,10 @@ __device__ __forceinline__ int turbo_nearest<3>(float value) {
 
 template<>
 __device__ __forceinline__ int turbo_nearest<4>(float value) {
-    int lo = 0;
-    int hi = 15;
+    int lo = 0, hi = 15;
     while (lo < hi) {
-        const int mid = (lo + hi) / 2;
-        const float threshold = 0.5f * (d_turbo_centroids4[mid] + d_turbo_centroids4[mid + 1]);
-        if (value < threshold) hi = mid;
+        const int mid = (lo + hi) >> 1;
+        if (value < 0.5f * (d_turbo_centroids4[mid] + d_turbo_centroids4[mid + 1])) hi = mid;
         else lo = mid + 1;
     }
     return lo;
@@ -322,97 +396,29 @@ __device__ __forceinline__ int turbo_nearest<4>(float value) {
 
 template<>
 __device__ __forceinline__ int turbo_nearest<8>(float value) {
-    int lo = 0;
-    int hi = 255;
+    int lo = 0, hi = 255;
     while (lo < hi) {
-        const int mid = (lo + hi) / 2;
-        const float threshold = 0.5f * (d_turbo_centroids8[mid] + d_turbo_centroids8[mid + 1]);
-        if (value < threshold) hi = mid;
+        const int mid = (lo + hi) >> 1;
+        if (value < 0.5f * (d_turbo_centroids8[mid] + d_turbo_centroids8[mid + 1])) hi = mid;
         else lo = mid + 1;
     }
     return lo;
 }
 
-template<int format>
-static __device__ __forceinline__ void turbo_store_block(
-        const float * src,
-        void * dst) {
-    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
-
-    float norm_sq = 0.0f;
-    for (int i = 0; i < qk; ++i) {
-        norm_sq += src[i] * src[i];
-    }
-    const float norm = sqrtf(norm_sq);
-    const float inv_norm = norm > 1.0e-10f ? 1.0f / norm : 0.0f;
-
-    uint8_t indices[qk];
-    float reconstructed_norm_sq = 0.0f;
-    for (int row = 0; row < qk; ++row) {
-        float rotated = 0.0f;
-        for (int column = 0; column < qk; ++column) {
-            const float normalized = src[column] * inv_norm;
-            rotated += d_turbo_rotation_forward[row * qk + column] * normalized;
-        }
-        const int index = turbo_nearest<format>(rotated);
-        indices[row] = static_cast<uint8_t>(index);
-        const float reconstructed = turbo_centroid<format>(index);
-        reconstructed_norm_sq += reconstructed * reconstructed;
-    }
-
-    const float reconstructed_norm = sqrtf(reconstructed_norm_sq);
-    const float scale = reconstructed_norm > 1.0e-10f ? norm / reconstructed_norm : norm;
-    const uint16_t scale_fp16 = __half_as_ushort(__float2half_rn(scale));
-
-    if constexpr (format == 2) {
-        auto * output = static_cast<ggml_turbo2_block *>(dst);
-        for (int subblock = 0; subblock < 4; ++subblock) {
-            output->subblocks[subblock].scale = scale_fp16;
-            for (int i = 0; i < GGML_TURBO_KV_SUBBLOCK_ELEMENTS; i += 4) {
-                const int offset = subblock * GGML_TURBO_KV_SUBBLOCK_ELEMENTS + i;
-                output->subblocks[subblock].qs[i / 4] = indices[offset] |
-                    (indices[offset + 1] << 2) | (indices[offset + 2] << 4) | (indices[offset + 3] << 6);
-            }
-        }
-    } else if constexpr (format == 3) {
-        auto * output = static_cast<ggml_turbo3_block *>(dst);
-        for (int subblock = 0; subblock < 4; ++subblock) {
-            output->subblocks[subblock].scale = scale_fp16;
-            for (int i = 0; i < GGML_TURBO_KV_SUBBLOCK_ELEMENTS / 4; ++i) output->subblocks[subblock].qs[i] = 0;
-            for (int i = 0; i < GGML_TURBO_KV_SUBBLOCK_ELEMENTS / 8; ++i) output->subblocks[subblock].high[i] = 0;
-            for (int i = 0; i < GGML_TURBO_KV_SUBBLOCK_ELEMENTS; ++i) {
-                const int index = indices[subblock * GGML_TURBO_KV_SUBBLOCK_ELEMENTS + i];
-                output->subblocks[subblock].qs[i / 4] |= (index & 0x03) << ((i % 4) * 2);
-                output->subblocks[subblock].high[i / 8] |= ((index >> 2) & 0x01) << (i % 8);
-            }
-        }
-    } else if constexpr (format == 4) {
-        auto * output = static_cast<ggml_turbo4_block *>(dst);
-        output->scale = scale_fp16;
-        for (int i = 0; i < qk; i += 2) {
-            output->qs[i / 2] = indices[i] | (indices[i + 1] << 4);
-        }
-    } else {
-        auto * output = static_cast<ggml_turbo8_block *>(dst);
-        output->scale = scale_fp16;
-        for (int i = 0; i < qk; ++i) {
-            output->qs[i] = indices[i];
-        }
-    }
-}
-
+// 128-thread block-parallel quantization for fixed-rate Turbo2/3/4/8:
+// 1 CTA (128 threads) quantizes 1 128-element block with coalesced transposed rotation reads.
 template<int format, typename index_t>
 static __global__ void k_turbo_set_rows(
-        const float * src0,
-        const index_t * src1,
-        void * dst,
+        const float * __restrict__ src0,
+        const index_t * __restrict__ src1,
+        void * __restrict__ dst,
         int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03,
         int64_t ne11, int64_t ne12,
         int64_t s01, int64_t s02, int64_t s03,
         int64_t s10, int64_t s11, int64_t s12,
         int64_t nb1, int64_t nb2, int64_t nb3) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
-    const int64_t block_index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t block_index = blockIdx.x;
     const int64_t total_blocks = ne00 * ne01 * ne02 * ne03 / qk;
     if (block_index >= total_blocks) return;
 
@@ -429,14 +435,106 @@ static __global__ void k_turbo_set_rows(
     const float * src_block = src0 + i01 * s01 + i02 * s02 + i03 * s03 + i00;
     char * dst_row_ptr = static_cast<char *>(dst) + dst_row * nb1 + i02 * nb2 + i03 * nb3;
     void * dst_block = dst_row_ptr + (i00 / qk) * turbo_block_bytes<format>();
-    turbo_store_block<format>(src_block, dst_block);
+
+    const int tid = threadIdx.x; // 0..127
+    __shared__ float s_norm[qk];
+    __shared__ float s_warp[4];
+    __shared__ uint8_t s_idx[qk];
+    __shared__ float s_norm_val;
+
+    const float x = src_block[tid];
+    const float w_sq = warp_reduce_sum(x * x);
+    if ((tid & 31) == 0) s_warp[tid >> 5] = w_sq;
+    __syncthreads();
+
+    float norm = 0.0f;
+    if (tid == 0) {
+        const float nsq = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];
+        s_norm_val = sqrtf(nsq);
+    }
+    __syncthreads();
+    norm = s_norm_val;
+    const float inv_norm = norm > 1.0e-10f ? 1.0f / norm : 0.0f;
+    s_norm[tid] = x * inv_norm;
+    __syncthreads();
+
+    // Coalesced rotation: consecutive threads read consecutive floats in d_turbo_rotation_forward_T!
+    float rotated = 0.0f;
+#pragma unroll 8
+    for (int col = 0; col < qk; ++col) {
+        rotated += d_turbo_rotation_forward_T[col * qk + tid] * s_norm[col];
+    }
+
+    const int qidx = turbo_nearest<format>(rotated);
+    s_idx[tid] = static_cast<uint8_t>(qidx);
+    const float rec = turbo_centroid<format>(qidx);
+    const float r_sq = warp_reduce_sum(rec * rec);
+    if ((tid & 31) == 0) s_warp[tid >> 5] = r_sq;
+    __syncthreads();
+
+    uint16_t scale_fp16 = 0;
+    if (tid == 0) {
+        const float rnsq = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];
+        const float rnorm = sqrtf(rnsq);
+        const float scale = rnorm > 1.0e-10f ? norm / rnorm : norm;
+        s_norm_val = scale;
+    }
+    __syncthreads();
+    scale_fp16 = __half_as_ushort(__float2half_rn(s_norm_val));
+
+    if constexpr (format == 2) {
+        auto * output = static_cast<ggml_turbo2_block *>(dst_block);
+        if (tid < 4) {
+            output->subblocks[tid].scale = scale_fp16;
+        }
+        if (tid < 32) {
+            const int sub = tid >> 3;
+            const int bi = tid & 7;
+            const int off = sub * 32 + bi * 4;
+            output->subblocks[sub].qs[bi] = s_idx[off] |
+                (s_idx[off + 1] << 2) | (s_idx[off + 2] << 4) | (s_idx[off + 3] << 6);
+        }
+    } else if constexpr (format == 3) {
+        auto * output = static_cast<ggml_turbo3_block *>(dst_block);
+        if (tid < 4) {
+            output->subblocks[tid].scale = scale_fp16;
+        }
+        if (tid < 32) {
+            const int sub = tid >> 3;
+            const int bi = tid & 7;
+            const int off = sub * 32 + bi * 4;
+            output->subblocks[sub].qs[bi] = (s_idx[off] & 3) |
+                ((s_idx[off + 1] & 3) << 2) | ((s_idx[off + 2] & 3) << 4) | ((s_idx[off + 3] & 3) << 6);
+        }
+        if (tid < 16) {
+            const int sub = tid >> 2;
+            const int hi_b = tid & 3;
+            const int off = sub * 32 + hi_b * 8;
+            uint8_t h = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                h |= ((s_idx[off + k] >> 2) & 1) << k;
+            }
+            output->subblocks[sub].high[hi_b] = h;
+        }
+    } else if constexpr (format == 4) {
+        auto * output = static_cast<ggml_turbo4_block *>(dst_block);
+        if (tid == 0) output->scale = scale_fp16;
+        if (tid < 64) {
+            output->qs[tid] = s_idx[tid * 2] | (s_idx[tid * 2 + 1] << 4);
+        }
+    } else {
+        auto * output = static_cast<ggml_turbo8_block *>(dst_block);
+        if (tid == 0) output->scale = scale_fp16;
+        output->qs[tid] = s_idx[tid];
+    }
 }
 
 template<int format, int K, int L, typename Block, typename index_t>
 static __global__ void k_turbo_tcq_set_rows(
-        const float * src0,
-        const index_t * src1,
-        void * dst,
+        const float * __restrict__ src0,
+        const index_t * __restrict__ src1,
+        void * __restrict__ dst,
         int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03,
         int64_t ne11, int64_t ne12,
         int64_t s01, int64_t s02, int64_t s03,
@@ -467,21 +565,23 @@ static __global__ void k_turbo_tcq_set_rows(
         dst_row_ptr + (i00 / qk) * turbo_block_bytes<format>());
 
     __shared__ float values[qk];
-    __shared__ float cost[states];
-    __shared__ float next_cost[states];
+    __shared__ float cost_buf[2][states];
     __shared__ uint8_t predecessor[qk * low_states];
     __shared__ uint8_t symbols[qk];
+    __shared__ float warp_sq[4];
     __shared__ float source_norm;
-    __shared__ int initial_state;
 
     const int state_id = threadIdx.x;
-    if (state_id < qk) values[state_id] = src_block[state_id] * d_turbo_tcq_signs1[state_id];
+    if (state_id < qk) {
+        const float v = src_block[state_id] * d_turbo_tcq_signs1[state_id];
+        values[state_id] = v;
+        const float wsq = warp_reduce_sum(v * v);
+        if ((state_id & 31) == 0) warp_sq[state_id >> 5] = wsq;
+    }
     __syncthreads();
 
     if (state_id == 0) {
-        float norm_sq = 0.0f;
-        for (int i = 0; i < qk; ++i) norm_sq += values[i] * values[i];
-        source_norm = sqrtf(norm_sq);
+        source_norm = sqrtf(warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3]);
     }
     __syncthreads();
     if (state_id < qk) {
@@ -489,61 +589,56 @@ static __global__ void k_turbo_tcq_set_rows(
     }
     __syncthreads();
 
-    for (int width = 1; width < qk; width *= 2) {
-        if (state_id < qk / 2) {
-            const int index = (state_id / width) * (2 * width) + (state_id % width);
-            const float a = values[index];
-            const float b = values[index + width];
-            values[index] = a + b;
-            values[index + width] = a - b;
-        }
-        __syncthreads();
-    }
+    turbo_fwht_128(values, state_id);
     if (state_id < qk) {
         values[state_id] *= 0.08838834764831845f * d_turbo_tcq_signs2[state_id];
     }
-    if (state_id < states) cost[state_id] = 0.0f;
+    if (state_id < states) cost_buf[0][state_id] = 0.0f;
     __syncthreads();
 
+    // Ping-pong Viterbi DP cuts __syncthreads() in half (128 instead of 256) and removes copy loop.
+    const float my_centroid = state_id < states ? turbo_centroid<format>(state_id) : 0.0f;
     for (int t = 0; t < qk; ++t) {
+        const float * cur_c = cost_buf[t & 1];
+        float * nxt_c = cost_buf[(t & 1) ^ 1];
         if (state_id < states) {
             const int low = state_id & low_mask;
             const int predecessor_base = low << K;
-            float best = cost[predecessor_base];
+            float best = cur_c[predecessor_base];
             uint8_t best_output = 0;
+#pragma unroll
             for (int candidate = 1; candidate < outputs; ++candidate) {
-                const float candidate_cost = cost[predecessor_base | candidate];
+                const float candidate_cost = cur_c[predecessor_base | candidate];
                 if (candidate_cost < best) {
                     best = candidate_cost;
                     best_output = static_cast<uint8_t>(candidate);
                 }
             }
             if (state_id < low_states) predecessor[t * low_states + state_id] = best_output;
-            const float delta = values[t] - turbo_centroid<format>(state_id);
-            next_cost[state_id] = best + delta * delta;
+            const float delta = values[t] - my_centroid;
+            nxt_c[state_id] = best + delta * delta;
         }
-        __syncthreads();
-        if (state_id < states) cost[state_id] = next_cost[state_id];
         __syncthreads();
     }
 
+    const float * final_cost = cost_buf[qk & 1];
     if (state_id == 0) {
         int state = 0;
         for (int candidate = 1; candidate < states; ++candidate) {
-            if (cost[candidate] < cost[state]) state = candidate;
+            if (final_cost[candidate] < final_cost[state]) state = candidate;
         }
         for (int t = qk - 1; t >= 0; --t) {
             symbols[t] = static_cast<uint8_t>(state >> (L - K));
             const int low = state & low_mask;
             state = (low << K) | predecessor[t * low_states + low];
         }
-        initial_state = state;
+        const int initial_state = state;
 
         for (size_t i = 0; i < sizeof(dst_block->qs); ++i) dst_block->qs[i] = 0;
         auto write_bits = [&](int position, uint32_t value, int count) {
             for (int bit = 0; bit < count; ++bit) {
                 if ((value >> bit) & 1u) {
-                    dst_block->qs[(position + bit) / 8] |= static_cast<uint8_t>(1u << ((position + bit) % 8));
+                    dst_block->qs[(position + bit) >> 3] |= static_cast<uint8_t>(1u << ((position + bit) & 7));
                 }
             }
         };
@@ -566,21 +661,25 @@ static __global__ void k_turbo_tcq_set_rows(
     }
 }
 
+// 128-thread block-parallel GET_ROWS: unpacks each block once, then uses coalesced
+// inverse rotation (or O(D log D) FWHT for TCQ).
 template<int format>
 static __global__ void k_turbo_get_rows(
-        const void * src0,
-        const int32_t * src1,
-        float * dst,
+        const void * __restrict__ src0,
+        const int32_t * __restrict__ src1,
+        float * __restrict__ dst,
         int64_t ne00, int64_t ne01, int64_t ne10, int64_t ne11, int64_t ne12,
         size_t nb01, size_t nb02, size_t nb03,
         size_t s1, size_t s2, size_t s3,
         size_t s10, size_t s11, size_t s12) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
-    const int64_t i00 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t blk = blockIdx.x;
     const int64_t i10 = blockIdx.y;
     const int64_t flat = blockIdx.z;
     const int64_t i11 = flat / ne12;
     const int64_t i12 = flat % ne12;
+    const int tid = threadIdx.x; // 0..127
+    const int64_t i00 = blk * qk + tid;
     if (i00 >= ne00 || i10 >= ne10 || i11 >= ne11) return;
 
     const int32_t i01 = src1[i10 * s10 + i11 * s11 + i12 * s12];
@@ -591,11 +690,86 @@ static __global__ void k_turbo_get_rows(
     }
 
     const char * src_row = static_cast<const char *>(src0) + i01 * nb01 + i11 * nb02 + i12 * nb03;
-    const int64_t block_index = i00 / qk;
-    const int element = i00 % qk;
-    const void * block = src_row + block_index * turbo_block_bytes<format>();
+    const void * block = src_row + blk * turbo_block_bytes<format>();
 
-    dst_row[i00] = turbo_decode_original<format>(block, element);
+    __shared__ float s_rot[qk];
+    s_rot[tid] = turbo_centroid<format>(turbo_index<format>(block, tid)) * turbo_scale<format>(block);
+    __syncthreads();
+
+    dst_row[i00] = turbo_rotate_inverse_128<(format > 8)>(s_rot, tid);
+}
+
+// Multi-block tiled FP16 dequantization:
+//   - For fixed-rate Gaussian formats (format <= 8): 1 CTA processes B_TILE=4 blocks simultaneously,
+//     reusing each coalesced d_turbo_rotation_inverse_T[col*128 + tid] load across 4 blocks!
+//   - For TCQ formats (format > 8): 1 CTA processes 1 block using 7-step O(D log D) shared-memory FWHT.
+template<int format>
+static __global__ void k_turbo_dequantize_f16(
+        const void * __restrict__ src,
+        half * __restrict__ dst,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+        size_t nb1, size_t nb2, size_t nb3) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    const int tid = threadIdx.x; // 0..127
+    const int64_t blocks_per_row = ne0 / qk;
+    const int64_t total_blocks = blocks_per_row * ne1 * ne2 * ne3;
+
+    if constexpr (format <= 8) {
+        constexpr int B_TILE = 4;
+        const int64_t blk0 = int64_t(blockIdx.x) * B_TILE;
+        if (blk0 >= total_blocks) return;
+        const int n_b = min(B_TILE, int(total_blocks - blk0));
+
+        __shared__ float s_rot[B_TILE][qk];
+#pragma unroll
+        for (int b = 0; b < B_TILE; ++b) {
+            if (b < n_b) {
+                const int64_t bi = blk0 + b;
+                const int64_t b0 = bi % blocks_per_row;
+                const int64_t r  = bi / blocks_per_row;
+                const int64_t i1 = r % ne1;
+                const int64_t i2 = (r / ne1) % ne2;
+                const int64_t i3 = r / (ne1 * ne2);
+                const char * row = static_cast<const char *>(src) + i1 * nb1 + i2 * nb2 + i3 * nb3;
+                const void * block = row + b0 * turbo_block_bytes<format>();
+                s_rot[b][tid] = turbo_centroid<format>(turbo_index<format>(block, tid)) * turbo_scale<format>(block);
+            }
+        }
+        __syncthreads();
+
+        float acc[B_TILE] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll 8
+        for (int col = 0; col < qk; ++col) {
+            const float w = d_turbo_rotation_inverse_T[col * qk + tid];
+#pragma unroll
+            for (int b = 0; b < B_TILE; ++b) {
+                acc[b] = fmaf(w, s_rot[b][col], acc[b]);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < B_TILE; ++b) {
+            if (b < n_b) {
+                dst[(blk0 + b) * qk + tid] = __float2half(acc[b]);
+            }
+        }
+    } else {
+        const int64_t bi = blockIdx.x;
+        if (bi >= total_blocks) return;
+        const int64_t b0 = bi % blocks_per_row;
+        const int64_t r  = bi / blocks_per_row;
+        const int64_t i1 = r % ne1;
+        const int64_t i2 = (r / ne1) % ne2;
+        const int64_t i3 = r / (ne1 * ne2);
+        const char * row = static_cast<const char *>(src) + i1 * nb1 + i2 * nb2 + i3 * nb3;
+        const void * block = row + b0 * turbo_block_bytes<format>();
+
+        __shared__ float s_rot[qk];
+        s_rot[tid] = turbo_centroid<format>(turbo_index<format>(block, tid)) * turbo_scale<format>(block);
+        __syncthreads();
+
+        const float val = turbo_rotate_inverse_128<true>(s_rot, tid);
+        dst[bi * qk + tid] = __float2half(val);
+    }
 }
 
 template<int format, typename index_t>
@@ -607,11 +781,9 @@ static void launch_set_rows(
     GGML_TENSOR_BINARY_OP_LOCALS
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
     const int64_t total_blocks = ne00 * ne01 * ne02 * ne03 / qk;
-    constexpr int threads = 64;
-    const int blocks = int((total_blocks + threads - 1) / threads);
-    if (blocks == 0) return;
+    if (total_blocks == 0) return;
 
-    k_turbo_set_rows<format, index_t><<<blocks, threads, 0, stream>>>(
+    k_turbo_set_rows<format, index_t><<<static_cast<int>(total_blocks), qk, 0, stream>>>(
         static_cast<const float *>(src0->data), static_cast<const index_t *>(src1->data), dst->data,
         ne00, ne01, ne02, ne03, ne11, ne12,
         nb01 / sizeof(float), nb02 / sizeof(float), nb03 / sizeof(float),
@@ -691,10 +863,10 @@ static void launch_quantize(
 
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
     const int64_t total_blocks = ggml_nelements(src) / qk;
+    if (total_blocks == 0) return;
+
     if constexpr (format <= 8) {
-        constexpr int threads = 64;
-        const int blocks = int((total_blocks + threads - 1) / threads);
-        k_turbo_set_rows<format, int32_t><<<blocks, threads, 0, stream>>>(
+        k_turbo_set_rows<format, int32_t><<<static_cast<int>(total_blocks), qk, 0, stream>>>(
             static_cast<const float *>(src->data), nullptr, dst->data,
             src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
             src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
@@ -747,9 +919,10 @@ static void launch_get_rows(
         ggml_tensor * dst,
         cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS
-    constexpr int threads = 128;
-    const dim3 blocks((ne00 + threads - 1) / threads, ne10, ne11 * ne12);
-    k_turbo_get_rows<format><<<blocks, threads, 0, stream>>>(
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    const dim3 blocks(int(ne00 / qk), int(ne10), int(ne11 * ne12));
+    if (blocks.x == 0 || blocks.y == 0 || blocks.z == 0) return;
+    k_turbo_get_rows<format><<<blocks, qk, 0, stream>>>(
         src0->data, static_cast<const int32_t *>(src1->data), static_cast<float *>(dst->data),
         ne00, ne01, ne10, ne11, ne12, nb01, nb02, nb03,
         nb1 / sizeof(float), nb2 / sizeof(float), nb3 / sizeof(float),
@@ -775,24 +948,18 @@ void ggml_cuda_turbo_kv_get_rows(
 }
 
 template<int format>
-static __global__ void k_turbo_dequantize_f16(
-        const void * src,
-        half * dst,
-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
-        size_t nb1, size_t nb2, size_t nb3) {
+static void launch_dequantize_f16(
+        const ggml_tensor * src,
+        void * dst,
+        cudaStream_t stream) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
-    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t total = ne0 * ne1 * ne2 * ne3;
-    if (index >= total) return;
-
-    const int64_t i3 = index / (ne0 * ne1 * ne2);
-    const int64_t i2 = (index / (ne0 * ne1)) % ne2;
-    const int64_t i1 = (index / ne0) % ne1;
-    const int64_t i0 = index % ne0;
-    const char * row = static_cast<const char *>(src) + i1 * nb1 + i2 * nb2 + i3 * nb3;
-    const void * block = row + (i0 / qk) * turbo_block_bytes<format>();
-
-    dst[index] = __float2half(turbo_decode_original<format>(block, i0 % qk));
+    const int64_t total_blocks = ggml_nelements(src) / qk;
+    if (total_blocks == 0) return;
+    const int grid = (format <= 8) ? int((total_blocks + 3) / 4) : int(total_blocks);
+    k_turbo_dequantize_f16<format><<<grid, qk, 0, stream>>>(
+        src->data, static_cast<half *>(dst),
+        src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+        src->nb[1], src->nb[2], src->nb[3]);
 }
 
 void ggml_cuda_turbo_kv_dequantize_f16(
@@ -804,50 +971,41 @@ void ggml_cuda_turbo_kv_dequantize_f16(
     GGML_ASSERT(format != 0);
     GGML_ASSERT(src->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS == 0);
 
-    const int64_t total = ggml_nelements(src);
-    constexpr int threads = 128;
-    const int blocks = int((total + threads - 1) / threads);
-    if (format == 2) {
-        k_turbo_dequantize_f16<2><<<blocks, threads, 0, ctx.stream()>>>(
-            src->data, static_cast<half *>(dst),
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3], src->nb[1], src->nb[2], src->nb[3]);
-    } else if (format == 3) {
-        k_turbo_dequantize_f16<3><<<blocks, threads, 0, ctx.stream()>>>(
-            src->data, static_cast<half *>(dst),
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3], src->nb[1], src->nb[2], src->nb[3]);
-    } else if (format == 4) {
-        k_turbo_dequantize_f16<4><<<blocks, threads, 0, ctx.stream()>>>(
-            src->data, static_cast<half *>(dst),
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3],
-            src->nb[1], src->nb[2], src->nb[3]);
-    } else if (format == 8) {
-        k_turbo_dequantize_f16<8><<<blocks, threads, 0, ctx.stream()>>>(
-            src->data, static_cast<half *>(dst),
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3],
-            src->nb[1], src->nb[2], src->nb[3]);
-    } else if (format == 11) {
-        k_turbo_dequantize_f16<11><<<blocks, threads, 0, ctx.stream()>>>(
-            src->data, static_cast<half *>(dst),
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3], src->nb[1], src->nb[2], src->nb[3]);
-    } else if (format == 12) {
-        k_turbo_dequantize_f16<12><<<blocks, threads, 0, ctx.stream()>>>(
-            src->data, static_cast<half *>(dst),
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3], src->nb[1], src->nb[2], src->nb[3]);
-    } else {
-        k_turbo_dequantize_f16<13><<<blocks, threads, 0, ctx.stream()>>>(
-            src->data, static_cast<half *>(dst),
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3], src->nb[1], src->nb[2], src->nb[3]);
+    switch (format) {
+        case 2:  launch_dequantize_f16<2>(src, dst, ctx.stream());  break;
+        case 3:  launch_dequantize_f16<3>(src, dst, ctx.stream());  break;
+        case 4:  launch_dequantize_f16<4>(src, dst, ctx.stream());  break;
+        case 8:  launch_dequantize_f16<8>(src, dst, ctx.stream());  break;
+        case 11: launch_dequantize_f16<11>(src, dst, ctx.stream()); break;
+        case 12: launch_dequantize_f16<12>(src, dst, ctx.stream()); break;
+        case 13: launch_dequantize_f16<13>(src, dst, ctx.stream()); break;
+        default: GGML_ABORT("unsupported turbo type");
     }
 }
 
+// ============================================================================
+// Direct Rotated-Domain TurboKV Flash Attention (Zero-Barrier Warp-Parallel +
+// GQA Head Sharing + FlashDecoding Split-K, D = 128, 256, 384, 512)
+// ============================================================================
+
+static __device__ __forceinline__ float turbo_alibi_slope(uint32_t h, float max_bias, float m0, float m1, uint32_t n_head_log2) {
+    if (max_bias <= 0.0f) return 1.0f;
+    return powf(h < n_head_log2 ? m0 : m1, static_cast<float>(h < n_head_log2 ? h + 1 : 2 * (h - n_head_log2) + 1));
+}
+
+// Fast specialized D = 128 kernel with GQA head sharing (up to 4 query heads share every K/V load & unpack)
+// and optional FlashDecoding Split-K across blockIdx.z.
 template<int format_k, int format_v>
-static __global__ void k_turbo_flash_attn_direct(
+static __global__ void __launch_bounds__(128)
+k_turbo_flash_attn_d128(
         const char * __restrict__ q_data,
         const char * __restrict__ k_data,
         const char * __restrict__ v_data,
         const char * __restrict__ mask_data,
         const float * __restrict__ sinks,
         float * __restrict__ dst,
+        float * __restrict__ partial_v,   // [n_q_heads_total * n_splits * 128] when n_splits > 1
+        float2 * __restrict__ partial_ml, // [n_q_heads_total * n_splits] (m, l) when n_splits > 1
         float scale,
         float max_bias,
         float m0,
@@ -870,92 +1028,481 @@ static __global__ void k_turbo_flash_attn_direct(
         size_t nb23,
         int32_t ne33,
         size_t nb31,
-        size_t nb33) {
-    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
-    const int element = threadIdx.x;
-    const int query = blockIdx.x;
-    const int sequence = blockIdx.y / ne02;
-    const int head = blockIdx.y % ne02;
-    if (element >= qk || query >= ne01 || sequence >= ne03) return;
+        size_t nb33,
+        int32_t n_splits) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS; // 128
+    constexpr int N_WARPS = 4;
+    constexpr int G_MAX = 4;
 
+    const int tid      = threadIdx.x; // 0..127
+    const int warp_id  = tid >> 5;    // 0..3
+    const int lane     = tid & 31;    // 0..31
+    const int query    = blockIdx.x;
     const int gqa_ratio = ne02 / ne12;
-    const int kv_head = head / gqa_ratio;
-    const float * q = reinterpret_cast<const float *>(
-        q_data + sequence * nb03 + head * nb02 + query * nb01);
+    const int n_groups_per_kv = (gqa_ratio + G_MAX - 1) / G_MAX;
+    const int groups_per_seq  = ne12 * n_groups_per_kv;
+    const int sequence   = blockIdx.y / groups_per_seq;
+    const int group_flat = blockIdx.y % groups_per_seq;
+    const int kv_head    = group_flat / n_groups_per_kv;
+    const int local_g    = group_flat % n_groups_per_kv;
+    const int h0         = kv_head * gqa_ratio + local_g * G_MAX;
+    const int g_cnt      = min(G_MAX, (kv_head + 1) * gqa_ratio - h0);
+    const int split_idx  = blockIdx.z;
+
+    if (query >= ne01 || sequence >= ne03 || g_cnt <= 0) return;
+
+    __shared__ float s_buf[qk];
+    __shared__ float s_q[G_MAX][qk];
+    __shared__ float s_wm[N_WARPS];
+    __shared__ float s_wl[N_WARPS];
+    __shared__ float s_wv[N_WARPS][qk];
+    __shared__ float s_cb_k[turbo_codebook_size<format_k>()];
+    __shared__ float s_cb_v[turbo_codebook_size<format_v>()];
+
+    turbo_load_codebook<format_k>(s_cb_k, tid, qk);
+    turbo_load_codebook<format_v>(s_cb_v, tid, qk);
+
+    // Step 1: Cooperatively pre-rotate Q for all g_cnt query heads ONCE.
+    float q_reg[G_MAX][4];
+    float slope[G_MAX];
+    for (int g = 0; g < g_cnt; ++g) {
+        const int head = h0 + g;
+        const float * q_ptr = reinterpret_cast<const float *>(
+            q_data + sequence * nb03 + head * nb02 + query * nb01);
+        s_buf[tid] = q_ptr[tid];
+        __syncthreads();
+        turbo_rotate_forward_128<(format_k > 8)>(s_buf, s_q[g], tid);
+        q_reg[g][0] = s_q[g][lane * 4 + 0];
+        q_reg[g][1] = s_q[g][lane * 4 + 1];
+        q_reg[g][2] = s_q[g][lane * 4 + 2];
+        q_reg[g][3] = s_q[g][lane * 4 + 3];
+        slope[g]    = turbo_alibi_slope(static_cast<uint32_t>(head), max_bias, m0, m1, n_head_log2);
+    }
+
     const char * k_head = k_data + sequence * nb13 + kv_head * nb12;
     const char * v_head = v_data + sequence * nb23 + kv_head * nb22;
-
-    __shared__ float q_rot[qk];
-    __shared__ float products[qk];
-    __shared__ float v_acc[qk];
-    __shared__ float state[4]; // max, denominator, old-output rescale, new weight
-
-    const float transformed_q = turbo_forward_component<format_k>(q, element);
-    q_rot[element] = transformed_q;
-    v_acc[element] = 0.0f;
-    if (element == 0) {
-        state[0] = -FLT_MAX / 2.0f;
-        state[1] = 0.0f;
-    }
-    __syncthreads();
-
-    const uint32_t h = static_cast<uint32_t>(head);
-    const float slope = max_bias <= 0.0f ? 1.0f : powf(
-        h < n_head_log2 ? m0 : m1,
-        static_cast<float>(h < n_head_log2 ? h + 1 : 2 * (h - n_head_log2) + 1));
-    const half * mask = mask_data ? reinterpret_cast<const half *>(
+    const half * mask   = mask_data ? reinterpret_cast<const half *>(
         mask_data + (sequence % ne33) * nb33 + query * nb31) : nullptr;
 
-    for (int key = 0; key < ne11; ++key) {
-        const void * k_block = k_head + key * nb11;
-        const float k_value = turbo_centroid<format_k>(turbo_index<format_k>(k_block, element)) *
-            turbo_scale<format_k>(k_block);
-        const float partial = warp_reduce_sum(q_rot[element] * k_value);
-        if ((element & (WARP_SIZE - 1)) == 0) {
-            products[element / WARP_SIZE] = partial;
+    const int keys_per_split = (ne11 + n_splits - 1) / n_splits;
+    const int k_begin = split_idx * keys_per_split;
+    const int k_end   = min(ne11, k_begin + keys_per_split);
+
+    float m[G_MAX], l[G_MAX], v_acc[G_MAX][4];
+#pragma unroll
+    for (int g = 0; g < G_MAX; ++g) {
+        m[g] = -FLT_MAX * 0.5f;
+        l[g] = 0.0f;
+        v_acc[g][0] = 0.0f; v_acc[g][1] = 0.0f; v_acc[g][2] = 0.0f; v_acc[g][3] = 0.0f;
+    }
+
+    // Step 2: Zero-barrier warp-independent KV scan (4 keys in flight simultaneously).
+    for (int key = k_begin + warp_id; key < k_end; key += N_WARPS) {
+        const float m_raw = mask ? __half2float(mask[key]) : 0.0f;
+        if (mask && isinf(m_raw) && m_raw < 0.0f) {
+            continue; // warp-uniform instant skip for masked/padded keys!
+        }
+
+        float kv[4], vv[4];
+        turbo_unpack_4_cb<format_k>(k_head + key * nb11, lane, s_cb_k, kv);
+        turbo_unpack_4_cb<format_v>(v_head + key * nb21, lane, s_cb_v, vv);
+
+        for (int g = 0; g < g_cnt; ++g) {
+            float dot = fmaf(q_reg[g][0], kv[0],
+                        fmaf(q_reg[g][1], kv[1],
+                        fmaf(q_reg[g][2], kv[2], q_reg[g][3] * kv[3])));
+            float score = warp_reduce_sum(dot) * scale;
+            if (logit_softcap != 0.0f) {
+                score = logit_softcap * tanhf(score / logit_softcap);
+            }
+            if (mask) {
+                score += slope[g] * m_raw;
+            }
+
+            const float new_max = fmaxf(m[g], score);
+            const float rescale = (l[g] > 0.0f) ? expf(m[g] - new_max) : 0.0f;
+            const float weight  = expf(score - new_max);
+            m[g] = new_max;
+            l[g] = fmaf(l[g], rescale, weight);
+            v_acc[g][0] = fmaf(v_acc[g][0], rescale, vv[0] * weight);
+            v_acc[g][1] = fmaf(v_acc[g][1], rescale, vv[1] * weight);
+            v_acc[g][2] = fmaf(v_acc[g][2], rescale, vv[2] * weight);
+            v_acc[g][3] = fmaf(v_acc[g][3], rescale, vv[3] * weight);
+        }
+    }
+
+    // Step 3: Cross-warp online-softmax merge per head, then either write split partial or finish output.
+    for (int g = 0; g < g_cnt; ++g) {
+        const int head = h0 + g;
+        if (lane == 0) {
+            s_wm[warp_id] = m[g];
+            s_wl[warp_id] = l[g];
+        }
+        s_wv[warp_id][lane * 4 + 0] = v_acc[g][0];
+        s_wv[warp_id][lane * 4 + 1] = v_acc[g][1];
+        s_wv[warp_id][lane * 4 + 2] = v_acc[g][2];
+        s_wv[warp_id][lane * 4 + 3] = v_acc[g][3];
+        __syncthreads();
+
+        float m_all = -FLT_MAX * 0.5f;
+#pragma unroll
+        for (int w = 0; w < N_WARPS; ++w) {
+            if (s_wl[w] > 0.0f) m_all = fmaxf(m_all, s_wm[w]);
+        }
+        float l_all = 0.0f;
+        float v_all = 0.0f;
+#pragma unroll
+        for (int w = 0; w < N_WARPS; ++w) {
+            if (s_wl[w] > 0.0f) {
+                const float ws = expf(s_wm[w] - m_all);
+                l_all = fmaf(s_wl[w], ws, l_all);
+                v_all = fmaf(s_wv[w][tid], ws, v_all);
+            }
+        }
+
+        const int64_t qh_idx = (int64_t(sequence) * ne01 + query) * ne02 + head;
+        if (n_splits > 1) {
+            const int64_t p_idx = qh_idx * n_splits + split_idx;
+            partial_v[p_idx * qk + tid] = v_all;
+            if (tid == 0) {
+                partial_ml[p_idx] = make_float2(m_all, l_all);
+            }
+        } else {
+            if (sinks) {
+                const float sink_v = sinks[head];
+                const float new_max = (l_all > 0.0f) ? fmaxf(m_all, sink_v) : sink_v;
+                const float rescale = (l_all > 0.0f) ? expf(m_all - new_max) : 0.0f;
+                const float sw = expf(sink_v - new_max);
+                l_all = fmaf(l_all, rescale, sw);
+                v_all *= rescale;
+            }
+            s_buf[tid] = l_all > 0.0f ? (v_all / l_all) : 0.0f;
+            __syncthreads();
+            const float out_val = turbo_rotate_inverse_128<(format_v > 8)>(s_buf, tid);
+            dst[qh_idx * qk + tid] = out_val;
+        }
+        __syncthreads();
+    }
+}
+
+// Multi-block head-dimension kernel for D = 256 (N_BLK=2, G_MAX=2) and D = 384/512 (N_BLK=4, G_MAX=1).
+// Compile-time N_BLK & G_MAX let nvcc keep q_reg and v_acc 100% in registers with zero local-memory spills!
+template<int format_k_t, int format_v_t, int N_BLK_MAX, int G_MAX>
+static __global__ void __launch_bounds__(128)
+k_turbo_flash_attn_multi(
+        const char * __restrict__ q_data,
+        const char * __restrict__ k_data,
+        const char * __restrict__ v_data,
+        const char * __restrict__ mask_data,
+        const float * __restrict__ sinks,
+        float * __restrict__ dst,
+        float * __restrict__ partial_v,
+        float2 * __restrict__ partial_ml,
+        float scale,
+        float max_bias,
+        float m0,
+        float m1,
+        uint32_t n_head_log2,
+        float logit_softcap,
+        int32_t n_blk_rt,
+        int32_t format_k_rt,
+        int32_t format_v_rt,
+        int32_t ne01,
+        int32_t ne02,
+        int32_t ne03,
+        size_t nb01,
+        size_t nb02,
+        size_t nb03,
+        int32_t ne11,
+        int32_t ne12,
+        size_t nb11,
+        size_t nb12,
+        size_t nb13,
+        size_t nb21,
+        size_t nb22,
+        size_t nb23,
+        int32_t ne33,
+        size_t nb31,
+        size_t nb33,
+        int32_t n_splits) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS; // 128
+    constexpr int N_WARPS = 4;
+    const int n_blk = (N_BLK_MAX == 2) ? 2 : n_blk_rt;
+
+    const int tid       = threadIdx.x; // 0..127
+    const int warp_id   = tid >> 5;
+    const int lane      = tid & 31;
+    const int query     = blockIdx.x;
+    const int gqa_ratio = ne02 / ne12;
+    const int n_groups_per_kv = (gqa_ratio + G_MAX - 1) / G_MAX;
+    const int groups_per_seq  = ne12 * n_groups_per_kv;
+    const int sequence   = blockIdx.y / groups_per_seq;
+    const int group_flat = blockIdx.y % groups_per_seq;
+    const int kv_head    = group_flat / n_groups_per_kv;
+    const int local_g    = group_flat % n_groups_per_kv;
+    const int h0         = kv_head * gqa_ratio + local_g * G_MAX;
+    const int g_cnt      = min(G_MAX, (kv_head + 1) * gqa_ratio - h0);
+    const int split_idx  = blockIdx.z;
+    if (query >= ne01 || sequence >= ne03 || g_cnt <= 0) return;
+
+    const int fk        = format_k_t != 0 ? format_k_t : format_k_rt;
+    const int fv        = format_v_t != 0 ? format_v_t : format_v_rt;
+    const bool is_tcq_k = fk > 8;
+    const bool is_tcq_v = fv > 8;
+    size_t k_blk_bytes;
+    size_t v_blk_bytes;
+    if constexpr (format_k_t != 0) k_blk_bytes = turbo_block_bytes<format_k_t>();
+    else                           k_blk_bytes = turbo_block_bytes_rt(fk);
+    if constexpr (format_v_t != 0) v_blk_bytes = turbo_block_bytes<format_v_t>();
+    else                           v_blk_bytes = turbo_block_bytes_rt(fv);
+    const int D = n_blk * qk;
+
+    __shared__ float s_buf[qk];
+    __shared__ float s_rot[qk];
+    __shared__ float s_wm[N_WARPS];
+    __shared__ float s_wl[N_WARPS];
+    __shared__ float s_wv[N_WARPS][qk];
+    __shared__ float s_cb_k[turbo_codebook_size<format_k_t>()];
+    __shared__ float s_cb_v[turbo_codebook_size<format_v_t>()];
+
+    if constexpr (format_k_t != 0) turbo_load_codebook<format_k_t>(s_cb_k, tid, qk);
+    else                           turbo_load_codebook_rt(fk, s_cb_k, tid, qk);
+    if constexpr (format_v_t != 0) turbo_load_codebook<format_v_t>(s_cb_v, tid, qk);
+    else                           turbo_load_codebook_rt(fv, s_cb_v, tid, qk);
+
+    // Step 1: Pre-rotate Q sub-block by sub-block for g_cnt query heads and cache in registers.
+    float q_reg[G_MAX][N_BLK_MAX * 4];
+    float slope[G_MAX];
+#pragma unroll
+    for (int g = 0; g < G_MAX; ++g) {
+        if (g < g_cnt) {
+            const int head = h0 + g;
+            const float * q_ptr = reinterpret_cast<const float *>(
+                q_data + sequence * nb03 + head * nb02 + query * nb01);
+#pragma unroll
+            for (int b = 0; b < N_BLK_MAX; ++b) {
+                if (b < n_blk) {
+                    s_buf[tid] = q_ptr[b * qk + tid];
+                    __syncthreads();
+                    if (is_tcq_k) turbo_rotate_forward_128<true>(s_buf, s_rot, tid);
+                    else          turbo_rotate_forward_128<false>(s_buf, s_rot, tid);
+                    q_reg[g][b * 4 + 0] = s_rot[lane * 4 + 0];
+                    q_reg[g][b * 4 + 1] = s_rot[lane * 4 + 1];
+                    q_reg[g][b * 4 + 2] = s_rot[lane * 4 + 2];
+                    q_reg[g][b * 4 + 3] = s_rot[lane * 4 + 3];
+                    __syncthreads();
+                }
+            }
+            slope[g] = turbo_alibi_slope(static_cast<uint32_t>(head), max_bias, m0, m1, n_head_log2);
+        }
+    }
+
+    const char * k_head = k_data + sequence * nb13 + kv_head * nb12;
+    const char * v_head = v_data + sequence * nb23 + kv_head * nb22;
+    const half * mask   = mask_data ? reinterpret_cast<const half *>(
+        mask_data + (sequence % ne33) * nb33 + query * nb31) : nullptr;
+
+    const int keys_per_split = (ne11 + n_splits - 1) / n_splits;
+    const int k_begin = split_idx * keys_per_split;
+    const int k_end   = min(ne11, k_begin + keys_per_split);
+
+    float m[G_MAX], l[G_MAX], v_acc[G_MAX][N_BLK_MAX * 4];
+#pragma unroll
+    for (int g = 0; g < G_MAX; ++g) {
+        m[g] = -FLT_MAX * 0.5f;
+        l[g] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < N_BLK_MAX * 4; ++i) v_acc[g][i] = 0.0f;
+    }
+
+    // Step 2: Zero-barrier warp-independent KV scan sharing every K/V unpack across g_cnt heads.
+    for (int key = k_begin + warp_id; key < k_end; key += N_WARPS) {
+        const float m_raw = mask ? __half2float(mask[key]) : 0.0f;
+        if (mask && isinf(m_raw) && m_raw < 0.0f) continue;
+
+        const char * k_row = k_head + key * nb11;
+        float dot[G_MAX];
+#pragma unroll
+        for (int g = 0; g < G_MAX; ++g) dot[g] = 0.0f;
+
+#pragma unroll
+        for (int b = 0; b < N_BLK_MAX; ++b) {
+            if (b < n_blk) {
+                float kv[4];
+                if constexpr (format_k_t != 0) turbo_unpack_4_cb<format_k_t>(k_row + b * k_blk_bytes, lane, s_cb_k, kv);
+                else                           turbo_unpack_4_rt_cb(fk, k_row + b * k_blk_bytes, lane, s_cb_k, kv);
+#pragma unroll
+                for (int g = 0; g < G_MAX; ++g) {
+                    if (g < g_cnt) {
+                        dot[g] = fmaf(q_reg[g][b * 4 + 0], kv[0],
+                                 fmaf(q_reg[g][b * 4 + 1], kv[1],
+                                 fmaf(q_reg[g][b * 4 + 2], kv[2],
+                                 fmaf(q_reg[g][b * 4 + 3], kv[3], dot[g]))));
+                    }
+                }
+            }
+        }
+
+        float rescale[G_MAX], weight[G_MAX];
+#pragma unroll
+        for (int g = 0; g < G_MAX; ++g) {
+            if (g < g_cnt) {
+                float score = warp_reduce_sum(dot[g]) * scale;
+                if (logit_softcap != 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
+                if (mask) score += slope[g] * m_raw;
+
+                const float new_max = fmaxf(m[g], score);
+                rescale[g] = (l[g] > 0.0f) ? expf(m[g] - new_max) : 0.0f;
+                weight[g]  = expf(score - new_max);
+                m[g] = new_max;
+                l[g] = fmaf(l[g], rescale[g], weight[g]);
+            }
+        }
+
+        const char * v_row = v_head + key * nb21;
+#pragma unroll
+        for (int b = 0; b < N_BLK_MAX; ++b) {
+            if (b < n_blk) {
+                float vv[4];
+                if constexpr (format_v_t != 0) turbo_unpack_4_cb<format_v_t>(v_row + b * v_blk_bytes, lane, s_cb_v, vv);
+                else                           turbo_unpack_4_rt_cb(fv, v_row + b * v_blk_bytes, lane, s_cb_v, vv);
+#pragma unroll
+                for (int g = 0; g < G_MAX; ++g) {
+                    if (g < g_cnt) {
+                        v_acc[g][b * 4 + 0] = fmaf(v_acc[g][b * 4 + 0], rescale[g], vv[0] * weight[g]);
+                        v_acc[g][b * 4 + 1] = fmaf(v_acc[g][b * 4 + 1], rescale[g], vv[1] * weight[g]);
+                        v_acc[g][b * 4 + 2] = fmaf(v_acc[g][b * 4 + 2], rescale[g], vv[2] * weight[g]);
+                        v_acc[g][b * 4 + 3] = fmaf(v_acc[g][b * 4 + 3], rescale[g], vv[3] * weight[g]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3: Cross-warp merge per head, sub-block by sub-block.
+#pragma unroll
+    for (int g = 0; g < G_MAX; ++g) {
+        if (g >= g_cnt) break;
+        const int head = h0 + g;
+        if (lane == 0) {
+            s_wm[warp_id] = m[g];
+            s_wl[warp_id] = l[g];
         }
         __syncthreads();
 
-        if (element == 0) {
-            float score = 0.0f;
-            for (int warp = 0; warp < qk / WARP_SIZE; ++warp) score += products[warp];
-            score *= scale;
-            if (logit_softcap != 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
-            if (mask) score += slope * __half2float(mask[key]);
-
-            const float new_max = fmaxf(state[0], score);
-            state[2] = expf(state[0] - new_max);
-            state[3] = expf(score - new_max);
-            state[0] = new_max;
-            state[1] = state[1] * state[2] + state[3];
+        float m_all = -FLT_MAX * 0.5f;
+#pragma unroll
+        for (int w = 0; w < N_WARPS; ++w) {
+            if (s_wl[w] > 0.0f) m_all = fmaxf(m_all, s_wm[w]);
         }
-        __syncthreads();
+        float w_scale[N_WARPS];
+        float l_all = 0.0f;
+#pragma unroll
+        for (int w = 0; w < N_WARPS; ++w) {
+            w_scale[w] = s_wl[w] > 0.0f ? expf(s_wm[w] - m_all) : 0.0f;
+            l_all = fmaf(s_wl[w], w_scale[w], l_all);
+        }
 
-        const void * v_block = v_head + key * nb21;
-        const float v_value = turbo_centroid<format_v>(turbo_index<format_v>(v_block, element)) *
-            turbo_scale<format_v>(v_block);
-        v_acc[element] = v_acc[element] * state[2] + v_value * state[3];
-        __syncthreads();
+        float sink_rescale = 1.0f;
+        float l_final = l_all;
+        if (n_splits == 1 && sinks) {
+            const float sink_v = sinks[head];
+            const float new_max = (l_all > 0.0f) ? fmaxf(m_all, sink_v) : sink_v;
+            sink_rescale = (l_all > 0.0f) ? expf(m_all - new_max) : 0.0f;
+            l_final = fmaf(l_all, sink_rescale, expf(sink_v - new_max));
+        }
+
+        const int64_t qh_idx = (int64_t(sequence) * ne01 + query) * ne02 + head;
+        if (n_splits > 1 && tid == 0) {
+            partial_ml[qh_idx * n_splits + split_idx] = make_float2(m_all, l_all);
+        }
+
+#pragma unroll
+        for (int b = 0; b < N_BLK_MAX; ++b) {
+            if (b >= n_blk) break;
+            s_wv[warp_id][lane * 4 + 0] = v_acc[g][b * 4 + 0];
+            s_wv[warp_id][lane * 4 + 1] = v_acc[g][b * 4 + 1];
+            s_wv[warp_id][lane * 4 + 2] = v_acc[g][b * 4 + 2];
+            s_wv[warp_id][lane * 4 + 3] = v_acc[g][b * 4 + 3];
+            __syncthreads();
+
+            float v_all = 0.0f;
+#pragma unroll
+            for (int w = 0; w < N_WARPS; ++w) {
+                v_all = fmaf(s_wv[w][tid], w_scale[w], v_all);
+            }
+
+            if (n_splits > 1) {
+                partial_v[(qh_idx * n_splits + split_idx) * D + b * qk + tid] = v_all;
+            } else {
+                s_buf[tid] = l_final > 0.0f ? (v_all * sink_rescale / l_final) : 0.0f;
+                __syncthreads();
+                float out_val;
+                if (is_tcq_v) out_val = turbo_rotate_inverse_128<true>(s_buf, tid);
+                else          out_val = turbo_rotate_inverse_128<false>(s_buf, tid);
+                dst[qh_idx * D + b * qk + tid] = out_val;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// FlashDecoding Split-K final reducer: merges partial (m, l, v_rot) across n_splits,
+// applies optional attention sinks, normalizes, and performs the inverse rotation ONCE per 128-element sub-block.
+template<bool is_tcq_v>
+static __global__ void __launch_bounds__(128)
+k_turbo_flash_attn_reduce(
+        const float * __restrict__ partial_v,
+        const float2 * __restrict__ partial_ml,
+        const float * __restrict__ sinks,
+        float * __restrict__ dst,
+        int32_t ne01,
+        int32_t ne02,
+        int32_t ne03,
+        int32_t n_blk,
+        int32_t n_splits) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    const int tid      = threadIdx.x; // 0..127
+    const int query    = blockIdx.x;
+    const int sequence = blockIdx.y / ne02;
+    const int head     = blockIdx.y % ne02;
+    const int blk      = blockIdx.z;
+    if (query >= ne01 || sequence >= ne03 || blk >= n_blk) return;
+
+    const int D = n_blk * qk;
+    const int64_t qh_idx = (int64_t(sequence) * ne01 + query) * ne02 + head;
+    const float2 * ml_base = partial_ml + qh_idx * n_splits;
+    const float *  v_base  = partial_v  + qh_idx * n_splits * D + blk * qk;
+
+    float m_all = -FLT_MAX * 0.5f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = ml_base[s];
+        if (ml.y > 0.0f) m_all = fmaxf(m_all, ml.x);
+    }
+    float l_all = 0.0f;
+    float v_all = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = ml_base[s];
+        if (ml.y > 0.0f) {
+            const float ws = expf(ml.x - m_all);
+            l_all = fmaf(ml.y, ws, l_all);
+            v_all = fmaf(v_base[int64_t(s) * D + tid], ws, v_all);
+        }
     }
 
     if (sinks) {
-        if (element == 0) {
-            const float new_max = fmaxf(state[0], sinks[head]);
-            state[2] = expf(state[0] - new_max);
-            state[3] = expf(sinks[head] - new_max);
-            state[0] = new_max;
-            state[1] = state[1] * state[2] + state[3];
-        }
-        __syncthreads();
-        v_acc[element] *= state[2];
-        __syncthreads();
+        const float sink_v = sinks[head];
+        const float new_max = (l_all > 0.0f) ? fmaxf(m_all, sink_v) : sink_v;
+        const float rescale = (l_all > 0.0f) ? expf(m_all - new_max) : 0.0f;
+        l_all = fmaf(l_all, rescale, expf(sink_v - new_max));
+        v_all *= rescale;
     }
 
-    products[element] = state[1] > 0.0f ? v_acc[element] / state[1] : 0.0f;
+    __shared__ float s_buf[qk];
+    s_buf[tid] = l_all > 0.0f ? (v_all / l_all) : 0.0f;
     __syncthreads();
 
-    const float output = turbo_inverse_component<format_v>(products, element);
-    dst[((sequence * ne01 + query) * ne02 + head) * qk + element] = output;
+    dst[qh_idx * D + blk * qk + tid] = turbo_rotate_inverse_128<is_tcq_v>(s_buf, tid);
 }
 
 bool ggml_cuda_turbo_kv_fattn_is_supported(const ggml_tensor * dst) {
@@ -964,10 +1511,12 @@ bool ggml_cuda_turbo_kv_fattn_is_supported(const ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     return q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        q->ne[0] == GGML_TURBO_KV_BLOCK_ELEMENTS &&
-        q->ne[1] <= 8 &&
-        k->ne[0] == GGML_TURBO_KV_BLOCK_ELEMENTS &&
-        v->ne[0] == GGML_TURBO_KV_BLOCK_ELEMENTS &&
+        q->ne[0] >= GGML_TURBO_KV_BLOCK_ELEMENTS &&
+        q->ne[0] <= 4 * GGML_TURBO_KV_BLOCK_ELEMENTS &&
+        q->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS == 0 &&
+        q->ne[1] <= 16 &&
+        k->ne[0] == q->ne[0] &&
+        v->ne[0] == q->ne[0] &&
         turbo_format_for_type(k->type) != 0 && turbo_format_for_type(v->type) != 0 &&
         k->ne[1] == v->ne[1] && k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3] &&
         q->ne[2] % k->ne[2] == 0 &&
@@ -975,8 +1524,17 @@ bool ggml_cuda_turbo_kv_fattn_is_supported(const ggml_tensor * dst) {
             mask->ne[0] >= k->ne[1] && mask->ne[1] >= GGML_PAD(q->ne[1], 16)));
 }
 
+static int turbo_choose_splits(int n_base_ctas, int ne11) {
+    if (ne11 < 512 || n_base_ctas >= 256) return 1;
+    const int target_ctas = 256;
+    int splits = (target_ctas + n_base_ctas - 1) / n_base_ctas;
+    const int max_by_kv = std::max(1, ne11 / 256);
+    splits = std::min(splits, std::min(64, max_by_kv));
+    return std::max(1, splits);
+}
+
 template<int format_k, int format_v>
-static void launch_turbo_flash_attn_direct(
+static void launch_turbo_flash_attn_d128(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
         float scale,
@@ -990,24 +1548,52 @@ static void launch_turbo_flash_attn_direct(
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
-    const dim3 blocks(q->ne[1], q->ne[2] * q->ne[3], 1);
-    k_turbo_flash_attn_direct<format_k, format_v><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+
+    const int gqa_ratio = int(q->ne[2] / k->ne[2]);
+    const int n_groups_per_kv = (gqa_ratio + 3) / 4;
+    const int groups_y = int(k->ne[2] * n_groups_per_kv * q->ne[3]);
+    const int n_base_ctas = int(q->ne[1]) * groups_y;
+    const int n_splits = turbo_choose_splits(n_base_ctas, int(k->ne[1]));
+
+    ggml_cuda_pool_alloc<float>  partial_v(ctx.pool());
+    ggml_cuda_pool_alloc<float2> partial_ml(ctx.pool());
+    if (n_splits > 1) {
+        const size_t total_qh = size_t(q->ne[1]) * size_t(q->ne[2]) * size_t(q->ne[3]);
+        partial_v.alloc(total_qh * size_t(n_splits) * GGML_TURBO_KV_BLOCK_ELEMENTS);
+        partial_ml.alloc(total_qh * size_t(n_splits));
+    }
+
+    const dim3 blocks(int(q->ne[1]), groups_y, n_splits);
+    k_turbo_flash_attn_d128<format_k, format_v><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
         static_cast<const char *>(q->data),
         static_cast<const char *>(k->data),
         static_cast<const char *>(v->data),
         mask ? static_cast<const char *>(mask->data) : nullptr,
         sinks ? static_cast<const float *>(sinks->data) : nullptr,
         static_cast<float *>(dst->data),
+        n_splits > 1 ? partial_v.get() : nullptr,
+        n_splits > 1 ? partial_ml.get() : nullptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        q->ne[1], q->ne[2], q->ne[3], q->nb[1], q->nb[2], q->nb[3],
-        k->ne[1], k->ne[2], k->nb[1], k->nb[2], k->nb[3],
+        int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
+        int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
         v->nb[1], v->nb[2], v->nb[3],
-        mask ? mask->ne[3] : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0);
+        mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+        n_splits);
     CUDA_CHECK(cudaGetLastError());
+
+    if (n_splits > 1) {
+        const dim3 rblocks(int(q->ne[1]), int(q->ne[2] * q->ne[3]), 1);
+        k_turbo_flash_attn_reduce<(format_v > 8)><<<rblocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+            partial_v.get(), partial_ml.get(),
+            sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            static_cast<float *>(dst->data),
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), 1, n_splits);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 template<int format_k>
-static void launch_turbo_flash_attn_for_v(
+static void launch_turbo_flash_attn_d128_for_v(
         int format_v,
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
@@ -1017,13 +1603,105 @@ static void launch_turbo_flash_attn_for_v(
         float m1,
         uint32_t n_head_log2,
         float logit_softcap) {
-    if (format_v == 2) launch_turbo_flash_attn_direct<format_k, 2>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_v == 3) launch_turbo_flash_attn_direct<format_k, 3>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_v == 4) launch_turbo_flash_attn_direct<format_k, 4>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_v == 8) launch_turbo_flash_attn_direct<format_k, 8>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_v == 11) launch_turbo_flash_attn_direct<format_k, 11>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_v == 12) launch_turbo_flash_attn_direct<format_k, 12>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else launch_turbo_flash_attn_direct<format_k, 13>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    if (format_v == 2) launch_turbo_flash_attn_d128<format_k, 2>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    else if (format_v == 3) launch_turbo_flash_attn_d128<format_k, 3>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    else if (format_v == 4) launch_turbo_flash_attn_d128<format_k, 4>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    else if (format_v == 8) launch_turbo_flash_attn_d128<format_k, 8>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    else if (format_v == 11) launch_turbo_flash_attn_d128<format_k, 11>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    else if (format_v == 12) launch_turbo_flash_attn_d128<format_k, 12>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    else launch_turbo_flash_attn_d128<format_k, 13>(ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+}
+
+template<int format_k_t, int format_v_t>
+static void launch_turbo_flash_attn_multi_impl(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        int format_k_rt,
+        int format_v_rt,
+        float scale,
+        float max_bias,
+        float m0,
+        float m1,
+        uint32_t n_head_log2,
+        float logit_softcap) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    const int n_blk = int(q->ne[0] / GGML_TURBO_KV_BLOCK_ELEMENTS);
+    const int gqa_ratio = int(q->ne[2] / k->ne[2]);
+    const int g_max = (n_blk == 2) ? 2 : 1;
+    const int n_groups_per_kv = (gqa_ratio + g_max - 1) / g_max;
+    const int groups_y = int(k->ne[2] * n_groups_per_kv * q->ne[3]);
+    const int n_base_ctas = int(q->ne[1]) * groups_y;
+    const int n_splits = turbo_choose_splits(n_base_ctas, int(k->ne[1]));
+
+    ggml_cuda_pool_alloc<float>  partial_v(ctx.pool());
+    ggml_cuda_pool_alloc<float2> partial_ml(ctx.pool());
+    if (n_splits > 1) {
+        const size_t total_qh = size_t(q->ne[1]) * size_t(q->ne[2]) * size_t(q->ne[3]);
+        partial_v.alloc(total_qh * size_t(n_splits) * size_t(q->ne[0]));
+        partial_ml.alloc(total_qh * size_t(n_splits));
+    }
+
+    const dim3 blocks(int(q->ne[1]), groups_y, n_splits);
+    if (n_blk == 2) {
+        k_turbo_flash_attn_multi<format_k_t, format_v_t, 2, 2><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+            static_cast<const char *>(q->data),
+            static_cast<const char *>(k->data),
+            static_cast<const char *>(v->data),
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            static_cast<float *>(dst->data),
+            n_splits > 1 ? partial_v.get() : nullptr,
+            n_splits > 1 ? partial_ml.get() : nullptr,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            n_blk, format_k_rt, format_v_rt,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
+            int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
+            v->nb[1], v->nb[2], v->nb[3],
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            n_splits);
+    } else {
+        k_turbo_flash_attn_multi<format_k_t, format_v_t, 4, 1><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+            static_cast<const char *>(q->data),
+            static_cast<const char *>(k->data),
+            static_cast<const char *>(v->data),
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            static_cast<float *>(dst->data),
+            n_splits > 1 ? partial_v.get() : nullptr,
+            n_splits > 1 ? partial_ml.get() : nullptr,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            n_blk, format_k_rt, format_v_rt,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
+            int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
+            v->nb[1], v->nb[2], v->nb[3],
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            n_splits);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    if (n_splits > 1) {
+        const dim3 rblocks(int(q->ne[1]), int(q->ne[2] * q->ne[3]), n_blk);
+        const bool is_tcq_v = (format_v_t != 0 ? format_v_t : format_v_rt) > 8;
+        if (is_tcq_v) {
+            k_turbo_flash_attn_reduce<true><<<rblocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+                partial_v.get(), partial_ml.get(),
+                sinks ? static_cast<const float *>(sinks->data) : nullptr,
+                static_cast<float *>(dst->data),
+                int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), n_blk, n_splits);
+        } else {
+            k_turbo_flash_attn_reduce<false><<<rblocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+                partial_v.get(), partial_ml.get(),
+                sinks ? static_cast<const float *>(sinks->data) : nullptr,
+                static_cast<float *>(dst->data),
+                int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), n_blk, n_splits);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 void ggml_cuda_turbo_kv_flash_attn(
@@ -1045,11 +1723,28 @@ void ggml_cuda_turbo_kv_flash_attn(
 
     const int format_k = turbo_format_for_type(dst->src[1]->type);
     const int format_v = turbo_format_for_type(dst->src[2]->type);
-    if (format_k == 2) launch_turbo_flash_attn_for_v<2>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_k == 3) launch_turbo_flash_attn_for_v<3>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_k == 4) launch_turbo_flash_attn_for_v<4>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_k == 8) launch_turbo_flash_attn_for_v<8>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_k == 11) launch_turbo_flash_attn_for_v<11>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else if (format_k == 12) launch_turbo_flash_attn_for_v<12>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
-    else launch_turbo_flash_attn_for_v<13>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+
+    if (dst->src[0]->ne[0] == GGML_TURBO_KV_BLOCK_ELEMENTS) {
+        if (format_k == 2) launch_turbo_flash_attn_d128_for_v<2>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 3) launch_turbo_flash_attn_d128_for_v<3>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 4) launch_turbo_flash_attn_d128_for_v<4>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 8) launch_turbo_flash_attn_d128_for_v<8>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 11) launch_turbo_flash_attn_d128_for_v<11>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 12) launch_turbo_flash_attn_d128_for_v<12>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else launch_turbo_flash_attn_d128_for_v<13>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        return;
+    }
+
+    // Multi-block head dimensions (D = 256, 384, 512): specialized matched pairs + generic mixed fallback.
+    if (format_k == format_v) {
+        if (format_k == 2)       launch_turbo_flash_attn_multi_impl<2, 2>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 3)  launch_turbo_flash_attn_multi_impl<3, 3>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 4)  launch_turbo_flash_attn_multi_impl<4, 4>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 8)  launch_turbo_flash_attn_multi_impl<8, 8>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 11) launch_turbo_flash_attn_multi_impl<11, 11>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else if (format_k == 12) launch_turbo_flash_attn_multi_impl<12, 12>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        else                     launch_turbo_flash_attn_multi_impl<13, 13>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    } else {
+        launch_turbo_flash_attn_multi_impl<0, 0>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+    }
 }

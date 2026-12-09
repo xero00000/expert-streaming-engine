@@ -56,13 +56,13 @@ void check_flash_attention(
         ggml_type type_v,
         ggml_turbo_kv_format format_v,
         const char * name,
-        int64_t logical_width) {
-    constexpr int64_t storage_width = GGML_TURBO_KV_BLOCK_ELEMENTS;
-    constexpr int64_t key_rows = 256;
+        int64_t logical_width,
+        int64_t key_rows = 256,
+        int64_t query_heads = 2) {
+    const int64_t storage_width = GGML_PAD(logical_width, GGML_TURBO_KV_BLOCK_ELEMENTS);
     constexpr int64_t query_rows = 2;
-    constexpr int64_t query_heads = 2;
     constexpr int64_t mask_rows = GGML_PAD(query_rows, GGML_KQ_MASK_PAD);
-    require(logical_width > 0 && logical_width <= storage_width, std::string(name) + ": logical head width");
+    require(logical_width > 0 && storage_width <= 4 * GGML_TURBO_KV_BLOCK_ELEMENTS, std::string(name) + ": logical head width");
     const float scale = 1.0f / std::sqrt(float(logical_width));
     const float softcap = 4.0f;
 
@@ -85,8 +85,11 @@ void check_flash_attention(
     }
     std::vector<float> mask_f32(key_rows * mask_rows, 0.0f);
     for (int64_t query = 0; query < query_rows; ++query) {
+        const int64_t valid_end = key_rows >= 512 ? (key_rows - 200 + query) : key_rows;
         for (int64_t key = 0; key < key_rows; ++key) {
-            mask_f32[query * key_rows + key] = -0.015f * float((key + 3 * query) % 17);
+            mask_f32[query * key_rows + key] = key < valid_end
+                ? -0.015f * float((key + 3 * query) % 17)
+                : -INFINITY;
         }
     }
     std::vector<ggml_fp16_t> mask_f16(mask_f32.size());
@@ -110,23 +113,28 @@ void check_flash_attention(
             std::string(name) + ": CPU value decode");
 
     std::vector<float> expected(logical_width * query_rows * query_heads);
+    std::vector<float> logits(key_rows);
     for (int64_t head = 0; head < query_heads; ++head) {
         for (int64_t query = 0; query < query_rows; ++query) {
-            float logits[key_rows];
             float max_logit = -INFINITY;
             for (int64_t key = 0; key < key_rows; ++key) {
+                const float m_val = ggml_fp16_to_fp32(mask_f16[query * key_rows + key]);
+                if (std::isinf(m_val) && m_val < 0.0f) {
+                    logits[key] = -INFINITY;
+                    continue;
+                }
                 float dot = 0.0f;
                 for (int64_t column = 0; column < logical_width; ++column) {
                     dot += queries[head * logical_width * query_rows + query * logical_width + column] *
                         decoded_keys[key * storage_width + column];
                 }
                 const float capped = softcap * std::tanh(dot * scale / softcap);
-                logits[key] = capped + ggml_fp16_to_fp32(mask_f16[query * key_rows + key]);
+                logits[key] = capped + m_val;
                 max_logit = std::max(max_logit, logits[key]);
             }
             float denominator = 0.0f;
             for (float & logit : logits) {
-                logit = std::exp(logit - max_logit);
+                logit = std::isfinite(logit) ? std::exp(logit - max_logit) : 0.0f;
                 denominator += logit;
             }
             for (int64_t column = 0; column < logical_width; ++column) {
@@ -365,6 +373,35 @@ int main() {
             check_flash_attention(device,
                     spec.type, spec.format, spec.type, spec.format, spec.name, 96);
         }
+        // Multi-block head dimensions (D=256 Qwen3.5/3.8/Qwen4, D=512 Gemma-4) + FlashDecoding Split-K + -inf mask skip + GQA=6
+        check_flash_attention(device,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo4_0-splitk-gqa6", 128, 1024, 6);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-splitk-gqa6", 128, 1024, 6);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo4_0-d256-splitk", 256, 1024, 6);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-d256-splitk", 256, 1024, 6);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo3_tcq-K/turbo4_0-V-d256-splitk", 256, 1024, 3);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo4_0-d512-splitk", 512, 1024, 4);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-d512-splitk", 512, 1024, 4);
     }
     std::cout << "PASS: native CUDA fixed/TCQ Turbo row codecs and direct Flash Attention reads\n";
     return 0;

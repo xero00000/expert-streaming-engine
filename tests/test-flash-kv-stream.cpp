@@ -1006,17 +1006,21 @@ int main() {
         }
     }
 
-    // 2. Phase 4 pinned RAM streaming parity cases
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-F16" });
-    run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0, 6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-Q4_0" });
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  2, 1, 512, 256, 2, 4,  0, 0, "2L-1slot-F16-D256" });
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8, 32, 0, "6L-2slot-SWA32-F16" });
+    // 2. Phase 4 pinned RAM streaming parity cases (including TurboKV x FlashKV synergy!)
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,        6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-F16" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0,       6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-Q4_0" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_TURBO4_0,   6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-TURBO4_0" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_TURBO3_TCQ, 6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-TURBO3_TCQ" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,        2, 1, 512, 256, 2, 4,  0, 0, "2L-1slot-F16-D256" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_TURBO4_0,   2, 1, 512, 256, 2, 4,  0, 0, "2L-1slot-TURBO4_0-D256" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,        6, 2, 512, 128, 4, 8, 32, 0, "6L-2slot-SWA32-F16" });
 
-    // 3. Phase 5A NVMe 3-stage pipeline parity cases (3-slot & 2-slot host rings, sub-4KiB rows, Q4_0, SWA)
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-F16-1KiBrow" });
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, 2, "6L-NVMe2-F16-1KiBrow" });
-    run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0, 6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-Q4_0" });
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8, 32, 3, "6L-NVMe3-SWA32-F16" });
+    // 3. Phase 5A NVMe 3-stage pipeline parity cases (3-slot & 2-slot host rings, sub-4KiB rows, Q4_0, Turbo4, SWA)
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,        6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-F16-1KiBrow" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,        6, 2, 512, 128, 4, 8,  0, 2, "6L-NVMe2-F16-1KiBrow" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0,       6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-Q4_0" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_TURBO4_0,   6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-TURBO4_0" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,        6, 2, 512, 128, 4, 8, 32, 3, "6L-NVMe3-SWA32-F16" });
 
     // 4. Phase 5B Sparse Top-K CUDA parity + needle recall + page-boundary D2H writeback parity
     run_sparse_cuda_parity_case(best_dev);

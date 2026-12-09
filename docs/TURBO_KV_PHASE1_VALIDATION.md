@@ -111,3 +111,47 @@ test-turbo-kv-quality Qwen3-4B-Q4_K_M.gguf
 For architecture isolation, set `CUDA_VISIBLE_DEVICES` before the CUDA and
 quality executables. Set `ESE_TURBO_CUDA_DEVICE` when multiple devices remain
 visible.
+
+## Phase 2 CUDA Kernel Optimization (`v0.5.0`)
+
+`ggml/src/ggml-cuda/turbo-kv.cu` was upgraded to eliminate the scalar-reference
+bottlenecks measured in Phase 1 while keeping 100% bit-exact encoded parity with
+the CPU reference (`memcmp == 0` across all 7 formats) and `< 2.1e-6` attention
+error across both Turing (`sm_75`) and Ampere (`sm_86`):
+
+- **Coalesced transposed rotation tables** (`d_turbo_rotation_forward_T`,
+  `d_turbo_rotation_inverse_T`) and **7-step `O(D log D)` shared-memory FWHT**
+  for TCQ formats (`turbo1_tcq`, `turbo2_tcq`, `turbo3_tcq`).
+- **128-thread parallel block quantization** (`k_turbo_set_rows`), ping-pong
+  Viterbi DP (`k_turbo_tcq_set_rows`), and **4-block tiled FP16 dequantization**
+  (`k_turbo_dequantize_f16`).
+- **Zero-barrier warp-parallel, GQA-shared, FlashDecoding Split-K direct Flash
+  Attention** with shared-memory codebooks (eliminating `__constant__` cache
+  serialization), instant `-inf` mask skipping, and native support for
+  **`D = 128, 256, 384, 512`** (covering Qwen3.5/3.8/Qwen4 `D = 256` and
+  Gemma-4 `D = 512`).
+- **TurboKV × FlashKV live streaming synergy** verified bit-exact in
+  `test-flash-kv-stream` (`6L-2slot-TURBO4_0`, `6L-2slot-TURBO3_TCQ`,
+  `2L-1slot-TURBO4_0-D256`, and `6L-NVMe3-TURBO4_0`), delivering 3.88×–4.92×
+  lower PCIe/RAM/NVMe KV traffic than F16.
+
+Isolated RTX 3080 (`sm_86`) kernel micro-benchmarks (`before` → `after`):
+
+| Operation | Phase 1 | `v0.5.0` | Speedup |
+| --- | ---: | ---: | ---: |
+| Quantize `turbo4_0` (`D=128, Hkv=8, T=512`) | 1.168 ms | 0.063 ms | 18.5× |
+| Quantize `turbo8_0` (`D=128, Hkv=8, T=512`) | 1.226 ms | 0.109 ms | 11.2× |
+| Quantize `turbo3_tcq` (`D=128, Hkv=8, T=512`) | 6.415 ms | 2.414 ms | 2.66× |
+| Decode FA `D=128`, 16K (`turbo4_0` vs `f16` 0.157 ms) | 9.928 ms | 0.185 ms | 53.7× |
+| Decode FA `D=128`, 16K (`turbo3_tcq`) | 9.714 ms | 0.191 ms | 50.9× |
+| Decode FA `D=256`, 16K (`turbo4_0`, Qwen3.5/3.8) | 38.684 ms | 0.371 ms | 104.3× |
+| Decode FA `D=256`, 16K (`turbo3_tcq`, Qwen3.5/3.8) | 9.615 ms | 0.298 ms | 32.3× |
+| Prefill FA `D=128`, `512×4K` (`turbo4_0` vs `f16` 0.606 ms) | 10.154 ms | 0.942 ms | 10.8× |
+
+End-to-end `test-turbo-kv-quality` decode throughput improved from ~18–20% of
+F16 in Phase 1 to **82–91% of F16** on Turing and Ampere (`Qwen3-4B-MoE` Ampere:
+`turbo4` `67.5 tok/s` vs `f16` `74.6 tok/s`, prompt `268.8 tok/s` vs `f16`
+`147.7 tok/s`; `Qwen2.5-0.5B` Turing: `turbo4` `168.3 tok/s` vs `q8_0`
+`204.8 tok/s`, prompt `964.2 tok/s` vs `q8_0` `813.3 tok/s`). Internal CLI
+gating (`tests/test_turbo_kv_visibility.py`) remains intentionally preserved
+until model-specific VBR quality budgets are finalized.
