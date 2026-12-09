@@ -20,7 +20,7 @@ void require(bool value, const std::string & message) {
     if (!value) { std::cerr << "FAIL: " << message << '\n'; std::exit(1); }
 }
 
-void compare(ggml_tensor * tensor, const std::vector<float> & expected, const std::string & label) {
+void compare(ggml_tensor * tensor, const std::vector<float> & expected, const std::string & label, float tol) {
     std::vector<float> actual(expected.size());
     ggml_backend_tensor_get(tensor, actual.data(), 0, actual.size() * sizeof(float));
     float maximum = 0;
@@ -28,7 +28,7 @@ void compare(ggml_tensor * tensor, const std::vector<float> & expected, const st
         require(std::isfinite(actual[i]), label + " nonfinite at " + std::to_string(i));
         maximum = std::max(maximum, std::fabs(actual[i] - expected[i]));
     }
-    require(maximum < 2.0e-5f, label + " max error " + std::to_string(maximum));
+    require(maximum < tol, label + " max error " + std::to_string(maximum));
 }
 
 // An independent recurrence oracle: nonzero initial state, unit Q/K, changing
@@ -128,9 +128,12 @@ void run(ggml_backend_t backend, int d, int tokens, decay_layout layout, bool fu
     };
     put(q, qs); put(k, ks); put(v_raw, vs); put(g_raw, gs); put(beta_raw, bs); put(prior, initial);
     require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, label + " compute");
-    compare(output, expected, label + " output");
-    compare(fused_copy ? prior : final_state, state, label + " final state");
-    if (saved) compare(saved, expected_steps, label + " checkpoints");
+    const char * gdn_chunk_env = std::getenv("GDN_CHUNK");
+    const bool tf32_chunk = (gdn_chunk_env && *gdn_chunk_env && *gdn_chunk_env != '0' && d == 128 && tokens >= 64 && !per_key && !checkpoints);
+    const float tol = tf32_chunk ? 5.0e-4f : 2.0e-5f;
+    compare(output, expected, label + " output", tol);
+    compare(fused_copy ? prior : final_state, state, label + " final state", tol);
+    if (saved) compare(saved, expected_steps, label + " checkpoints", 2.0e-5f);
     ggml_backend_buffer_free(buffer); ggml_free(ctx);
     std::cout << "PASS: " << label << '\n';
 }

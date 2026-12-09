@@ -1,6 +1,5 @@
 #include "common.cuh"
 #include "delta-net.cuh"
-#include "solve_tri.cuh"
 #include "ggml-cuda/common.cuh"
 
 #include <mma.h>
@@ -20,16 +19,9 @@
 #define GGML_CUDA_CC_IS_MTHREADS(cc) false
 #endif
 
-static constexpr int WM = 16, WN = 16, WK = 8;
-
-// Turing (sm_75, the RTX 2080 SUPER added 2026-07-19) lacks the m16n16k8 TF32
-// WMMA fragments the chunked GDN prefill helpers below require. That path is
-// DORMANT on ik — delta-net.cu gates the chunked launch on cc>=800 and it is
-// off unless GDN_CHUNK=1 — so on the sm_75 device pass these bodies compile out
-// to empty stubs: valid __global__ symbols that are simply never launched.
-// Ampere and the host pass keep the real code unchanged.
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
 #define GDN_WMMA_AVAILABLE 1
+static constexpr int WM = 16, WN = 16, WK = 8;
 #else
 #define GDN_WMMA_AVAILABLE 0
 #endif
@@ -297,24 +289,32 @@ static void launch_gated_delta_net(
     }
 }
 
-//TODO: optimize
+// Warp-parallel Hillis-Steele inclusive prefix sum for CS=64 (32 threads, 2 elements/lane).
 template<size_t CS>
-static __global__ void cumsum_kernel_cuda(float * g_cs, const float * g,
+static __global__ void cumsum_kernel_cuda(float * __restrict__ g_cs, const float * __restrict__ g,
         const int64_t nb1, const int64_t nb2, const int64_t nb3,
         const int64_t ng1, const int64_t ng2, const int64_t ng3) {
-
+    static_assert(CS == 64, "cumsum_kernel_cuda expects CS == 64");
     const int head_idx  = blockIdx.x;
     const int chunk_idx = blockIdx.y;
     const int seq_idx   = blockIdx.z;
+    const int lane      = threadIdx.x;
 
     g    += head_idx * nb1 + (chunk_idx * CS) * nb2 + seq_idx * nb3;
     g_cs += head_idx * ng1 + (chunk_idx * CS) * ng2 + seq_idx * ng3;
 
-    //TODO: optimize
-    g_cs[0] = g[0];
-    for (size_t i = 1 ; i < CS; ++i) {
-        g_cs[i] = g_cs[i-1] + g[i * nb2];
+    const float a = g[(2 * lane)     * nb2];
+    const float b = g[(2 * lane + 1) * nb2];
+    float p = a + b;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float v = __shfl_up_sync(0xffffffff, p, off);
+        if (lane >= off) p += v;
     }
+    const float prev_raw = __shfl_up_sync(0xffffffff, p, 1);
+    const float prev     = lane > 0 ? prev_raw : 0.0f;
+    g_cs[2 * lane]     = prev + a;
+    g_cs[2 * lane + 1] = p;
 }
 
 template<size_t CS, size_t S_v>
@@ -427,38 +427,41 @@ static __global__ void compute_kkt_cuda(float * Akk, float * Akq, const float * 
 #endif // GDN_WMMA_AVAILABLE (compute_kkt_cuda)
 }
 
+// Fused in-place unit-lower-triangular inversion: Akk <- (I + strictly_lower(Akk))^{-1}.
+// Replaces prepare_solve_tri_cuda + ggml_cuda_solve_tri + add_identity_cuda and eliminates
+// the two CS*CS*n_batches temporary global buffers (lhs, rhs).
 template<size_t CS>
-static __global__ void prepare_solve_tri_cuda(const float * A, float * lhs, float * rhs) {
-    const int64_t offset = (int64_t)blockIdx.x * CS * CS;
-    const float * A_b   = A   + offset;
-    float *       lhs_b = lhs + offset;
-    float *       rhs_b = rhs + offset;
+static __global__ void invert_unit_lower_tri_cuda(float * __restrict__ Akk) {
+    static_assert(CS == 64, "invert_unit_lower_tri_cuda expects CS == 64");
+    float * A = Akk + (int64_t)blockIdx.x * CS * CS;
+    const int col = threadIdx.x; // 0..63
 
-    for (int idx = threadIdx.x; idx < CS * CS; idx += blockDim.x) {
-        const int i = idx % CS;  // row
-        const int j = idx / CS;  // col
-        const float val = A_b[idx];
+    __shared__ float sM[CS][CS + 1];
+    __shared__ float sRow[CS];
 
-        if (i < j) {
-            lhs_b[idx] = val;
-            rhs_b[idx] = -val;
-        } else if (i == j) {
-            lhs_b[idx] = 1.0f;
-            rhs_b[idx] = 0.0f;
-        } else {
-            lhs_b[idx] = 0.0f;
-            rhs_b[idx] = 0.0f;
-        }
+#pragma unroll
+    for (int r = 0; r < (int)CS; ++r) {
+        sM[r][col] = (col < r) ? A[r * (int)CS + col] : ((col == r) ? 1.0f : 0.0f);
     }
-}
+    __syncthreads();
 
-template<size_t CS>
-static __global__ void add_identity_cuda(float * X) {
-    const int64_t offset = (int64_t)blockIdx.x * CS * CS;
-    float * X_b = X + offset;
-    const int tid = threadIdx.x;
-    if (tid < CS) {
-        X_b[tid + tid * CS] += 1.0f;
+    const int k_start = col & ~31;
+    for (int row = 1; row < (int)CS; ++row) {
+        sRow[col] = (col < row) ? sM[row][col] : 0.0f;
+        __syncthreads();
+        if (col < row) {
+            float acc = 0.0f;
+            for (int k = k_start; k < row; ++k) {
+                acc = fmaf(sRow[k], sM[k][col], acc);
+            }
+            sM[row][col] = -acc;
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < (int)CS; ++r) {
+        A[r * (int)CS + col] = sM[r][col];
     }
 }
 
@@ -536,17 +539,22 @@ static __global__ void compute_wu_cuda(
         dot_mma<S_v, CS, CS, row_major, col_major>(s_buf, KP, A_s, CS, acc, tiles, n_tiles);
 
         constexpr int tn_dim = CS / WN;
+        __syncthreads();
 #pragma unroll
         for (int tt = 0; tt < n_tiles; tt++) {
             const int tm = tiles[tt] / tn_dim;
             const int tn = tiles[tt] % tn_dim;
-            store_matrix_sync(k_cd + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
+            store_matrix_sync(s_buf + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
         }
         __syncthreads();
-        // 2026-05-26: clamp k_cd to prevent inf/NaN cascading into downstream GEMMs.
-        for (int i = tid; i < (int)CS * (int)S_v; i += blockDim.x) {
-            float val = k_cd[i];
-            k_cd[i] = isfinite(val) ? fminf(fmaxf(val, -1e6f), 1e6f) : 0.0f;
+        // Clamp in shared memory and write coalesced float4 to global k_cd ONCE (no DRAM round-trip).
+        for (int i = tid; i < (int)(CS * S_v) / 4; i += blockDim.x) {
+            float4 v4 = reinterpret_cast<const float4 *>(s_buf)[i];
+            v4.x = isfinite(v4.x) ? fminf(fmaxf(v4.x, -1e6f), 1e6f) : 0.0f;
+            v4.y = isfinite(v4.y) ? fminf(fmaxf(v4.y, -1e6f), 1e6f) : 0.0f;
+            v4.z = isfinite(v4.z) ? fminf(fmaxf(v4.z, -1e6f), 1e6f) : 0.0f;
+            v4.w = isfinite(v4.w) ? fminf(fmaxf(v4.w, -1e6f), 1e6f) : 0.0f;
+            reinterpret_cast<float4 *>(k_cd)[i] = v4;
         }
         __syncthreads();
 
@@ -560,17 +568,21 @@ static __global__ void compute_wu_cuda(
         dot_init<S_v, CS, NW>(warp_id, acc, tiles, n_tiles);
         dot_mma<S_v, CS, CS, row_major, col_major>(s_buf, KP, A_s, CS, acc, tiles, n_tiles);
 
+        __syncthreads();
 #pragma unroll
         for (int tt = 0; tt < n_tiles; tt++) {
             const int tm = tiles[tt] / tn_dim;
             const int tn = tiles[tt] % tn_dim;
-            store_matrix_sync(v_new + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
+            store_matrix_sync(s_buf + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
         }
         __syncthreads();
-        // 2026-05-26: clamp v_new to prevent inf/NaN from propagating.
-        for (int i = tid; i < (int)CS * (int)S_v; i += blockDim.x) {
-            float val = v_new[i];
-            v_new[i] = isfinite(val) ? fminf(fmaxf(val, -1e6f), 1e6f) : 0.0f;
+        for (int i = tid; i < (int)(CS * S_v) / 4; i += blockDim.x) {
+            float4 v4 = reinterpret_cast<const float4 *>(s_buf)[i];
+            v4.x = isfinite(v4.x) ? fminf(fmaxf(v4.x, -1e6f), 1e6f) : 0.0f;
+            v4.y = isfinite(v4.y) ? fminf(fmaxf(v4.y, -1e6f), 1e6f) : 0.0f;
+            v4.z = isfinite(v4.z) ? fminf(fmaxf(v4.z, -1e6f), 1e6f) : 0.0f;
+            v4.w = isfinite(v4.w) ? fminf(fmaxf(v4.w, -1e6f), 1e6f) : 0.0f;
+            reinterpret_cast<float4 *>(v_new)[i] = v4;
         }
     }
 #endif // GDN_WMMA_AVAILABLE (compute_wu_cuda)
@@ -977,7 +989,7 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     {
         dim3 grid(H, n_chunks, n_seqs);
-        cumsum_kernel_cuda<CS><<<grid, 1, 0, ctx.stream()>>>(
+        cumsum_kernel_cuda<CS><<<grid, 32, 0, ctx.stream()>>>(
             gate_csum.get(), g_d, sg1, sg2, sg3, ng1, ng2, ng3);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -999,27 +1011,11 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // Triangular solve: compute (I + L)^{-1} where L = strictly_lower(kb). TODO: Fuse into a kernel which computes (I + A)^-1 directly
+    // Fused in-place triangular inversion: Akk <- (I + strictly_lower(Akk))^{-1} in shared memory
+    // (1 kernel launch, 0 extra global pool buffers).
     {
         const int64_t n_batches = n_chunks * H * n_seqs;
-        ggml_cuda_pool_alloc<float> lhs(ctx.pool(), CS * CS * n_batches);
-        ggml_cuda_pool_alloc<float> rhs(ctx.pool(), CS * CS * n_batches);
-
-        // Split Akk into lhs (I + L) and rhs (-L)
-        prepare_solve_tri_cuda<CS><<<n_batches, 256, 0, ctx.stream()>>>(
-            Akk.get(), lhs.get(), rhs.get());
-        CUDA_CHECK(cudaGetLastError());
-
-        // Solve
-        const size_t bs = CS * CS;
-        ggml_cuda_solve_tri(ctx, lhs.get(), rhs.get(), Akk.get(), CS, CS,
-            n_batches, 1,
-            bs, bs * n_batches,
-            bs, bs * n_batches,
-            bs, bs * n_batches);
-
-        // Add identity: result = Akk + I = (I+L)^{-1}
-        add_identity_cuda<CS><<<n_batches, CS, 0, ctx.stream()>>>(Akk.get());
+        invert_unit_lower_tri_cuda<CS><<<n_batches, CS, 0, ctx.stream()>>>(Akk.get());
         CUDA_CHECK(cudaGetLastError());
     }
 
