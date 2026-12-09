@@ -6,6 +6,53 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+### Added
+
+- **ESE FlashKV Phase 5A — NVMe-Backed Live KV Streaming** (`--flash-kv-host-mib`,
+  launcher `--flash-kv-host SIZE`):
+  - Single-owner `io_uring O_DIRECT NOCOW` NVMe swap ring (`src/llama-flash-kv-nvme-stream.*`)
+    with 2- or 3-slot CUDA-pinned 4 KiB-aligned host ring, exact sub-4 KiB sector
+    preservation, SWA-windowed NVMe reads, defrag/prefix-cache interop, and automatic
+    swap-file cleanup.
+  - On single RTX 3080 10 GB (`Gemma-4-26B`, 32K `f16` KV = `7,040 MiB`, 10.9K prompt):
+    cuts KV VRAM **13.75×** (`512 MiB`) and host RAM **9.17×** (`768 MiB` all-NVMe)
+    with **100% bit-exact** parity against RAM-only streaming.
+- **ESE FlashKV Phase 5B — Opt-In Sparse Top-K Page Streaming** (`--flash-kv-sparse`,
+  `--flash-kv-top-k-pages N`):
+  - Variance-damped Quest-style per-page K min/max descriptor index (`16 tok/page`,
+    `src/llama-flash-kv-sparse.*`) with runtime-dispatched AVX2+FMA+F16C scoring
+    (42.7× faster descriptor updates than scalar; portable scalar fallback) and
+    sharpness-ordered round-robin per-head Top-R page union.
+  - Achieves **100% 23.3K NIAH recall** on `Qwen3.8-27B` with **11.37×** PCIe reduction
+    and **5.78× faster decode** (`1.31 → 7.57 tok/s`), and **100% 21.8K NIAH recall** on
+    `Gemma-4-26B` (`D=512`, **10.67×** PCIe reduction on global layers).
+- **Launcher Auto-Planning & ESE Studio FlashKV UI** (`tools/ese.py`,
+  `studio/src/flash-kv.ts`, `studio/src/App.tsx`):
+  - Automatic `--flash-kv-vram-mib` / `--flash-kv-host-mib` overflow planning in `ese`
+    plus full Settings UI controls and live CLI flag preview in ESE Studio.
+- **TurboKV × FlashKV Live Streaming Synergy** (`tests/test-flash-kv-stream.cpp`):
+  - Verified bit-exact live RAM and NVMe streaming for `turbo4_0`, `turbo3_tcq`, and
+    `D=256` `turbo4_0` KV caches (3.88×–4.92× lower PCIe/RAM/NVMe traffic than F16).
+
+### Changed
+
+- **Native TurboKV CUDA Kernels (`ggml/src/ggml-cuda/turbo-kv.cu`) — 18×–104× Speedup**:
+  - Added coalesced transposed rotation tables, 7-step `O(D log D)` shared-memory FWHT
+    for TCQ formats, 128-thread parallel block quantization, ping-pong Viterbi DP,
+    4-block tiled FP16 dequantization, and zero-barrier warp-parallel, GQA-shared,
+    FlashDecoding Split-K direct Flash Attention with shared-memory codebooks and native
+    `D = 128, 256, 384, 512` support (bit-exact `memcmp == 0` encode parity and
+    `< 2.1e-6` attention parity across Turing and Ampere; end-to-end decode rises from
+    ~18–20% to 82–91% of F16).
+- **Chunked CUDA Gated DeltaNet (`ggml/src/ggml-cuda/delta-net-chunk.cu`) — +23% Speedup**:
+  - Fused the 3-kernel + 2-buffer triangular solve into a single in-place shared-memory
+    `invert_unit_lower_tri_cuda<64>`, added warp-parallel `cumsum`, and eliminated two
+    redundant DRAM clamping round-trips in `compute_wu_cuda` (`16.59 → 13.50 ms` at
+    `T=4096`; remains opt-in via `GDN_CHUNK=1` since FP32 tiled stays 3.5× faster on
+    consumer Ampere).
+
 ## [0.4.0] - 2026-12-08
 
 ### Added
