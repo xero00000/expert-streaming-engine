@@ -102,6 +102,8 @@ struct llama_kv_cell {
 };
 
 // ring-buffer of cached KV data
+struct ggml_cuda_flash_kv_sparse_cache;
+
 struct llama_kv_cache {
     // the FA kernels require padding to avoid extra runtime boundary checks
     static uint32_t get_padding(bool flash_attn) { return flash_attn ? 256u : 32u; }
@@ -199,6 +201,14 @@ struct llama_kv_cache {
         std::vector<uint8_t> layer_nvme;   // 1 if streamed layer is backed by NVMe swap ring
         std::vector<struct ggml_tensor *> k_l;
         std::vector<struct ggml_tensor *> v_l;
+        // Phase 6: compact per-layer resident sparse VRAM caches (top_k_pages * page_tokens rows).
+        std::vector<struct ggml_tensor *> sparse_k_l;
+        std::vector<struct ggml_tensor *> sparse_v_l;
+        uint32_t sparse_rows = 0;
+        uint32_t sparse_pool_pages = 0;
+        struct ggml_cuda_flash_kv_sparse_cache * gpu_sparse = nullptr;
+        void (*gpu_sparse_destroy)(struct ggml_cuda_flash_kv_sparse_cache *) = nullptr;
+        uint64_t gpu_sparse_vram_bytes = 0;
         std::unique_ptr<llama_flash_kv::nvme_live_streamer> nvme;
         std::unique_ptr<llama_flash_kv::sparse_page_index> sparse;
         uint32_t n_streamed_layers  = 0;
@@ -212,6 +222,19 @@ struct llama_kv_cache {
     bool has_streamed_layers() const { return stream.active; }
 
     bool has_nvme_streamed_layers() const { return stream.active && stream.nvme != nullptr && stream.n_nvme_layers > 0; }
+
+    bool has_gpu_sparse(int il) const {
+        return stream.active && stream.gpu_sparse != nullptr && stream.sparse_rows > 0 &&
+               il >= 0 && (size_t) il < stream.sparse_k_l.size() && stream.sparse_k_l[il] != nullptr;
+    }
+
+    struct ggml_tensor * sparse_k(int il) const {
+        return has_gpu_sparse(il) ? stream.sparse_k_l[il] : nullptr;
+    }
+
+    struct ggml_tensor * sparse_v(int il) const {
+        return has_gpu_sparse(il) && (size_t) il < stream.sparse_v_l.size() ? stream.sparse_v_l[il] : nullptr;
+    }
 
     bool is_streamed(int il) const {
         return stream.active && il >= 0 && (size_t) il < stream.layer_device.size() && stream.layer_device[il] >= 0;
@@ -441,6 +464,10 @@ struct llama_kv_cache {
     bool per_step_restore(const llama_model & model, ggml_backend_sched_t sched, int step);
 
     ~llama_kv_cache() {
+        if (stream.gpu_sparse && stream.gpu_sparse_destroy) {
+            stream.gpu_sparse_destroy(stream.gpu_sparse);
+            stream.gpu_sparse = nullptr;
+        }
         for (struct ggml_context * ctx : ctxs) {
             ggml_free(ctx);
         }
@@ -875,6 +902,9 @@ struct llama_context {
     struct ggml_tensor * inp_KQ_mask_flash_kv_sparse = nullptr; // F16/F32 [sparse_n_kv, pad(1)]
     int32_t flash_kv_sparse_valid_end = 0;
     int32_t flash_kv_sparse_prefix_checked = -1; // -1 unchecked, 0 invalid, 1 contiguous single-seq
+    bool flash_kv_sparse_mask_initialized = false;
+    std::vector<ggml_fp16_t> flash_kv_sparse_mask_f16;
+    std::vector<float> flash_kv_sparse_mask_f32;
     struct ggml_tensor * inp_K_shift = nullptr;     // I32 [kv_size]
     struct ggml_tensor * inp_mean = nullptr;        // F32 [n_batch, n_batch]
     struct ggml_tensor * inp_cls = nullptr;         // I32 [n_batch]

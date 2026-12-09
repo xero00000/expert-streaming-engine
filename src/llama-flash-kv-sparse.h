@@ -84,6 +84,14 @@ public:
     // Synchronously rebuild descriptors for [row_start .. row_start + n_rows) (e.g. after Phase 3 restore or defrag).
     void rebuild_rows(int32_t layer_idx, const void * host_k, uint32_t row_start, uint32_t n_rows);
 
+    // Read-only view of CPU-side descriptors for uploading to Phase 6 GPU-resident cache after rebuild.
+    bool get_layer_descriptors(
+            int32_t layer_idx,
+            const ggml_fp16_t ** out_k_min,
+            const ggml_fp16_t ** out_k_max,
+            const uint8_t ** out_page_valid,
+            uint32_t * out_n_pages) const;
+
     // C-ABI callbacks for ggml_flash_kv_layer_step.
     static void c_on_d2h_done(void * user_data, int32_t step_idx);
     static void c_select_sparse(

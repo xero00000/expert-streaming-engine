@@ -605,7 +605,10 @@ struct llm_build_context {
          ggml_tensor * v_cur,
          int32_t   n_tokens,
          int32_t   kv_head,
-         const llm_build_cb & cb, int64_t il);
+         const llm_build_cb & cb, int64_t il,
+         ggml_tensor * k_dst_override = nullptr,
+         ggml_tensor * v_dst_override = nullptr,
+         int64_t       v_cap_rows_override = 0);
 
     static struct ggml_tensor * llm_build_kv(ggml_context * ctx, llama_context & lctx,
        const llama_kv_cache & kv,

@@ -4,6 +4,9 @@
 #include "ggml-backend.h"
 
 struct ggml_flash_kv_layer_step;
+struct ggml_cuda_flash_kv_sparse_cache;
+struct ggml_cuda_flash_kv_sparse_layer_desc;
+struct ggml_cuda_flash_kv_sparse_stats;
 
 #ifdef GGML_USE_HIPBLAS
 #define GGML_CUDA_NAME "ROCm"
@@ -69,6 +72,34 @@ GGML_API GGML_CALL void ggml_backend_cuda_set_flash_kv_plan(
         ggml_backend_t backend,
         const struct ggml_flash_kv_layer_step * steps,
         int n_steps);
+
+// ESE FlashKV Phase 6: GPU-resident sparse KV page cache (UVA miss gather + CUDA Graph safe).
+// Returns NULL if UVA pinned-host mapping is unavailable (caller falls back to Phase 5B).
+GGML_API GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sparse_create(
+        const struct ggml_cuda_flash_kv_sparse_layer_desc * layers,
+        int n_layers);
+
+GGML_API GGML_CALL void ggml_backend_cuda_flash_kv_sparse_destroy(
+        struct ggml_cuda_flash_kv_sparse_cache * cache);
+
+GGML_API GGML_CALL void ggml_backend_cuda_flash_kv_sparse_clear(
+        struct ggml_cuda_flash_kv_sparse_cache * cache);
+
+GGML_API GGML_CALL void ggml_backend_cuda_flash_kv_sparse_invalidate_vram(
+        struct ggml_cuda_flash_kv_sparse_cache * cache,
+        int32_t layer_idx);
+
+GGML_API GGML_CALL void ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
+        struct ggml_cuda_flash_kv_sparse_cache * cache,
+        int32_t layer_idx,
+        const void * k_min_f16,
+        const void * k_max_f16,
+        const uint8_t * page_valid,
+        uint32_t n_pages);
+
+GGML_API GGML_CALL void ggml_backend_cuda_flash_kv_sparse_get_stats(
+        const struct ggml_cuda_flash_kv_sparse_cache * cache,
+        struct ggml_cuda_flash_kv_sparse_stats * out_stats);
 
 #ifdef  __cplusplus
 }

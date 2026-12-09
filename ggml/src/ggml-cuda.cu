@@ -88,6 +88,7 @@ static void ggml_cuda_flash_kv_destroy_state(ggml_backend_cuda_context * ctx);
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/tsembd.cuh"
+#include "ggml-cuda/flash-kv-sparse.cuh"
 #include "ggml-cuda/turbo-kv.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
@@ -2085,7 +2086,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
         }
     }
 
-    cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
+    cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (err != cudaSuccess) {
+        cudaGetLastError(); // clear and retry without Mapped flag on restricted hosts
+        err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
+    }
     if (err != cudaSuccess) {
         cudaGetLastError(); // clear the error
         GGML_CUDA_LOG_WARN("%s: cudaHostRegister of %.2f MiB failed: %s\n", __func__,
@@ -8562,6 +8567,7 @@ struct ggml_cuda_flash_kv_state {
     size_t next_prime = 0;
     bool   step_waited = false;
     bool   step_d2h_waited = false;
+    bool   step_desc_updated = false;
     bool   primed      = false;
     bool   slot_busy[2]         = { false, false };
     bool   d2h_slot_recorded[2] = { false, false };
@@ -8754,6 +8760,12 @@ static void ggml_cuda_flash_kv_try_prime(
         cudaStream_t copy_stream) {
     while (fk->next_prime < fk->steps.size()) {
         ggml_flash_kv_layer_step & cand = fk->steps[fk->next_prime];
+        if (cand.gpu_sparse_cache != nullptr && cand.gpu_sparse_decode_active != 0u) {
+            // Phase 6 GPU-resident sparse decode owns a dedicated compact VRAM cache and
+            // does not touch copy_stream or the shared dense staging slots.
+            fk->next_prime++;
+            continue;
+        }
         const int s = cand.slot & 1;
         if (fk->slot_busy[s]) {
             break;
@@ -8777,22 +8789,41 @@ static void ggml_cuda_flash_kv_try_prime(
     }
 }
 
-static bool ggml_cuda_split_has_flash_kv_step(
+struct ggml_cuda_flash_kv_split_info {
+    bool   has_any_step              = false;
+    bool   needs_disable_cuda_graph  = false;
+    size_t gpu_sparse_steps_in_split = 0;
+};
+
+static ggml_cuda_flash_kv_split_info ggml_cuda_inspect_split_flash_kv(
         const ggml_backend_cuda_context * cuda_ctx,
         const ggml_cgraph * cgraph) {
+    ggml_cuda_flash_kv_split_info info;
     const ggml_cuda_flash_kv_state * fk = cuda_ctx->flash_kv_state;
     if (!fk || fk->next_step >= fk->steps.size()) {
-        return false;
+        return info;
     }
-    const auto & cur = fk->steps[fk->next_step];
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
+
+    size_t idx = fk->next_step;
+    for (int i = 0; i < cgraph->n_nodes && idx < fk->steps.size(); ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
+        const auto & cur = fk->steps[idx];
+        const bool is_gpu_sparse = (cur.gpu_sparse_cache != nullptr && cur.gpu_sparse_decode_active == 1u);
         if (node == cur.k_cpy_node || node == cur.v_cpy_node || node == cur.last_node ||
             (cur.sparse_q_node != nullptr && node == cur.sparse_q_node)) {
-            return true;
+            info.has_any_step = true;
+            if (!is_gpu_sparse) {
+                info.needs_disable_cuda_graph = true;
+            }
+            if (node == cur.last_node) {
+                if (is_gpu_sparse) {
+                    info.gpu_sparse_steps_in_split++;
+                }
+                idx++;
+            }
         }
     }
-    return false;
+    return info;
 }
 
 static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
@@ -8824,10 +8855,18 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 if (fk != nullptr && fk->next_step < fk->steps.size()) {
                     fk_step = &fk->steps[fk->next_step];
                     const int slot = fk_step->slot & 1;
-                    const bool is_kv_write = (node == fk_step->k_cpy_node || node == fk_step->v_cpy_node);
-                    const bool is_last     = (node == fk_step->last_node);
+                    const bool is_kv_write   = (node == fk_step->k_cpy_node || node == fk_step->v_cpy_node);
+                    const bool is_last       = (node == fk_step->last_node);
+                    const bool is_gpu_sparse = (fk_step->gpu_sparse_cache != nullptr && fk_step->gpu_sparse_decode_active == 1u);
 
-                    if (fk_step->select_sparse != nullptr) {
+                    if (is_gpu_sparse) {
+                        // Phase 6 GPU-resident sparse decode: all kernels run on compute_stream
+                        // right before FlashAttention (100% CUDA Graph capturable, zero host sync).
+                        if (is_last && !fk->step_waited) {
+                            ggml_cuda_flash_kv_sparse_decode_prepare(*fk_step, cuda_ctx->stream());
+                            fk->step_waited = true;
+                        }
+                    } else if (fk_step->select_sparse != nullptr) {
                         // Phase 5B sparse Top-K step: if k_cpy/v_cpy precedes sparse_q_node,
                         // wait only for the prior step's D2H on `slot` before writing compact_store_head.
                         if (is_kv_write && !fk->step_h2d_enqueued[fk->next_step]) {
@@ -8865,6 +8904,13 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), fk->h2d_ready[slot], 0));
                         fk->step_waited = true;
                     }
+                    // Final prefill ubatch VRAM->VRAM warm seeding: stage_k/stage_v hold 0..end_row-1
+                    // in VRAM, update_desc_prefill already ran, and sparse_q_node (last prompt token Q)
+                    // is live right before FlashAttention executes!
+                    if (!is_gpu_sparse && is_last && fk_step->gpu_sparse_cache != nullptr &&
+                        fk_step->gpu_sparse_decode_active == 2u && fk->step_desc_updated) {
+                        ggml_cuda_flash_kv_sparse_prefill_seed(*fk_step, cuda_ctx->stream());
+                    }
                 }
 
                 const int i_before = i;
@@ -8876,7 +8922,23 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 q8_cache_scope.invalidate_range_nodes(cgraph, i_before, i);
 
                 if (fk != nullptr && fk_step != nullptr) {
-                    if (fk_step->select_sparse != nullptr && fk_step->sparse_q_node != nullptr &&
+                    const bool is_gpu_sparse = (fk_step->gpu_sparse_cache != nullptr && fk_step->gpu_sparse_decode_active == 1u);
+
+                    // Phase 6 prefill / short-context dense step: update GPU K min/max descriptors
+                    // directly from post-RoPE FP32 k_cur right after k_cpy runs on compute_stream.
+                    if (!is_gpu_sparse && fk_step->gpu_sparse_cache != nullptr &&
+                        fk_step->gpu_sparse_n_tokens > 0u && !fk->step_desc_updated &&
+                        fk_step->k_cpy_node != nullptr) {
+                        for (int k = i_before; k <= i; ++k) {
+                            if (cgraph->nodes[k] == fk_step->k_cpy_node) {
+                                ggml_cuda_flash_kv_sparse_update_desc_prefill(*fk_step, cuda_ctx->stream());
+                                fk->step_desc_updated = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!is_gpu_sparse && fk_step->select_sparse != nullptr && fk_step->sparse_q_node != nullptr &&
                         !fk->step_h2d_enqueued[fk->next_step]) {
                         bool hit_q = false;
                         for (int k = i_before; k <= i; ++k) {
@@ -8945,31 +9007,44 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                         }
                     }
                     if (hit_last) {
-                        const int slot = fk_step->slot & 1;
-                        cudaStream_t compute_stream = cuda_ctx->stream();
-                        cudaStream_t copy_stream    = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
+                        if (is_gpu_sparse) {
+                            ggml_cuda_flash_kv_sparse_decode_post_fa(*fk_step, cuda_ctx->stream());
+                            const size_t next_idx = fk->next_step + 1;
+                            if (fk->next_prime < next_idx) {
+                                fk->next_prime = next_idx;
+                            }
+                            fk->next_step         = next_idx;
+                            fk->step_waited       = false;
+                            fk->step_d2h_waited   = false;
+                            fk->step_desc_updated = false;
+                        } else {
+                            const int slot = fk_step->slot & 1;
+                            cudaStream_t compute_stream = cuda_ctx->stream();
+                            cudaStream_t copy_stream    = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
 
-                        CUDA_CHECK(cudaEventRecord(fk->compute_done[slot], compute_stream));
-                        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, fk->compute_done[slot], 0));
+                            CUDA_CHECK(cudaEventRecord(fk->compute_done[slot], compute_stream));
+                            CUDA_CHECK(cudaStreamWaitEvent(copy_stream, fk->compute_done[slot], 0));
 
-                        ggml_cuda_flash_kv_enqueue_d2h(copy_stream, *fk_step, fk->d2h_slot_done[slot]);
-                        fk->d2h_slot_recorded[slot] = true;
-                        fk->slot_busy[slot] = false;
+                            ggml_cuda_flash_kv_enqueue_d2h(copy_stream, *fk_step, fk->d2h_slot_done[slot]);
+                            fk->d2h_slot_recorded[slot] = true;
+                            fk->slot_busy[slot] = false;
 
-                        const size_t next_idx = fk->next_step + 1;
-                        if (fk->next_prime < next_idx) {
-                            fk->next_prime = next_idx;
+                            const size_t next_idx = fk->next_step + 1;
+                            if (fk->next_prime < next_idx) {
+                                fk->next_prime = next_idx;
+                            }
+                            ggml_cuda_flash_kv_try_prime(fk, copy_stream);
+
+                            if (next_idx == fk->steps.size()) {
+                                CUDA_CHECK(cudaEventRecord(fk->d2h_done, copy_stream));
+                                CUDA_CHECK(cudaStreamWaitEvent(compute_stream, fk->d2h_done, 0));
+                            }
+
+                            fk->next_step         = next_idx;
+                            fk->step_waited       = false;
+                            fk->step_d2h_waited   = false;
+                            fk->step_desc_updated = false;
                         }
-                        ggml_cuda_flash_kv_try_prime(fk, copy_stream);
-
-                        if (next_idx == fk->steps.size()) {
-                            CUDA_CHECK(cudaEventRecord(fk->d2h_done, copy_stream));
-                            CUDA_CHECK(cudaStreamWaitEvent(compute_stream, fk->d2h_done, 0));
-                        }
-
-                        fk->next_step       = next_idx;
-                        fk->step_waited     = false;
-                        fk->step_d2h_waited = false;
                     }
                 }
             }
@@ -9026,7 +9101,8 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 #endif
     cuda_ctx->f8_readers.clear();
 
-    const bool split_has_flash_kv = ggml_cuda_split_has_flash_kv_step(cuda_ctx, cgraph);
+    const auto fk_split = ggml_cuda_inspect_split_flash_kv(cuda_ctx, cgraph);
+    const bool split_has_flash_kv = fk_split.has_any_step;
 
 #ifdef USE_CUDA_GRAPH
     cuda_ctx->cur_graph = nullptr;
@@ -9035,8 +9111,9 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 
     // Disable CUDA graphs in presence of env var, old GPU, use-case which is changing too rapidly,
     // or previous graph capture failure.
-    // Also disable for splits containing live FlashKV streamed steps (cross-stream H2D/D2H events).
-    bool use_cuda_graph = !disable_cuda_graphs_due_to_env && cuda_ctx->use_cuda_graph && !split_has_flash_kv;
+    // Also disable for splits with dense / host-callback FlashKV steps (cross-stream H2D/D2H events),
+    // while KEEPING CUDA Graphs ENABLED for Phase 6 pure GPU-resident sparse decode splits!
+    bool use_cuda_graph = !disable_cuda_graphs_due_to_env && cuda_ctx->use_cuda_graph && !fk_split.needs_disable_cuda_graph;
 
     ggml_cuda_graph * graph = nullptr;
     if (use_cuda_graph) {
@@ -9097,6 +9174,17 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     if (!use_cuda_graph || cuda_graph_update_required) ese_bf16_batch_prepare(*cuda_ctx, cgraph);
 #endif
     if (!use_cuda_graph || cuda_graph_update_required) ggml_cuda_q8_1_cache_prepare(*cuda_ctx);
+    // Upload dynamic per-step Phase 6 GPU-resident sparse pass arguments BEFORE
+    // stream capture or cached cudaGraphLaunch so the graph exec replays without recapture.
+    if (fk_split.gpu_sparse_steps_in_split > 0 && cuda_ctx->flash_kv_state != nullptr) {
+        auto * fk = cuda_ctx->flash_kv_state;
+        ggml_cuda_flash_kv_sparse_upload_pass_args(
+                cuda_ctx->device,
+                fk->steps.data() + fk->next_step,
+                fk->steps.size() - fk->next_step,
+                cuda_ctx->stream());
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         ggml_cuda_f8_lt_prepare(*cuda_ctx, cgraph);
         // Start CUDA graph capture
@@ -9121,12 +9209,31 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     ese_bf16_batch_prepare(*cuda_ctx, cgraph);
 #endif
     ggml_cuda_q8_1_cache_prepare(*cuda_ctx);
+    if (fk_split.gpu_sparse_steps_in_split > 0 && cuda_ctx->flash_kv_state != nullptr) {
+        auto * fk = cuda_ctx->flash_kv_state;
+        ggml_cuda_flash_kv_sparse_upload_pass_args(
+                cuda_ctx->device,
+                fk->steps.data() + fk->next_step,
+                fk->steps.size() - fk->next_step,
+                cuda_ctx->stream());
+    }
 #endif // USE_CUDA_GRAPH
 
     bool graph_evaluated_or_captured = false;
 
     evaluate_and_capture_cuda_graph(cuda_ctx, cgraph, graph_evaluated_or_captured, use_cuda_graph, cuda_graph_update_required,
                                    capture_active, split_has_flash_kv);
+
+    // When a cached CUDA Graph replayed directly without stepping through the node loop,
+    // advance fk->next_step past the GPU-resident sparse steps owned by this split.
+    if (use_cuda_graph && !cuda_graph_update_required && fk_split.gpu_sparse_steps_in_split > 0 &&
+        cuda_ctx->flash_kv_state != nullptr) {
+        auto * fk = cuda_ctx->flash_kv_state;
+        fk->next_step = std::min(fk->steps.size(), fk->next_step + fk_split.gpu_sparse_steps_in_split);
+        if (fk->next_prime < fk->next_step) {
+            fk->next_prime = fk->next_step;
+        }
+    }
 
     return GGML_STATUS_SUCCESS;
     } catch (const ggml_cuda_pool_allocation_error &) {
@@ -9137,6 +9244,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             fk->next_prime = 0;
             fk->step_waited = false;
             fk->step_d2h_waited = false;
+            fk->step_desc_updated = false;
             fk->primed = false;
             fk->slot_busy[0] = fk->slot_busy[1] = false;
             fk->d2h_slot_recorded[0] = fk->d2h_slot_recorded[1] = false;
@@ -10106,12 +10214,13 @@ GGML_CALL void ggml_backend_cuda_set_flash_kv_plan(
         }
         fk->steps.clear();
         fk->step_h2d_enqueued.clear();
-        fk->next_step       = 0;
-        fk->next_prime      = 0;
-        fk->step_waited     = false;
-        fk->step_d2h_waited = false;
-        fk->primed          = false;
-        fk->slot_busy[0]    = fk->slot_busy[1] = false;
+        fk->next_step         = 0;
+        fk->next_prime        = 0;
+        fk->step_waited       = false;
+        fk->step_d2h_waited   = false;
+        fk->step_desc_updated = false;
+        fk->primed            = false;
+        fk->slot_busy[0]      = fk->slot_busy[1] = false;
         fk->d2h_slot_recorded[0] = fk->d2h_slot_recorded[1] = false;
         return;
     }
@@ -10120,18 +10229,29 @@ GGML_CALL void ggml_backend_cuda_set_flash_kv_plan(
 
     fk->steps.assign(steps, steps + n_steps);
     fk->step_h2d_enqueued.assign((size_t) n_steps, 0);
-    fk->next_step       = 0;
-    fk->next_prime      = 0;
-    fk->step_waited     = false;
-    fk->step_d2h_waited = false;
-    fk->primed          = true;
-    fk->slot_busy[0]    = fk->slot_busy[1] = false;
+    fk->next_step         = 0;
+    fk->next_prime        = 0;
+    fk->step_waited       = false;
+    fk->step_d2h_waited   = false;
+    fk->step_desc_updated = false;
+    fk->slot_busy[0]      = fk->slot_busy[1] = false;
     fk->d2h_slot_recorded[0] = fk->d2h_slot_recorded[1] = false;
 
-    cudaStream_t copy_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
-    // Non-blocking prime of initial slot 0 (and slot 1 if distinct and ready) so multi-GPU
-    // pipelines and Phase 5A NVMe prefetch overlap H2D without ever stalling or deadlocking.
-    ggml_cuda_flash_kv_try_prime(fk, copy_stream);
+    bool has_non_gpu_sparse = false;
+    for (int i = 0; i < n_steps; ++i) {
+        if (steps[i].gpu_sparse_cache == nullptr || steps[i].gpu_sparse_decode_active == 0u) {
+            has_non_gpu_sparse = true;
+            break;
+        }
+    }
+    fk->primed = has_non_gpu_sparse;
+
+    if (has_non_gpu_sparse) {
+        cudaStream_t copy_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
+        // Non-blocking prime of initial slot 0 (and slot 1 if distinct and ready) so multi-GPU
+        // pipelines and Phase 5A NVMe prefetch overlap H2D without ever stalling or deadlocking.
+        ggml_cuda_flash_kv_try_prime(fk, copy_stream);
+    }
 }
 
 GGML_CALL bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {

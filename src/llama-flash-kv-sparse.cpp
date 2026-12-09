@@ -340,6 +340,24 @@ void sparse_page_index::rebuild_rows(int32_t layer_idx, const void * host_k, uin
     update_layer_rows(li, host_k, aligned_start, std::min<uint32_t>(row_start + n_rows, aligned_end) - aligned_start);
 }
 
+bool sparse_page_index::get_layer_descriptors(
+        int32_t layer_idx,
+        const ggml_fp16_t ** out_k_min,
+        const ggml_fp16_t ** out_k_max,
+        const uint8_t ** out_page_valid,
+        uint32_t * out_n_pages) const {
+    const int32_t entry = find_entry(layer_idx);
+    if (entry < 0) {
+        return false;
+    }
+    const layer_index & li = layers_[(size_t) entry];
+    if (out_k_min)      *out_k_min      = li.k_min.data();
+    if (out_k_max)      *out_k_max      = li.k_max.data();
+    if (out_page_valid) *out_page_valid = li.page_valid.data();
+    if (out_n_pages)    *out_n_pages    = li.n_pages;
+    return true;
+}
+
 void sparse_page_index::on_d2h_done(int32_t step_idx) {
     sparse_step_plan st;
     int32_t entry = -1;

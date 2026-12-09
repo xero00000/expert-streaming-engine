@@ -1492,7 +1492,39 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
 
 bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
-    if (kv_self.has_streamed_layers()) return false;
+    if (kv_self.has_streamed_layers()) {
+        // Phase 6 GPU-resident sparse decode graphs have fixed tensor shapes/addresses and
+        // zero copy_stream/host-callback state, so they can be reused cleanly across decode steps!
+        auto the_prev_chk = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
+        if (!the_prev_chk || !the_prev_chk->graph ||
+            the_prev_chk->graph != flash_kv_stream_graph ||
+            kv_self.stream.gpu_sparse == nullptr ||
+            kv_self.stream.sparse == nullptr ||
+            kv_self.stream.sparse_pool_pages == 0 ||
+            u_batch.n_tokens != 1 ||
+            flash_kv_stream_steps.empty()) {
+            return false;
+        }
+        for (const auto & st : flash_kv_stream_steps) {
+            if (st.gpu_sparse_cache == nullptr || st.gpu_sparse_decode_active != 1u) {
+                return false;
+            }
+        }
+        const uint32_t ptoks  = kv_self.stream.sparse->page_tokens();
+        const uint32_t pool_k = kv_self.stream.sparse_pool_pages;
+        if (kv_self.head >= kv_self.cells.size()) return false;
+        const uint32_t tpages = (kv_self.head / ptoks) + 1u;
+        if (tpages <= pool_k) return false;
+        const auto & cur_cell = kv_self.cells[kv_self.head];
+        if (cur_cell.is_empty() || cur_cell.seq_id.size() != 1) return false;
+        if (kv_self.head > 0) {
+            const auto & prev_cell = kv_self.cells[kv_self.head - 1];
+            const llama_seq_id seq0 = *cur_cell.seq_id.begin();
+            if (prev_cell.is_empty() || prev_cell.pos < 0 || prev_cell.pos > cur_cell.pos || !prev_cell.has_seq_id(seq0)) {
+                return false;
+            }
+        }
+    }
     if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) return false;
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
@@ -1500,12 +1532,16 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
     if (the_prev->recurrent_state_identity != llama_recurrent_state_identity(model, u_batch)) return false;
     if (model.arch == LLM_ARCH_QWEN4EXP) {
         const auto layout = llama_qwen4exp_attention_layout(*this, u_batch);
-        if (layout.size() != qwen4exp_attention_inputs.size()) return false;
-        for (size_t i = 0; i < layout.size(); ++i) {
-            const auto & old = qwen4exp_attention_inputs[i];
-            if (layout[i].sequence != old.sequence || layout[i].first_query != old.first_query ||
-                    layout[i].query_count != old.query_count || layout[i].key_count != old.key_count ||
-                    layout[i].identity_order != old.identity_order) return false;
+        if (qwen4exp_attention_inputs.empty()) {
+            if (layout.size() != 1 || !layout[0].identity_order || layout[0].query_count != 1) return false;
+        } else {
+            if (layout.size() != qwen4exp_attention_inputs.size()) return false;
+            for (size_t i = 0; i < layout.size(); ++i) {
+                const auto & old = qwen4exp_attention_inputs[i];
+                if (layout[i].sequence != old.sequence || layout[i].first_query != old.first_query ||
+                        layout[i].query_count != old.query_count || layout[i].key_count != old.key_count ||
+                        layout[i].identity_order != old.identity_order) return false;
+            }
         }
     }
     auto & kv_self_used = (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) &&
@@ -1636,23 +1672,51 @@ bool llama_context::update_cache_copies() {
                 c.cpy->data = c.cpy->src[1]->data;
             }
         } else {
+            const bool is_gpu_sp = kv_self.has_gpu_sparse(il) && kv_self.stream.sparse != nullptr &&
+                                   kv_self.stream.sparse_pool_pages > 0;
+            ggml_tensor * target_k = is_gpu_sp ? kv_self.sparse_k(il) : kv_self.k_l[il];
+            ggml_tensor * target_v = is_gpu_sp
+                ? kv_self.sparse_v(il)
+                : (!kv_self.v_l.empty() ? kv_self.v_l[il] : nullptr);
+            int32_t eff_head = cache_head;
+            if (is_gpu_sp) {
+                const uint32_t ptoks = kv_self.stream.sparse->page_tokens();
+                eff_head = (int32_t) ((kv_self.stream.sparse_pool_pages - 1u) * ptoks) +
+                           (int32_t) (kv_self.head % ptoks);
+            }
+
             auto& c = cache_copies[2*il+0];
-            if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.k_l[il]) {
+            if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != target_k) {
                 printf("%s: K has no copy or is not a copy in layer %d\n", __func__, il);
                 return false;
             }
-            c.cpy->view_offs = cache_head*c.step;
-            c.cpy->src[1]->data = (char *)kv_self.k_l[il]->data + c.cpy->view_offs;
+            c.cpy->view_offs = eff_head*c.step;
+            c.cpy->src[1]->data = (char *)target_k->data + c.cpy->view_offs;
             c.cpy->data = c.cpy->src[1]->data;
-            if (!kv_self.v_l.empty() && kv_self.v_l[il]) {
-                auto& c = cache_copies[2*il+1];
-                if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.v_l[il]) {
+            if (target_v != nullptr) {
+                auto& cv = cache_copies[2*il+1];
+                if (!cv.cpy || cv.cpy->op != GGML_OP_CPY || cv.cpy->view_src != target_v) {
                     printf("%s: V has no copy or is not a copy in layer %d\n", __func__, il);
                     return false;
                 }
-                c.cpy->view_offs = cache_head*c.step;
-                c.cpy->src[1]->data = (char *)kv_self.v_l[il]->data + c.cpy->view_offs;
-                c.cpy->data = c.cpy->src[1]->data;
+                cv.cpy->view_offs = eff_head*cv.step;
+                cv.cpy->src[1]->data = (char *)target_v->data + cv.cpy->view_offs;
+                cv.cpy->data = cv.cpy->src[1]->data;
+            }
+        }
+    }
+    if (kv_self.has_streamed_layers() && kv_self.stream.gpu_sparse != nullptr &&
+        kv_self.stream.sparse != nullptr && kv_self.stream.sparse_pool_pages > 0) {
+        const uint32_t ptoks         = kv_self.stream.sparse->page_tokens();
+        const uint32_t pool_k        = kv_self.stream.sparse_pool_pages;
+        const uint32_t compact_store = (pool_k - 1u) * ptoks + (kv_self.head % ptoks);
+        const uint32_t tpages        = (kv_self.head / ptoks) + 1u;
+        flash_kv_sparse_valid_end    = (int32_t) compact_store + 1;
+        for (auto & st : flash_kv_stream_steps) {
+            if (st.gpu_sparse_cache != nullptr && st.gpu_sparse_decode_active == 1u) {
+                st.gpu_sparse_write_row     = kv_self.head;
+                st.gpu_sparse_total_pages   = tpages;
+                st.gpu_sparse_compact_store = compact_store;
             }
         }
     }
@@ -2680,7 +2744,14 @@ static bool llama_kv_cache_init(
             for (int d : dev_order) {
                 if (cur_vram_bytes <= budget_bytes) break;
                 auto & cands = cands_by_dev[(size_t) d];
-                if (cands.size() < 2) continue; // 1 layer on a GPU cannot save VRAM via staging
+                // When opt-in GPU-resident sparse decode is active, even a GPU holding a single
+                // non-SWA full-attention layer (e.g. CUDA0 on 3-GPU Gemma-4) benefits dramatically
+                // from O(1) sparse FlashAttention + eliminating the full-context dense KQ_mask.
+                const bool allow_single_layer_sparse =
+                    (cparams.flash_kv_top_k_pages > 0 && cparams.flash_kv_host_mib == 0 &&
+                     cands.size() == 1 &&
+                     !((size_t) cands[0].il < hparams.swa_layers.size() && hparams.swa_layers[cands[0].il]));
+                if (cands.size() < 2 && !allow_single_layer_sparse) continue; // 1 layer on a GPU cannot save VRAM via dense staging
 
                 // Within a GPU, pick largest KV layers first (e.g. full-attn before SWA), then deeper layers.
                 std::sort(cands.begin(), cands.end(), [](const stream_cand & a, const stream_cand & b) {
@@ -2706,6 +2777,18 @@ static bool llama_kv_cache_init(
                     sparse_fast_single_slot = (min_gap >= 3);
                 }
 
+                bool sparse_prefill_single_slot = false;
+                if (cparams.flash_kv_top_k_pages > 0 && cparams.flash_kv_host_mib == 0) {
+                    bool any_swa_cand = false;
+                    for (const auto & c : cands) {
+                        if ((size_t) c.il < hparams.swa_layers.size() && hparams.swa_layers[c.il]) {
+                            any_swa_cand = true;
+                            break;
+                        }
+                    }
+                    sparse_prefill_single_slot = !any_swa_cand;
+                }
+
                 // Simulate adding layers on device d until budget met or all layers streamed.
                 size_t best_count = 0;
                 size_t best_saved = 0;
@@ -2718,23 +2801,23 @@ static bool llama_kv_cache_init(
                     max_k = std::max(max_k, cands[k].k_bytes);
                     max_v = std::max(max_v, cands[k].v_bytes);
                     const size_t cnt = k + 1;
-                    if (cnt < 2) continue;
-                    const size_t slots = (cnt >= 3 && !sparse_fast_single_slot) ? 2u : 1u;
+                    if (cnt < 2 && !allow_single_layer_sparse) continue;
+                    const size_t slots = (cnt >= 3 && !sparse_fast_single_slot && !sparse_prefill_single_slot) ? 2u : 1u;
                     const size_t stage = slots * (align256(max_k) + align256(max_v));
-                    if (sum_kv > stage) {
-                        const size_t saved = sum_kv - stage;
+                    if (sum_kv > stage || allow_single_layer_sparse) {
+                        const size_t saved = sum_kv > stage ? (sum_kv - stage) : 0u;
                         best_count = cnt;
                         best_saved = saved;
                         best_stage = stage;
                         best_host  = sum_kv;
                         best_slots = (int32_t) slots;
-                        if (cur_vram_bytes <= budget_bytes + saved) {
+                        if (saved > 0 && cur_vram_bytes <= budget_bytes + saved) {
                             break;
                         }
                     }
                 }
 
-                if (best_count >= 2 && best_saved > 0) {
+                if ((best_count >= 2 && best_saved > 0) || (allow_single_layer_sparse && best_count == 1)) {
                     // Assign ping-pong slots in ascending layer execution order!
                     std::vector<int32_t> picked_layers;
                     picked_layers.reserve(best_count);
@@ -3512,9 +3595,166 @@ static bool llama_kv_cache_init(
                 cache.stream.sparse = std::make_unique<llama_flash_kv::sparse_page_index>(
                         ptoks, cparams.flash_kv_top_k_pages, slayers);
                 const auto sst = cache.stream.sparse->stats();
-                LLAMA_LOG_INFO("%s: FlashKV sparse Top-K page streaming active (opt-in): %zu full-attn layers, top_k=%u pages x %u tok (%u active tok/layer), descriptors=%.2f MiB\n",
-                        __func__, slayers.size(), cparams.flash_kv_top_k_pages, ptoks,
-                        cparams.flash_kv_top_k_pages * ptoks, sst.descriptor_bytes / (1024.0 * 1024.0));
+
+                // Phase 6: Allocate compact per-layer resident VRAM sparse page caches and
+                // GPU-resident K min/max descriptors (True-LRU pool + UVA miss gather + CUDA Graph replay).
+                const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
+                const uint32_t pool_mult = []() -> uint32_t {
+                    const char * env = std::getenv("ESE_FLASH_KV_SPARSE_POOL_MULT");
+                    if (env && env[0] != '\0') {
+                        const int v = std::atoi(env);
+                        if (v >= 1 && v <= 4) return (uint32_t) v;
+                    }
+                    return 2u;
+                }();
+                const uint32_t total_ctx_pages = (cache.size + ptoks - 1u) / ptoks;
+                uint32_t pool_pages = cparams.flash_kv_top_k_pages * pool_mult;
+                if (pool_pages * ptoks >= cache.size) {
+                    pool_pages = cparams.flash_kv_top_k_pages;
+                } else if (pool_pages + 16u >= total_ctx_pages) {
+                    pool_pages = cparams.flash_kv_top_k_pages;
+                }
+                const uint32_t sparse_rows = (uint32_t) GGML_PAD((int64_t) pool_pages * ptoks, pad);
+                const bool allow_gpu_sparse = (getenv("ESE_FLASH_KV_SPARSE_CPU") == nullptr);
+                if (allow_gpu_sparse && !cache.v_trans && sparse_rows < cache.size && cparams.flash_kv_top_k_pages >= 3u) {
+                    std::vector<size_t> sparse_bytes_by_dev((size_t) n_cuda_dev, 0);
+                    for (const auto & sc : slayers) {
+                        const int il = sc.layer_idx;
+                        const int d  = cache.stream.layer_device[(size_t) il];
+                        if (d < 0 || d >= n_cuda_dev) continue;
+                        sparse_bytes_by_dev[(size_t) d] += align256((size_t) sparse_rows * sc.k_row_bytes);
+                        if (sc.v_row_bytes > 0) {
+                            sparse_bytes_by_dev[(size_t) d] += align256((size_t) sparse_rows * sc.v_row_bytes);
+                        }
+                    }
+
+                    std::vector<ggml_backend_buffer_t> sparse_bufs((size_t) n_cuda_dev, nullptr);
+                    std::vector<size_t> sparse_offs((size_t) n_cuda_dev, 0);
+                    bool sparse_alloc_ok = true;
+                    uint64_t total_sparse_cache_bytes = 0;
+                    for (int d = 0; d < n_cuda_dev; ++d) {
+                        if (sparse_bytes_by_dev[(size_t) d] == 0) continue;
+                        ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(
+                                ggml_backend_cuda_buffer_type(d), sparse_bytes_by_dev[(size_t) d]);
+                        if (!b) {
+                            sparse_alloc_ok = false;
+                            break;
+                        }
+                        ggml_backend_buffer_clear(b, 0);
+                        sparse_bufs[(size_t) d] = b;
+                        total_sparse_cache_bytes += sparse_bytes_by_dev[(size_t) d];
+                    }
+
+                    if (sparse_alloc_ok) {
+                        const size_t sparse_ctx_mem = (size_t) (2u * slayers.size() + 4u) * ggml_tensor_overhead();
+                        struct ggml_init_params sctx_params = { sparse_ctx_mem, NULL, true };
+                        ggml_context * sparse_ctx = ggml_init(sctx_params);
+                        if (sparse_ctx) {
+                            std::vector<ggml_tensor *> sk_vec((size_t) n_layer, nullptr);
+                            std::vector<ggml_tensor *> sv_vec((size_t) n_layer, nullptr);
+                            std::vector<ggml_cuda_flash_kv_sparse_layer_desc> gdescs;
+                            gdescs.reserve(slayers.size());
+
+                            for (const auto & sc : slayers) {
+                                const int il = sc.layer_idx;
+                                const int d  = cache.stream.layer_device[(size_t) il];
+                                ggml_backend_buffer_t b = sparse_bufs[(size_t) d];
+                                char * base = (char *) ggml_backend_buffer_get_base(b);
+
+                                ggml_tensor * hk = cache.k_l[il];
+                                ggml_tensor * hv = (size_t) il < cache.v_l.size() ? cache.v_l[il] : nullptr;
+
+                                const size_t k_bytes = (size_t) sparse_rows * sc.k_row_bytes;
+                                const size_t k_off   = sparse_offs[(size_t) d];
+                                sparse_offs[(size_t) d] += align256(k_bytes);
+
+                                ggml_tensor * sk = ggml_new_tensor_2d(
+                                        sparse_ctx, hk->type, hk->ne[0], (int64_t) sc.n_head_kv * sparse_rows);
+                                ggml_format_name(sk, "sparse_cache_k_l%d", il);
+                                sk->buffer = b;
+                                sk->data   = base + k_off;
+                                sk_vec[(size_t) il] = sk;
+
+                                ggml_tensor * sv = nullptr;
+                                if (hv && sc.v_row_bytes > 0) {
+                                    const size_t v_bytes = (size_t) sparse_rows * sc.v_row_bytes;
+                                    const size_t v_off   = sparse_offs[(size_t) d];
+                                    sparse_offs[(size_t) d] += align256(v_bytes);
+                                    const int64_t host_v_rows = cache.rows(il);
+                                    const int64_t v_gqa = host_v_rows > 0 ? (hv->ne[0] / host_v_rows) : 0;
+                                    sv = ggml_new_tensor_1d(sparse_ctx, hv->type, v_gqa * (int64_t) sparse_rows);
+                                    ggml_format_name(sv, "sparse_cache_v_l%d", il);
+                                    sv->buffer = b;
+                                    sv->data   = base + v_off;
+                                    sv_vec[(size_t) il] = sv;
+                                }
+
+                                ggml_cuda_flash_kv_sparse_layer_desc gd = {};
+                                gd.layer_idx        = il;
+                                gd.device           = d;
+                                gd.page_tokens      = ptoks;
+                                gd.top_k_pages      = pool_pages;
+                                gd.select_k_pages   = cparams.flash_kv_top_k_pages;
+                                gd.n_pages          = (sc.n_rows + ptoks - 1u) / ptoks;
+                                gd.n_rows           = sc.n_rows;
+                                gd.n_head_q         = sc.n_head_q;
+                                gd.n_head_kv        = sc.n_head_kv;
+                                gd.head_dim_k       = sc.head_dim_k;
+                                gd.head_dim_k_alloc = sc.head_dim_k_alloc;
+                                gd.k_row_bytes      = sc.k_row_bytes;
+                                gd.v_row_bytes      = sc.v_row_bytes;
+                                gd.host_k           = hk->data;
+                                gd.host_v           = hv ? hv->data : nullptr;
+                                gd.vram_k           = sk->data;
+                                gd.vram_v           = sv ? sv->data : nullptr;
+                                gdescs.push_back(gd);
+                            }
+
+                            ggml_cuda_flash_kv_sparse_cache * gcache = ggml_backend_cuda_flash_kv_sparse_create(
+                                    gdescs.data(), (int) gdescs.size());
+                            if (gcache != nullptr) {
+                                cache.ctxs.push_back(sparse_ctx);
+                                for (ggml_backend_buffer_t b : sparse_bufs) {
+                                    if (b) cache.bufs.push_back(b);
+                                }
+                                cache.stream.sparse_k_l          = std::move(sk_vec);
+                                cache.stream.sparse_v_l          = std::move(sv_vec);
+                                cache.stream.sparse_rows         = sparse_rows;
+                                cache.stream.sparse_pool_pages   = pool_pages;
+                                cache.stream.gpu_sparse          = gcache;
+                                cache.stream.gpu_sparse_destroy  = ggml_backend_cuda_flash_kv_sparse_destroy;
+                                ggml_cuda_flash_kv_sparse_stats gstat = {};
+                                ggml_backend_cuda_flash_kv_sparse_get_stats(gcache, &gstat);
+                                cache.stream.gpu_sparse_vram_bytes = total_sparse_cache_bytes + gstat.descriptor_vram_bytes;
+                                stream_resident_kv_mib += cache.stream.gpu_sparse_vram_bytes / (1024.0 * 1024.0);
+                                LLAMA_LOG_INFO("%s: FlashKV GPU-resident sparse page cache active: %zu full-attn layers, select=%u / pool=%u pages x %u tok (%u VRAM tok/layer, cache=%.2f MiB VRAM, descriptors=%.2f MiB VRAM, True-LRU + UVA + CUDA Graphs)\n",
+                                        __func__, slayers.size(), cparams.flash_kv_top_k_pages, pool_pages, ptoks,
+                                        pool_pages * ptoks,
+                                        total_sparse_cache_bytes / (1024.0 * 1024.0),
+                                        gstat.descriptor_vram_bytes / (1024.0 * 1024.0));
+                            } else {
+                                ggml_free(sparse_ctx);
+                                for (ggml_backend_buffer_t b : sparse_bufs) {
+                                    if (b) ggml_backend_buffer_free(b);
+                                }
+                            }
+                        } else {
+                            for (ggml_backend_buffer_t b : sparse_bufs) {
+                                if (b) ggml_backend_buffer_free(b);
+                            }
+                        }
+                    } else {
+                        for (ggml_backend_buffer_t b : sparse_bufs) {
+                            if (b) ggml_backend_buffer_free(b);
+                        }
+                    }
+                }
+
+                if (cache.stream.gpu_sparse == nullptr) {
+                    LLAMA_LOG_INFO("%s: FlashKV sparse Top-K page streaming active (opt-in): %zu full-attn layers, top_k=%u pages x %u tok (%u active tok/layer), descriptors=%.2f MiB\n",
+                            __func__, slayers.size(), cparams.flash_kv_top_k_pages, ptoks,
+                            cparams.flash_kv_top_k_pages * ptoks, sst.descriptor_bytes / (1024.0 * 1024.0));
+                }
             }
         }
 
@@ -4579,6 +4819,11 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     if (cache.stream.sparse) {
         cache.stream.sparse->clear_all();
     }
+#ifdef GGML_USE_CUDA
+    if (cache.stream.gpu_sparse) {
+        ggml_backend_cuda_flash_kv_sparse_clear(cache.stream.gpu_sparse);
+    }
+#endif
     for (int32_t i = 0; i < (int32_t) cache.size; ++i) {
         cache.cells[i].pos = -1;
         cache.cells[i].qwen4exp_order = -1;
@@ -4698,6 +4943,12 @@ static bool llama_kv_cache_seq_rm(
         cache.head_swa     = compact_head;
         cache.pos_base_swa = compact_base;
     }
+
+#ifdef GGML_USE_CUDA
+    if (cache.used != used_before && cache.stream.gpu_sparse) {
+        ggml_backend_cuda_flash_kv_sparse_invalidate_vram(cache.stream.gpu_sparse, -1);
+    }
+#endif
 
     return true;
 }
@@ -8915,17 +9166,24 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         const int64_t n_cols = lctx.inp_KQ_mask_flash_kv_sparse->ne[0];
         const int64_t n_rows = lctx.inp_KQ_mask_flash_kv_sparse->ne[1];
         const int64_t valid_end = std::min<int64_t>(n_cols, std::max<int64_t>(0, lctx.flash_kv_sparse_valid_end));
+        // Only row 0 is read during n_tokens == 1 decode (rows 1..n_rows-1 stay -inf);
+        // write only row 0 (8 KiB instead of 256 KiB) after initial full-tensor -inf clear.
+        const bool update_row0_only = (batch.n_tokens == 1 && lctx.flash_kv_sparse_mask_initialized);
+        const int64_t upload_elems  = update_row0_only ? n_cols : (n_cols * n_rows);
         if (lctx.inp_KQ_mask_flash_kv_sparse->type == GGML_TYPE_F16) {
             const ggml_half h_zero = ggml_fp32_to_fp16(0.0f);
             const ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
-            std::vector<ggml_half> buf((size_t) (n_cols * n_rows), h_inf);
+            auto & buf = lctx.flash_kv_sparse_mask_f16;
+            buf.assign((size_t) upload_elems, h_inf);
             std::fill(buf.begin(), buf.begin() + valid_end, h_zero);
-            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, buf.size() * sizeof(ggml_half));
+            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, (size_t) upload_elems * sizeof(ggml_half));
         } else {
-            std::vector<float> buf((size_t) (n_cols * n_rows), -INFINITY);
+            auto & buf = lctx.flash_kv_sparse_mask_f32;
+            buf.assign((size_t) upload_elems, -INFINITY);
             std::fill(buf.begin(), buf.begin() + valid_end, 0.0f);
-            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, buf.size() * sizeof(float));
+            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, (size_t) upload_elems * sizeof(float));
         }
+        lctx.flash_kv_sparse_mask_initialized = true;
     }
 
     if (lctx.inp_KQ_mask || lctx.inp_KQ_mask_swa || lctx.inp_KQ_mask_swa_win) {
@@ -11624,10 +11882,27 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
             llama_synchronize(&lctx);
             const uint32_t new_n_kv = llama_kv_cache_cell_max(kv_self);
             kv_self.stream.sparse->clear_all();
+#ifdef GGML_USE_CUDA
+            if (kv_self.stream.gpu_sparse) {
+                ggml_backend_cuda_flash_kv_sparse_clear(kv_self.stream.gpu_sparse);
+            }
+#endif
             if (new_n_kv > 0) {
                 for (uint32_t il = 0; il < n_layer; ++il) {
                     if (kv_self.stream.sparse->has_layer((int32_t) il) && kv_self.k_l[il] && kv_self.k_l[il]->data) {
                         kv_self.stream.sparse->rebuild_rows((int32_t) il, kv_self.k_l[il]->data, 0u, new_n_kv);
+#ifdef GGML_USE_CUDA
+                        if (kv_self.stream.gpu_sparse) {
+                            const ggml_fp16_t * kmin = nullptr;
+                            const ggml_fp16_t * kmax = nullptr;
+                            const uint8_t * pval = nullptr;
+                            uint32_t np = 0;
+                            if (kv_self.stream.sparse->get_layer_descriptors((int32_t) il, &kmin, &kmax, &pval, &np)) {
+                                ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
+                                        kv_self.stream.gpu_sparse, (int32_t) il, kmin, kmax, pval, np);
+                            }
+                        }
+#endif
                     }
                 }
             }
@@ -13724,6 +13999,23 @@ void llama_free(struct llama_context * ctx) {
                 ctx->expert_prefetch_tail_slices,
                 ctx->expert_prefetch_bytes / (1024.0 * 1024.0), ctx->expert_prefetch_failures);
     }
+#ifdef GGML_USE_CUDA
+    if (ctx && ctx->kv_self.stream.gpu_sparse) {
+        ggml_cuda_flash_kv_sparse_stats gst = {};
+        ggml_backend_cuda_flash_kv_sparse_get_stats(ctx->kv_self.stream.gpu_sparse, &gst);
+        if (gst.steps > 0) {
+            const uint64_t total_lookups = gst.cache_hits + gst.cache_misses;
+            const double hit_pct = total_lookups > 0 ? (100.0 * (double) gst.cache_hits / (double) total_lookups) : 0.0;
+            const double avg_misses = (double) gst.cache_misses / (double) gst.steps;
+            const double eff_pcie_red = gst.cache_misses > 0
+                ? (double) gst.pages_possible / (double) gst.cache_misses : (double) gst.pages_possible;
+            LLAMA_LOG_INFO("%s: FlashKV GPU-resident sparse stats: steps=%" PRIu64 " pages=%" PRIu64 "/%" PRIu64
+                    " hits=%" PRIu64 " misses=%" PRIu64 " (hit_rate=%.1f%%, avg_misses=%.2f pages/step, %.1fx effective PCIe reduction)\n",
+                    __func__, gst.steps, gst.pages_selected, gst.pages_possible,
+                    gst.cache_hits, gst.cache_misses, hit_pct, avg_misses, eff_pcie_red);
+        }
+    }
+#endif
     if (ctx && ctx->kv_self.stream.sparse) {
         ctx->kv_self.stream.sparse->wait_pending_updates();
         const auto sst = ctx->kv_self.stream.sparse->stats();
@@ -17224,11 +17516,23 @@ bool llama_flash_kv_restore_prefix(
         return false;
     }
 
-    // Rebuild Phase 5B sparse K descriptors for restored rows on indexed streamed layers.
+    // Rebuild Phase 5B/6 sparse K descriptors for restored rows on indexed streamed layers.
     if (kv.stream.sparse && delta_tokens > 0) {
         for (size_t il = 0; il < kv.k_l.size(); ++il) {
             if (kv.stream.sparse->has_layer((int32_t) il) && kv.k_l[il] && kv.k_l[il]->data) {
                 kv.stream.sparse->rebuild_rows((int32_t) il, kv.k_l[il]->data, dst_cell_base, delta_tokens);
+#ifdef GGML_USE_CUDA
+                if (kv.stream.gpu_sparse) {
+                    const ggml_fp16_t * kmin = nullptr;
+                    const ggml_fp16_t * kmax = nullptr;
+                    const uint8_t * pval = nullptr;
+                    uint32_t np = 0;
+                    if (kv.stream.sparse->get_layer_descriptors((int32_t) il, &kmin, &kmax, &pval, &np)) {
+                        ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
+                                kv.stream.gpu_sparse, (int32_t) il, kmin, kmax, pval, np);
+                    }
+                }
+#endif
             }
         }
     }

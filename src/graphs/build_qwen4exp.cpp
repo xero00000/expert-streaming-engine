@@ -80,7 +80,59 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         cb(lctx.inp_qwen4exp_ple, "inp_qwen4exp_ple", -1);
         ggml_set_input(lctx.inp_qwen4exp_ple);
     }
-    if (qsa_ratio > 0) {
+    bool qwen4exp_gpu_sparse_decode = false;
+    if (qsa_ratio > 0 && !is_mtp && n_tokens == 1 && lctx.cparams.cb_eval == nullptr &&
+        kv_self.has_streamed_layers() && kv_self.stream.gpu_sparse != nullptr &&
+        kv_self.stream.sparse != nullptr && kv_self.stream.sparse_pool_pages > 0 &&
+        kv_head >= 0 && (size_t) kv_head < kv_self.cells.size()) {
+        const uint32_t ptoks  = kv_self.stream.sparse->page_tokens();
+        const uint32_t topk   = kv_self.stream.sparse->default_top_k_pages();
+        const uint32_t poolk  = kv_self.stream.sparse_pool_pages >= topk
+            ? kv_self.stream.sparse_pool_pages : topk;
+        const uint32_t tpages = (uint32_t) (kv_head / (int32_t) ptoks) + 1u;
+        const uint32_t pad    = llama_kv_cache::get_padding(flash_attn);
+        const int32_t compact_store = (int32_t) ((poolk - 1u) * ptoks) + (kv_head % (int32_t) ptoks);
+        const int32_t compact_n_kv  = (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad);
+        if (topk >= 3u && tpages > poolk && compact_store < compact_n_kv && compact_n_kv < n_kv) {
+            bool all_qsa_gpu_sparse = true;
+            for (int il = il_begin; il < il_end; ++il) {
+                if (hparams.is_recurrent(il)) continue;
+                if (!kv_self.has_gpu_sparse(il) || !kv_self.stream.sparse->has_layer(il) ||
+                    kv_self.is_compacted(il) || kv_self.is_nvme_streamed(il) ||
+                    compact_n_kv > (int32_t) kv_self.rows(il)) {
+                    all_qsa_gpu_sparse = false;
+                    break;
+                }
+            }
+            if (all_qsa_gpu_sparse) {
+                const auto layout = llama_qwen4exp_attention_layout(
+                        lctx, batch, n_kv > int32_t(kv_self.n) ? n_kv : 0);
+                if (layout.size() == 1 && layout[0].identity_order && layout[0].query_count == 1) {
+                    if (lctx.flash_kv_sparse_prefix_checked < 0) {
+                        const auto & cur_cell = kv_self.cells[kv_head];
+                        bool prefix_ok = !cur_cell.is_empty() && cur_cell.seq_id.size() == 1;
+                        if (prefix_ok) {
+                            const llama_seq_id seq0 = *cur_cell.seq_id.begin();
+                            const llama_pos q_pos = cur_cell.pos;
+                            for (int32_t r = 0; r < kv_head; ++r) {
+                                const auto & c = kv_self.cells[r];
+                                if (c.is_empty() || c.pos < 0 || c.pos > q_pos || !c.has_seq_id(seq0)) {
+                                    prefix_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        lctx.flash_kv_sparse_prefix_checked = prefix_ok ? 1 : 0;
+                    }
+                    if (lctx.flash_kv_sparse_prefix_checked == 1) {
+                        qwen4exp_gpu_sparse_decode = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (qsa_ratio > 0 && !qwen4exp_gpu_sparse_decode) {
         lctx.qwen4exp_attention_inputs = llama_qwen4exp_attention_layout(
                 lctx, batch, n_kv > int32_t(kv_self.n) ? n_kv : 0);
         int64_t cache_heads = 1;

@@ -132,6 +132,7 @@ void llm_build_context::init() {
         lctx.inp_KQ_mask_flash_kv_sparse = nullptr;
         lctx.flash_kv_sparse_valid_end = 0;
         lctx.flash_kv_sparse_prefix_checked = -1;
+        lctx.flash_kv_sparse_mask_initialized = false;
         lctx.swa_window_view = {};
         lctx.inp_K_shift     = nullptr;
         lctx.inp_mean        = nullptr;
@@ -1087,7 +1088,10 @@ void llm_build_context::llm_build_kv_store(
                     int32_t   n_tokens,
                     int32_t   kv_head,
          const llm_build_cb & cb,
-                    int64_t   il) {
+                    int64_t   il,
+         struct ggml_tensor * k_dst_override,
+         struct ggml_tensor * v_dst_override,
+                    int64_t   v_cap_rows_override) {
     const int64_t n_ctx = cparams.n_ctx;
     const int32_t n_cache_rows = kv.rows(il);
 
@@ -1102,8 +1106,9 @@ void llm_build_context::llm_build_kv_store(
     //        (ggml_row_size(kv.k_l[il]->type, n_embd_k_gqa))*kv_head);
     //cb(k_cache_view, "k_cache_view", il);
 
-    ggml_tensor * k_dst = kv.active_k((int) il);
-    ggml_tensor * v_dst = kv.active_v((int) il);
+    ggml_tensor * k_dst = k_dst_override != nullptr ? k_dst_override : kv.active_k((int) il);
+    ggml_tensor * v_dst = v_dst_override != nullptr ? v_dst_override : kv.active_v((int) il);
+    const int64_t v_cap_rows = v_cap_rows_override > 0 ? v_cap_rows_override : (int64_t) n_cache_rows;
 
     if (k_cur) {
         GGML_ASSERT(2*il+1 < (int)lctx.cache_copies.size());
@@ -1132,7 +1137,7 @@ void llm_build_context::llm_build_kv_store(
         ggml_tensor * v_cache_view = nullptr;
         if (!kv.v_trans) {
             const int64_t logical_head_v = hparams.n_embd_head_v(il);
-            const int64_t cache_v_gqa = v_dst->ne[0] / kv.size;
+            const int64_t cache_v_gqa = v_dst->ne[0] / v_cap_rows;
             const int64_t cache_head_v = cache_v_gqa / n_head_kv;
             GGML_ASSERT(cache_v_gqa % n_head_kv == 0 && cache_head_v >= logical_head_v);
             if (cache_head_v > logical_head_v) {
@@ -2899,7 +2904,10 @@ static ggml_tensor * llm_build_kqv(
                 ggml_tensor * sinks = nullptr, int n_swa = 0, int kv_il = -1,
                 ggml_tensor ** k_cache_view = nullptr, ggml_tensor ** v_cache_view = nullptr,
                     int32_t kv_view_offset = 0, ggml_tensor * kv_idx = nullptr,
-                ggml_tensor ** out_last_kv_node = nullptr) {
+                ggml_tensor ** out_last_kv_node = nullptr,
+                ggml_tensor * k_cache_override = nullptr,
+                ggml_tensor * v_cache_override = nullptr,
+                    int64_t v_cap_rows_override = 0) {
     const llama_model   & model   = lctx.model;
     const llama_hparams & hparams = lctx.model.hparams;
     const llama_cparams & cparams = lctx.cparams;
@@ -2911,6 +2919,7 @@ static ggml_tensor * llm_build_kqv(
                                 : (int) hparams.n_layer_kv_from_start - 1;
     const int64_t n_ctx         = kv.size;
     const int32_t n_cache_rows  = kv.rows(kv_layer);
+    const int64_t v_cap_rows    = v_cap_rows_override > 0 ? v_cap_rows_override : (int64_t) kv.rows(resolved_kv_l);
     const int64_t n_head        = hparams.n_head(il);
     const int64_t n_head_kv     = hparams.n_head_kv(il);
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
@@ -2921,16 +2930,16 @@ static ggml_tensor * llm_build_kqv(
     struct ggml_tensor * q = ggml_permute(ctx, q_cur, 0, 2, 1, 3);
     cb(q, "q", il);
 
-    auto k_cache = kv.active_k(resolved_kv_l);
-    auto v_cache = kv.active_v(resolved_kv_l);
+    auto k_cache = k_cache_override != nullptr ? k_cache_override : kv.active_k(resolved_kv_l);
+    auto v_cache = v_cache_override != nullptr ? v_cache_override : kv.active_v(resolved_kv_l);
 
     GGML_ASSERT(k_cache != nullptr && "k_cache is null in llm_build_kqv");
     GGML_ASSERT(v_cache != nullptr && "v_cache is null in llm_build_kqv");
 
-    if (model.arch == LLM_ARCH_QWEN4EXP && !k_cache_view && !lctx.qwen4exp_attention_inputs.empty()) {
+    if (model.arch == LLM_ARCH_QWEN4EXP && !k_cache_view && !k_cache_override && !lctx.qwen4exp_attention_inputs.empty()) {
         ggml_tensor * result = nullptr;
         const int64_t key_width = k_cache->ne[0];
-        const int64_t value_width = v_cache->ne[0] / n_ctx / n_head_kv;
+        const int64_t value_width = v_cache->ne[0] / v_cap_rows / n_head_kv;
         auto * physical_k = ggml_view_3d(ctx, k_cache, key_width, n_kv, n_head_kv,
                 ggml_row_size(k_cache->type, key_width) * n_head_kv,
                 ggml_row_size(k_cache->type, key_width), 0);
@@ -3027,7 +3036,7 @@ static ggml_tensor * llm_build_kqv(
         // split cached v into n_head heads (not transposed)
         struct ggml_tensor * v = v_cache_view ? *v_cache_view : nullptr;
         if (!v) {
-            const int64_t cache_v_gqa = v_cache->ne[0] / n_ctx;
+            const int64_t cache_v_gqa = v_cache->ne[0] / v_cap_rows;
             const int64_t cache_head_v = cache_v_gqa / n_head_kv;
             GGML_ASSERT(cache_v_gqa % n_head_kv == 0 && cache_head_v >= n_embd_head_v);
             v = ggml_view_3d(ctx, v_cache,
@@ -3317,6 +3326,7 @@ ggml_tensor * llm_build_context::llm_build_kv(
     uint32_t sparse_recent_pages = 0;
 
     if (sparse_indexed && n_tokens == 1 && n_swa == 0 && hparams.f_max_alibi_bias == 0.0f &&
+        (lctx.model.arch != LLM_ARCH_QWEN4EXP || lctx.qwen4exp_attention_inputs.empty()) &&
         k_cur != nullptr && v_cur != nullptr && store_head >= 0 &&
         store_head < (int32_t) kv.cells.size()) {
         ggml_tensor * qn = q_cur;
@@ -3333,9 +3343,11 @@ ggml_tensor * llm_build_context::llm_build_kv(
 
         const uint32_t ptoks = kv.stream.sparse->page_tokens();
         const uint32_t topk  = kv.stream.sparse->default_top_k_pages();
+        const uint32_t poolk = kv.has_gpu_sparse(resolved_kv_l) && kv.stream.sparse_pool_pages >= topk
+            ? kv.stream.sparse_pool_pages : topk;
         const uint32_t tpages = (uint32_t) (store_head / (int32_t) ptoks) + 1u;
 
-        if (q_ok && topk >= 3u && tpages > topk) {
+        if (q_ok && topk >= 3u && tpages > poolk) {
             if (lctx.flash_kv_sparse_prefix_checked < 0) {
                 bool prefix_ok = !kv.cells[store_head].is_empty() && kv.cells[store_head].seq_id.size() == 1;
                 if (prefix_ok) {
@@ -3352,11 +3364,11 @@ ggml_tensor * llm_build_context::llm_build_kv(
                 lctx.flash_kv_sparse_prefix_checked = prefix_ok ? 1 : 0;
             }
             if (lctx.flash_kv_sparse_prefix_checked == 1) {
-                const int32_t compact_store = (int32_t) ((topk - 1u) * ptoks) + (store_head % (int32_t) ptoks);
+                const int32_t compact_store = (int32_t) ((poolk - 1u) * ptoks) + (store_head % (int32_t) ptoks);
                 const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
                 const int32_t compact_n_kv = std::min<int32_t>(
                         (int32_t) kv.rows(resolved_kv_l),
-                        (int32_t) GGML_PAD((int64_t) topk * ptoks, pad));
+                        (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad));
                 if (compact_store < compact_n_kv && compact_n_kv < n_kv_view) {
                     if (lctx.inp_KQ_mask_flash_kv_sparse == nullptr) {
                         lctx.inp_KQ_mask_flash_kv_sparse = ggml_new_tensor_2d(
@@ -3367,6 +3379,7 @@ ggml_tensor * llm_build_context::llm_build_kv(
                         cb(lctx.inp_KQ_mask_flash_kv_sparse, "KQ_mask_flash_kv_sparse", -1);
                         ggml_set_input(lctx.inp_KQ_mask_flash_kv_sparse);
                         lctx.flash_kv_sparse_valid_end = compact_store + 1;
+                        lctx.flash_kv_sparse_mask_initialized = false;
                     }
                     if (lctx.inp_KQ_mask_flash_kv_sparse->ne[0] == compact_n_kv) {
                         use_sparse_decode   = true;
@@ -3375,7 +3388,7 @@ ggml_tensor * llm_build_context::llm_build_kv(
                         eff_n_kv_view       = compact_n_kv;
                         eff_kq_mask         = lctx.inp_KQ_mask_flash_kv_sparse;
                         sparse_total_pages  = tpages;
-                        sparse_top_k_pages  = topk;
+                        sparse_top_k_pages  = poolk;
                         llama_flash_kv::sparse_page_index::compute_page_partition(
                                 topk, sparse_sink_pages, sparse_recent_pages);
                     }
@@ -3384,24 +3397,34 @@ ggml_tensor * llm_build_context::llm_build_kv(
         }
     }
 
+    const bool use_gpu_sparse_decode = use_sparse_decode && kv.has_gpu_sparse(resolved_kv_l);
+    ggml_tensor * k_dst_ov   = use_gpu_sparse_decode ? kv.sparse_k(resolved_kv_l) : nullptr;
+    ggml_tensor * v_dst_ov   = use_gpu_sparse_decode ? kv.sparse_v(resolved_kv_l) : nullptr;
+    const int64_t v_rows_ov  = use_gpu_sparse_decode ? (int64_t) kv.stream.sparse_rows : 0;
+
     if (k_cur || v_cur) {
-        llm_build_kv_store(lctx, ctx, hparams, cparams, kv, graph, k_cur, v_cur, n_tokens, eff_store_head, cb, il);
+        llm_build_kv_store(lctx, ctx, hparams, cparams, kv, graph, k_cur, v_cur, n_tokens, eff_store_head, cb, il,
+                k_dst_ov, v_dst_ov, v_rows_ov);
     }
 
     ggml_tensor * last_kv_node = nullptr;
     auto cur = llm_build_kqv(ctx, lctx, kv, graph, wo, wo_b, q_cur, eff_kq_mask, n_tokens, eff_n_kv_view, kq_scale, cb, il, sinks, n_swa, kv_il,
-            k_cache_view, v_cache_view, kv_view_offset, kv_idx, &last_kv_node);
+            k_cache_view, v_cache_view, kv_view_offset, kv_idx, &last_kv_node,
+            k_dst_ov, v_dst_ov, v_rows_ov);
     cb(cur, "kqv_out", il);
 
     if (kv.is_streamed(resolved_kv_l) && !using_external_views && last_kv_node != nullptr && !compacted) {
         ggml_tensor * hk = kv.k_l[resolved_kv_l];
-        ggml_tensor * sk = kv.stream.k_l[resolved_kv_l];
+        ggml_tensor * sk = use_gpu_sparse_decode ? kv.sparse_k(resolved_kv_l) : kv.stream.k_l[resolved_kv_l];
         ggml_tensor * hv = (size_t) resolved_kv_l < kv.v_l.size() ? kv.v_l[resolved_kv_l] : nullptr;
-        ggml_tensor * sv = (size_t) resolved_kv_l < kv.stream.v_l.size() ? kv.stream.v_l[resolved_kv_l] : nullptr;
+        ggml_tensor * sv = use_gpu_sparse_decode
+            ? kv.sparse_v(resolved_kv_l)
+            : ((size_t) resolved_kv_l < kv.stream.v_l.size() ? kv.stream.v_l[resolved_kv_l] : nullptr);
 
         const int64_t n_head_kv = hparams.n_head_kv(resolved_kv_l);
         const size_t k_tok_bytes = hk ? ggml_row_size(hk->type, hk->ne[0]) * (size_t) n_head_kv : 0;
-        const int64_t cache_v_gqa = (hv && kv.size > 0) ? (hv->ne[0] / kv.size) : 0;
+        const int64_t host_v_rows = kv.rows(resolved_kv_l);
+        const int64_t cache_v_gqa = (hv && host_v_rows > 0) ? (hv->ne[0] / host_v_rows) : 0;
         const size_t v_tok_bytes = hv ? ggml_row_size(hv->type, cache_v_gqa) : 0;
 
         const int32_t layer_rows = (int32_t) kv.rows(resolved_kv_l);
@@ -3484,32 +3507,102 @@ ggml_tensor * llm_build_context::llm_build_kv(
         step.write_v_bytes = (wr_v_off + wr_v_bytes <= hv_nbytes) ? wr_v_bytes : 0;
 
         if (sparse_indexed) {
-            const int32_t sidx = (int32_t) lctx.flash_kv_sparse_steps.size();
-            llama_flash_kv::sparse_step_plan sp;
-            sp.layer_idx    = resolved_kv_l;
-            sp.host_k       = step.host_k;
-            sp.host_v       = step.host_v;
-            sp.write_row    = (k_cur && store_head >= 0) ? (uint32_t) store_head : 0u;
-            sp.write_n_rows = (k_cur && store_head >= 0 && n_tokens > 0) ? (uint32_t) n_tokens : 0u;
-            sp.use_sparse   = use_sparse_decode;
-            sp.total_pages  = sparse_total_pages;
-            sp.top_k_pages  = sparse_top_k_pages;
-            sp.sink_pages   = sparse_sink_pages;
-            sp.recent_pages = sparse_recent_pages;
-            lctx.flash_kv_sparse_steps.push_back(sp);
+            if (kv.has_gpu_sparse(resolved_kv_l)) {
+                // Phase 6 GPU-resident sparse page cache: descriptors and miss-gather execute
+                // natively on GPU with zero CPU synchronization or host callbacks.
+                step.gpu_sparse_cache     = kv.stream.gpu_sparse;
+                step.gpu_sparse_layer_idx = resolved_kv_l;
+                step.gpu_sparse_write_row = (k_cur && store_head >= 0) ? (uint32_t) store_head : 0u;
+                step.gpu_sparse_n_tokens  = (k_cur && store_head >= 0 && n_tokens > 0) ? (uint32_t) n_tokens : 0u;
+                if (use_gpu_sparse_decode) {
+                    step.sparse_q_node             = sparse_q_node;
+                    step.gpu_sparse_total_pages    = sparse_total_pages;
+                    step.gpu_sparse_top_k_pages    = sparse_top_k_pages;
+                    step.gpu_sparse_select_k_pages = kv.stream.sparse->default_top_k_pages();
+                    step.gpu_sparse_sink_pages     = sparse_sink_pages;
+                    step.gpu_sparse_recent_pages   = sparse_recent_pages;
+                    step.gpu_sparse_compact_store  = (uint32_t) eff_store_head;
+                    step.gpu_sparse_decode_active  = 1u;
+                } else if (lctx.n_outputs > 0 && n_swa == 0 && hparams.f_max_alibi_bias == 0.0f &&
+                           k_cur != nullptr && v_cur != nullptr && store_head >= 0 && n_tokens > 0 &&
+                           store_head + n_tokens <= (int32_t) kv.cells.size()) {
+                    // Final prefill ubatch: warm-seed the per-layer VRAM sparse page cache directly
+                    // from stage_k/stage_v via VRAM->VRAM D2D copy at HBM bandwidth (~35 us/layer)
+                    // so decode token 0 starts 100% warm with zero cold PCIe stall!
+                    ggml_tensor * qn = q_cur;
+                    while (qn != nullptr &&
+                           (qn->op == GGML_OP_RESHAPE || qn->op == GGML_OP_PERMUTE || qn->op == GGML_OP_TRANSPOSE) &&
+                           qn->src[0] != nullptr) {
+                        qn = qn->src[0];
+                    }
+                    const int64_t expected_d = (int64_t) hparams.n_embd_head_k(resolved_kv_l);
+                    const int64_t expected_h = (int64_t) hparams.n_head(resolved_kv_l);
+                    const bool q_seed_ok = qn != nullptr && qn->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(qn) && qn->ne[0] == expected_d &&
+                            qn->ne[1] == expected_h && qn->ne[2] == n_tokens && qn->ne[3] == 1;
+                    const uint32_t ptoks   = kv.stream.sparse->page_tokens();
+                    const uint32_t topk    = kv.stream.sparse->default_top_k_pages();
+                    const uint32_t poolk   = kv.stream.sparse_pool_pages >= topk ? kv.stream.sparse_pool_pages : topk;
+                    const uint32_t end_row = (uint32_t) (store_head + n_tokens);
+                    const uint32_t tpages  = (end_row / ptoks) + 1u;
+                    if (q_seed_ok && topk >= 3u && tpages > poolk) {
+                        if (lctx.flash_kv_sparse_prefix_checked < 0) {
+                            bool prefix_ok = end_row > 0u && !kv.cells[end_row - 1u].is_empty() &&
+                                             kv.cells[end_row - 1u].seq_id.size() == 1;
+                            if (prefix_ok) {
+                                const llama_seq_id seq0 = *kv.cells[end_row - 1u].seq_id.begin();
+                                const llama_pos q_pos = kv.cells[end_row - 1u].pos;
+                                for (uint32_t r = 0; r + 1u < end_row; ++r) {
+                                    const auto & c = kv.cells[r];
+                                    if (c.is_empty() || c.pos < 0 || c.pos > q_pos || !c.has_seq_id(seq0)) {
+                                        prefix_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            lctx.flash_kv_sparse_prefix_checked = prefix_ok ? 1 : 0;
+                        }
+                        if (lctx.flash_kv_sparse_prefix_checked == 1) {
+                            uint32_t seed_sink = 0, seed_recent = 0;
+                            llama_flash_kv::sparse_page_index::compute_page_partition(topk, seed_sink, seed_recent);
+                            step.sparse_q_node             = qn;
+                            step.gpu_sparse_total_pages    = tpages;
+                            step.gpu_sparse_top_k_pages    = poolk;
+                            step.gpu_sparse_select_k_pages = topk;
+                            step.gpu_sparse_sink_pages     = seed_sink;
+                            step.gpu_sparse_recent_pages   = seed_recent;
+                            step.gpu_sparse_decode_active  = 2u;
+                        }
+                    }
+                }
+            } else {
+                const int32_t sidx = (int32_t) lctx.flash_kv_sparse_steps.size();
+                llama_flash_kv::sparse_step_plan sp;
+                sp.layer_idx    = resolved_kv_l;
+                sp.host_k       = step.host_k;
+                sp.host_v       = step.host_v;
+                sp.write_row    = (k_cur && store_head >= 0) ? (uint32_t) store_head : 0u;
+                sp.write_n_rows = (k_cur && store_head >= 0 && n_tokens > 0) ? (uint32_t) n_tokens : 0u;
+                sp.use_sparse   = use_sparse_decode;
+                sp.total_pages  = sparse_total_pages;
+                sp.top_k_pages  = sparse_top_k_pages;
+                sp.sink_pages   = sparse_sink_pages;
+                sp.recent_pages = sparse_recent_pages;
+                lctx.flash_kv_sparse_steps.push_back(sp);
 
-            step.io_user_data = kv.stream.sparse.get();
-            step.io_step_idx  = sidx;
-            if (sp.write_n_rows > 0 && step.host_k != nullptr) {
-                step.on_d2h_done = llama_flash_kv::sparse_page_index::c_on_d2h_done;
-            }
-            if (use_sparse_decode) {
-                step.sparse_q_node        = sparse_q_node;
-                step.sparse_stage_k_off   = (size_t) eff_store_head * k_tok_bytes;
-                step.sparse_stage_v_off   = (size_t) eff_store_head * v_tok_bytes;
-                step.sparse_compact_k_end = (size_t) (eff_store_head + 1) * k_tok_bytes;
-                step.sparse_compact_v_end = (size_t) (eff_store_head + 1) * v_tok_bytes;
-                step.select_sparse        = llama_flash_kv::sparse_page_index::c_select_sparse;
+                step.io_user_data = kv.stream.sparse.get();
+                step.io_step_idx  = sidx;
+                if (sp.write_n_rows > 0 && step.host_k != nullptr) {
+                    step.on_d2h_done = llama_flash_kv::sparse_page_index::c_on_d2h_done;
+                }
+                if (use_sparse_decode) {
+                    step.sparse_q_node        = sparse_q_node;
+                    step.sparse_stage_k_off   = (size_t) eff_store_head * k_tok_bytes;
+                    step.sparse_stage_v_off   = (size_t) eff_store_head * v_tok_bytes;
+                    step.sparse_compact_k_end = (size_t) (eff_store_head + 1) * k_tok_bytes;
+                    step.sparse_compact_v_end = (size_t) (eff_store_head + 1) * v_tok_bytes;
+                    step.select_sparse        = llama_flash_kv::sparse_page_index::c_select_sparse;
+                }
             }
         }
 
