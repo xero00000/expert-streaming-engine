@@ -20,13 +20,16 @@
 #include <thread>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <malloc.h>
 #include <io.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -56,7 +59,7 @@ uint64_t now_ns() {
 }
 
 bool checked_add_u64(uint64_t a, uint64_t b, uint64_t & out) {
-    if (a > std::numeric_limits<uint64_t>::max() - b) {
+    if (a > (std::numeric_limits<uint64_t>::max)() - b) {
         return false;
     }
     out = a + b;
