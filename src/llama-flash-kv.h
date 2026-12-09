@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-flash-kv-io.h"
+#include "llama-flash-kv-nvme-stream.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -48,13 +49,14 @@ page_key chain_page_key(page_key parent, const int32_t * tokens, uint32_t count,
 
 // Describes one attention KV tensor (K, V, or DSA/QSA indexer KR) in llama_kv_cache.
 struct kv_tensor_binding {
-    ggml_tensor *  tensor     = nullptr;
-    ggml_backend_t backend    = nullptr; // owning backend (CUDA0/1/2 or CPU) for non-split tensors
-    uint32_t       layer      = 0;
-    uint8_t        kind       = 0;       // 0 = K, 1 = V, 2 = KR indexer
-    uint32_t       row_bytes  = 0;       // exact bytes per token cell row
-    uint32_t       cache_rows = 0;       // total rows in tensor (for split-mode graph tensors)
-    uint64_t       page_offset = 0;      // computed by layout builder: offset within page payload
+    ggml_tensor *        tensor      = nullptr;
+    ggml_backend_t       backend     = nullptr; // owning backend (CUDA0/1/2 or CPU) for non-split tensors
+    uint32_t             layer       = 0;
+    uint8_t              kind        = 0;       // 0 = K, 1 = V, 2 = KR indexer
+    uint32_t             row_bytes   = 0;       // exact bytes per token cell row
+    uint32_t             cache_rows  = 0;       // total rows in tensor (for split-mode graph tensors)
+    uint64_t             page_offset = 0;       // computed by layout builder: offset within page payload
+    nvme_live_streamer * nvme        = nullptr; // non-null if backed by Phase 5A NVMe live streaming swap
 };
 
 // Describes one hybrid recurrent state tensor (DeltaNet s_l or rolling conv in k_l).

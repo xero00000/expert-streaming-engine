@@ -2574,6 +2574,9 @@ static bool llama_kv_cache_init(
     std::vector<int32_t> stream_n_slots;
     double stream_full_kv_mib = 0.0;
     double stream_resident_kv_mib = 0.0;
+    uint32_t stream_nvme_host_slots = 0;
+    std::vector<llama_flash_kv::nvme_layer_layout> stream_nvme_layouts;
+    struct ggml_context * nvme_meta_ctx = nullptr;
 #ifdef GGML_USE_CUDA
     if (cparams.flash_kv_vram_mib > 0 && offload && !cache.recurrent && !cache.v_trans &&
         !split_cache && !replicate_mla && cparams.mtp_op_type == MTP_OP_NONE &&
@@ -2765,6 +2768,111 @@ static bool llama_kv_cache_init(
                 cache.stream.host_pinned_bytes  = total_host_bytes;
                 host_kv_buft = ggml_backend_cuda_host_buffer_type();
                 stream_resident_kv_mib = cur_vram_bytes / (1024.0 * 1024.0);
+
+                // Phase 5A: NVMe-backed live KV streaming when streamed KV exceeds flash_kv_host_mib.
+                if (cparams.flash_kv_host_mib > 0) {
+                    const size_t host_budget_bytes = cparams.flash_kv_host_mib == 1
+                        ? 0u : (size_t) cparams.flash_kv_host_mib * 1024ULL * 1024ULL;
+                    if (total_host_bytes <= host_budget_bytes) {
+                        if (!metadata_only) {
+                            LLAMA_LOG_INFO("%s: FlashKV NVMe streaming: streamed host KV (%.2f MiB) fits within host budget (%llu MiB); keeping all streamed layers in pinned RAM\n",
+                                    __func__, total_host_bytes / (1024.0 * 1024.0),
+                                    (unsigned long long) cparams.flash_kv_host_mib);
+                        }
+                    } else if (cparams.flash_kv_swap_dir.empty()) {
+                        if (!metadata_only) {
+                            LLAMA_LOG_WARN("%s: --flash-kv-host-mib %llu requested NVMe spill (%.2f MiB > budget), but --flash-kv-dir PATH was not set; keeping streamed layers in pinned RAM\n",
+                                    __func__, (unsigned long long) cparams.flash_kv_host_mib,
+                                    total_host_bytes / (1024.0 * 1024.0));
+                        }
+                    } else {
+                        struct nvme_cand {
+                            int32_t il;
+                            size_t  k_bytes;
+                            size_t  v_bytes;
+                            bool    is_swa;
+                            size_t  kv_bytes() const { return k_bytes + v_bytes; }
+                        };
+                        std::vector<nvme_cand> ncands;
+                        for (int d : dev_order) {
+                            for (const auto & c : cands_by_dev[(size_t) d]) {
+                                if (!cache.is_streamed(c.il)) continue;
+                                const bool swa = (size_t) c.il < hparams.swa_layers.size() && hparams.swa_layers[c.il];
+                                ncands.push_back({ c.il, c.k_bytes, c.v_bytes, swa });
+                            }
+                        }
+                        // Spill SWA layers first (tiny NVMe window reads, big RAM savings), then deepest full-attn layers.
+                        std::sort(ncands.begin(), ncands.end(), [](const nvme_cand & a, const nvme_cand & b) {
+                            if (a.is_swa != b.is_swa) return a.is_swa > b.is_swa;
+                            return a.il > b.il;
+                        });
+
+                        // Prefer 3-slot host ring (full 3-stage NVMe || PCIe || GPU overlap) whenever >= 4 layers
+                        // are available; only fall back to 2-slot if 3-slot cannot fit host_budget_bytes.
+                        auto simulate_ring = [&](uint32_t target_slots,
+                                                 size_t & out_cnt,
+                                                 size_t & out_ring_b,
+                                                 size_t & out_spilled_b,
+                                                 bool   & out_met_budget) {
+                            out_cnt = 0; out_ring_b = 0; out_spilled_b = 0; out_met_budget = false;
+                            size_t sum_sp = 0, mk = 0, mv = 0;
+                            for (size_t k = 0; k < ncands.size(); ++k) {
+                                sum_sp += ncands[k].kv_bytes();
+                                mk = std::max<size_t>(mk, (size_t) llama_flash_kv::align_up_4k(ncands[k].k_bytes));
+                                mv = std::max<size_t>(mv, (size_t) llama_flash_kv::align_up_4k(ncands[k].v_bytes));
+                                const size_t cnt = k + 1;
+                                if (cnt <= target_slots) continue;
+                                const size_t ring_b = (size_t) target_slots * (mk + mv);
+                                if (sum_sp > ring_b) {
+                                    out_cnt = cnt;
+                                    out_ring_b = ring_b;
+                                    out_spilled_b = sum_sp;
+                                    const size_t new_host_b = total_host_bytes - sum_sp + ring_b;
+                                    if (host_budget_bytes > 0 && new_host_b <= host_budget_bytes) {
+                                        out_met_budget = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+
+                        size_t best_cnt = 0, best_ring_bytes = 0, best_spilled_bytes = 0;
+                        uint32_t best_hslots = 0;
+                        bool met3 = false, met2 = false;
+                        size_t cnt3 = 0, ring3 = 0, sp3 = 0;
+                        size_t cnt2 = 0, ring2 = 0, sp2 = 0;
+                        simulate_ring(3u, cnt3, ring3, sp3, met3);
+                        simulate_ring(2u, cnt2, ring2, sp2, met2);
+                        if (cnt3 >= 4 && (met3 || !met2 || host_budget_bytes == 0)) {
+                            best_cnt = cnt3; best_hslots = 3u; best_ring_bytes = ring3; best_spilled_bytes = sp3;
+                        } else if (cnt2 >= 3) {
+                            best_cnt = cnt2; best_hslots = 2u; best_ring_bytes = ring2; best_spilled_bytes = sp2;
+                        }
+
+                        if (best_cnt >= 3 && best_hslots >= 2) {
+                            cache.stream.layer_nvme.assign((size_t) n_layer, 0);
+                            std::vector<nvme_cand> chosen(ncands.begin(), ncands.begin() + best_cnt);
+                            std::sort(chosen.begin(), chosen.end(), [](const nvme_cand & a, const nvme_cand & b) {
+                                return a.il < b.il;
+                            });
+                            stream_nvme_layouts.reserve(chosen.size());
+                            for (const auto & c : chosen) {
+                                cache.stream.layer_nvme[(size_t) c.il] = 1;
+                                stream_nvme_layouts.push_back({ c.il, c.k_bytes, c.v_bytes });
+                            }
+                            stream_nvme_host_slots = best_hslots;
+                            cache.stream.n_nvme_layers = (uint32_t) chosen.size();
+                            cache.stream.host_pinned_bytes = total_host_bytes - best_spilled_bytes + best_ring_bytes;
+                            if (cache.stream.n_nvme_layers == cache.stream.n_streamed_layers) {
+                                // All streamed layers are NVMe-backed; no persistent per-layer host KV buffer needed.
+                                host_kv_buft = nullptr;
+                            }
+                        } else if (!metadata_only) {
+                            LLAMA_LOG_INFO("%s: FlashKV NVMe streaming: fewer than 3 eligible streamed layers with net host RAM savings; keeping streamed layers in pinned RAM\n",
+                                    __func__);
+                        }
+                    }
+                }
             } else if (!metadata_only) {
                 LLAMA_LOG_INFO("%s: FlashKV live streaming: no device had >=2 eligible layers with net VRAM savings; keeping all KV resident\n", __func__);
             }
@@ -2789,7 +2897,7 @@ static bool llama_kv_cache_init(
                 }
             } else {
                 buft_layer_count[model.buft_layer[i].buft]++;
-                if (host_kv_buft && cache.is_streamed((int) i)) {
+                if (host_kv_buft && cache.is_streamed((int) i) && !cache.is_nvme_streamed((int) i)) {
                     buft_layer_count[host_kv_buft]++;
                 }
             }
@@ -2800,6 +2908,19 @@ static bool llama_kv_cache_init(
 
     // create a context for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    if (!stream_nvme_layouts.empty()) {
+        struct ggml_init_params nvme_ctx_params = {
+            /*.mem_size   =*/ (size_t) (4u * stream_nvme_layouts.size() + 4u) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        nvme_meta_ctx = ggml_init(nvme_ctx_params);
+        if (!nvme_meta_ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate NVMe KV metadata context\n", __func__);
+            return false;
+        }
+        cache.ctxs.push_back(nvme_meta_ctx);
+    }
     for (auto & it : buft_layer_count) {
         int n_layers = it.second;
         size_t ctx_mem_size = 8u*n_layers*ggml_tensor_overhead();
@@ -3075,7 +3196,12 @@ static bool llama_kv_cache_init(
             } else if (is_dsv4_k_only) {
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
             } else {
-                struct ggml_context * kv_alloc_ctx = (host_kv_buft && cache.is_streamed(i)) ? ctx_map.at(host_kv_buft) : ctx;
+                struct ggml_context * kv_alloc_ctx = ctx;
+                if (cache.is_nvme_streamed(i)) {
+                    kv_alloc_ctx = nvme_meta_ctx;
+                } else if (host_kv_buft && cache.is_streamed(i)) {
+                    kv_alloc_ctx = ctx_map.at(host_kv_buft);
+                }
                 k = ggml_new_tensor_2d(kv_alloc_ctx, this_type_k, n_embd_head_k_alloc, n_head_kv * cache.rows(i));
                 if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
                     LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
@@ -3335,19 +3461,45 @@ static bool llama_kv_cache_init(
             }
         }
 
+        if (!stream_nvme_layouts.empty()) {
+            try {
+                llama_flash_kv::nvme_live_stream_config ncfg;
+                ncfg.swap_dir     = cparams.flash_kv_swap_dir;
+                ncfg.n_host_slots = stream_nvme_host_slots;
+                ncfg.layers       = stream_nvme_layouts;
+                cache.stream.nvme = std::make_unique<llama_flash_kv::nvme_live_streamer>(ncfg);
+                const auto nst = cache.stream.nvme->stats();
+                cache.stream.nvme_swap_bytes = nst.swap_bytes;
+                LLAMA_LOG_INFO("%s: FlashKV NVMe live streaming active: %u/%u streamed layers on NVMe (%u-slot host ring = %.2f MiB, swap = %.2f MiB at %s, backend=%s, O_DIRECT=%d, NOCOW=%d, cuda_pinned=%d)\n",
+                        __func__, nst.n_nvme_layers, cache.stream.n_streamed_layers,
+                        nst.n_host_slots, nst.host_ring_bytes / (1024.0 * 1024.0),
+                        nst.swap_bytes / (1024.0 * 1024.0),
+                        cache.stream.nvme->swap_path().c_str(),
+                        llama_flash_kv::io_backend_name(nst.io.active_backend),
+                        int(nst.io.direct_io_active), int(nst.io.nocow_enabled), int(nst.cuda_pinned));
+            } catch (const std::exception & ex) {
+                LLAMA_LOG_ERROR("%s: failed to initialize FlashKV NVMe live streaming: %s\n", __func__, ex.what());
+                return false;
+            }
+        }
+
         const double ratio = stream_resident_kv_mib > 0.0 ? (stream_full_kv_mib / stream_resident_kv_mib) : 1.0;
-        LLAMA_LOG_INFO("%s: FlashKV live streaming active: %u/%lld layers streamed (budget=%llu MiB); KV VRAM %.2f MiB -> %.2f MiB (%.2fx reduction, staging=%.2f MiB, host_pinned=%.2f MiB)\n",
+        LLAMA_LOG_INFO("%s: FlashKV live streaming active: %u/%lld layers streamed (budget=%llu MiB); KV VRAM %.2f MiB -> %.2f MiB (%.2fx reduction, staging=%.2f MiB, host_pinned=%.2f MiB, nvme_swap=%.2f MiB)\n",
                 __func__, cache.stream.n_streamed_layers, (long long) n_layer,
                 (unsigned long long) cparams.flash_kv_vram_mib,
                 stream_full_kv_mib, stream_resident_kv_mib, ratio,
                 actual_staging_vram / (1024.0 * 1024.0),
-                cache.stream.host_pinned_bytes / (1024.0 * 1024.0));
+                cache.stream.host_pinned_bytes / (1024.0 * 1024.0),
+                cache.stream.nvme_swap_bytes / (1024.0 * 1024.0));
     }
 #else
     GGML_UNUSED(host_kv_buft);
     GGML_UNUSED(stream_n_slots);
     GGML_UNUSED(stream_full_kv_mib);
     GGML_UNUSED(stream_resident_kv_mib);
+    GGML_UNUSED(stream_nvme_host_slots);
+    GGML_UNUSED(stream_nvme_layouts);
+    GGML_UNUSED(nvme_meta_ctx);
 #endif
 
 #if 0
@@ -4386,6 +4538,9 @@ bool llama_kv_cache::per_step_restore(const llama_model & model, ggml_backend_sc
 
 
 static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
+    if (cache.stream.nvme) {
+        cache.stream.nvme->clear_all();
+    }
     for (int32_t i = 0; i < (int32_t) cache.size; ++i) {
         cache.cells[i].pos = -1;
         cache.cells[i].qwen4exp_order = -1;
@@ -9846,16 +10001,50 @@ static ggml_status llama_graph_compute(
 
     struct flash_kv_stream_plan_guard {
         std::vector<ggml_backend_t> armed_backends;
+        llama_flash_kv::nvme_live_streamer * nvme = nullptr;
+        bool succeeded = false;
         ~flash_kv_stream_plan_guard() {
 #ifdef GGML_USE_CUDA
             for (ggml_backend_t b : armed_backends) {
                 ggml_backend_cuda_set_flash_kv_plan(b, nullptr, 0);
+            }
+            if (nvme && !succeeded) {
+                nvme->abort_pass();
             }
 #endif
         }
     } flash_kv_guard;
 #ifdef GGML_USE_CUDA
     if (gf != nullptr && gf == lctx.flash_kv_stream_graph && !lctx.flash_kv_stream_steps.empty()) {
+        if (lctx.kv_self.has_nvme_streamed_layers()) {
+            auto * nvme = lctx.kv_self.stream.nvme.get();
+            std::vector<llama_flash_kv::nvme_stream_step_plan> nvme_plans;
+            nvme_plans.reserve(lctx.flash_kv_stream_steps.size());
+            for (auto & st : lctx.flash_kv_stream_steps) {
+                if (lctx.kv_self.is_nvme_streamed(st.layer_idx)) {
+                    const int32_t nidx = (int32_t) nvme_plans.size();
+                    llama_flash_kv::nvme_stream_step_plan p;
+                    p.layer_idx     = st.layer_idx;
+                    p.h2d_k_off     = st.h2d_k_off;
+                    p.h2d_k_bytes   = st.h2d_k_bytes;
+                    p.h2d_v_off     = st.h2d_v_off;
+                    p.h2d_v_bytes   = st.h2d_v_bytes;
+                    p.write_k_off   = st.write_k_off;
+                    p.write_k_bytes = st.write_k_bytes;
+                    p.write_v_off   = st.write_v_off;
+                    p.write_v_bytes = st.write_v_bytes;
+                    nvme_plans.push_back(p);
+                    st.io_user_data = nvme;
+                    st.io_step_idx  = nidx;
+                    st.prepare_h2d  = llama_flash_kv::nvme_live_streamer::c_prepare_h2d;
+                    st.on_d2h_done  = llama_flash_kv::nvme_live_streamer::c_on_d2h_done;
+                }
+            }
+            if (!nvme_plans.empty()) {
+                nvme->begin_pass(std::move(nvme_plans));
+                flash_kv_guard.nvme = nvme;
+            }
+        }
         std::map<int32_t, std::vector<ggml_flash_kv_layer_step>> by_dev;
         for (const auto & st : lctx.flash_kv_stream_steps) {
             by_dev[st.device].push_back(st);
@@ -9873,6 +10062,7 @@ static ggml_status llama_graph_compute(
 #endif
 
     const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
+    flash_kv_guard.succeeded = (status == GGML_STATUS_SUCCESS);
     lctx.periodic_tg_completion.arm(periodic_tg_eligible, status == GGML_STATUS_SUCCESS);
 
     return status;
@@ -11330,13 +11520,44 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
         ggml_backend_tensor_set(kv_self.v_l[il], buf_v.data(), 0, buf_v.size());
     }
 #else
+    // Defrag NVMe-backed live streamed layers directly on swap storage.
+    if (kv_self.has_nvme_streamed_layers()) {
+        auto * nvme = kv_self.stream.nvme.get();
+        for (uint32_t i = 0; i < ids.size(); ++i) {
+            const uint32_t id = ids[i];
+            if (i == id || id == ids.size()) {
+                continue;
+            }
+            uint32_t nm = 1;
+            while (i + nm < ids.size() && ids[i + nm] == id + nm) {
+                nm++;
+            }
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (!kv_self.is_nvme_streamed((int) il) || kv_self.k_l[il] == nullptr) {
+                    continue;
+                }
+                const int64_t n_head_kv    = hparams.n_head_kv(il);
+                const size_t  k_row_bytes  = ggml_row_size(kv_self.k_l[il]->type, kv_self.k_l[il]->ne[0]) * (size_t) n_head_kv;
+                nvme->copy_layer_bytes((int32_t) il, false, (size_t) i * k_row_bytes, (size_t) id * k_row_bytes, (size_t) nm * k_row_bytes);
+                if (il < kv_self.v_l.size() && kv_self.v_l[il] != nullptr && kv_self.size > 0) {
+                    const int64_t cache_v_gqa = kv_self.v_l[il]->ne[0] / kv_self.size;
+                    const size_t  v_row_bytes = ggml_row_size(kv_self.v_l[il]->type, cache_v_gqa);
+                    nvme->copy_layer_bytes((int32_t) il, true, (size_t) i * v_row_bytes, (size_t) id * v_row_bytes, (size_t) nm * v_row_bytes);
+                }
+            }
+            i += nm - 1;
+        }
+    }
+
     // ggml_graph defrag
 
     lctx.reset_scheduler();
 
     ggml_cgraph * gf = llm_build_context::llama_build_graph_defrag(lctx, ids);
 
-    llama_graph_compute(lctx, gf, lctx.cparams.n_threads);
+    if (gf->n_nodes > 0) {
+        llama_graph_compute(lctx, gf, lctx.cparams.n_threads);
+    }
 #endif
 
     //const int64_t t_end = ggml_time_us();
@@ -11348,8 +11569,8 @@ static bool get_can_shift(const struct llama_context & lctx) {
     bool no_shift = !llama_model_supports_ctx_shift(&lctx.model);
     no_shift = no_shift || lctx.model.is_mla_model();
     no_shift = no_shift || lctx.model.hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE;
-    // build_k_shift views n_ctx rows per layer, but a compacted layer holds only its window rows
-    no_shift = no_shift || lctx.kv_self.any_compacted();
+    // build_k_shift views n_ctx rows per layer, but a compacted or NVMe-streamed layer cannot run GPU K-shift directly
+    no_shift = no_shift || lctx.kv_self.any_compacted() || lctx.kv_self.has_nvme_streamed_layers();
     return !no_shift;
 }
 
@@ -11838,6 +12059,8 @@ struct llama_context_params llama_context_default_params() {
         /*.expert_hybrid_minimum_cpu_calls =*/ 64,
         /*.compute_buffer_budget_bytes =*/ 0,
         /*.flash_kv_vram_mib           =*/ 0,
+        /*.flash_kv_host_mib           =*/ 0,
+        /*.flash_kv_swap_dir           =*/ nullptr,
     };
 
     return result;
@@ -12385,6 +12608,8 @@ static struct llama_context * llama_init_from_model(
     cparams.offload_kqv      = params.offload_kqv;
     cparams.flash_attn       = params.flash_attn;
     cparams.flash_kv_vram_mib = params.flash_kv_vram_mib;
+    cparams.flash_kv_host_mib = params.flash_kv_host_mib;
+    cparams.flash_kv_swap_dir = params.flash_kv_swap_dir ? std::string(params.flash_kv_swap_dir) : std::string();
     cparams.mla_attn         = params.mla_attn;
     cparams.attn_max_batch   = params.attn_max_batch;
     cparams.fused_moe_up_gate= params.fused_moe_up_gate;
@@ -16661,7 +16886,8 @@ bool llama_flash_kv_init(struct llama_context * ctx, struct llama_flash_kv_param
                     : ggml_row_size(kv.k_l[il]->type, kv_lora_rank + n_embd_head_qk_rope);
                 lay.kv_bindings.push_back({
                     kv.k_l[il], llama_flash_kv_find_backend(ctx, kv.k_l[il]),
-                    il, 0u, uint32_t(k_row), kv.rows(int(il)), 0u
+                    il, 0u, uint32_t(k_row), kv.rows(int(il)), 0u,
+                    kv.is_nvme_streamed(int(il)) ? kv.stream.nvme.get() : nullptr
                 });
             }
         }
@@ -16669,14 +16895,15 @@ bool llama_flash_kv_init(struct llama_context * ctx, struct llama_flash_kv_param
             const size_t v_row = ggml_row_size(kv.v_l[il]->type, kv.v_l[il]->ne[0] / kv.rows(int(il)));
             lay.kv_bindings.push_back({
                 kv.v_l[il], llama_flash_kv_find_backend(ctx, kv.v_l[il]),
-                il, 1u, uint32_t(v_row), kv.rows(int(il)), 0u
+                il, 1u, uint32_t(v_row), kv.rows(int(il)), 0u,
+                kv.is_nvme_streamed(int(il)) ? kv.stream.nvme.get() : nullptr
             });
         }
         if (il < kv.kr_l.size() && kv.kr_l[il] != nullptr) {
             const size_t kr_row = ggml_row_size(kv.kr_l[il]->type, kv.kr_l[il]->ne[0]);
             lay.kv_bindings.push_back({
                 kv.kr_l[il], llama_flash_kv_find_backend(ctx, kv.kr_l[il]),
-                il, 2u, uint32_t(kr_row), kv.rows(int(il)), 0u
+                il, 2u, uint32_t(kr_row), kv.rows(int(il)), 0u, nullptr
             });
         }
         if (il < kv.s_l.size() && kv.s_l[il] != nullptr) {
@@ -16971,6 +17198,14 @@ uint32_t llama_flash_kv_stream_layer_count(const struct llama_context * ctx) {
 
 uint64_t llama_flash_kv_stream_vram_bytes(const struct llama_context * ctx) {
     return ctx ? ctx->kv_self.stream.staging_vram_bytes : 0u;
+}
+
+uint32_t llama_flash_kv_nvme_layer_count(const struct llama_context * ctx) {
+    return ctx ? ctx->kv_self.stream.n_nvme_layers : 0u;
+}
+
+uint64_t llama_flash_kv_nvme_swap_bytes(const struct llama_context * ctx) {
+    return ctx ? ctx->kv_self.stream.nvme_swap_bytes : 0u;
 }
 
 enum class llama_expert_cache_transaction_state : uint8_t {
@@ -20140,6 +20375,9 @@ void llama_set_mtp_n_heads(llama_context * ctx, int32_t mtp_n_heads) {
 
 void llama_synchronize(struct llama_context * ctx) {
     ggml_backend_sched_synchronize(ctx->sched);
+    if (ctx->kv_self.stream.nvme) {
+        ctx->kv_self.stream.nvme->wait_pending_io();
+    }
 
     const bool periodic_tg_sync_eligible = ctx->n_queued_tokens == 1 &&
             !ctx->cparams.warmup && ctx->moe_cache != nullptr;

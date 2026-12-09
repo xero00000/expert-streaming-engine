@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 //
 #include "ggml-cuda.h"
+#include "ggml-flash-kv-stream.h"
 #include "ggml-cuda-batch-copy.h"
 #include "ggml-cuda-pool-memory.h"
 #include "ggml.h"
@@ -54,6 +55,7 @@ static void ggml_cuda_graph_forget_bindings(const ggml_cuda_graph * graph) {
 #include <map>
 static void ese_bf16_batch_cleanup(ggml_backend_cuda_context * ctx);
 #endif
+static void ggml_cuda_flash_kv_destroy_state(ggml_backend_cuda_context * ctx);
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argsort.cuh"
@@ -745,20 +747,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (compute_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(compute_event));
     }
-    for (int s = 0; s < 2; ++s) {
-        if (flash_kv_h2d_ready[s] != nullptr) {
-            CUDA_CHECK(cudaEventDestroy(flash_kv_h2d_ready[s]));
-            flash_kv_h2d_ready[s] = nullptr;
-        }
-        if (flash_kv_compute_done[s] != nullptr) {
-            CUDA_CHECK(cudaEventDestroy(flash_kv_compute_done[s]));
-            flash_kv_compute_done[s] = nullptr;
-        }
-    }
-    if (flash_kv_d2h_done != nullptr) {
-        CUDA_CHECK(cudaEventDestroy(flash_kv_d2h_done));
-        flash_kv_d2h_done = nullptr;
-    }
+    ggml_cuda_flash_kv_destroy_state(this);
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -8566,22 +8555,104 @@ static bool cuda_graph_capture_requires_fresh_instance(ggml_cuda_graph * graph) 
 
 static constexpr int GGML_CUDA_FLASH_KV_COPY_STREAM = GGML_CUDA_MAX_STREAMS - 1;
 
-static void ggml_cuda_flash_kv_ensure_events(ggml_backend_cuda_context * cuda_ctx) {
-    ggml_cuda_set_device(cuda_ctx->device);
-    for (int s = 0; s < 2; ++s) {
-        if (cuda_ctx->flash_kv_h2d_ready[s] == nullptr) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->flash_kv_h2d_ready[s], cudaEventDisableTiming));
+struct ggml_cuda_flash_kv_state {
+    std::vector<ggml_flash_kv_layer_step> steps;
+    std::vector<uint8_t> step_h2d_enqueued;
+    size_t next_step  = 0;
+    size_t next_prime = 0;
+    bool   step_waited = false;
+    bool   step_d2h_waited = false;
+    bool   primed      = false;
+    bool   slot_busy[2]         = { false, false };
+    bool   d2h_slot_recorded[2] = { false, false };
+    cudaEvent_t h2d_ready[2]     = { nullptr, nullptr };
+    cudaEvent_t compute_done[2]  = { nullptr, nullptr };
+    cudaEvent_t d2h_slot_done[2] = { nullptr, nullptr };
+    cudaEvent_t d2h_done         = nullptr;
+
+    // Pinned host bounce buffer for Phase 5B sparse Q readback (grows lazily, ~32-64 KiB).
+    void * sparse_q_host       = nullptr;
+    size_t sparse_q_host_bytes = 0;
+    std::vector<ggml_flash_kv_copy_span> sparse_k_spans;
+    std::vector<ggml_flash_kv_copy_span> sparse_v_spans;
+};
+
+struct ggml_cuda_flash_kv_d2h_cb_ctx {
+    ggml_flash_kv_on_d2h_done_fn fn;
+    void *  user_data;
+    int32_t step_idx;
+};
+
+#if defined(CUDART_CB)
+static void CUDART_CB ggml_cuda_flash_kv_d2h_trampoline(void * raw) {
+#else
+static void ggml_cuda_flash_kv_d2h_trampoline(void * raw) {
+#endif
+    auto * ctx = static_cast<ggml_cuda_flash_kv_d2h_cb_ctx *>(raw);
+    if (ctx != nullptr) {
+        if (ctx->fn != nullptr) {
+            ctx->fn(ctx->user_data, ctx->step_idx);
         }
-        if (cuda_ctx->flash_kv_compute_done[s] == nullptr) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->flash_kv_compute_done[s], cudaEventDisableTiming));
-        }
-    }
-    if (cuda_ctx->flash_kv_d2h_done == nullptr) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->flash_kv_d2h_done, cudaEventDisableTiming));
+        delete ctx;
     }
 }
 
-static void ggml_cuda_flash_kv_enqueue_h2d(
+static void ggml_cuda_flash_kv_destroy_state(ggml_backend_cuda_context * cuda_ctx) {
+    if (!cuda_ctx || !cuda_ctx->flash_kv_state) {
+        return;
+    }
+    ggml_cuda_flash_kv_state * st = cuda_ctx->flash_kv_state;
+    for (int s = 0; s < 2; ++s) {
+        if (st->h2d_ready[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(st->h2d_ready[s]));
+            st->h2d_ready[s] = nullptr;
+        }
+        if (st->compute_done[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(st->compute_done[s]));
+            st->compute_done[s] = nullptr;
+        }
+        if (st->d2h_slot_done[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(st->d2h_slot_done[s]));
+            st->d2h_slot_done[s] = nullptr;
+        }
+    }
+    if (st->d2h_done != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(st->d2h_done));
+        st->d2h_done = nullptr;
+    }
+    if (st->sparse_q_host != nullptr) {
+        CUDA_CHECK(cudaFreeHost(st->sparse_q_host));
+        st->sparse_q_host = nullptr;
+        st->sparse_q_host_bytes = 0;
+    }
+    delete st;
+    cuda_ctx->flash_kv_state = nullptr;
+}
+
+static ggml_cuda_flash_kv_state * ggml_cuda_flash_kv_ensure_state(ggml_backend_cuda_context * cuda_ctx) {
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->flash_kv_state == nullptr) {
+        cuda_ctx->flash_kv_state = new ggml_cuda_flash_kv_state();
+    }
+    ggml_cuda_flash_kv_state * st = cuda_ctx->flash_kv_state;
+    for (int s = 0; s < 2; ++s) {
+        if (st->h2d_ready[s] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&st->h2d_ready[s], cudaEventDisableTiming));
+        }
+        if (st->compute_done[s] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&st->compute_done[s], cudaEventDisableTiming));
+        }
+        if (st->d2h_slot_done[s] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&st->d2h_slot_done[s], cudaEventDisableTiming));
+        }
+    }
+    if (st->d2h_done == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&st->d2h_done, cudaEventDisableTiming));
+    }
+    return st;
+}
+
+static void ggml_cuda_flash_kv_enqueue_h2d_dense(
         cudaStream_t copy_stream,
         const ggml_flash_kv_layer_step & st,
         cudaEvent_t ready_ev) {
@@ -8618,31 +8689,106 @@ static void ggml_cuda_flash_kv_enqueue_h2d(
     CUDA_CHECK(cudaEventRecord(ready_ev, copy_stream));
 }
 
+static void ggml_cuda_flash_kv_enqueue_h2d_sparse(
+        cudaStream_t copy_stream,
+        const ggml_flash_kv_layer_step & st,
+        const ggml_flash_kv_copy_span * k_spans,
+        int32_t n_k_spans,
+        const ggml_flash_kv_copy_span * v_spans,
+        int32_t n_v_spans,
+        cudaEvent_t ready_ev) {
+    if (st.host_k != nullptr && st.stage_k != nullptr) {
+        for (int32_t i = 0; i < n_k_spans; ++i) {
+            if (k_spans[i].nbytes > 0) {
+                CUDA_CHECK(cudaMemcpyAsync((char *) st.stage_k + k_spans[i].dst_off,
+                                           (const char *) st.host_k + k_spans[i].src_off,
+                                           k_spans[i].nbytes, cudaMemcpyHostToDevice, copy_stream));
+            }
+        }
+        if (st.clear_k_end > st.sparse_compact_k_end) {
+            CUDA_CHECK(cudaMemsetAsync((char *) st.stage_k + st.sparse_compact_k_end, 0,
+                                       st.clear_k_end - st.sparse_compact_k_end, copy_stream));
+        }
+    }
+    if (st.host_v != nullptr && st.stage_v != nullptr) {
+        for (int32_t i = 0; i < n_v_spans; ++i) {
+            if (v_spans[i].nbytes > 0) {
+                CUDA_CHECK(cudaMemcpyAsync((char *) st.stage_v + v_spans[i].dst_off,
+                                           (const char *) st.host_v + v_spans[i].src_off,
+                                           v_spans[i].nbytes, cudaMemcpyHostToDevice, copy_stream));
+            }
+        }
+        if (st.clear_v_end > st.sparse_compact_v_end) {
+            CUDA_CHECK(cudaMemsetAsync((char *) st.stage_v + st.sparse_compact_v_end, 0,
+                                       st.clear_v_end - st.sparse_compact_v_end, copy_stream));
+        }
+    }
+    CUDA_CHECK(cudaEventRecord(ready_ev, copy_stream));
+}
+
 static void ggml_cuda_flash_kv_enqueue_d2h(
         cudaStream_t copy_stream,
-        const ggml_flash_kv_layer_step & st) {
+        const ggml_flash_kv_layer_step & st,
+        cudaEvent_t d2h_slot_ev) {
+    const size_t src_k_off = st.select_sparse != nullptr ? st.sparse_stage_k_off : st.write_k_off;
+    const size_t src_v_off = st.select_sparse != nullptr ? st.sparse_stage_v_off : st.write_v_off;
     if (st.host_k != nullptr && st.stage_k != nullptr && st.write_k_bytes > 0) {
         CUDA_CHECK(cudaMemcpyAsync((char *) st.host_k + st.write_k_off,
-                                   (const char *) st.stage_k + st.write_k_off,
+                                   (const char *) st.stage_k + src_k_off,
                                    st.write_k_bytes, cudaMemcpyDeviceToHost, copy_stream));
     }
     if (st.host_v != nullptr && st.stage_v != nullptr && st.write_v_bytes > 0) {
         CUDA_CHECK(cudaMemcpyAsync((char *) st.host_v + st.write_v_off,
-                                   (const char *) st.stage_v + st.write_v_off,
+                                   (const char *) st.stage_v + src_v_off,
                                    st.write_v_bytes, cudaMemcpyDeviceToHost, copy_stream));
+    }
+    CUDA_CHECK(cudaEventRecord(d2h_slot_ev, copy_stream));
+    if (st.on_d2h_done != nullptr) {
+        auto * cb_ctx = new ggml_cuda_flash_kv_d2h_cb_ctx{ st.on_d2h_done, st.io_user_data, st.io_step_idx };
+        CUDA_CHECK(cudaLaunchHostFunc(copy_stream, ggml_cuda_flash_kv_d2h_trampoline, cb_ctx));
+    }
+}
+
+static void ggml_cuda_flash_kv_try_prime(
+        ggml_cuda_flash_kv_state * fk,
+        cudaStream_t copy_stream) {
+    while (fk->next_prime < fk->steps.size()) {
+        ggml_flash_kv_layer_step & cand = fk->steps[fk->next_prime];
+        const int s = cand.slot & 1;
+        if (fk->slot_busy[s]) {
+            break;
+        }
+        if (cand.select_sparse != nullptr) {
+            break;
+        }
+        if (cand.prepare_h2d != nullptr) {
+            void * hk = cand.host_k;
+            void * hv = cand.host_v;
+            if (!cand.prepare_h2d(cand.io_user_data, cand.io_step_idx, /*nonblocking=*/1, &hk, &hv)) {
+                break;
+            }
+            cand.host_k = hk;
+            cand.host_v = hv;
+        }
+        ggml_cuda_flash_kv_enqueue_h2d_dense(copy_stream, cand, fk->h2d_ready[s]);
+        fk->slot_busy[s] = true;
+        fk->step_h2d_enqueued[fk->next_prime] = 1;
+        fk->next_prime++;
     }
 }
 
 static bool ggml_cuda_split_has_flash_kv_step(
         const ggml_backend_cuda_context * cuda_ctx,
         const ggml_cgraph * cgraph) {
-    if (cuda_ctx->flash_kv_next_step >= cuda_ctx->flash_kv_steps.size()) {
+    const ggml_cuda_flash_kv_state * fk = cuda_ctx->flash_kv_state;
+    if (!fk || fk->next_step >= fk->steps.size()) {
         return false;
     }
-    const auto & cur = cuda_ctx->flash_kv_steps[cuda_ctx->flash_kv_next_step];
+    const auto & cur = fk->steps[fk->next_step];
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (node == cur.k_cpy_node || node == cur.v_cpy_node || node == cur.last_node) {
+        if (node == cur.k_cpy_node || node == cur.v_cpy_node || node == cur.last_node ||
+            (cur.sparse_q_node != nullptr && node == cur.sparse_q_node)) {
             return true;
         }
     }
@@ -8673,14 +8819,51 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
 
                 if (ggml_is_noop(node)) continue;
 
-                const ggml_flash_kv_layer_step * fk_step = nullptr;
-                if (split_has_flash_kv && cuda_ctx->flash_kv_next_step < cuda_ctx->flash_kv_steps.size()) {
-                    fk_step = &cuda_ctx->flash_kv_steps[cuda_ctx->flash_kv_next_step];
-                    if (!cuda_ctx->flash_kv_step_waited &&
-                        (node == fk_step->k_cpy_node || node == fk_step->v_cpy_node || node == fk_step->last_node)) {
-                        const int slot = fk_step->slot & 1;
-                        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->flash_kv_h2d_ready[slot], 0));
-                        cuda_ctx->flash_kv_step_waited = true;
+                ggml_cuda_flash_kv_state * fk = split_has_flash_kv ? cuda_ctx->flash_kv_state : nullptr;
+                ggml_flash_kv_layer_step * fk_step = nullptr;
+                if (fk != nullptr && fk->next_step < fk->steps.size()) {
+                    fk_step = &fk->steps[fk->next_step];
+                    const int slot = fk_step->slot & 1;
+                    const bool is_kv_write = (node == fk_step->k_cpy_node || node == fk_step->v_cpy_node);
+                    const bool is_last     = (node == fk_step->last_node);
+
+                    if (fk_step->select_sparse != nullptr) {
+                        // Phase 5B sparse Top-K step: if k_cpy/v_cpy precedes sparse_q_node,
+                        // wait only for the prior step's D2H on `slot` before writing compact_store_head.
+                        if (is_kv_write && !fk->step_h2d_enqueued[fk->next_step]) {
+                            if (!fk->step_d2h_waited && fk->d2h_slot_recorded[slot]) {
+                                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), fk->d2h_slot_done[slot], 0));
+                                fk->step_d2h_waited = true;
+                            }
+                        }
+                        if ((is_last || (is_kv_write && fk->step_h2d_enqueued[fk->next_step])) && !fk->step_waited) {
+                            GGML_ASSERT(fk->step_h2d_enqueued[fk->next_step]);
+                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), fk->h2d_ready[slot], 0));
+                            fk->step_waited = true;
+                        }
+                    } else if (!fk->step_waited && (is_kv_write || is_last)) {
+                        if (!fk->step_h2d_enqueued[fk->next_step]) {
+                            cudaStream_t copy_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
+                            // Lightly flush queued GPU work before waiting on NVMe prefetch callback.
+                            (void) cudaStreamQuery(cuda_ctx->stream());
+                            (void) cudaStreamQuery(copy_stream);
+                            if (fk_step->prepare_h2d != nullptr) {
+                                void * hk = fk_step->host_k;
+                                void * hv = fk_step->host_v;
+                                fk_step->prepare_h2d(fk_step->io_user_data, fk_step->io_step_idx, /*nonblocking=*/0, &hk, &hv);
+                                fk_step->host_k = hk;
+                                fk_step->host_v = hv;
+                            }
+                            ggml_cuda_flash_kv_enqueue_h2d_dense(copy_stream, *fk_step, fk->h2d_ready[slot]);
+                            fk->slot_busy[slot] = true;
+                            fk->step_h2d_enqueued[fk->next_step] = 1;
+                            if (fk->next_prime <= fk->next_step) {
+                                fk->next_prime = fk->next_step + 1;
+                            }
+                            ggml_cuda_flash_kv_try_prime(fk, copy_stream);
+                        }
+                        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), fk->h2d_ready[slot], 0));
+                        fk->step_waited = true;
                     }
                 }
 
@@ -8692,7 +8875,68 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 GGML_ASSERT(ok);
                 q8_cache_scope.invalidate_range_nodes(cgraph, i_before, i);
 
-                if (fk_step != nullptr) {
+                if (fk != nullptr && fk_step != nullptr) {
+                    if (fk_step->select_sparse != nullptr && fk_step->sparse_q_node != nullptr &&
+                        !fk->step_h2d_enqueued[fk->next_step]) {
+                        bool hit_q = false;
+                        for (int k = i_before; k <= i; ++k) {
+                            if (cgraph->nodes[k] == fk_step->sparse_q_node) {
+                                hit_q = true;
+                                break;
+                            }
+                        }
+                        if (hit_q) {
+                            const int slot = fk_step->slot & 1;
+                            cudaStream_t compute_stream = cuda_ctx->stream();
+                            cudaStream_t copy_stream    = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
+                            const size_t q_bytes = ggml_nbytes(fk_step->sparse_q_node);
+                            if (fk->sparse_q_host_bytes < q_bytes) {
+                                if (fk->sparse_q_host != nullptr) {
+                                    CUDA_CHECK(cudaFreeHost(fk->sparse_q_host));
+                                    fk->sparse_q_host = nullptr;
+                                    fk->sparse_q_host_bytes = 0;
+                                }
+                                const size_t alloc_b = std::max<size_t>(q_bytes, 65536u);
+                                CUDA_CHECK(cudaHostAlloc(&fk->sparse_q_host, alloc_b, cudaHostAllocDefault));
+                                fk->sparse_q_host_bytes = alloc_b;
+                            }
+                            CUDA_CHECK(cudaMemcpyAsync(fk->sparse_q_host, fk_step->sparse_q_node->data,
+                                                       q_bytes, cudaMemcpyDeviceToHost, compute_stream));
+                            CUDA_CHECK(cudaStreamSynchronize(compute_stream));
+
+                            constexpr int32_t k_max_spans = 4096;
+                            if ((int32_t) fk->sparse_k_spans.size() < k_max_spans) {
+                                fk->sparse_k_spans.resize(k_max_spans);
+                                fk->sparse_v_spans.resize(k_max_spans);
+                            }
+                            void * hk = fk_step->host_k;
+                            void * hv = fk_step->host_v;
+                            int32_t n_k_spans = 0;
+                            int32_t n_v_spans = 0;
+                            fk_step->select_sparse(
+                                    fk_step->io_user_data, fk_step->io_step_idx,
+                                    fk->sparse_q_host, q_bytes,
+                                    &hk, &hv,
+                                    fk->sparse_k_spans.data(), &n_k_spans,
+                                    fk->sparse_v_spans.data(), &n_v_spans,
+                                    k_max_spans);
+                            fk_step->host_k = hk;
+                            fk_step->host_v = hv;
+
+                            ggml_cuda_flash_kv_enqueue_h2d_sparse(
+                                    copy_stream, *fk_step,
+                                    fk->sparse_k_spans.data(), n_k_spans,
+                                    fk->sparse_v_spans.data(), n_v_spans,
+                                    fk->h2d_ready[slot]);
+                            fk->slot_busy[slot] = true;
+                            fk->step_h2d_enqueued[fk->next_step] = 1;
+                            if (fk->next_prime <= fk->next_step) {
+                                fk->next_prime = fk->next_step + 1;
+                            }
+                            ggml_cuda_flash_kv_try_prime(fk, copy_stream);
+                        }
+                    }
+
                     bool hit_last = false;
                     for (int k = i_before; k <= i; ++k) {
                         if (cgraph->nodes[k] == fk_step->last_node) {
@@ -8705,25 +8949,27 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                         cudaStream_t compute_stream = cuda_ctx->stream();
                         cudaStream_t copy_stream    = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
 
-                        CUDA_CHECK(cudaEventRecord(cuda_ctx->flash_kv_compute_done[slot], compute_stream));
-                        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, cuda_ctx->flash_kv_compute_done[slot], 0));
+                        CUDA_CHECK(cudaEventRecord(fk->compute_done[slot], compute_stream));
+                        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, fk->compute_done[slot], 0));
 
-                        ggml_cuda_flash_kv_enqueue_d2h(copy_stream, *fk_step);
+                        ggml_cuda_flash_kv_enqueue_d2h(copy_stream, *fk_step, fk->d2h_slot_done[slot]);
+                        fk->d2h_slot_recorded[slot] = true;
+                        fk->slot_busy[slot] = false;
 
-                        const size_t next_idx = cuda_ctx->flash_kv_next_step + 1;
-                        if (cuda_ctx->flash_kv_next_prime < cuda_ctx->flash_kv_steps.size() &&
-                            (cuda_ctx->flash_kv_steps[cuda_ctx->flash_kv_next_prime].slot & 1) == slot) {
-                            const auto & la = cuda_ctx->flash_kv_steps[cuda_ctx->flash_kv_next_prime++];
-                            ggml_cuda_flash_kv_enqueue_h2d(copy_stream, la, cuda_ctx->flash_kv_h2d_ready[slot]);
+                        const size_t next_idx = fk->next_step + 1;
+                        if (fk->next_prime < next_idx) {
+                            fk->next_prime = next_idx;
+                        }
+                        ggml_cuda_flash_kv_try_prime(fk, copy_stream);
+
+                        if (next_idx == fk->steps.size()) {
+                            CUDA_CHECK(cudaEventRecord(fk->d2h_done, copy_stream));
+                            CUDA_CHECK(cudaStreamWaitEvent(compute_stream, fk->d2h_done, 0));
                         }
 
-                        if (next_idx == cuda_ctx->flash_kv_steps.size()) {
-                            CUDA_CHECK(cudaEventRecord(cuda_ctx->flash_kv_d2h_done, copy_stream));
-                            CUDA_CHECK(cudaStreamWaitEvent(compute_stream, cuda_ctx->flash_kv_d2h_done, 0));
-                        }
-
-                        cuda_ctx->flash_kv_next_step   = next_idx;
-                        cuda_ctx->flash_kv_step_waited = false;
+                        fk->next_step       = next_idx;
+                        fk->step_waited     = false;
+                        fk->step_d2h_waited = false;
                     }
                 }
             }
@@ -8884,11 +9130,17 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 
     return GGML_STATUS_SUCCESS;
     } catch (const ggml_cuda_pool_allocation_error &) {
-        cuda_ctx->flash_kv_steps.clear();
-        cuda_ctx->flash_kv_next_step = 0;
-        cuda_ctx->flash_kv_next_prime = 0;
-        cuda_ctx->flash_kv_step_waited = false;
-        cuda_ctx->flash_kv_primed = false;
+        if (ggml_cuda_flash_kv_state * fk = cuda_ctx->flash_kv_state) {
+            fk->steps.clear();
+            fk->step_h2d_enqueued.clear();
+            fk->next_step = 0;
+            fk->next_prime = 0;
+            fk->step_waited = false;
+            fk->step_d2h_waited = false;
+            fk->primed = false;
+            fk->slot_busy[0] = fk->slot_busy[1] = false;
+            fk->d2h_slot_recorded[0] = fk->d2h_slot_recorded[1] = false;
+        }
 #ifdef USE_CUDA_GRAPH
         if (capture_active) {
             cudaGraph_t discarded = nullptr;
@@ -9835,9 +10087,13 @@ GGML_CALL void ggml_backend_cuda_set_flash_kv_plan(
     }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     if (n_steps <= 0 || steps == nullptr) {
+        ggml_cuda_flash_kv_state * fk = cuda_ctx->flash_kv_state;
+        if (!fk) {
+            return;
+        }
         // Disarming after graph compute. Only synchronize if an abort/failure left
         // primed async DMA steps unconsumed on copy_stream.
-        if (cuda_ctx->flash_kv_primed && cuda_ctx->flash_kv_next_step < cuda_ctx->flash_kv_steps.size()) {
+        if (fk->primed && fk->next_step < fk->steps.size()) {
             ggml_cuda_set_device(cuda_ctx->device);
             cudaStream_t copy_stream = cuda_ctx->streams[cuda_ctx->device][GGML_CUDA_FLASH_KV_COPY_STREAM];
             if (copy_stream != nullptr) {
@@ -9848,37 +10104,34 @@ GGML_CALL void ggml_backend_cuda_set_flash_kv_plan(
                 CUDA_CHECK(cudaStreamSynchronize(compute_stream));
             }
         }
-        cuda_ctx->flash_kv_steps.clear();
-        cuda_ctx->flash_kv_next_step   = 0;
-        cuda_ctx->flash_kv_next_prime  = 0;
-        cuda_ctx->flash_kv_step_waited = false;
-        cuda_ctx->flash_kv_primed      = false;
+        fk->steps.clear();
+        fk->step_h2d_enqueued.clear();
+        fk->next_step       = 0;
+        fk->next_prime      = 0;
+        fk->step_waited     = false;
+        fk->step_d2h_waited = false;
+        fk->primed          = false;
+        fk->slot_busy[0]    = fk->slot_busy[1] = false;
+        fk->d2h_slot_recorded[0] = fk->d2h_slot_recorded[1] = false;
         return;
     }
 
-    ggml_cuda_set_device(cuda_ctx->device);
-    ggml_cuda_flash_kv_ensure_events(cuda_ctx);
+    ggml_cuda_flash_kv_state * fk = ggml_cuda_flash_kv_ensure_state(cuda_ctx);
 
-    cuda_ctx->flash_kv_steps.assign(steps, steps + n_steps);
-    cuda_ctx->flash_kv_next_step   = 0;
-    cuda_ctx->flash_kv_next_prime  = 0;
-    cuda_ctx->flash_kv_step_waited = false;
-    cuda_ctx->flash_kv_primed      = true;
+    fk->steps.assign(steps, steps + n_steps);
+    fk->step_h2d_enqueued.assign((size_t) n_steps, 0);
+    fk->next_step       = 0;
+    fk->next_prime      = 0;
+    fk->step_waited     = false;
+    fk->step_d2h_waited = false;
+    fk->primed          = true;
+    fk->slot_busy[0]    = fk->slot_busy[1] = false;
+    fk->d2h_slot_recorded[0] = fk->d2h_slot_recorded[1] = false;
 
     cudaStream_t copy_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_FLASH_KV_COPY_STREAM);
-    // Prime slot 0 (and slot 1 if distinct) immediately on copy_stream so multi-GPU
-    // pipelines overlap H2D prefetch while earlier GPUs execute.
-    const int slot0 = cuda_ctx->flash_kv_steps[0].slot & 1;
-    ggml_cuda_flash_kv_enqueue_h2d(copy_stream, cuda_ctx->flash_kv_steps[0], cuda_ctx->flash_kv_h2d_ready[slot0]);
-    cuda_ctx->flash_kv_next_prime = 1;
-
-    if (n_steps >= 2) {
-        const int slot1 = cuda_ctx->flash_kv_steps[1].slot & 1;
-        if (slot1 != slot0) {
-            ggml_cuda_flash_kv_enqueue_h2d(copy_stream, cuda_ctx->flash_kv_steps[1], cuda_ctx->flash_kv_h2d_ready[slot1]);
-            cuda_ctx->flash_kv_next_prime = 2;
-        }
-    }
+    // Non-blocking prime of initial slot 0 (and slot 1 if distinct and ready) so multi-GPU
+    // pipelines and Phase 5A NVMe prefetch overlap H2D without ever stalling or deadlocking.
+    ggml_cuda_flash_kv_try_prime(fk, copy_stream);
 }
 
 GGML_CALL bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {

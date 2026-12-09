@@ -430,7 +430,7 @@ ggml_cgraph * llm_build_context::build_defrag(const std::vector<uint32_t> & ids)
             if (llm_arch_is_hybrid(model.arch) && hparams.is_recurrent(il)) {
                 continue;
             }
-            if (kv_self.k_l[il] == nullptr) {
+            if (kv_self.k_l[il] == nullptr || kv_self.is_nvme_streamed(il)) {
                 continue;
             }
             const int64_t n_head_kv = hparams.n_head_kv(il);

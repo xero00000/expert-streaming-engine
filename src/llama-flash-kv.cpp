@@ -100,6 +100,10 @@ void tensor_get_rows_async(
     if (b.tensor->extra == nullptr) {
         const size_t offset = size_t(src_cell_start) * b.row_bytes;
         const size_t nbytes = size_t(n_rows) * b.row_bytes;
+        if (b.nvme) {
+            b.nvme->read_layer_bytes(int32_t(b.layer), b.kind == 1u, offset, dst_pinned, nbytes);
+            return;
+        }
         if (b.backend) {
             ggml_backend_tensor_get_async(b.backend, b.tensor, dst_pinned, offset, nbytes);
             record_backend(b.backend);
@@ -168,6 +172,10 @@ void tensor_set_rows_async(
     if (b.tensor->extra == nullptr) {
         const size_t offset = size_t(dst_cell_start) * b.row_bytes;
         const size_t nbytes = size_t(n_rows) * b.row_bytes;
+        if (b.nvme) {
+            b.nvme->write_layer_bytes(int32_t(b.layer), b.kind == 1u, offset, src_pinned, nbytes);
+            return;
+        }
         if (b.backend) {
             ggml_backend_tensor_set_async(b.backend, b.tensor, src_pinned, offset, nbytes);
             record_backend(b.backend);

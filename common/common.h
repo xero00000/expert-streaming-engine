@@ -640,6 +640,7 @@ struct gpt_params {
     bool flash_kv_direct_io = true;        // prefer O_DIRECT + btrfs NOCOW
     bool flash_kv_ram_explicit = false;    // set when --flash-kv-ram-mib was passed explicitly
     uint64_t flash_kv_vram_mib = 0;        // live KV streaming VRAM budget in MiB (0 = off, 1 = stream all)
+    uint64_t flash_kv_host_mib = 0;        // live KV streaming host RAM budget in MiB (0 = RAM-only, 1 = spill all to NVMe)
 
     // batched-bench params
     bool is_pp_shared = false;

@@ -1394,6 +1394,74 @@ class LauncherTests(unittest.TestCase):
                 flash_kv_stream=True,
             )
 
+    def test_flash_kv_host_nvme_spill_explicit_and_auto(self):
+        hw_tight_ram = HardwareInfo(
+            HostMemory(16 * GIB, 4 * GIB),
+            (GPUInfo(0, "RTX 3080", 10 * GIB, 9 * GIB),),
+            16,
+        )
+        # 8 GiB KV on 10 GiB GPU with only 4 GiB available RAM:
+        # without --flash-kv-dir, cannot safely pin 8 GiB in RAM;
+        # with --flash-kv-dir, auto-enables both VRAM streaming and NVMe host spill!
+        big_kv_model = ModelInfo(
+            requested_path=Path("/llama8b.gguf"),
+            shards=(Path("/llama8b.gguf"),),
+            total_bytes=6 * GIB,
+            metadata={
+                "general.architecture": "llama",
+                "llama.block_count": 32,
+                "llama.attention.head_count": 32,
+                "llama.attention.head_count_kv": 8,
+                "llama.attention.key_length": 128,
+                "llama.attention.value_length": 128,
+            },
+        )
+        no_dir = build_launch_plan(
+            model=big_kv_model,
+            hardware=hw_tight_ram,
+            binary=Path("/server"),
+            policy="resident",
+            context=65536,
+            kv_type="f16",
+        )
+        self.assertEqual(no_dir.flash_kv_stream_mode, "off")
+        self.assertIn("--flash-kv-dir", no_dir.flash_kv_selection)
+
+        with_dir = build_launch_plan(
+            model=big_kv_model,
+            hardware=hw_tight_ram,
+            binary=Path("/server"),
+            policy="resident",
+            context=65536,
+            kv_type="f16",
+            flash_kv_dir=Path("/nvme/pool"),
+        )
+        self.assertEqual(with_dir.flash_kv_stream_mode, "auto")
+        self.assertIn("--flash-kv-host-mib", with_dir.arguments)
+        self.assertEqual(with_dir.as_dict()["flash_kv"]["host_budget_mib"], 2048)
+
+        # Explicit --flash-kv-host requires --flash-kv-dir.
+        with self.assertRaisesRegex(ESEError, "--flash-kv-dir"):
+            build_launch_plan(
+                model=big_kv_model,
+                hardware=hw_tight_ram,
+                binary=Path("/server"),
+                policy="resident",
+                flash_kv_host=1 * GIB,
+            )
+
+        explicit_host = build_launch_plan(
+            model=big_kv_model,
+            hardware=hw_tight_ram,
+            binary=Path("/server"),
+            policy="resident",
+            context=4096,
+            flash_kv_dir=Path("/nvme/pool"),
+            flash_kv_host=1 * GIB,
+        )
+        self.assertIn("--flash-kv-stream", explicit_host.arguments)
+        self.assertEqual(explicit_host.arguments[explicit_host.arguments.index("--flash-kv-host-mib") + 1], "1024")
+
 
 if __name__ == "__main__":
     unittest.main()

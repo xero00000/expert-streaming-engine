@@ -2,7 +2,8 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "ggml-flash-kv-stream.h"
+
+struct ggml_flash_kv_layer_step;
 
 #ifdef GGML_USE_HIPBLAS
 #define GGML_CUDA_NAME "ROCm"

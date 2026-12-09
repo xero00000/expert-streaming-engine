@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "../ggml/src/ggml-memory-budget.h"
 #include "ggml-flash-kv-stream.h"
+#include "llama-flash-kv-nvme-stream.h"
 #include "llama-sampling.h"
 
 #include "llama-spec-features.h"
@@ -194,18 +195,28 @@ struct llama_kv_cache {
     struct flash_kv_stream_state {
         std::vector<int32_t> layer_device; // -1 if resident, >=0 CUDA device id if streamed
         std::vector<int32_t> layer_slot;   // 0 or 1 ping-pong slot on layer_device
+        std::vector<uint8_t> layer_nvme;   // 1 if streamed layer is backed by NVMe swap ring
         std::vector<struct ggml_tensor *> k_l;
         std::vector<struct ggml_tensor *> v_l;
+        std::unique_ptr<llama_flash_kv::nvme_live_streamer> nvme;
         uint32_t n_streamed_layers  = 0;
+        uint32_t n_nvme_layers      = 0;
         uint64_t staging_vram_bytes = 0;
         uint64_t host_pinned_bytes  = 0;
+        uint64_t nvme_swap_bytes    = 0;
         bool active = false;
     } stream;
 
     bool has_streamed_layers() const { return stream.active; }
 
+    bool has_nvme_streamed_layers() const { return stream.active && stream.nvme != nullptr && stream.n_nvme_layers > 0; }
+
     bool is_streamed(int il) const {
         return stream.active && il >= 0 && (size_t) il < stream.layer_device.size() && stream.layer_device[il] >= 0;
+    }
+
+    bool is_nvme_streamed(int il) const {
+        return is_streamed(il) && (size_t) il < stream.layer_nvme.size() && stream.layer_nvme[il] != 0;
     }
 
     struct ggml_tensor * active_k(int il) const {

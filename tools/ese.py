@@ -198,7 +198,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '--ese-ple-queue-depth', '--expert-cache-min-observations', '--expert-hybrid-cpu-ns-per-expert', '--expert-hybrid-gpu-experts', '--expert-hybrid-maximum-drift-ppm',
     '--expert-hybrid-minimum-cpu-calls', '--expert-hybrid-upload-ns-per-expert', '--expert-load-workers', '--expert-prefill-staging-mib', '--expert-ram-cache-mib',
     '--expert-ram-staging-mib', '--expert-storage-backend', '--expert-vram-cache-mib', '--expert-vram-reserve-mib', '--expiring-logit-bias-file',
-    '--file', '--fit-margin', '--flash-attn', '--flash-kv-dir', '--flash-kv-disk-mib',
+    '--file', '--fit-margin', '--flash-attn', '--flash-kv-dir', '--flash-kv-disk-mib', '--flash-kv-host-mib',
     '--flash-kv-page-tokens', '--flash-kv-queue-depth', '--flash-kv-ram-mib', '--flash-kv-vram-mib', '--frequency-penalty', '--from-chunk',
     '--fused-delta-net', '--gpu-fit-margin', '--gpu-layers', '--gpu-layers-draft', '--grammar',
     '--grammar-file', '--graph-attn-precision', '--graph-reduce-type', '--grp-attn-n', '--grp-attn-w',
@@ -376,6 +376,7 @@ class LaunchPlan:
     flash_kv_disk_mib: int | None = None
     flash_kv_stream_mode: str = "off"
     flash_kv_vram_mib: int | None = None
+    flash_kv_host_mib: int | None = None
     estimated_kv_bytes: int | None = None
     flash_kv_selection: str = "not evaluated"
 
@@ -431,6 +432,7 @@ class LaunchPlan:
                 "disk_mib": self.flash_kv_disk_mib,
                 "stream_mode": self.flash_kv_stream_mode,
                 "vram_budget_mib": self.flash_kv_vram_mib,
+                "host_budget_mib": self.flash_kv_host_mib,
                 "estimated_kv_bytes": self.estimated_kv_bytes,
                 "estimated_kv_human": (
                     human_bytes(self.estimated_kv_bytes)
@@ -1507,6 +1509,7 @@ def build_launch_plan(
     flash_kv_ram: int | None = None,
     flash_kv_disk: int | None = None,
     flash_kv_vram: int | None = None,
+    flash_kv_host: int | None = None,
     flash_kv_stream: bool = False,
     auto_flash_kv: bool = True,
     extra_args: Sequence[str] = (),
@@ -1748,8 +1751,12 @@ def build_launch_plan(
         resolved_flash_kv_disk_mib = int(_mib_ceil(flash_kv_disk, "--flash-kv-disk"))
     if flash_kv_vram is not None and flash_kv_vram < 0:
         raise ESEError("--flash-kv-vram cannot be negative")
+    if flash_kv_host is not None and flash_kv_host < 0:
+        raise ESEError("--flash-kv-host cannot be negative")
     if flash_kv_stream and flash_kv_vram is not None:
         raise ESEError("--flash-kv-stream cannot be combined with --flash-kv-vram")
+    if flash_kv_host is not None and flash_kv_host > 0 and resolved_flash_kv_dir is None and "--flash-kv-dir" not in extra_set:
+        raise ESEError("--flash-kv-host requires --flash-kv-dir PATH for the NVMe swap ring")
 
     if resolved_flash_kv_dir is not None and "--flash-kv-dir" not in extra_set:
         args.extend(("--flash-kv-dir", str(resolved_flash_kv_dir)))
@@ -1761,6 +1768,7 @@ def build_launch_plan(
     estimated_kv = estimate_kv_bytes(model, context, kv)
     flash_kv_stream_mode = "off"
     resolved_flash_kv_vram_mib: int | None = None
+    resolved_flash_kv_host_mib: int | None = None
     flash_kv_selection = "live KV streaming not needed"
 
     if native_has_stream:
@@ -1820,7 +1828,11 @@ def build_launch_plan(
         )
         if estimated_kv > available_kv_vram:
             host_ok = hardware.host.available_bytes >= estimated_kv + GIB
-            if host_ok:
+            nvme_ok = (
+                (resolved_flash_kv_dir is not None or "--flash-kv-dir" in extra_set)
+                and hardware.host.available_bytes >= 2 * GIB
+            )
+            if host_ok or nvme_ok:
                 if available_kv_vram <= 256 * MIB:
                     flash_kv_stream_mode = "auto"
                     resolved_flash_kv_vram_mib = 1
@@ -1839,17 +1851,39 @@ def build_launch_plan(
                         f"({human_bytes(available_kv_vram)}); keeping slow-PCIe GPUs resident first"
                     )
                     args.extend(("--flash-kv-vram-mib", str(budget_mib)))
+                if not host_ok and nvme_ok and flash_kv_host is None and "--flash-kv-host-mib" not in extra_set:
+                    host_budget_mib = max(1, (hardware.host.available_bytes - 2 * GIB) // MIB)
+                    resolved_flash_kv_host_mib = host_budget_mib
+                    args.extend(("--flash-kv-host-mib", str(host_budget_mib)))
+                    flash_kv_selection += (
+                        f"; auto-enabled --flash-kv-host-mib {host_budget_mib} NVMe live spill "
+                        f"(available RAM {human_bytes(hardware.host.available_bytes)})"
+                    )
             else:
                 flash_kv_selection = (
                     f"estimated KV ({human_bytes(estimated_kv)}) exceeds VRAM headroom "
-                    f"({human_bytes(available_kv_vram)}), but available host RAM "
-                    f"({human_bytes(hardware.host.available_bytes)}) is too tight for pinned streaming"
+                    f"({human_bytes(available_kv_vram)}), and available host RAM "
+                    f"({human_bytes(hardware.host.available_bytes)}) is too tight for pinned streaming "
+                    f"(pass --flash-kv-dir PATH to enable NVMe live spill)"
                 )
         else:
             flash_kv_selection = (
                 f"estimated KV ({human_bytes(estimated_kv)}) fits within KV VRAM headroom "
                 f"({human_bytes(available_kv_vram)}); keeping all KV resident"
             )
+
+    if flash_kv_host is not None and "--flash-kv-host-mib" not in extra_set:
+        if flash_kv_host == 0:
+            resolved_flash_kv_host_mib = 0
+        else:
+            host_mib = 1 if flash_kv_host <= MIB else int(_mib_ceil(flash_kv_host, "--flash-kv-host"))
+            resolved_flash_kv_host_mib = host_mib
+            args.extend(("--flash-kv-host-mib", str(host_mib)))
+            if flash_kv_stream_mode == "off" and not native_has_stream and hardware.gpus and not native_has_nkvo:
+                flash_kv_stream_mode = "all"
+                resolved_flash_kv_vram_mib = 1
+                args.append("--flash-kv-stream")
+                flash_kv_selection = f"enabled --flash-kv-stream with --flash-kv-host-mib {host_mib} NVMe live spill"
 
     return LaunchPlan(
         policy=selected_policy,
@@ -1872,6 +1906,7 @@ def build_launch_plan(
         flash_kv_disk_mib=resolved_flash_kv_disk_mib,
         flash_kv_stream_mode=flash_kv_stream_mode,
         flash_kv_vram_mib=resolved_flash_kv_vram_mib,
+        flash_kv_host_mib=resolved_flash_kv_host_mib,
         estimated_kv_bytes=estimated_kv,
         flash_kv_selection=flash_kv_selection,
     )
@@ -2869,6 +2904,12 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
         help="ESE FlashKV live CUDA KV streaming VRAM budget (0 disables live streaming)",
     )
     parser.add_argument(
+        "--flash-kv-host",
+        type=parse_size,
+        metavar="SIZE",
+        help="ESE FlashKV live streaming host RAM budget (requires --flash-kv-dir; spills overflow to NVMe)",
+    )
+    parser.add_argument(
         "--flash-kv-stream",
         action="store_true",
         help="stream all eligible attention KV layers via CUDA ping-pong staging",
@@ -3055,6 +3096,7 @@ def _plan_from_args(
         flash_kv_ram=getattr(args, "flash_kv_ram", None),
         flash_kv_disk=getattr(args, "flash_kv_disk", None),
         flash_kv_vram=getattr(args, "flash_kv_vram", None),
+        flash_kv_host=getattr(args, "flash_kv_host", None),
         flash_kv_stream=getattr(args, "flash_kv_stream", False),
         auto_flash_kv=not getattr(args, "no_auto_flash_kv", False),
         extra_args=args.extra,

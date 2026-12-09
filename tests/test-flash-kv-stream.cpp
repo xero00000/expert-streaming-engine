@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-flash-kv-stream.h"
+#include "llama-flash-kv-nvme-stream.h"
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
@@ -10,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <vector>
 
 namespace {
@@ -20,6 +23,127 @@ namespace {
         std::exit(1); \
     } \
 } while (0)
+
+void run_nvme_streamer_unit_test() {
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "ese_test_nvme_live_stream";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    // Deliberately use non-4KiB-multiple layer sizes & row sizes (1024 B, 544 B) to exercise
+    // every sub-4KiB head/tail sector merge path in append_plane_reads / write_layer_bytes.
+    llama_flash_kv::nvme_live_stream_config cfg;
+    cfg.swap_dir      = tmp_dir.string();
+    cfg.n_host_slots  = 3;
+    cfg.use_direct_io = true;
+    cfg.layers = {
+        { 0, 1024u * 64u, 544u * 64u },
+        { 2, 1024u * 64u, 544u * 64u },
+        { 4, 1024u * 64u, 544u * 64u },
+        { 6, 1024u * 64u, 544u * 64u },
+    };
+
+    std::string swap_file;
+    {
+        llama_flash_kv::nvme_live_streamer streamer(cfg);
+        swap_file = streamer.swap_path();
+        CHECK(std::filesystem::exists(swap_file));
+        CHECK(streamer.has_layer(0) && streamer.has_layer(6) && !streamer.has_layer(1));
+
+        std::vector<std::vector<uint8_t>> ref_k(4, std::vector<uint8_t>(1024u * 64u, 0));
+        std::vector<std::vector<uint8_t>> ref_v(4, std::vector<uint8_t>(544u * 64u, 0));
+        const int32_t layer_ids[4] = { 0, 2, 4, 6 };
+
+        // Simulate 4 passes writing sub-4KiB rows (prefill 5 rows, then 1 row x 3) and reading SWA/full slices.
+        const int write_heads[4] = { 0, 5, 6, 7 };
+        const int write_cnts[4]  = { 5, 1, 1, 1 };
+        for (int p = 0; p < 4; ++p) {
+            std::vector<llama_flash_kv::nvme_stream_step_plan> plans;
+            for (int li = 0; li < 4; ++li) {
+                llama_flash_kv::nvme_stream_step_plan st;
+                st.layer_idx     = layer_ids[li];
+                const int r_start = (p >= 2 && li == 2) ? 2 : 0; // test non-zero SWA start offset
+                st.h2d_k_off     = (size_t) r_start * 1024u;
+                st.h2d_k_bytes   = (size_t) (write_heads[p] - r_start) * 1024u;
+                st.h2d_v_off     = (size_t) r_start * 544u;
+                st.h2d_v_bytes   = (size_t) (write_heads[p] - r_start) * 544u;
+                st.write_k_off   = (size_t) write_heads[p] * 1024u;
+                st.write_k_bytes = (size_t) write_cnts[p] * 1024u;
+                st.write_v_off   = (size_t) write_heads[p] * 544u;
+                st.write_v_bytes = (size_t) write_cnts[p] * 544u;
+                plans.push_back(st);
+            }
+            streamer.begin_pass(plans);
+
+            for (int li = 0; li < 4; ++li) {
+                void * hk = nullptr;
+                void * hv = nullptr;
+                CHECK(streamer.prepare_h2d(li, /*nonblocking=*/false, &hk, &hv));
+                CHECK(hk != nullptr && hv != nullptr);
+
+                // Verify prefetched bytes match reference exactly.
+                if (plans[li].h2d_k_bytes > 0) {
+                    CHECK(std::memcmp((uint8_t *) hk + plans[li].h2d_k_off,
+                                      ref_k[li].data() + plans[li].h2d_k_off,
+                                      plans[li].h2d_k_bytes) == 0);
+                }
+                if (plans[li].h2d_v_bytes > 0) {
+                    CHECK(std::memcmp((uint8_t *) hv + plans[li].h2d_v_off,
+                                      ref_v[li].data() + plans[li].h2d_v_off,
+                                      plans[li].h2d_v_bytes) == 0);
+                }
+
+                // Write deterministic new bytes (simulating CUDA D2H into host ring slot).
+                for (size_t b = 0; b < plans[li].write_k_bytes; ++b) {
+                    const uint8_t val = (uint8_t) ((p * 37 + li * 11 + b) & 0xFFu);
+                    ((uint8_t *) hk)[plans[li].write_k_off + b] = val;
+                    ref_k[li][plans[li].write_k_off + b]        = val;
+                }
+                for (size_t b = 0; b < plans[li].write_v_bytes; ++b) {
+                    const uint8_t val = (uint8_t) ((p * 53 + li * 19 + b + 7) & 0xFFu);
+                    ((uint8_t *) hv)[plans[li].write_v_off + b] = val;
+                    ref_v[li][plans[li].write_v_off + b]        = val;
+                }
+                streamer.on_d2h_done(li);
+            }
+            streamer.wait_pending_io();
+        }
+
+        // Verify direct read_layer_bytes / write_layer_bytes / copy_layer_bytes (defrag) / clear_all.
+        std::vector<uint8_t> check_k(8u * 1024u), check_v(8u * 544u);
+        for (int li = 0; li < 4; ++li) {
+            streamer.read_layer_bytes(layer_ids[li], false, 0, check_k.data(), check_k.size());
+            streamer.read_layer_bytes(layer_ids[li], true,  0, check_v.data(), check_v.size());
+            CHECK(std::memcmp(check_k.data(), ref_k[li].data(), check_k.size()) == 0);
+            CHECK(std::memcmp(check_v.data(), ref_v[li].data(), check_v.size()) == 0);
+        }
+
+        // Test unaligned defrag move: copy rows [5..7) -> [1..3) on layer 2 V (544 B/row).
+        streamer.copy_layer_bytes(2, true, 5u * 544u, 1u * 544u, 2u * 544u);
+        std::memcpy(ref_v[1].data() + 1u * 544u, ref_v[1].data() + 5u * 544u, 2u * 544u);
+        streamer.read_layer_bytes(2, true, 0, check_v.data(), check_v.size());
+        CHECK(std::memcmp(check_v.data(), ref_v[1].data(), check_v.size()) == 0);
+
+        // Test unaligned write_layer_bytes + clear_all.
+        std::vector<uint8_t> patch(300u, 0xA5);
+        streamer.write_layer_bytes(0, true, 777u, patch.data(), patch.size());
+        std::memcpy(ref_v[0].data() + 777u, patch.data(), patch.size());
+        streamer.read_layer_bytes(0, true, 0, check_v.data(), check_v.size());
+        CHECK(std::memcmp(check_v.data(), ref_v[0].data(), check_v.size()) == 0);
+
+        streamer.clear_all();
+        streamer.read_layer_bytes(0, true, 0, check_v.data(), check_v.size());
+        for (uint8_t b : check_v) CHECK(b == 0);
+
+        const auto st = streamer.stats();
+        CHECK(st.n_nvme_layers == 4 && st.n_host_slots == 3 && st.swap_bytes > 0);
+        std::printf("PASS [nvme-unit]: backend=%s O_DIRECT=%d NOCOW=%d swap=%.2f KiB\n",
+                llama_flash_kv::io_backend_name(st.io.active_backend),
+                int(st.io.direct_io_active), int(st.io.nocow_enabled), st.swap_bytes / 1024.0);
+    }
+    // Swap file must be automatically deleted on destructor.
+    CHECK(!std::filesystem::exists(swap_file));
+    std::filesystem::remove_all(tmp_dir, ec);
+}
 
 #ifdef GGML_USE_CUDA
 
@@ -43,6 +167,7 @@ struct kv_stream_test_case {
     int       n_head_kv;
     int       n_head_q;
     int       n_swa; // 0 = full attention, >0 = sliding-window H2D offset test
+    int       nvme_host_slots; // 0 = Phase 4 pinned RAM, >=2 = Phase 5A NVMe swap ring
     const char * label;
 };
 
@@ -92,14 +217,33 @@ void run_stream_parity_case(int dev, const kv_stream_test_case & tc) {
     }
 
     ggml_backend_buffer_t ref_buf  = ggml_backend_alloc_ctx_tensors_from_buft(ref_kv_ctx, dev_buft);
-    ggml_backend_buffer_t host_buf = ggml_backend_alloc_ctx_tensors_from_buft(str_kv_ctx, host_buft);
+    ggml_backend_buffer_t host_buf = tc.nvme_host_slots == 0
+        ? ggml_backend_alloc_ctx_tensors_from_buft(str_kv_ctx, host_buft)
+        : nullptr;
     ggml_backend_buffer_t stg_buf  = ggml_backend_buft_alloc_buffer(dev_buft, (size_t) tc.n_slots * slot_stride);
-    CHECK(ref_buf && host_buf && stg_buf);
+    CHECK(ref_buf && (tc.nvme_host_slots > 0 || host_buf) && stg_buf);
     ggml_backend_buffer_clear(ref_buf, 0);
-    ggml_backend_buffer_clear(host_buf, 0);
+    if (host_buf) {
+        ggml_backend_buffer_clear(host_buf, 0);
+    }
     // Deliberately poison staging buffer with non-zero bytes (0xFF = F16 NaN!) to verify
     // our clear_k_end / clear_v_end logic prevents NaN poisoning in FA padding rows!
     ggml_backend_buffer_clear(stg_buf, 0xFF);
+
+    std::filesystem::path nvme_dir;
+    std::unique_ptr<llama_flash_kv::nvme_live_streamer> nvme;
+    if (tc.nvme_host_slots > 0) {
+        nvme_dir = std::filesystem::temp_directory_path() / ("ese_test_nvme_cuda_" + std::string(tc.label));
+        std::error_code ec;
+        std::filesystem::remove_all(nvme_dir, ec);
+        llama_flash_kv::nvme_live_stream_config ncfg;
+        ncfg.swap_dir     = nvme_dir.string();
+        ncfg.n_host_slots = (uint32_t) tc.nvme_host_slots;
+        for (int il = 0; il < tc.n_layers; ++il) {
+            ncfg.layers.push_back({ il, layer_k_bytes, layer_v_bytes });
+        }
+        nvme = std::make_unique<llama_flash_kv::nvme_live_streamer>(ncfg);
+    }
 
     char * stg_base = (char *) ggml_backend_buffer_get_base(stg_buf);
     for (int il = 0; il < tc.n_layers; ++il) {
@@ -245,6 +389,29 @@ void run_stream_parity_case(int dev, const kv_stream_test_case & tc) {
             }
 
             if (streamed) {
+                if (nvme) {
+                    std::vector<llama_flash_kv::nvme_stream_step_plan> nplans;
+                    nplans.reserve(plan_steps.size());
+                    for (size_t si = 0; si < plan_steps.size(); ++si) {
+                        auto & st = plan_steps[si];
+                        llama_flash_kv::nvme_stream_step_plan np;
+                        np.layer_idx     = st.layer_idx;
+                        np.h2d_k_off     = st.h2d_k_off;
+                        np.h2d_k_bytes   = st.h2d_k_bytes;
+                        np.h2d_v_off     = st.h2d_v_off;
+                        np.h2d_v_bytes   = st.h2d_v_bytes;
+                        np.write_k_off   = st.write_k_off;
+                        np.write_k_bytes = st.write_k_bytes;
+                        np.write_v_off   = st.write_v_off;
+                        np.write_v_bytes = st.write_v_bytes;
+                        nplans.push_back(np);
+                        st.io_user_data = nvme.get();
+                        st.io_step_idx  = (int32_t) si;
+                        st.prepare_h2d  = llama_flash_kv::nvme_live_streamer::c_prepare_h2d;
+                        st.on_d2h_done  = llama_flash_kv::nvme_live_streamer::c_on_d2h_done;
+                    }
+                    nvme->begin_pass(std::move(nplans));
+                }
                 ggml_backend_cuda_set_flash_kv_plan(cuda_bk, plan_steps.data(), (int) plan_steps.size());
             }
             const ggml_status status = ggml_backend_sched_graph_compute_async(sched, gf);
@@ -254,6 +421,9 @@ void run_stream_parity_case(int dev, const kv_stream_test_case & tc) {
             CHECK(status == GGML_STATUS_SUCCESS);
 
             ggml_backend_sched_synchronize(sched);
+            if (streamed && nvme) {
+                nvme->wait_pending_io();
+            }
             out_vec.resize(ggml_nelements(acc));
             ggml_backend_tensor_get(acc, out_vec.data(), 0, out_vec.size() * sizeof(float));
             ggml_free(gctx);
@@ -280,21 +450,37 @@ void run_stream_parity_case(int dev, const kv_stream_test_case & tc) {
         CHECK(std::memcmp(ref_out.data(), str_out.data(), ref_out.size() * sizeof(float)) == 0);
     }
 
-    // Verify authoritative host KV matches all-VRAM reference KV byte-for-byte across all layers!
+    // Verify authoritative host/NVMe KV matches all-VRAM reference KV byte-for-byte across all layers!
     const size_t written_k_bytes = 130u * k_tok_bytes;
     const size_t written_v_bytes = 130u * v_tok_bytes;
     std::vector<uint8_t> tmp_k(written_k_bytes), tmp_v(written_v_bytes);
+    std::vector<uint8_t> chk_k(written_k_bytes), chk_v(written_v_bytes);
     for (int il = 0; il < tc.n_layers; ++il) {
         ggml_backend_tensor_get(ref_k[il], tmp_k.data(), 0, written_k_bytes);
         ggml_backend_tensor_get(ref_v[il], tmp_v.data(), 0, written_v_bytes);
-        CHECK(std::memcmp(tmp_k.data(), host_k[il]->data, written_k_bytes) == 0);
-        CHECK(std::memcmp(tmp_v.data(), host_v[il]->data, written_v_bytes) == 0);
+        if (nvme) {
+            nvme->read_layer_bytes(il, false, 0, chk_k.data(), written_k_bytes);
+            nvme->read_layer_bytes(il, true,  0, chk_v.data(), written_v_bytes);
+            CHECK(std::memcmp(tmp_k.data(), chk_k.data(), written_k_bytes) == 0);
+            CHECK(std::memcmp(tmp_v.data(), chk_v.data(), written_v_bytes) == 0);
+        } else {
+            CHECK(std::memcmp(tmp_k.data(), host_k[il]->data, written_k_bytes) == 0);
+            CHECK(std::memcmp(tmp_v.data(), host_v[il]->data, written_v_bytes) == 0);
+        }
+    }
+
+    nvme.reset();
+    if (!nvme_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(nvme_dir, ec);
     }
 
     ggml_backend_sched_free(sched_ref);
     ggml_backend_sched_free(sched_str);
     ggml_backend_buffer_free(stg_buf);
-    ggml_backend_buffer_free(host_buf);
+    if (host_buf) {
+        ggml_backend_buffer_free(host_buf);
+    }
     ggml_backend_buffer_free(ref_buf);
     ggml_free(stg_kv_ctx);
     ggml_free(str_kv_ctx);
@@ -311,10 +497,13 @@ void run_stream_parity_case(int dev, const kv_stream_test_case & tc) {
 } // namespace
 
 int main() {
+    // 0. Portable Phase 5A NVMe live streamer unit test (runs on both CPU-only and CUDA builds).
+    run_nvme_streamer_unit_test();
+
 #ifdef GGML_USE_CUDA
     const int n_dev = ggml_backend_cuda_get_device_count();
     if (n_dev <= 0) {
-        std::printf("SKIP test-flash-kv-stream: no CUDA devices visible\n");
+        std::printf("SKIP CUDA cases in test-flash-kv-stream: no CUDA devices visible\n");
         return 0;
     }
 
@@ -336,19 +525,22 @@ int main() {
         }
     }
 
-    // 2. Test 2-slot ping-pong F16 KV across 6 layers
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, "6L-2slot-F16" });
-    // 3. Test 2-slot ping-pong Q4_0 KV across 6 layers (quantized KV + FlashAttention!)
-    run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0, 6, 2, 512, 128, 4, 8,  0, "6L-2slot-Q4_0" });
-    // 4. Test 1-slot streaming (2-layer GPU mode) with F16 KV
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  2, 1, 512, 256, 2, 4,  0, "2L-1slot-F16-D256" });
-    // 5. Test SWA-windowed H2D offset (n_swa = 32 with poisoned staging buffer!)
-    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8, 32, "6L-2slot-SWA32-F16" });
+    // 2. Phase 4 pinned RAM streaming parity cases
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-F16" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0, 6, 2, 512, 128, 4, 8,  0, 0, "6L-2slot-Q4_0" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  2, 1, 512, 256, 2, 4,  0, 0, "2L-1slot-F16-D256" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8, 32, 0, "6L-2slot-SWA32-F16" });
+
+    // 3. Phase 5A NVMe 3-stage pipeline parity cases (3-slot & 2-slot host rings, sub-4KiB rows, Q4_0, SWA)
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-F16-1KiBrow" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8,  0, 2, "6L-NVMe2-F16-1KiBrow" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_Q4_0, 6, 2, 512, 128, 4, 8,  0, 3, "6L-NVMe3-Q4_0" });
+    run_stream_parity_case(best_dev, { GGML_TYPE_F16,  6, 2, 512, 128, 4, 8, 32, 3, "6L-NVMe3-SWA32-F16" });
 
     std::printf("ALL test-flash-kv-stream checks PASSED!\n");
     return 0;
 #else
-    std::printf("PASS test-flash-kv-stream (CPU-only build; CUDA streaming disabled cleanly)\n");
+    std::printf("PASS test-flash-kv-stream (CPU-only build; NVMe streamer unit test passed)\n");
     return 0;
 #endif
 }

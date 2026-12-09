@@ -622,6 +622,13 @@ extern "C" {
         // per-GPU 1- or 2-slot ping-pong VRAM staging; >1 keeps slow-PCIe GPUs
         // resident first and streams overflow layers from fastest-PCIe GPUs.
         uint64_t flash_kv_vram_mib;
+        // ESE FlashKV Phase 5A live streaming pinned host RAM budget in MiB.
+        // 0 keeps all streamed layers pinned in RAM (Phase 4 behavior).
+        // 1 spills all streamed layers to a 4 KiB-aligned NVMe swap ring in flash_kv_swap_dir.
+        // >1 keeps hot layers pinned in RAM up to N MiB and spills overflow layers to NVMe.
+        uint64_t flash_kv_host_mib;
+        // Directory for Phase 5A NVMe live streaming swap file (falls back to --flash-kv-dir).
+        const char * flash_kv_swap_dir;
     };
 
     enum llama_expert_hybrid_guard_status {
@@ -1339,6 +1346,8 @@ extern "C" {
     LLAMA_API bool     llama_flash_kv_get_stats(const struct llama_context * ctx, struct llama_flash_kv_stats * out);
     LLAMA_API uint32_t llama_flash_kv_stream_layer_count(const struct llama_context * ctx);
     LLAMA_API uint64_t llama_flash_kv_stream_vram_bytes(const struct llama_context * ctx);
+    LLAMA_API uint32_t llama_flash_kv_nvme_layer_count(const struct llama_context * ctx);
+    LLAMA_API uint64_t llama_flash_kv_nvme_swap_bytes(const struct llama_context * ctx);
 
     struct llama_expert_cache_transaction;
     typedef struct llama_expert_cache_transaction * llama_expert_cache_transaction_t;
