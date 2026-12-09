@@ -33,12 +33,14 @@ authoritative historical record for each tag.
   - **Single 10 GB RTX 3080 (`Qwen4-35B-A3B`) 4K → 1M benchmarks**: reaches
     **115.68 tok/s** at 4K (+79.0% vs v0.6.0 — **96.7% of 3-GPU 26 GB All-VRAM**),
     **80.62 tok/s** at 60K (+61.9% vs v0.6.0, +99.6% vs stock `ik_llama.cpp`),
-    **74.52 tok/s** (**87.85 tok/s** steady-state `-n 256`) at 120K (+57.9% / +86.2%
-    vs v0.6.0, +100.9% vs stock), **57.35 tok/s** at 256K (+39.2%), **39.82 tok/s** at
+    **74.52 tok/s** at 120K (+57.9% vs v0.6.0, +100.9% vs stock at matched `-n 64`;
+    **87.85 tok/s** in a longer `-n 256` steady-state run, +86.2% vs v0.6.0's
+    `-n 64` baseline), **57.35 tok/s** at 250K (+39.2%), **39.82 tok/s** at
     509K (+17.7% vs v0.6.0, +43.5% vs stock), and **22.59 tok/s** at full **1M
-    (`1,007,088` tokens)** (+12.3% vs v0.6.0), with **100% NIAH recall** across all
-    lengths. On **`Gemma-4-26B-A4B IQ4_XS`**, reaches **94.02 tok/s** at 4K and
-    **67.82 tok/s** at 120K (`820.8 tok/s` PP, 100% NIAH recall).
+    (`1,007,088` tokens)** (+12.3% vs v0.6.0), with **100% NIAH recall** across
+    the 60K → 1M needle tests. On **`Gemma-4-26B-A4B IQ4_XS`**, reaches
+    **94.02 tok/s** at 4K and **67.82 tok/s** at 120K (`820.8 tok/s` PP, 100%
+    NIAH recall).
   - Added CUDA unit/integration test suite `tests/test-gpu-expert-cache.cpp` covering
     `F16`/`Q4_0`, `LRU`/`SLRU`, duplicate IDs, heavy evictions, CUDA Graph replay
     (`max_abs_diff = 0.0`), 2-component (`up_gate + down`) layout, SLRU scan

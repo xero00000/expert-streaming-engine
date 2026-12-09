@@ -5,7 +5,7 @@
 
 # ESE · Bigger AI. Million-Token Context. The PC You Already Own.
 
-**Run larger MoE models at 97% of All-VRAM speed — and up to 1M-token contexts — on a single consumer GPU.**
+**Run larger MoE models at up to 97% of 3-GPU All-VRAM speed (4K) — and up to 1M-token contexts — on a single consumer GPU.**
 
 Expert Streaming Engine (ESE) is a local inference engine and desktop app built on `ik_llama.cpp` and `llama.cpp`. It puts your NVIDIA GPUs, system RAM, and NVMe SSD to work together through **GPU-Resident Zero-Sync MoE Expert Streaming** (SLRU VRAM expert caching + line-rate UVA miss gathering inside CUDA Graphs), **ESE FlashKV** (GPU-resident sparse KV page caching, live RAM/NVMe KV streaming, and 3-tier `io_uring` NVMe prefix caching), **universal speculative decoding**, and **ESE Studio**. CPU-only packages are available too.
 
@@ -27,7 +27,7 @@ Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM 
 
 | Capability | What it does | Headline result |
 | --- | --- | --- |
-| **GPU-Resident Zero-Sync MoE Expert Streaming (v0.7.0)** | Keeps routed MoE experts in a scan-resistant 2-tier Hot/Probation SLRU VRAM cache with 1-warp GPU lookup/eviction, `23.4 GB/s` 128-bit UVA miss gather, and captured CUDA Graph multi-stream Dense-FFN overlap (`-cmoe --expert-vram-cache-mib N`). | **115.68 tok/s** on a single 10 GB RTX 3080 for `Qwen4-35B-A3B` (**+79.0%** vs v0.6.0 — **96.7% of 3-GPU 26 GB All-VRAM speed**), **2.0× faster than stock `ik_llama.cpp`** at 60K–120K, and **67.82 tok/s** on `Gemma-4-26B` at 120K. |
+| **GPU-Resident Zero-Sync MoE Expert Streaming (v0.7.0)** | Keeps routed MoE experts in a scan-resistant 2-tier Hot/Probation SLRU VRAM cache with 1-warp GPU lookup/eviction, `23.4 GB/s` 128-bit UVA miss gather, and captured CUDA Graph multi-stream Dense-FFN overlap (`-cmoe --expert-vram-cache-mib N`). | **115.68 tok/s** on a single 10 GB RTX 3080 for `Qwen4-35B-A3B` at 4K (**+79.0%** vs v0.6.0 — **96.7% of 3-GPU 26 GB All-VRAM speed**), **2.0× faster than stock `ik_llama.cpp`** at 60K–120K, and **67.82 tok/s** on `Gemma-4-26B` at 120K. |
 | **ESE FlashKV (Phase 6 GPU-Resident Sparse KV)** | Keeps authoritative KV history in pinned RAM while holding a compact `O(1)` True-LRU page cache + Quest K min/max descriptors on GPU with zero-copy UVA miss gather and full CUDA Graph replay (`--flash-kv-stream --flash-kv-sparse`). | **Up to 4.03× faster than All-VRAM KV** at 250K, **+65% at 120K**, **773× faster than stock `-nkvo`**, and **1,007,088 tokens (1M) at 22.59 tok/s on a single 10 GB RTX 3080** with 100% NIAH recall. |
 | **FlashKV Prefix Cache & NVMe Live Streaming** | 3-tier `io_uring O_DIRECT NOCOW` NVMe/RAM paged prefix cache (`--flash-kv-dir`) plus NVMe swap streaming (`--flash-kv-host-mib`) when KV exceeds system RAM, alongside `io_uring` Engram streaming (`--ngram-file`). | **8.7×–49.4× faster TTFT** (up to 1,680 MiB/s NVMe restore, 100% bit-exact); cuts KV VRAM **13.75×** and RAM **9.17×** with bit-exact parity. |
 | **Universal Optimizations & ESE Studio** | `--swa-compress` (7.5× smaller SWA KV), universal GPU greedy argmax, 2.3× model-universal speculative decoding, and a desktop app for Hugging Face discovery, local chat, and measured sweeps. | **+15% to +303%** over upstream `ik_llama.cpp` across Gemma-4, Qwen3.8, and Qwen4 architectures. |
@@ -46,12 +46,12 @@ All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) o
 | --- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
 | **4K** (`-c 4096`, `-n 128`) | `f16` | OOM (`13.4 GiB`) | — | 64.63 tok/s (`2 GiB`) | **115.68 tok/s** (`6.0 GiB` auto-fit; 94.88 @ `2 GiB`) | **+79.0% vs v0.6.0 · 96.7% of 3-GPU VRAM** | — |
 | **60K** (`59,368` / `-c 65536`) | `f16` | OOM | 40.39 tok/s | 49.80 tok/s | **80.62 tok/s** (`5.1 GiB` exp, `79.7%` hit; `99.9%` KV) | **+99.6% vs stock · +61.9% vs v0.6.0** | **PASS** |
-| **120K** (`118,648` / `-c 131072`) | `f16` | OOM | 37.09 tok/s | 47.18 tok/s | **74.52 tok/s** (**87.85** steady `-n 256`; `88.3%` exp hit) | **+100.9% vs stock · +57.9% (+86.2%) vs v0.6.0** | **PASS** |
+| **120K** (`118,648` / `-c 131072`) | `f16` | OOM | 37.09 tok/s | 47.18 tok/s | **74.52 tok/s** (**87.85** steady `-n 256`\*; `88.3%` exp hit) | **+100.9% vs stock · +57.9% (+86.2%\*) vs v0.6.0** | **PASS** |
 | **250K** (`254,488` / `-c 262144`) | `f16` | OOM | **OOM at runtime** | 41.19 tok/s | **57.35 tok/s** (`3.4 GiB` exp, `76.5%` hit; `11,136×` KV) | **+39.2% vs v0.6.0 · runs where stock OOMs** | **PASS** |
 | **509K** (`508,888` / `-c 524288`) | `q4_0` | OOM | 27.75 tok/s | 33.82 tok/s | **39.82 tok/s** (`1.8 GiB` exp, `68.2%` hit; `63,016×` KV) | **+43.5% vs stock · +17.7% vs v0.6.0** | **PASS** |
 | **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | OOM | **OOM** | 20.11 tok/s (CPU MoE) | **22.59 tok/s** (`728 MiB` exp, `47.4%` hit; **`102,205×`** KV) | **+12.3% vs v0.6.0 · runs where stock OOMs** | **PASS** |
 
-*On the same single 10 GB RTX 3080, **`Gemma-4-26B-A4B IQ4_XS`** (`14 GiB` MoE model) hits **94.02 tok/s** at 4K (`4 GiB`, CUDA Graph Fork/Join Dense-FFN overlap) and **67.82 tok/s** at **120K** (`120,923` tokens, `820.8 tok/s` PP, `82.5%` expert hit, `99.9%` FlashKV hit = `16,287×` PCIe reduction, **NIAH PASS**).*
+*\*At 120K, the matched `-n 64` decode comparison is `74.52` vs `47.18 tok/s` (`+57.9%`); the `87.85 tok/s` (`+86.2%`) figure is a longer `-n 256` steady-state generation run (which amortizes initial cold expert cache warm-up) compared against v0.6.0's `-n 64` baseline. On the same single 10 GB RTX 3080, **`Gemma-4-26B-A4B IQ4_XS`** (`14 GiB` MoE model) hits **94.02 tok/s** at 4K (`4 GiB`, CUDA Graph Fork/Join Dense-FFN overlap) and **67.82 tok/s** at **120K** (`120,923` tokens, `820.8 tok/s` PP, `82.5%` expert hit, `99.9%` FlashKV hit = `16,287×` PCIe reduction, **NIAH PASS**).*
 
 ### 2. Multi-GPU Head-to-Head — FlashKV Phase 6 Sparse vs All-VRAM vs Host-KV (`-nkvo`) vs Stock `ik_llama.cpp`
 
