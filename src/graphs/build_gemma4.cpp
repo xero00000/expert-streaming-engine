@@ -1122,25 +1122,56 @@ ggml_cgraph * llm_build_context::build_gemma4() {
 
         if (model.layers[il].ffn_gate_inp) {
 
-            auto cur_mlp = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, cb, il);
-            cb(cur_mlp, "ffn_norm_1", il);
+            // When GPU-resident expert cache is active on single-token decode, compute router
+            // logits and top-k FIRST and pass cur_mlp (Dense FFN) as overlap_tensor so the
+            // entire Dense FFN runs on compute_stream CONCURRENTLY with the forked PCIe UVA
+            // expert miss gather inside 1 single CUDA Graph!
+            const bool overlap_gemma4_moe = lctx.gpu_expert_cache.active && n_tokens == 1 &&
+                    (size_t) il < lctx.gpu_expert_cache.layers.size() &&
+                    lctx.gpu_expert_cache.layers[(size_t) il].device >= 0;
 
-            cur_mlp = llm_build_ffn(ctx0, lctx, nullptr, cur_mlp,
-                    model.layers[il].ffn_up,   nullptr, nullptr,
-                    model.layers[il].ffn_gate, nullptr, nullptr,
-                    model.layers[il].ffn_down, nullptr, nullptr,
-                    nullptr,
-                    LLM_FFN_GELU, LLM_FFN_PAR, cb, il, gf);
+            ggml_tensor * cur_mlp = nullptr;
+            ggml_tensor * cur_moe = nullptr;
+            ggml_tensor * logits  = nullptr;
 
-            // Expert FFN
-            auto cur_moe = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_pre_norm_2, nullptr, LLM_NORM_RMS, cb, il);
-            cb(cur_moe, "ffn_norm_2", il);
+            if (overlap_gemma4_moe) {
+                auto tmp = ggml_fused_rms_norm(ctx0, attn_out, model.layers[il].ffn_gate_inp_s, hparams.f_norm_rms_eps);
+                cb(tmp, "tmp", il);
+                logits = llm_build_lora_mm(lctx, ctx0, model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_tokens]
+                cb(logits, "ffn_moe_logits", il);
 
-            // custom MoE logits calculation (router operates on attn_out, not cur)
-            auto tmp = ggml_fused_rms_norm(ctx0, attn_out, model.layers[il].ffn_gate_inp_s, hparams.f_norm_rms_eps);
-            cb(tmp, "tmp", il);
-            auto logits = llm_build_lora_mm(lctx, ctx0, model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_tokens]
-            cb(logits, "ffn_moe_logits", il);
+                cur_mlp = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, cb, il);
+                cb(cur_mlp, "ffn_norm_1", il);
+                cur_mlp = llm_build_ffn(ctx0, lctx, nullptr, cur_mlp,
+                        model.layers[il].ffn_up,   nullptr, nullptr,
+                        model.layers[il].ffn_gate, nullptr, nullptr,
+                        model.layers[il].ffn_down, nullptr, nullptr,
+                        nullptr,
+                        LLM_FFN_GELU, LLM_FFN_PAR, cb, il, nullptr);
+
+                cur_moe = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_pre_norm_2, nullptr, LLM_NORM_RMS, cb, il);
+                cb(cur_moe, "ffn_norm_2", il);
+            } else {
+                cur_mlp = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, cb, il);
+                cb(cur_mlp, "ffn_norm_1", il);
+
+                cur_mlp = llm_build_ffn(ctx0, lctx, nullptr, cur_mlp,
+                        model.layers[il].ffn_up,   nullptr, nullptr,
+                        model.layers[il].ffn_gate, nullptr, nullptr,
+                        model.layers[il].ffn_down, nullptr, nullptr,
+                        nullptr,
+                        LLM_FFN_GELU, LLM_FFN_PAR, cb, il, gf);
+
+                // Expert FFN
+                cur_moe = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_pre_norm_2, nullptr, LLM_NORM_RMS, cb, il);
+                cb(cur_moe, "ffn_norm_2", il);
+
+                // custom MoE logits calculation (router operates on attn_out, not cur)
+                auto tmp = ggml_fused_rms_norm(ctx0, attn_out, model.layers[il].ffn_gate_inp_s, hparams.f_norm_rms_eps);
+                cb(tmp, "tmp", il);
+                logits = llm_build_lora_mm(lctx, ctx0, model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_tokens]
+                cb(logits, "ffn_moe_logits", il);
+            }
 
             // TODO: we need to pass in the above logits
             cur_moe = llm_build_moe_ffn(ctx0, lctx, cur_moe,
@@ -1155,7 +1186,8 @@ ggml_cgraph * llm_build_context::build_gemma4() {
                     cb, il, gf,
                     false,
                     model.layers[il].ffn_up_gate_exps,
-                    nullptr, logits, model.layers[il].ffn_down_exps_s);
+                    nullptr, logits, model.layers[il].ffn_down_exps_s,
+                    nullptr, overlap_gemma4_moe ? cur_mlp : nullptr);
 
             cur = ggml_fused_rms_rms_add(ctx0, cur_mlp, model.layers[il].ffn_post_norm_1, cur_moe, model.layers[il].ffn_post_norm_2, hparams.f_norm_rms_eps);
             cb(cur, "ffn_moe_combined", il);

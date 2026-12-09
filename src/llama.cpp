@@ -1525,6 +1525,12 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
             }
         }
     }
+    if (gpu_expert_cache.active && u_batch.n_tokens == 1 && !gpu_expert_steps.empty()) {
+        auto the_prev_ge = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
+        if (!the_prev_ge || the_prev_ge->graph != gpu_expert_graph) {
+            return false;
+        }
+    }
     if (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) return false;
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
@@ -2078,6 +2084,21 @@ llama_context::~llama_context() {
     ggml_backend_sched_free(sched);
     llama_host_detach(*this);
     moe_cache.reset();
+
+    if (gpu_expert_cache.handle && gpu_expert_cache.destroy_fn) {
+        gpu_expert_cache.destroy_fn(gpu_expert_cache.handle);
+        gpu_expert_cache.handle = nullptr;
+    }
+    for (ggml_backend_buffer_t buf : gpu_expert_cache.bufs) {
+        if (buf) ggml_backend_buffer_free(buf);
+    }
+    gpu_expert_cache.bufs.clear();
+    for (ggml_context * gctx : gpu_expert_cache.ctxs) {
+        if (gctx) ggml_free(gctx);
+    }
+    gpu_expert_cache.ctxs.clear();
+    gpu_expert_cache.layers.clear();
+    gpu_expert_cache.active = false;
 
     for (ggml_backend_t backend : backends) {
         ggml_backend_free(backend);
@@ -10382,6 +10403,34 @@ static ggml_status llama_graph_compute(
     }
 #endif
 
+    struct gpu_expert_plan_guard {
+        std::vector<ggml_backend_t> armed_backends;
+        ~gpu_expert_plan_guard() {
+#ifdef GGML_USE_CUDA
+            for (ggml_backend_t b : armed_backends) {
+                ggml_backend_cuda_set_gpu_expert_plan(b, nullptr, 0);
+            }
+#endif
+        }
+    } gpu_expert_guard;
+#ifdef GGML_USE_CUDA
+    if (gf != nullptr && gf == lctx.gpu_expert_graph && !lctx.gpu_expert_steps.empty()) {
+        std::map<int32_t, std::vector<ggml_gpu_expert_step>> by_dev;
+        for (const auto & st : lctx.gpu_expert_steps) {
+            by_dev[st.device].push_back(st);
+        }
+        for (ggml_backend_t b : lctx.backends) {
+            if (!ggml_backend_is_cuda(b)) continue;
+            const int dev = ggml_backend_cuda_get_device(b);
+            auto it = by_dev.find(dev);
+            if (it != by_dev.end() && !it->second.empty()) {
+                ggml_backend_cuda_set_gpu_expert_plan(b, it->second.data(), (int) it->second.size());
+                gpu_expert_guard.armed_backends.push_back(b);
+            }
+        }
+    }
+#endif
+
     const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
     flash_kv_guard.succeeded = (status == GGML_STATUS_SUCCESS);
     lctx.periodic_tg_completion.arm(periodic_tg_eligible, status == GGML_STATUS_SUCCESS);
@@ -13046,6 +13095,7 @@ static struct llama_context * llama_init_from_model(
     cparams.expert_hybrid_upload_ns_per_expert = params.expert_hybrid_upload_ns_per_expert;
     cparams.expert_hybrid_maximum_drift_ppm = params.expert_hybrid_maximum_drift_ppm;
     cparams.expert_hybrid_minimum_cpu_calls = params.expert_hybrid_minimum_cpu_calls;
+    [[maybe_unused]] const bool orig_fused_mmad = cparams.fused_mmad;
     if (cparams.fused_mmad &&
             (cparams.expert_vram_cache_bytes > 0 || legacy_expert_cache_requested())) {
         // Compact expert remapping does not yet preserve full-graph numerical
@@ -13886,6 +13936,420 @@ static struct llama_context * llama_init_from_model(
             int n_splits = ggml_backend_sched_get_n_splits(ctx->sched);
             LLAMA_LOG_INFO("%s: graph nodes  = %d\n", __func__, gf->n_nodes);
             LLAMA_LOG_INFO("%s: graph splits = %d\n", __func__, n_splits);
+
+#ifdef GGML_USE_CUDA
+            // ESE v0.7.0: Initialize GPU-resident zero-sync MoE expert cache AFTER
+            // compute buffer reservation so free VRAM is exact (and auto-capped cleanly
+            // even at 1M context on a 10 GB GPU). Falls back to host-driven expert cache
+            // when disabled, deferred to NVMe, hybrid-split, or host RAM headroom is low.
+            {
+                const char * gpu_ec_env = std::getenv("ESE_EXPERT_GPU_CACHE");
+                const bool gpu_ec_disabled = gpu_ec_env != nullptr &&
+                        (std::strcmp(gpu_ec_env, "0") == 0 ||
+                         std::strcmp(gpu_ec_env, "off") == 0 ||
+                         std::strcmp(gpu_ec_env, "false") == 0);
+                if (!gpu_ec_disabled &&
+                    cparams.expert_vram_cache_bytes > 0 &&
+                    cparams.expert_hybrid_gpu_experts == 0 &&
+                    !model->expert_ram_cache &&
+                    !model->expert_sidecar_only &&
+                    ctx->moe_cache == nullptr &&
+                    cparams.mtp_op_type == MTP_OP_NONE &&
+                    model->hparams.n_expert > 0 &&
+                    model->hparams.n_expert <= GGML_GPU_EXPERT_MAX_EXPERTS &&
+                    model->hparams.n_expert_used > 0 &&
+                    model->hparams.n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK) {
+
+                    const int n_cuda_dev = ggml_backend_cuda_get_device_count();
+                    std::vector<ggml_backend_t> dev_backends((size_t) std::max(0, n_cuda_dev), nullptr);
+                    for (ggml_backend_t b : ctx->backends) {
+                        if (ggml_backend_is_cuda(b)) {
+                            const int d = ggml_backend_cuda_get_device(b);
+                            if (d >= 0 && d < n_cuda_dev) {
+                                dev_backends[(size_t) d] = b;
+                            }
+                        }
+                    }
+
+                    auto buft_to_dev = [&](ggml_backend_buffer_type_t bt) -> int {
+                        for (int d = 0; d < n_cuda_dev; ++d) {
+                            if (bt == ggml_backend_cuda_buffer_type(d)) return d;
+                        }
+                        return -1;
+                    };
+                    auto tensor_cuda_dev = [&](const ggml_tensor * t) -> int {
+                        if (!t || !t->buffer) return -1;
+                        return buft_to_dev(ggml_backend_buffer_get_type(t->buffer));
+                    };
+                    auto is_host_expert_tensor = [&](const ggml_tensor * t, ggml_backend_t dev_b) -> bool {
+                        if (!t || !t->data || !t->buffer || t->extra != nullptr) return false;
+                        if (!ggml_backend_buffer_is_host(t->buffer) || ggml_backend_buffer_is_multi_buffer(t->buffer)) return false;
+                        if (t->ne[2] <= 0 || t->ne[2] > GGML_GPU_EXPERT_MAX_EXPERTS || t->nb[2] == 0) return false;
+                        ggml_tensor dummy_act = {};
+                        dummy_act.type = GGML_TYPE_F32;
+                        dummy_act.ne[0] = t->ne[0];
+                        dummy_act.ne[1] = 1;
+                        dummy_act.ne[2] = 1;
+                        dummy_act.ne[3] = 1;
+                        ggml_tensor dummy_op = {};
+                        dummy_op.op = GGML_OP_MUL_MAT_ID;
+                        dummy_op.type = GGML_TYPE_F32;
+                        dummy_op.src[0] = const_cast<ggml_tensor *>(t);
+                        dummy_op.src[1] = &dummy_act;
+                        dummy_op.ne[0] = t->ne[1];
+                        dummy_op.ne[1] = (int64_t) model->hparams.n_expert_used;
+                        dummy_op.ne[2] = 1;
+                        dummy_op.ne[3] = 1;
+                        return ggml_backend_supports_op(dev_b, &dummy_op);
+                    };
+
+                    struct ge_cand {
+                        int32_t       il = -1;
+                        int32_t       dev = -1;
+                        uint32_t      n_expert = 0;
+                        uint32_t      n_expert_used = 0;
+                        bool          fused_up_gate = false;
+                        ggml_tensor * up_gate = nullptr;
+                        ggml_tensor * up      = nullptr;
+                        ggml_tensor * gate    = nullptr;
+                        ggml_tensor * down    = nullptr;
+                        ggml_tensor * down_s  = nullptr;
+                        size_t        bytes_per_slot = 0;
+                        uint32_t      n_slots = 0;
+                    };
+
+                    const uint32_t k_used = model->hparams.n_expert_used;
+                    std::vector<std::vector<ge_cand>> cands_by_dev((size_t) std::max(0, n_cuda_dev));
+                    size_t total_host_moe_layers = 0;
+
+                    for (int il = 0; il < (int) model->layers.size(); ++il) {
+                        const auto & l = model->layers[(size_t) il];
+                        const bool has_ug = (l.ffn_up_gate_exps != nullptr && l.ffn_down_exps != nullptr && l.ffn_up_gate_exps_b == nullptr);
+                        const bool has_sep = (!has_ug && l.ffn_up_exps != nullptr && l.ffn_gate_exps != nullptr && l.ffn_down_exps != nullptr);
+                        if (!has_ug && !has_sep) continue;
+
+                        int dev = tensor_cuda_dev(l.ffn_gate_inp);
+                        if (dev < 0) dev = tensor_cuda_dev(l.ffn_norm);
+                        if (dev < 0) dev = tensor_cuda_dev(l.attn_norm);
+                        if (dev < 0 && (size_t) il < model->buft_layer.size()) {
+                            dev = buft_to_dev(model->buft_layer[(size_t) il].buft);
+                        }
+                        if (dev < 0 || dev >= n_cuda_dev || dev_backends[(size_t) dev] == nullptr) continue;
+                        ggml_backend_t dev_b = dev_backends[(size_t) dev];
+
+                        ge_cand c;
+                        c.il            = il;
+                        c.dev           = dev;
+                        c.n_expert_used = k_used;
+                        c.fused_up_gate = has_ug;
+                        if (has_ug) {
+                            if (!is_host_expert_tensor(l.ffn_up_gate_exps, dev_b) ||
+                                !is_host_expert_tensor(l.ffn_down_exps, dev_b) ||
+                                l.ffn_up_gate_exps->ne[2] != l.ffn_down_exps->ne[2]) {
+                                continue;
+                            }
+                            c.up_gate        = l.ffn_up_gate_exps;
+                            c.down           = l.ffn_down_exps;
+                            c.n_expert       = (uint32_t) c.down->ne[2];
+                            c.bytes_per_slot = c.up_gate->nb[2] + c.down->nb[2];
+                        } else {
+                            if (!is_host_expert_tensor(l.ffn_up_exps, dev_b) ||
+                                !is_host_expert_tensor(l.ffn_gate_exps, dev_b) ||
+                                !is_host_expert_tensor(l.ffn_down_exps, dev_b) ||
+                                l.ffn_up_exps->ne[2] != l.ffn_down_exps->ne[2] ||
+                                l.ffn_gate_exps->ne[2] != l.ffn_down_exps->ne[2]) {
+                                continue;
+                            }
+                            c.up             = l.ffn_up_exps;
+                            c.gate           = l.ffn_gate_exps;
+                            c.down           = l.ffn_down_exps;
+                            c.n_expert       = (uint32_t) c.down->ne[2];
+                            c.bytes_per_slot = c.up->nb[2] + c.gate->nb[2] + c.down->nb[2];
+                        }
+                        if (c.n_expert < k_used || c.bytes_per_slot == 0) continue;
+                        if (l.ffn_down_exps_s != nullptr && l.ffn_down_exps_s->data != nullptr &&
+                            l.ffn_down_exps_s->buffer != nullptr &&
+                            ggml_backend_buffer_is_host(l.ffn_down_exps_s->buffer) &&
+                            l.ffn_down_exps_s->extra == nullptr) {
+                            c.down_s = l.ffn_down_exps_s;
+                        }
+                        total_host_moe_layers++;
+                        cands_by_dev[(size_t) dev].push_back(c);
+                    }
+
+                    if (total_host_moe_layers > 0) {
+                        std::vector<ge_cand> selected;
+                        selected.reserve(total_host_moe_layers);
+                        for (int dev = 0; dev < n_cuda_dev; ++dev) {
+                            auto & dcands = cands_by_dev[(size_t) dev];
+                            if (dcands.empty()) continue;
+
+                            size_t free_b = 0, total_b = 0;
+                            ggml_backend_cuda_get_device_memory(dev, &free_b, &total_b);
+                            // Keep sufficient free VRAM headroom for dynamic CUDA pool allocations
+                            // during prefill: cuBLAS/Q8_1 scratch PLUS FlashAttention K_f16/V_f16
+                            // dequantization buffers when quantized KV types (e.g. q4_0/q8_0) are used.
+                            size_t fattn_dequant_bytes = 0;
+                            if (cparams.flash_attn) {
+                                const auto & kv = ctx->kv_self;
+                                for (size_t il = 0; il < kv.k_l.size(); ++il) {
+                                    size_t layer_dq = 0;
+                                    if (kv.k_l[il] != nullptr && kv.k_l[il]->type != GGML_TYPE_F16) {
+                                        layer_dq += (size_t) kv.rows((int) il) * (size_t) model->hparams.n_embd_k_gqa((int) il) * sizeof(uint16_t);
+                                    }
+                                    if (il < kv.v_l.size() && kv.v_l[il] != nullptr && kv.v_l[il]->type != GGML_TYPE_F16) {
+                                        layer_dq += (size_t) kv.rows((int) il) * (size_t) model->hparams.n_embd_v_gqa((int) il) * sizeof(uint16_t);
+                                    }
+                                    if (layer_dq > fattn_dequant_bytes) {
+                                        fattn_dequant_bytes = layer_dq;
+                                    }
+                                }
+                            }
+                            const size_t base_pool_reserve = (cparams.n_ubatch >= 256u)
+                                    ? (640ULL * 1024ULL * 1024ULL)
+                                    : (512ULL * 1024ULL * 1024ULL);
+                            const size_t min_reserve = std::max<size_t>(
+                                    (size_t) cparams.expert_vram_reserve_bytes,
+                                    base_pool_reserve + fattn_dequant_bytes + (size_t) cparams.expert_prefill_staging_bytes);
+                            const size_t avail_vram = free_b > min_reserve ? (free_b - min_reserve) : 0u;
+                            const size_t budget_d   = std::min<size_t>((size_t) cparams.expert_vram_cache_bytes, avail_vram);
+
+                            // Reserve ~8 MiB per device for tensor alignment padding + metadata tables.
+                            const size_t overhead_d = dcands.size() * 65536u + 4ULL * 1024ULL * 1024ULL;
+                            if (budget_d <= overhead_d) continue;
+                            const size_t usable_d = budget_d - overhead_d;
+
+                            size_t one_slot_all = 0;
+                            uint32_t max_ne = 0;
+                            for (const auto & c : dcands) {
+                                one_slot_all += c.bytes_per_slot;
+                                max_ne = std::max(max_ne, c.n_expert);
+                            }
+
+                            if (one_slot_all > 0 && usable_d / one_slot_all >= (size_t) k_used) {
+                                const uint32_t base_slots = (uint32_t) std::min<size_t>(max_ne, usable_d / one_slot_all);
+                                size_t used_bytes = 0;
+                                for (auto & c : dcands) {
+                                    c.n_slots = std::min(c.n_expert, base_slots);
+                                    used_bytes += (size_t) c.n_slots * c.bytes_per_slot;
+                                }
+                                // Distribute remaining VRAM budget (+1 slot per layer) without waste.
+                                bool grew = true;
+                                while (grew) {
+                                    grew = false;
+                                    for (auto & c : dcands) {
+                                        if (c.n_slots < c.n_expert && used_bytes + c.bytes_per_slot <= usable_d) {
+                                            c.n_slots++;
+                                            used_bytes += c.bytes_per_slot;
+                                            grew = true;
+                                        }
+                                    }
+                                }
+                                for (const auto & c : dcands) {
+                                    selected.push_back(c);
+                                }
+                            } else {
+                                // Extreme tight VRAM: cover as many layers as fit with k_used slots each.
+                                size_t used_bytes = 0;
+                                for (auto & c : dcands) {
+                                    const size_t need = (size_t) k_used * c.bytes_per_slot;
+                                    if (used_bytes + need <= usable_d) {
+                                        c.n_slots = k_used;
+                                        used_bytes += need;
+                                        selected.push_back(c);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!selected.empty()) {
+                            auto & gec = ctx->gpu_expert_cache;
+                            gec.layers.assign(model->layers.size(), {});
+
+                            std::map<int32_t, std::vector<ge_cand>> sel_by_dev;
+                            for (const auto & c : selected) {
+                                sel_by_dev[c.dev].push_back(c);
+                            }
+
+                            bool alloc_ok = true;
+                            std::vector<ggml_gpu_expert_layer_desc> descs;
+                            descs.reserve(selected.size());
+                            uint32_t min_slots = UINT32_MAX, max_slots = 0;
+                            uint32_t total_slots = 0;
+
+                            for (auto & kv : sel_by_dev) {
+                                const int dev = kv.first;
+                                const auto & list = kv.second;
+                                const size_t n_tensors_dev = list.size() * 5u + 4u;
+                                ggml_init_params gp = {
+                                    /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors_dev + 4096u,
+                                    /*.mem_buffer =*/ nullptr,
+                                    /*.no_alloc   =*/ true,
+                                };
+                                ggml_context * gctx = ggml_init(gp);
+                                if (!gctx) {
+                                    alloc_ok = false;
+                                    break;
+                                }
+                                gec.ctxs.push_back(gctx);
+
+                                for (const auto & c : list) {
+                                    auto & lt = gec.layers[(size_t) c.il];
+                                    lt.device        = dev;
+                                    lt.n_slots       = c.n_slots;
+                                    lt.n_expert      = c.n_expert;
+                                    lt.n_expert_used = c.n_expert_used;
+                                    lt.backend       = dev_backends[(size_t) dev];
+                                    lt.orig_up_gate  = c.up_gate;
+                                    lt.orig_up       = c.up;
+                                    lt.orig_gate     = c.gate;
+                                    lt.orig_down     = c.down;
+                                    lt.orig_down_s   = c.down_s;
+
+                                    if (c.fused_up_gate) {
+                                        lt.vram_up_gate = ggml_new_tensor_3d(gctx, c.up_gate->type, c.up_gate->ne[0], c.up_gate->ne[1], (int64_t) c.n_slots);
+                                        ggml_format_name(lt.vram_up_gate, "gec_up_gate.%d", c.il);
+                                    } else {
+                                        lt.vram_up = ggml_new_tensor_3d(gctx, c.up->type, c.up->ne[0], c.up->ne[1], (int64_t) c.n_slots);
+                                        ggml_format_name(lt.vram_up, "gec_up.%d", c.il);
+                                        lt.vram_gate = ggml_new_tensor_3d(gctx, c.gate->type, c.gate->ne[0], c.gate->ne[1], (int64_t) c.n_slots);
+                                        ggml_format_name(lt.vram_gate, "gec_gate.%d", c.il);
+                                    }
+                                    lt.vram_down = ggml_new_tensor_3d(gctx, c.down->type, c.down->ne[0], c.down->ne[1], (int64_t) c.n_slots);
+                                    ggml_format_name(lt.vram_down, "gec_down.%d", c.il);
+                                    if (c.down_s != nullptr) {
+                                        lt.vram_down_s = ggml_dup_tensor(gctx, c.down_s);
+                                        ggml_format_name(lt.vram_down_s, "gec_down_s.%d", c.il);
+                                    }
+                                    lt.vram_remap_ids = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, (int64_t) c.n_expert_used, 1);
+                                    ggml_format_name(lt.vram_remap_ids, "gec_remap.%d", c.il);
+                                }
+
+                                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(
+                                        gctx, ggml_backend_cuda_buffer_type(dev));
+                                if (!buf) {
+                                    alloc_ok = false;
+                                    break;
+                                }
+                                ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                                gec.bufs.push_back(buf);
+                                gec.vram_weight_bytes += (uint64_t) ggml_backend_buffer_get_size(buf);
+
+                                for (const auto & c : list) {
+                                    const auto & lt = gec.layers[(size_t) c.il];
+                                    if (lt.vram_down_s != nullptr && c.down_s != nullptr) {
+                                        ggml_backend_tensor_set(lt.vram_down_s, c.down_s->data, 0, ggml_nbytes(c.down_s));
+                                    }
+                                    ggml_gpu_expert_layer_desc d = {};
+                                    d.layer_idx     = c.il;
+                                    d.device        = dev;
+                                    d.n_expert      = c.n_expert;
+                                    d.n_expert_used = c.n_expert_used;
+                                    d.n_slots       = c.n_slots;
+                                    d.d_remap_ids   = reinterpret_cast<int32_t *>(lt.vram_remap_ids->data);
+                                    if (c.fused_up_gate) {
+                                        d.n_components   = 2u;
+                                        d.host_data[0]   = c.up_gate->data;
+                                        d.vram_data[0]   = lt.vram_up_gate->data;
+                                        d.slice_bytes[0] = c.up_gate->nb[2];
+                                        d.host_data[1]   = c.down->data;
+                                        d.vram_data[1]   = lt.vram_down->data;
+                                        d.slice_bytes[1] = c.down->nb[2];
+                                        if (lt.vram_up_gate->nb[2] != c.up_gate->nb[2] || lt.vram_down->nb[2] != c.down->nb[2]) {
+                                            alloc_ok = false;
+                                            break;
+                                        }
+                                    } else {
+                                        d.n_components   = 3u;
+                                        d.host_data[0]   = c.up->data;
+                                        d.vram_data[0]   = lt.vram_up->data;
+                                        d.slice_bytes[0] = c.up->nb[2];
+                                        d.host_data[1]   = c.gate->data;
+                                        d.vram_data[1]   = lt.vram_gate->data;
+                                        d.slice_bytes[1] = c.gate->nb[2];
+                                        d.host_data[2]   = c.down->data;
+                                        d.vram_data[2]   = lt.vram_down->data;
+                                        d.slice_bytes[2] = c.down->nb[2];
+                                        if (lt.vram_up->nb[2] != c.up->nb[2] ||
+                                            lt.vram_gate->nb[2] != c.gate->nb[2] ||
+                                            lt.vram_down->nb[2] != c.down->nb[2]) {
+                                            alloc_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    descs.push_back(d);
+                                    min_slots = std::min(min_slots, c.n_slots);
+                                    max_slots = std::max(max_slots, c.n_slots);
+                                    total_slots += c.n_slots;
+                                }
+                                if (!alloc_ok) break;
+                            }
+
+                            uint32_t ge_policy = GGML_GPU_EXPERT_POLICY_SLRU;
+                            if (const char * p_env = std::getenv("ESE_EXPERT_GPU_CACHE_POLICY")) {
+                                if (std::strcmp(p_env, "lru") == 0 || std::strcmp(p_env, "LRU") == 0) {
+                                    ge_policy = GGML_GPU_EXPERT_POLICY_LRU;
+                                } else if (std::strcmp(p_env, "slru") == 0 || std::strcmp(p_env, "SLRU") == 0) {
+                                    ge_policy = GGML_GPU_EXPERT_POLICY_SLRU;
+                                }
+                            }
+                            const uint32_t min_hot_obs = std::max<uint32_t>(2u, cparams.expert_cache_min_observations);
+
+                            ggml_cuda_gpu_expert_cache * ge_handle = alloc_ok
+                                    ? ggml_backend_cuda_gpu_expert_cache_create(
+                                            descs.data(), (int) descs.size(), ge_policy, min_hot_obs)
+                                    : nullptr;
+                            if (ge_handle != nullptr) {
+                                gec.handle          = ge_handle;
+                                gec.destroy_fn      = ggml_backend_cuda_gpu_expert_cache_destroy;
+                                gec.n_active_layers = (uint32_t) descs.size();
+                                gec.total_slots     = total_slots;
+                                gec.active          = true;
+
+                                // Disable redundant host-driven sched active expert cache.
+                                ggml_backend_sched_set_expert_cache_capacity(
+                                        ctx->sched, 0,
+                                        cparams.expert_vram_reserve_bytes,
+                                        cparams.expert_cache_min_observations);
+
+                                const char * no_mmad = std::getenv("ESE_EXPERT_GPU_CACHE_NO_FUSED_MMAD");
+                                const bool keep_mmad = !(no_mmad && std::strcmp(no_mmad, "1") == 0);
+                                if (orig_fused_mmad && keep_mmad && descs.size() == total_host_moe_layers) {
+                                    cparams.fused_mmad = true;
+                                }
+                                (void) llama_refresh_compute_budgets(*ctx);
+
+                                ggml_gpu_expert_stats st = {};
+                                ggml_backend_cuda_gpu_expert_cache_get_stats(ge_handle, &st);
+                                LLAMA_LOG_INFO(
+                                        "%s: GPU-resident zero-sync expert cache active (policy=%s, layers=%u/%zu, slots=%u [%u-%u/layer], vram=%.1f MiB + %.2f MiB meta, uva_pinned=%.1f MiB, fused_mmad=%d)\n",
+                                        __func__,
+                                        ge_policy == GGML_GPU_EXPERT_POLICY_SLRU ? "slru" : "lru",
+                                        gec.n_active_layers, total_host_moe_layers,
+                                        gec.total_slots, min_slots, max_slots,
+                                        gec.vram_weight_bytes / (1024.0 * 1024.0),
+                                        st.vram_meta_bytes / (1024.0 * 1024.0),
+                                        st.pinned_host_bytes / (1024.0 * 1024.0),
+                                        (int) cparams.fused_mmad);
+                            } else {
+                                // Clean rollback -> host-driven sched active expert cache stays active.
+                                for (ggml_backend_buffer_t buf : gec.bufs) {
+                                    if (buf) ggml_backend_buffer_free(buf);
+                                }
+                                gec.bufs.clear();
+                                for (ggml_context * gctx : gec.ctxs) {
+                                    if (gctx) ggml_free(gctx);
+                                }
+                                gec.ctxs.clear();
+                                gec.layers.clear();
+                                gec.vram_weight_bytes = 0;
+                                gec.active = false;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
         }
     }
 
@@ -14000,6 +14464,23 @@ void llama_free(struct llama_context * ctx) {
                 ctx->expert_prefetch_bytes / (1024.0 * 1024.0), ctx->expert_prefetch_failures);
     }
 #ifdef GGML_USE_CUDA
+    if (ctx && ctx->gpu_expert_cache.handle) {
+        ggml_gpu_expert_stats est = {};
+        ggml_backend_cuda_gpu_expert_cache_get_stats(ctx->gpu_expert_cache.handle, &est);
+        if (est.steps > 0) {
+            const uint64_t total_lookups = est.hits + est.misses;
+            const double hit_pct = total_lookups > 0 ? (100.0 * (double) est.hits / (double) total_lookups) : 0.0;
+            const double miss_mib = est.miss_bytes / (1024.0 * 1024.0);
+            const double miss_mib_per_tok = est.n_layers > 0
+                ? (miss_mib * (double) est.n_layers / (double) est.steps) : 0.0;
+            LLAMA_LOG_INFO("%s: GPU-resident expert cache stats (%s): steps=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64
+                    " (hit_rate=%.1f%%, evictions=%" PRIu64 ", miss_dma=%.1f MiB total, %.1f MiB/tok)\n",
+                    __func__,
+                    est.policy == GGML_GPU_EXPERT_POLICY_SLRU ? "slru" : "lru",
+                    est.steps, est.hits, est.misses, hit_pct, est.evictions,
+                    miss_mib, miss_mib_per_tok);
+        }
+    }
     if (ctx && ctx->kv_self.stream.gpu_sparse) {
         ggml_cuda_flash_kv_sparse_stats gst = {};
         ggml_backend_cuda_flash_kv_sparse_get_stats(ctx->kv_self.stream.gpu_sparse, &gst);

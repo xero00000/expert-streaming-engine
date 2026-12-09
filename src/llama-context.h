@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "../ggml/src/ggml-memory-budget.h"
 #include "ggml-flash-kv-stream.h"
+#include "ggml-gpu-expert-cache.h"
 #include "llama-flash-kv-nvme-stream.h"
 #include "llama-flash-kv-sparse.h"
 #include "llama-sampling.h"
@@ -1073,6 +1074,40 @@ struct llama_context {
     std::vector<ggml_flash_kv_layer_step> flash_kv_stream_steps;
     std::vector<llama_flash_kv::sparse_step_plan> flash_kv_sparse_steps;
     const struct ggml_cgraph * flash_kv_stream_graph = nullptr;
+
+    // ESE v0.7.0: GPU-resident zero-sync MoE expert cache (compact per-layer VRAM slices
+    // + UVA-pinned host expert gather + GPU LRU/SLRU inside whole-model CUDA Graphs).
+    struct gpu_expert_layer_tensors {
+        int32_t              device        = -1;
+        uint32_t             n_slots       = 0;
+        uint32_t             n_expert      = 0;
+        uint32_t             n_expert_used = 0;
+        ggml_backend_t       backend       = nullptr;
+        struct ggml_tensor * orig_up_gate  = nullptr;
+        struct ggml_tensor * orig_up       = nullptr;
+        struct ggml_tensor * orig_gate     = nullptr;
+        struct ggml_tensor * orig_down     = nullptr;
+        struct ggml_tensor * orig_down_s   = nullptr;
+        struct ggml_tensor * vram_up_gate  = nullptr;
+        struct ggml_tensor * vram_up       = nullptr;
+        struct ggml_tensor * vram_gate     = nullptr;
+        struct ggml_tensor * vram_down     = nullptr;
+        struct ggml_tensor * vram_down_s   = nullptr;
+        struct ggml_tensor * vram_remap_ids = nullptr;
+    };
+    struct gpu_expert_cache_state {
+        struct ggml_cuda_gpu_expert_cache * handle = nullptr;
+        void (*destroy_fn)(struct ggml_cuda_gpu_expert_cache *) = nullptr;
+        std::vector<struct ggml_context *>    ctxs;
+        std::vector<ggml_backend_buffer_t>    bufs;
+        std::vector<gpu_expert_layer_tensors> layers;
+        uint64_t                              vram_weight_bytes = 0;
+        uint32_t                              n_active_layers   = 0;
+        uint32_t                              total_slots       = 0;
+        bool                                  active            = false;
+    } gpu_expert_cache;
+    std::vector<ggml_gpu_expert_step> gpu_expert_steps;
+    const struct ggml_cgraph *        gpu_expert_graph = nullptr;
 
     // The context owns at most one open expert-cache transaction. Keeping this
     // as the final data member prevents overlapping publication candidates and

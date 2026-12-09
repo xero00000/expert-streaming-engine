@@ -419,6 +419,9 @@ llama_test(test-flash-kv)
 llama_build(test-flash-kv-stream.cpp)
 llama_test(test-flash-kv-stream)
 
+llama_build(test-gpu-expert-cache.cpp)
+llama_test(test-gpu-expert-cache)
+
 # Phase 3 transient residency: bounded, failure-atomic module transactions.
 llama_build(test-transient-module-manager.cpp)
 llama_test(test-transient-module-manager)
