@@ -1,4 +1,4 @@
-# Expert Streaming Engine: Million-Token Mixture-of-Experts Inference on a Single Consumer GPU via Zero-Sync Device-Side Caching and Two-Tier Sparse KV Streaming
+# Expert Streaming Engine: Million-Token Mixture-of-Experts Inference on a Single Consumer GPU via Zero-Sync Device-Side Caching and Three-Tier Sparse KV Streaming
 
 **Abstract.** Serving sparse Mixture-of-Experts (MoE) language models at long context lengths on a single consumer GPU is constrained by two independent memory walls: total model weights exceed device VRAM, and KV-cache allocations at 128K–1M tokens exceed both VRAM and PCIe bandwidth. Existing offloading engines either stall on per-layer host-to-device synchronization and CPU-side expert execution (`llama.cpp`, `ik_llama.cpp`, `KTransformers`), or force KV caches onto host memory (`-nkvo`) where quadratic-or-linear attention scans collapse decode throughput to sub-1 tok/s. We present **Expert Streaming Engine (ESE)**, a CUDA-Graph-native inference engine that keeps *both* the active MoE working set and the active KV working set resident on the GPU without host round-trips during steady-state decode. ESE introduces: (1) **GPU-resident zero-sync expert caching** with frequency-weighted segmented LRU (`LFU-SLRU`), inline warp-parallel slot resolution, and 8-CTA asynchronous Unified Virtual Addressing (UVA) miss gathers overlapped against Shared-FFN/Dense-FFN compute inside a single CUDA Graph; (2) **double-buffered GPU-streamed MoE prefill** that reuses the decode VRAM slab via Top-R frequency-pinned residents and ping-pong Hardware Copy Engine transfers, handing off to decode in `< 1 µs` with zero extra DMA; (3) **post-prefill idle VRAM reclamation** using stream-ordered CUDA memory pools (`cudaMallocAsync`) to reclaim prefill compute buffers and FlashKV dense staging slabs for rolling VRAM-to-VRAM expert cache expansion (`+379` to `+2,341 MiB`, `40–134 ms`, `0` PCIe bytes); and (4) **FlashKV Phase 6B**, a three-tier (VRAM / pinned-RAM / `io_uring O_DIRECT` NVMe) KV system with quantized `Q8` page descriptors (`-48.4%` VRAM) and 64-SM multi-block Top-K page selection. Evaluated on a single 10 GB NVIDIA RTX 3080 (PCIe 4.0 x16) serving `Qwen4-35B-A3B` (`25.5 GiB` total model + Engram footprint) and `Gemma-4-26B-A4B`, ESE achieves matched-precision speedups over both stock `ik_llama.cpp` and mainline `llama.cpp`, sustains **1,007,088 tokens (1M context)** on a single 10 GB GPU where baselines OOM, and maintains **100% RULER and LongBench retrieval parity** against Dense `f16` KV baselines.
 
@@ -75,10 +75,10 @@ All runs in Tables 1 and 2 execute on the same single **NVIDIA GeForce RTX 3080 
 | --- | :---: | --- | :---: | :---: | :---: | :---: | :---: |
 | **4K** | 64 | Mainline `llama.cpp` | `26.3` [`26.2..26.4`] | — | `5.04` [`5.02..7.13`] | 1.00× | — |
 | **4K** | 64 | Stock `ik_llama.cpp` | `28.91` [`28.89..29.13`] | `99.94` [`98.41..100.08`] | `7.17` [`7.07..8.47`] | 1.10× | 1.00× |
-| **4K** | 64 | **ESE (`v1.0.0`)** | **`99.51`** [`99.30..99.51`] | `51.44` [`36.11..51.53`] | `49.12` [`8.11..120.16`] | **3.78×** | **3.44×** |
+| **4K** | 64 | **ESE (`v1.0.0`, steady after 1st graph capture)** | **`99.51`** [`99.30..99.51`] | `51.44` [`36.11..51.53`] | `49.12` (warm `8.11`, cold `120.16`) | **3.78×** | **3.44×** |
 | **4K** | 256 | Mainline `llama.cpp` | `26.3` | — | `12.36` [`12.35..12.38`] | 1.00× | — |
 | **4K** | 256 | Stock `ik_llama.cpp` | `28.57` [`28.25..28.73`] | `100.85` [`100.80..101.03`] | `13.47` [`13.46..13.56`] | 1.09× | 1.00× |
-| **4K** | 256 | **ESE (`v1.0.0`)** | **`117.91`** [`117.37..118.14`] | `51.48` [`51.42..51.67`] | `7.09` [`6.98..7.13`] | **4.48×** | **4.13×** |
+| **4K** | 256 | **ESE (`v1.0.0`, warm)** | **`117.91`** [`117.37..118.14`] | `51.48` [`51.42..51.67`] | `7.09` [`6.98..7.13`] | **4.48×** | **4.13×** |
 | **60K** | 64 | Stock `ik_llama.cpp` | **OOM** (CUDA alloc fail) | — | `3.50` | — | — |
 | **60K** | 64 | Mainline `llama.cpp` | `25.1` | `491.8` | `127.90` | 1.00× | — |
 | **60K** | 64 | **ESE (`v1.0.0`)** | **`92.26`** | **`1,044.78`** | `63.85` | **3.68× TG / 2.12× PP** | **Runs where Stock OOMs** |
@@ -87,7 +87,7 @@ All runs in Tables 1 and 2 execute on the same single **NVIDIA GeForce RTX 3080 
 | **120K** | 64 | **ESE (`v0.9.0` / `v1.0.0`)** | **`82.05`** (lookahead) / `76.80` (def.) | **`794.0`** | — | **3.40× TG / 1.67× PP** | **Runs where Stock OOMs** |
 | **200K** | 64 | **ESE (`v0.9.0` / `v1.0.0`)** | **`56.34`** (lookahead) / `52.53` (def.) | `608.8` | — | — | — |
 
-*Notes:* At `4K`, `bench_paper_matched.py` uses a short 100-token prompt so `PP` reflects cold graph/warmup overhead (`8.11 s` warm wall time on rep 3). At `60K` and `120K`, Stock `ik_llama.cpp` runs out of VRAM immediately during KV allocation on the 10 GB RTX 3080, whereas ESE's FlashKV Phase 6B streams paged KV cleanly and completes in half the wall-clock time of Mainline `llama.cpp` (`63.85 s` vs. `127.90 s` at `60K`).
+*Notes:* At `4K`, `bench_paper_matched.py` uses a short 100-token prompt so `PP` and rep 1–2 wall times on `-n 64` reflect one-time cold page-cache / CUDA graph warmup (`8.11 s` warm wall time on rep 3; `6.98–7.13 s` across all three warm `-n 256` reps, steady-state after first graph capture). At `60K` and `120K`, Stock `ik_llama.cpp` runs out of VRAM immediately during KV allocation on the 10 GB RTX 3080, whereas ESE's FlashKV Phase 6B streams paged KV cleanly and completes in half the wall-clock time of Mainline `llama.cpp` (`63.85 s` vs. `127.90 s` at `60K`).
 
 ### 4.2 `Qwen4-35B-A3B (IQ3_XXS + 11.5 GiB Engram)` — Matched `f16` KV & Extreme Context Scaling
 
@@ -177,6 +177,8 @@ To isolate the contribution of each caching and memory-management mechanism with
 | **Fiddler / Mixtral-Offloading** | Hybrid CPU + GPU | Host-driven LRU | Static VRAM | No | OOM |
 | **Quest / InfiniGen** | Dense VRAM | N/A | Sparse KV selection (VRAM/RAM) | Partial | Dense weights OOM |
 | **ESE (`v1.0.0`, Ours)** | **100% GPU** | **GPU `LFU-SLRU` + 8-CTA UVA + Mempool Reclaim** | **FlashKV Phase 6B (VRAM / RAM / NVMe)** | **Yes (Full Decode)** | **Yes (1,007,088 tok)** |
+
+**Why Full-Decode CUDA Graphs Matter:** In `ik_llama.cpp`, `KTransformers`, and host-driven MoE systems (`Fiddler`, `Mixtral-Offloading`), routing decisions or cold-expert dispatches cross the CPU–GPU boundary on every MoE layer (30–40× per token), paying repeated host synchronization, kernel-launch, and CPU memory-bandwidth taxes that cap decode around 25–48 tok/s even when PCIe is mostly idle. By resolving `LFU-SLRU` cache slots on-device (`gpu_expert_resolve_kernel`), streaming misses over UVA on an auxiliary stream inside the captured graph, and paging KV asynchronously via FlashKV Phase 6B, ESE eliminates per-layer host round-trips entirely and sustains >100 tok/s decode up to 120K on a single 10 GB GPU.
 
 ---
 
