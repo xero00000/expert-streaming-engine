@@ -1,0 +1,32 @@
+{
+  "label": "qwen4_32k_dense_q4",
+  "ctx": 32768,
+  "passed": 3,
+  "total": 3,
+  "results": [
+    {
+      "task": "MultiFieldQA",
+      "pass": true,
+      "expected": [
+        "224"
+      ],
+      "answer": "412 - 188 = 224\n\n224\n[Report 072"
+    },
+    {
+      "task": "PassageRetrieval",
+      "pass": true,
+      "expected": [
+        "P-0410"
+      ],
+      "answer": "P-0410"
+    },
+    {
+      "task": "FactVerification",
+      "pass": true,
+      "expected": [
+        "D"
+      ],
+      "answer": "D"
+    }
+  ]
+}

@@ -6,6 +6,32 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-10
+
+### Added
+
+- **Technical Paper & Reproducible Evaluation Suite** (`docs/paper/ese_paper.md`,
+  `docs/paper/scripts/`, `docs/paper/results/`):
+  - Strictly matched `f16` KV multi-system benchmarks (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8`
+    vs. Mainline `llama.cpp` `b12973`) on a single 10 GB RTX 3080 across `4K`, `60K`, and `120K`
+    (`-n 64` and `-n 256` with 3-run medians and `[min, max]` spreads): up to **4.48×** faster than
+    Mainline `llama.cpp` and **4.13×** faster than Stock `ik_llama.cpp` on `Gemma-4-26B`, and up to
+    **2.59×** faster than Mainline `llama.cpp` on `Qwen4-35B-A3B` (completing `120K` in `2.4 min`
+    where Mainline stalls and Stock `ik_llama.cpp` OOMs/fails).
+  - Long-context quality suite beyond NIAH on `Qwen4-35B-A3B`: **Holdout Perplexity**
+    (`1.9415` Dense `f16` vs. `1.9443` Phase 6B Sparse `q4_0`, `<0.15%` delta), **32K RULER**
+    (`4/4` tasks, `7/7` items = **100%** across `MK-NIAH`, `MQ-NIAH`, `VT-4hop`, `AGG-Freq`), and
+    **32K LongBench-style deterministic suite** (`3/3` = **100%**).
+  - Isolated `120K` `Qwen4-35B-A3B` caching ablation (`LRU` -> `SLRU` -> `LFU-SLRU` ->
+    `+Shared-FFN` -> `+Mempool Reclaim`) reaching **`90.5%`** expert cache hit rate and
+    **`-37.5%`** evictions (`1,986 -> 1,242`).
+
+### Changed
+
+- Bumped ESE CLI (`tools/ese.py`), ESE Studio (`studio/`), installers (`docs/install.md`,
+  `studio/README.md`), and benchmark documentation (`README.md`, `docs/ESE_BENCHMARKS.md`) to
+  `v1.0.0`.
+
 ## [0.9.0] - 2026-12-10
 
 ### Added

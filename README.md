@@ -10,7 +10,8 @@
 Expert Streaming Engine (ESE) is a local inference engine and desktop app built on `ik_llama.cpp` and `llama.cpp`. It puts your NVIDIA GPUs, system RAM, and NVMe SSD to work together through **GPU-Resident Zero-Sync MoE Expert Streaming & Double-Buffered GPU Prefill** (SLRU VRAM expert caching, zero-copy prefill→decode handoff, line-rate UVA miss gathering, and multi-token speculative decode inside CUDA Graphs), **ESE FlashKV Phase 6B** (compact Q8 sparse descriptors, 64-SM multi-block Top-K, live RAM/NVMe KV streaming, and 3-tier `io_uring` NVMe prefix caching), **universal speculative decoding**, and **ESE Studio**. CPU-only packages are available too.
 
 **[Start here →](docs/START_HERE.md)** ·
-[v0.9.0 Benchmarks](#measured-benchmarks-v090) ·
+[v1.0.0 Benchmarks](#measured-benchmarks-v100) ·
+[Technical Paper](docs/paper/ese_paper.md) ·
 [Meet ESE Studio](#meet-ese-studio) ·
 [What can my PC run?](docs/WHAT_CAN_MY_PC_RUN.md) ·
 [Downloads](https://github.com/xero00000/expert-streaming-engine/releases)
@@ -27,16 +28,16 @@ Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM 
 
 | Capability | What it does | Headline result |
 | --- | --- | --- |
-| **GPU-Resident MoE Expert Streaming, LFU-SLRU & Post-Prefill VRAM Reclamation (v0.9.0)** | Keeps dense layers + an adaptive GPU expert cache inside CUDA Graphs (`LFU-SLRU` + Shared-FFN overlap), reuses the slab for double-buffered GPU prefill, and reclaims idle prefill + FlashKV staging VRAM via `cudaMallocAsync` D2D resize (`+379–2,341 MiB`, 0 PCIe) + opt-in lookahead prefetch (`-cmoe --expert-vram-cache-mib N`). | **94.74 tok/s** (`120K`, `-n 256`, `f16` KV) & **64.06 tok/s** (`250K`, `f16` KV) on a single 10 GB RTX 3080 (`Qwen4-35B-A3B`); **82.05 tok/s** (`120K`, **`94.7%`** zero-stall hit with lookahead) on `Gemma-4-26B`. |
-| **ESE FlashKV Phase 6B & Zero-Scratch QKV FlashAttention (v0.8.0–v0.9.0)** | Compact Q8 sparse descriptors (`-48.4%` VRAM), 64-SM multi-block Top-K (`49.1×` faster resolve at 1M), native zero-scratch `Q4_0`/`Q8_0` FlashAttention prefill, and bit-exact all-`-inf` mask-tile skipping (`--flash-kv-stream --flash-kv-sparse`). | **1,007,088 tokens (1M) at 26.16 tok/s TG / 182.88 tok/s PP** on a single 10 GB RTX 3080 (`2,710` expanded slots, `105,467×` KV reduction, 100% NIAH), **100% 32K RULER** (`MK-NIAH`, `MQ-NIAH`, `VT-4hop`, `AGG-Freq`), and up to **4.03× faster than All-VRAM KV**. |
+| **GPU-Resident MoE Expert Streaming, LFU-SLRU & Post-Prefill VRAM Reclamation (v0.9.0–v1.0.0)** | Keeps dense layers + an adaptive GPU expert cache inside CUDA Graphs (`LFU-SLRU` + Shared-FFN overlap), reuses the slab for double-buffered GPU prefill, and reclaims idle prefill + FlashKV staging VRAM via `cudaMallocAsync` D2D resize (`+379–2,341 MiB`, 0 PCIe) + opt-in lookahead prefetch (`-cmoe --expert-vram-cache-mib N`). | **4.48× faster than Mainline `llama.cpp`** and **4.13× faster than Stock `ik_llama.cpp`** on `Gemma-4-26B` (`117.91` vs. `26.3` / `28.57` tok/s, matched `f16` KV); **2.59× faster than Mainline** on `Qwen4-35B-A3B` (`124.30` vs. `47.9` tok/s at `4K`; `104.44` tok/s at `120K`). |
+| **ESE FlashKV Phase 6B & Zero-Scratch QKV FlashAttention (v0.8.0–v1.0.0)** | Compact Q8 sparse descriptors (`-48.4%` VRAM), 64-SM multi-block Top-K (`49.1×` faster resolve at 1M), native zero-scratch `Q4_0`/`Q8_0` FlashAttention prefill, and bit-exact all-`-inf` mask-tile skipping (`--flash-kv-stream --flash-kv-sparse`). | **1,007,088 tokens (1M) at 26.16 tok/s TG / 182.88 tok/s PP** on a single 10 GB RTX 3080 (`100%` NIAH), **100% 32K RULER** (`7/7`), **100% 32K LongBench** (`3/3`), **`<0.15%` PPL delta** (`1.9443` vs. `1.9415`), and up to **4.03× faster than All-VRAM KV**. |
 | **FlashKV Prefix Cache & NVMe Live Streaming** | 3-tier `io_uring O_DIRECT NOCOW` NVMe/RAM paged prefix cache (`--flash-kv-dir`) plus NVMe swap streaming (`--flash-kv-host-mib`) when KV exceeds system RAM, alongside `io_uring` Engram streaming (`--ngram-file`). | **8.7×–49.4× faster TTFT** (up to 1,680 MiB/s NVMe restore, 100% bit-exact); cuts KV VRAM **13.75×** and RAM **9.17×** with bit-exact parity. |
 | **Universal Optimizations & ESE Studio** | `--swa-compress` (7.5× smaller SWA KV), universal GPU greedy argmax, 2.3× model-universal speculative decoding, and a desktop app for Hugging Face discovery, local chat, and measured sweeps. | **+15% to +303%** over upstream `ik_llama.cpp` across Gemma-4, Qwen3.8, and Qwen4 architectures. |
 
 ---
 
-## Measured Benchmarks (v0.9.0)
+## Measured Benchmarks (v1.0.0)
 
-All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.8 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Stock comparisons use upstream `ik_llama.cpp` (`acb18b1da8`) built with identical CUDA flags. Full telemetry, 32K RULER results, and commands are in the [v0.9.0 release notes](docs/releases/v0.9.0.md), [v0.8.0 release notes](docs/releases/v0.8.0.md), and [v0.7.0 release notes](docs/releases/v0.7.0.md).
+All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.8 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, 32K LongBench, and `120K` ablations are in the [Technical Paper](docs/paper/ese_paper.md) and [v1.0.0 release notes](docs/releases/v1.0.0.md). Historical release logs are in [v0.9.0](docs/releases/v0.9.0.md), [v0.8.0](docs/releases/v0.8.0.md), and [v0.7.0](docs/releases/v0.7.0.md).
 
 ### 1. Single 10 GB RTX 3080 — `Qwen4-35B-A3B` Complete 4K → 1M (1,007,088 Tokens)
 
@@ -101,16 +102,16 @@ These are actual interface captures. The empty chat screen shows the starting st
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v0.9.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v0.9.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v1.0.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v1.0.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v0.9.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v0.9.0). Always verify checksums for the exact version you download.
+**Release:** the v1.0.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v1.0.0). Always verify checksums for the exact version you download.
 
-| Your system | v0.9.0 package |
+| Your system | v1.0.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_0.9.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_0.9.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_1.0.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_1.0.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -148,12 +149,14 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan` and Studio's Config Sweeper to measure your own PC. See [reference benchmarks](docs/ESE_BENCHMARKS.md) and [v0.9.0 release notes](docs/releases/v0.9.0.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan` and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v1.0.0 release notes](docs/releases/v1.0.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
 ## Go Deeper
 
+[Technical Paper](docs/paper/ese_paper.md) ·
+[v1.0.0 Release Notes](docs/releases/v1.0.0.md) ·
 [v0.9.0 Release Notes](docs/releases/v0.9.0.md) ·
 [v0.8.0 Release Notes](docs/releases/v0.8.0.md) ·
 [v0.7.0 Release Notes](docs/releases/v0.7.0.md) ·

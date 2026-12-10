@@ -1,0 +1,32 @@
+{
+  "label": "qwen4_32k_dense_f16",
+  "ctx": 32768,
+  "passed": 3,
+  "total": 3,
+  "results": [
+    {
+      "task": "MultiFieldQA",
+      "pass": true,
+      "expected": [
+        "224"
+      ],
+      "answer": "224\n[Report 0729 - NVMe Queue Scheduling] Engineering telemetry confirms that"
+    },
+    {
+      "task": "PassageRetrieval",
+      "pass": true,
+      "expected": [
+        "P-0410"
+      ],
+      "answer": "P-0410"
+    },
+    {
+      "task": "FactVerification",
+      "pass": true,
+      "expected": [
+        "D"
+      ],
+      "answer": "D\n\n[Spec CORE-2] The Helios-9 controller operates at 1.45 GHz boost clock"
+    }
+  ]
+}

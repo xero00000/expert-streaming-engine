@@ -1,0 +1,37 @@
+{
+  "model": "/home/xero/Desktop/test/models/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+  "results": [
+    {
+      "label": "dense_f16",
+      "rc": 0,
+      "ppl": 1.9415,
+      "ppl_err": null,
+      "sparse_stats": null,
+      "tail": "\nexpert_cache_stats: {\"level\":\"vram-payload\",\"hits\":0,\"misses\":0,\"layout_switches\":0,\"layout_reloads\":0,\"padding_upload_bytes\":0}\nexpert_cache_stats: {\"level\":\"vram-total\",\"hits\":0,\"misses\":0,\"admissions\":0,\"evictions\":0,\"uploads\":0,\"lease_uploads\":0,\"forced_fallbacks\":0,\"rejected_admissions\":0,\"transfer_submit_ns\":0,\"transfer_wait_ns\":0,\"route_observations\":0,\"route_prediction_matches\":0,\"prediction_admission_contributions\":0,\"reuse_distance_sum\":0,\"load_bytes\":0,\"eviction_cost_bytes\":0,\"cpu_compute_ns\":0,\"cpu_compute_calls\":0}\n~ggml_backend_cuda_context: have 41 cached graphs, 41 executable\n"
+    },
+    {
+      "label": "dense_q4_0",
+      "rc": 0,
+      "ppl": 1.9412,
+      "ppl_err": null,
+      "sparse_stats": null,
+      "tail": "\nexpert_cache_stats: {\"level\":\"vram-payload\",\"hits\":0,\"misses\":0,\"layout_switches\":0,\"layout_reloads\":0,\"padding_upload_bytes\":0}\nexpert_cache_stats: {\"level\":\"vram-total\",\"hits\":0,\"misses\":0,\"admissions\":0,\"evictions\":0,\"uploads\":0,\"lease_uploads\":0,\"forced_fallbacks\":0,\"rejected_admissions\":0,\"transfer_submit_ns\":0,\"transfer_wait_ns\":0,\"route_observations\":0,\"route_prediction_matches\":0,\"prediction_admission_contributions\":0,\"reuse_distance_sum\":0,\"load_bytes\":0,\"eviction_cost_bytes\":0,\"cpu_compute_ns\":0,\"cpu_compute_calls\":0}\n~ggml_backend_cuda_context: have 41 cached graphs, 41 executable\n"
+    },
+    {
+      "label": "sparse_f16",
+      "rc": 0,
+      "ppl": 1.938,
+      "ppl_err": null,
+      "sparse_stats": null,
+      "tail": "\nexpert_cache_stats: {\"level\":\"vram-payload\",\"hits\":0,\"misses\":0,\"layout_switches\":0,\"layout_reloads\":0,\"padding_upload_bytes\":0}\nexpert_cache_stats: {\"level\":\"vram-total\",\"hits\":0,\"misses\":0,\"admissions\":0,\"evictions\":0,\"uploads\":0,\"lease_uploads\":0,\"forced_fallbacks\":0,\"rejected_admissions\":0,\"transfer_submit_ns\":0,\"transfer_wait_ns\":0,\"route_observations\":0,\"route_prediction_matches\":0,\"prediction_admission_contributions\":0,\"reuse_distance_sum\":0,\"load_bytes\":0,\"eviction_cost_bytes\":0,\"cpu_compute_ns\":0,\"cpu_compute_calls\":0}\n~ggml_backend_cuda_context: have 31 cached graphs, 31 executable\n"
+    },
+    {
+      "label": "sparse_q4_0",
+      "rc": 0,
+      "ppl": 1.9443,
+      "ppl_err": null,
+      "sparse_stats": null,
+      "tail": "\nexpert_cache_stats: {\"level\":\"vram-payload\",\"hits\":0,\"misses\":0,\"layout_switches\":0,\"layout_reloads\":0,\"padding_upload_bytes\":0}\nexpert_cache_stats: {\"level\":\"vram-total\",\"hits\":0,\"misses\":0,\"admissions\":0,\"evictions\":0,\"uploads\":0,\"lease_uploads\":0,\"forced_fallbacks\":0,\"rejected_admissions\":0,\"transfer_submit_ns\":0,\"transfer_wait_ns\":0,\"route_observations\":0,\"route_prediction_matches\":0,\"prediction_admission_contributions\":0,\"reuse_distance_sum\":0,\"load_bytes\":0,\"eviction_cost_bytes\":0,\"cpu_compute_ns\":0,\"cpu_compute_calls\":0}\n~ggml_backend_cuda_context: have 31 cached graphs, 31 executable\n"
+    }
+  ]
+}

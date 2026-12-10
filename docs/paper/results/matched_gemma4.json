@@ -1,0 +1,291 @@
+[
+  {
+    "name": "ese_gemma4_4k_f16_n64",
+    "status": "OK",
+    "n_runs": 3,
+    "tg_median": 99.51,
+    "tg_min": 99.3,
+    "tg_max": 99.51,
+    "steady_tg_median": 107.41,
+    "pp_median": 51.44,
+    "runs": [
+      {
+        "wall_s": 120.157,
+        "pp_ms": 830.82,
+        "prompt_tokens": 30,
+        "pp_tps": 36.11,
+        "tg_ms": 644.53,
+        "gen_tokens": 64,
+        "tg_tps": 99.3,
+        "expanded_slots": 1794,
+        "reclaim_ms": 47.6,
+        "steady_tg_tps": 107.22,
+        "status": "OK"
+      },
+      {
+        "wall_s": 49.12,
+        "pp_ms": 582.16,
+        "prompt_tokens": 30,
+        "pp_tps": 51.53,
+        "tg_ms": 643.18,
+        "gen_tokens": 64,
+        "tg_tps": 99.51,
+        "expanded_slots": 1794,
+        "reclaim_ms": 47.5,
+        "steady_tg_tps": 107.44,
+        "status": "OK"
+      },
+      {
+        "wall_s": 8.106,
+        "pp_ms": 583.24,
+        "prompt_tokens": 30,
+        "pp_tps": 51.44,
+        "tg_ms": 643.14,
+        "gen_tokens": 64,
+        "tg_tps": 99.51,
+        "expanded_slots": 1794,
+        "reclaim_ms": 47.3,
+        "steady_tg_tps": 107.41,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "stock_ik_gemma4_4k_f16_n64",
+    "status": "OK",
+    "n_runs": 3,
+    "tg_median": 28.91,
+    "tg_min": 28.89,
+    "tg_max": 29.13,
+    "steady_tg_median": null,
+    "pp_median": 99.94,
+    "runs": [
+      {
+        "wall_s": 8.469,
+        "pp_ms": 304.83,
+        "prompt_tokens": 30,
+        "pp_tps": 98.41,
+        "tg_ms": 2214.0,
+        "gen_tokens": 64,
+        "tg_tps": 28.91,
+        "status": "OK"
+      },
+      {
+        "wall_s": 7.174,
+        "pp_ms": 300.17,
+        "prompt_tokens": 30,
+        "pp_tps": 99.94,
+        "tg_ms": 2197.04,
+        "gen_tokens": 64,
+        "tg_tps": 29.13,
+        "status": "OK"
+      },
+      {
+        "wall_s": 7.065,
+        "pp_ms": 299.76,
+        "prompt_tokens": 30,
+        "pp_tps": 100.08,
+        "tg_ms": 2215.03,
+        "gen_tokens": 64,
+        "tg_tps": 28.89,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "mainline_gemma4_4k_f16_n64",
+    "status": "OK",
+    "runs": [
+      {
+        "wall_s": 7.125,
+        "status": "OK"
+      },
+      {
+        "wall_s": 5.038,
+        "status": "OK"
+      },
+      {
+        "wall_s": 5.018,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "ese_gemma4_4k_f16_n256",
+    "status": "OK",
+    "n_runs": 3,
+    "tg_median": 117.91,
+    "tg_min": 117.37,
+    "tg_max": 118.14,
+    "steady_tg_median": 120.56,
+    "pp_median": 51.48,
+    "runs": [
+      {
+        "wall_s": 7.133,
+        "pp_ms": 582.71,
+        "prompt_tokens": 30,
+        "pp_tps": 51.48,
+        "tg_ms": 2181.21,
+        "gen_tokens": 256,
+        "tg_tps": 117.37,
+        "expanded_slots": 1794,
+        "reclaim_ms": 47.9,
+        "steady_tg_tps": 120.0,
+        "status": "OK"
+      },
+      {
+        "wall_s": 6.984,
+        "pp_ms": 580.62,
+        "prompt_tokens": 30,
+        "pp_tps": 51.67,
+        "tg_ms": 2166.89,
+        "gen_tokens": 256,
+        "tg_tps": 118.14,
+        "expanded_slots": 1794,
+        "reclaim_ms": 47.7,
+        "steady_tg_tps": 120.8,
+        "status": "OK"
+      },
+      {
+        "wall_s": 7.087,
+        "pp_ms": 583.48,
+        "prompt_tokens": 30,
+        "pp_tps": 51.42,
+        "tg_ms": 2171.11,
+        "gen_tokens": 256,
+        "tg_tps": 117.91,
+        "expanded_slots": 1794,
+        "reclaim_ms": 47.6,
+        "steady_tg_tps": 120.56,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "stock_ik_gemma4_4k_f16_n256",
+    "status": "OK",
+    "n_runs": 3,
+    "tg_median": 28.57,
+    "tg_min": 28.25,
+    "tg_max": 28.73,
+    "steady_tg_median": null,
+    "pp_median": 100.85,
+    "runs": [
+      {
+        "wall_s": 13.457,
+        "pp_ms": 297.62,
+        "prompt_tokens": 30,
+        "pp_tps": 100.8,
+        "tg_ms": 8959.38,
+        "gen_tokens": 256,
+        "tg_tps": 28.57,
+        "status": "OK"
+      },
+      {
+        "wall_s": 13.472,
+        "pp_ms": 296.95,
+        "prompt_tokens": 30,
+        "pp_tps": 101.03,
+        "tg_ms": 8909.56,
+        "gen_tokens": 256,
+        "tg_tps": 28.73,
+        "status": "OK"
+      },
+      {
+        "wall_s": 13.561,
+        "pp_ms": 297.46,
+        "prompt_tokens": 30,
+        "pp_tps": 100.85,
+        "tg_ms": 9061.42,
+        "gen_tokens": 256,
+        "tg_tps": 28.25,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "mainline_gemma4_4k_f16_n256",
+    "status": "OK",
+    "runs": [
+      {
+        "wall_s": 12.377,
+        "status": "OK"
+      },
+      {
+        "wall_s": 12.349,
+        "status": "OK"
+      },
+      {
+        "wall_s": 12.358,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "ese_gemma4_60k_f16_n64",
+    "status": "OK",
+    "n_runs": 1,
+    "tg_median": 92.26,
+    "tg_min": 92.26,
+    "tg_max": 92.26,
+    "steady_tg_median": 100.49,
+    "pp_median": 1044.78,
+    "runs": [
+      {
+        "wall_s": 63.846,
+        "pp_ms": 57917.24,
+        "prompt_tokens": 60511,
+        "pp_tps": 1044.78,
+        "tg_ms": 693.68,
+        "gen_tokens": 64,
+        "tg_tps": 92.26,
+        "expanded_slots": 1946,
+        "reclaim_ms": 56.8,
+        "steady_tg_tps": 100.49,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "stock_ik_gemma4_60k_f16_n64",
+    "status": "OOM",
+    "runs": [
+      {
+        "status": "OOM",
+        "wall_s": 3.5,
+        "tail": "vice 0: cudaMalloc failed: out of memory\nllama_kv_cache_init: failed to allocate buffer for kv cache\nllama_init_from_model: llama_kv_cache_init() failed for self-attention cache\n~ggml_backend_cuda_context: have 0 graphs\nllama_init_from_gpt_params: error: failed to create context with model '/home/xero/Desktop/test/models/gemma-4-26B-A4B-it-vram14-iq4xs-imat.gguf'\nmain: error: unable to load model\n"
+      }
+    ]
+  },
+  {
+    "name": "mainline_gemma4_60k_f16_n64",
+    "status": "OK",
+    "runs": [
+      {
+        "wall_s": 127.898,
+        "status": "OK"
+      }
+    ]
+  },
+  {
+    "name": "stock_ik_gemma4_120k_f16_n64",
+    "status": "OOM",
+    "runs": [
+      {
+        "status": "OOM",
+        "wall_s": 3.52,
+        "tail": "vice 0: cudaMalloc failed: out of memory\nllama_kv_cache_init: failed to allocate buffer for kv cache\nllama_init_from_model: llama_kv_cache_init() failed for self-attention cache\n~ggml_backend_cuda_context: have 0 graphs\nllama_init_from_gpt_params: error: failed to create context with model '/home/xero/Desktop/test/models/gemma-4-26B-A4B-it-vram14-iq4xs-imat.gguf'\nmain: error: unable to load model\n"
+      }
+    ]
+  },
+  {
+    "name": "mainline_gemma4_120k_f16_n64",
+    "status": "OK",
+    "runs": [
+      {
+        "wall_s": 259.039,
+        "status": "OK"
+      }
+    ]
+  }
+]
