@@ -332,6 +332,18 @@ int main(int argc, char ** argv) {
         LOG_TEE("%s\n", gpt_params_get_system_info(params).c_str());
     }
 
+    if (!params.flash_kv_dir.empty() || params.flash_kv_ram_explicit) {
+        llama_flash_kv_params fkv = llama_flash_kv_default_params();
+        fkv.dir           = params.flash_kv_dir.empty() ? nullptr : params.flash_kv_dir.c_str();
+        fkv.ram_mib       = params.flash_kv_ram_explicit ? params.flash_kv_ram_mib : 2048ULL;
+        fkv.disk_mib      = params.flash_kv_disk_mib;
+        fkv.page_tokens   = params.flash_kv_page_tokens;
+        fkv.queue_depth   = params.flash_kv_queue_depth;
+        fkv.persist_index = params.flash_kv_persist;
+        fkv.use_direct_io = params.flash_kv_direct_io;
+        llama_flash_kv_init(ctx, fkv);
+    }
+
     std::string path_session = params.path_prompt_cache;
     std::vector<llama_token> session_tokens;
 
@@ -430,6 +442,18 @@ int main(int argc, char ** argv) {
     if ((int) embd_inp.size() > n_ctx - 4) {
         LOG_TEE("%s: error: prompt is too long (%d tokens, max %d)\n", __func__, (int) embd_inp.size(), n_ctx - 4);
         return 1;
+    }
+
+    // Try FlashKV paged prefix restore when no monolithic session file was loaded
+    if (session_tokens.empty() && llama_flash_kv_is_enabled(ctx) && embd_inp.size() > 1) {
+        size_t restored_tokens = 0;
+        const size_t max_restore = embd_inp.size() - 1;
+        const int64_t t_fkv_ld = ggml_time_us();
+        if (llama_flash_kv_restore_prefix(ctx, 0, embd_inp.data(), embd_inp.size(), max_restore, 0, &restored_tokens) && restored_tokens > 0) {
+            session_tokens.assign(embd_inp.begin(), embd_inp.begin() + restored_tokens);
+            LOG_TEE("%s: FlashKV restored %zu / %zu prefix tokens in %.2f ms\n",
+                    __func__, restored_tokens, embd_inp.size(), (ggml_time_us() - t_fkv_ld) / 1000.0);
+        }
     }
 
     // debug message about similarity of saved session, if applicable
@@ -915,7 +939,7 @@ int main(int argc, char ** argv) {
                 }
             }
 
-            if (!embd.empty() && !path_session.empty()) {
+            if (!embd.empty() && (!path_session.empty() || llama_flash_kv_is_enabled(ctx))) {
                 session_tokens.insert(session_tokens.end(), embd.begin(), embd.end());
                 n_session_consumed = session_tokens.size();
             }
@@ -1389,6 +1413,14 @@ int main(int argc, char ** argv) {
         if (params.interactive && n_remain <= 0 && params.n_predict >= 0) {
             n_remain = params.n_predict;
             is_interacting = true;
+        }
+    }
+
+    if (llama_flash_kv_is_enabled(ctx) && !session_tokens.empty() && !params.prompt_cache_ro) {
+        const int64_t t_fkv_sv = ggml_time_us();
+        const size_t n_saved = llama_flash_kv_save_seq(ctx, 0, session_tokens.data(), session_tokens.size());
+        if (n_saved > 0) {
+            LOG_TEE("\n%s: FlashKV saved %zu prefix pages in %.2f ms\n", __func__, n_saved, (ggml_time_us() - t_fkv_sv) / 1000.0);
         }
     }
 

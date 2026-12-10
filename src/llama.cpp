@@ -9216,21 +9216,24 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         // Only row 0 is read during n_tokens == 1 decode (rows 1..n_rows-1 stay -inf);
         // write only row 0 (8 KiB instead of 256 KiB) after initial full-tensor -inf clear.
         const bool update_row0_only = (batch.n_tokens == 1 && lctx.flash_kv_sparse_mask_initialized);
-        const int64_t upload_elems  = update_row0_only ? n_cols : (n_cols * n_rows);
-        if (lctx.inp_KQ_mask_flash_kv_sparse->type == GGML_TYPE_F16) {
-            const ggml_half h_zero = ggml_fp32_to_fp16(0.0f);
-            const ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
-            auto & buf = lctx.flash_kv_sparse_mask_f16;
-            buf.assign((size_t) upload_elems, h_inf);
-            std::fill(buf.begin(), buf.begin() + valid_end, h_zero);
-            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, (size_t) upload_elems * sizeof(ggml_half));
-        } else {
-            auto & buf = lctx.flash_kv_sparse_mask_f32;
-            buf.assign((size_t) upload_elems, -INFINITY);
-            std::fill(buf.begin(), buf.begin() + valid_end, 0.0f);
-            ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, (size_t) upload_elems * sizeof(float));
+        if (!update_row0_only || valid_end != lctx.flash_kv_sparse_mask_last_valid_end) {
+            const int64_t upload_elems = update_row0_only ? n_cols : (n_cols * n_rows);
+            if (lctx.inp_KQ_mask_flash_kv_sparse->type == GGML_TYPE_F16) {
+                const ggml_half h_zero = ggml_fp32_to_fp16(0.0f);
+                const ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
+                auto & buf = lctx.flash_kv_sparse_mask_f16;
+                buf.assign((size_t) upload_elems, h_inf);
+                std::fill(buf.begin(), buf.begin() + valid_end, h_zero);
+                ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, (size_t) upload_elems * sizeof(ggml_half));
+            } else {
+                auto & buf = lctx.flash_kv_sparse_mask_f32;
+                buf.assign((size_t) upload_elems, -INFINITY);
+                std::fill(buf.begin(), buf.begin() + valid_end, 0.0f);
+                ggml_backend_tensor_set(lctx.inp_KQ_mask_flash_kv_sparse, buf.data(), 0, (size_t) upload_elems * sizeof(float));
+            }
+            lctx.flash_kv_sparse_mask_initialized = true;
+            lctx.flash_kv_sparse_mask_last_valid_end = valid_end;
         }
-        lctx.flash_kv_sparse_mask_initialized = true;
     }
 
     if (lctx.inp_KQ_mask || lctx.inp_KQ_mask_swa || lctx.inp_KQ_mask_swa_win) {
@@ -10657,22 +10660,54 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
             continue;
         }
 
-        // Distribute reclaimed VRAM evenly (+1 slot round-robin) across expandable layers on `dev`.
+        // Distribute 50% of reclaimed VRAM evenly (+1 round-robin) so no layer is starved,
+        // and 50% weighted by observed per-layer routing pressure (misses + prefill tail).
         std::vector<uint32_t> targets(layers_d.size());
+        std::vector<uint64_t> pressure(layers_d.size(), 1u);
+        uint64_t total_pressure = 0;
         for (size_t i = 0; i < layers_d.size(); ++i) {
-            targets[i] = gec.layers[(size_t) layers_d[i]].n_slots;
+            const int32_t il = layers_d[i];
+            targets[i] = gec.layers[(size_t) il].n_slots;
+            uint64_t misses = 0, tail = 0;
+            ggml_backend_cuda_gpu_expert_cache_get_layer_pressure(gec.handle, il, &misses, &tail);
+            pressure[i] = std::max<uint64_t>(1u, misses * 16u + tail);
+            total_pressure += pressure[i];
         }
         size_t planned_extra = 0;
+        const size_t base_budget = usable_extra / 2u;
         bool grew = true;
         while (grew) {
             grew = false;
             for (size_t i = 0; i < layers_d.size(); ++i) {
                 const auto & lt = gec.layers[(size_t) layers_d[i]];
-                if (targets[i] < lt.n_expert && planned_extra + lt.bytes_per_slot <= usable_extra) {
+                if (targets[i] < lt.n_expert && planned_extra + lt.bytes_per_slot <= base_budget) {
                     targets[i]++;
                     planned_extra += lt.bytes_per_slot;
                     grew = true;
                 }
+            }
+        }
+        std::vector<uint64_t> extra_slots(layers_d.size(), 0u);
+        grew = true;
+        while (grew) {
+            grew = false;
+            size_t best_idx = layers_d.size();
+            double best_score = -1.0;
+            for (size_t i = 0; i < layers_d.size(); ++i) {
+                const auto & lt = gec.layers[(size_t) layers_d[i]];
+                if (targets[i] < lt.n_expert && planned_extra + lt.bytes_per_slot <= usable_extra) {
+                    const double score = (double) pressure[i] / (double) (extra_slots[i] + 1u);
+                    if (score > best_score) {
+                        best_score = score;
+                        best_idx = i;
+                    }
+                }
+            }
+            if (best_idx < layers_d.size()) {
+                targets[best_idx]++;
+                extra_slots[best_idx]++;
+                planned_extra += gec.layers[(size_t) layers_d[best_idx]].bytes_per_slot;
+                grew = true;
             }
         }
 

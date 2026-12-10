@@ -6,6 +6,38 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-10
+
+### Added
+
+- **Dynamic Per-Layer Expert Cache Slot Rebalancing** (`ggml/include/ggml-gpu-expert-cache.h`,
+  `ggml/src/ggml-cuda/expert-cache-gpu.cu`, `src/llama.cpp`):
+  - Added `ggml_backend_cuda_gpu_expert_cache_get_layer_pressure` and D'Hondt-weighted allocation
+    in `llama_gpu_expert_cache_reclaim_for_decode` (50% fair base + 50% weighted by misses and
+    prefill tail), shifting `Qwen4-35B` `120K` slots to `[122–149/layer]`.
+- **FlashKV Paged Prefix Cache in `llama-cli`** (`examples/main/main.cpp`):
+  - Wired `llama_flash_kv_init`, `llama_flash_kv_restore_prefix`, and `llama_flash_kv_save_seq`
+    into `llama-cli`'s `session_tokens` path (`30,288 / 30,293` tokens restored on `Gemma-4-26B`
+    `30K`, reducing prompt eval from `27,044 ms` to `220.69 ms`).
+
+### Changed
+
+- **Expert Cache Hit-Rate & Resize Optimizations** (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Added periodic SLRU Hot-tier aging/demotion (`(step & 63u) == 0u`), consumed lookahead
+    prefetch promotion (`d_slot_hits[sl] += 1u`), and full `0–255` LFU frequency buckets,
+    lifting `Qwen4-35B` `120K` expert hit rate from `92.8%` to **`96.1%`** (`106.27 tok/s`) and
+    `Gemma-4-26B` `120K` zero-stall hit to **`96.8%`** (`845.27 tok/s` PP).
+  - Replaced D2H/H2D shrink round-trip in `resize_layer` with `gpu_expert_invalidate_dropped_slots_kernel`.
+- **FlashKV Phase 6B & `io_uring` Optimizations** (`ggml/src/ggml-cuda/flash-kv-sparse.cu`,
+  `src/llama.cpp`, `src/llama-context.h`, `src/llama-build-context.cpp`, `src/llama-flash-kv-io.h`,
+  `src/llama-flash-kv.h`):
+  - Switched `d_scores` to `FP16` (`2×` lower VRAM and R+W bandwidth), skipped redundant
+    `inp_KQ_mask_flash_kv_sparse` H2D uploads during steady-state decode, and raised `io_uring`
+    defaults (`queue_depth = 64`, `max_coalesce_bytes = 1 MiB`).
+- **Long-Context Speculative `ngram_mod` Scaling** (`common/speculative.cpp`):
+  - Scaled hash table capacity (`8M` at `>128K`, `16M` at `>512K`), raised `f_thold` (`0.25 -> 0.50`),
+    and lowered incremental indexing stride (`32 -> 8`).
+
 ## [1.0.0] - 2026-12-10
 
 ### Added

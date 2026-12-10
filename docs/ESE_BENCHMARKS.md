@@ -4,9 +4,9 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ---
 
-## 1. Current Flagship Benchmarks (v1.0.0)
+## 1. Current Flagship Benchmarks (v1.1.0)
 
-> **New in `v1.0.0`:** Strictly matched `f16` KV multi-system comparisons (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run `[min, max]` spreads, Holdout Perplexity (`1.9443` vs. `1.9415`), 32K RULER (`100%`), 32K LongBench (`100%`), and `120K` ablation studies are published in **[`docs/paper/ese_paper.md`](paper/ese_paper.md)** and **[`v1.0.0` release notes](releases/v1.0.0.md)**.
+> **New in `v1.1.0`:** Dynamic per-layer expert cache slot rebalancing, SLRU Hot-tier aging, FP16 `d_scores`, and `llama-cli` FlashKV prefix caching lift `Qwen4-35B` `120K` expert hit rate to **`96.1%`** (**`106.27 tok/s`** decode, **`873.95 tok/s`** prefill) and `Gemma-4-26B` `120K` zero-stall hit to **`96.8%`**. See **[`v1.1.0` release notes](releases/v1.1.0.md)** and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
 
 ### Reference Test Rig
 - **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
@@ -64,7 +64,7 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 
 *\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
+Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
 ---
 

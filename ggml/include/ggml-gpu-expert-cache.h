@@ -112,6 +112,12 @@ GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_get_stats(
         const struct ggml_cuda_gpu_expert_cache * cache,
         struct ggml_gpu_expert_stats * out_stats);
 
+GGML_API GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_get_layer_pressure(
+        const struct ggml_cuda_gpu_expert_cache * cache,
+        int layer_idx,
+        uint64_t * out_misses,
+        uint64_t * out_tail_weight);
+
 GGML_API GGML_CALL void ggml_backend_cuda_set_gpu_expert_plan(
         ggml_backend_t backend,
         const struct ggml_gpu_expert_step * steps,

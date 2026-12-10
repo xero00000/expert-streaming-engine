@@ -133,6 +133,7 @@ void llm_build_context::init() {
         lctx.flash_kv_sparse_valid_end = 0;
         lctx.flash_kv_sparse_prefix_checked = -1;
         lctx.flash_kv_sparse_mask_initialized = false;
+        lctx.flash_kv_sparse_mask_last_valid_end = -1;
         lctx.swa_window_view = {};
         lctx.inp_K_shift     = nullptr;
         lctx.inp_mean        = nullptr;
@@ -3622,6 +3623,7 @@ ggml_tensor * llm_build_context::llm_build_kv(
                         ggml_set_input(lctx.inp_KQ_mask_flash_kv_sparse);
                         lctx.flash_kv_sparse_valid_end = compact_store + 1;
                         lctx.flash_kv_sparse_mask_initialized = false;
+        lctx.flash_kv_sparse_mask_last_valid_end = -1;
                     }
                     if (lctx.inp_KQ_mask_flash_kv_sparse->ne[0] == compact_n_kv) {
                         use_sparse_decode   = true;

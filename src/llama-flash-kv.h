@@ -95,7 +95,7 @@ struct kv_store_config {
     uint64_t    ram_budget_bytes  = 2048ULL << 20;
     uint64_t    disk_budget_bytes = 16384ULL << 20;
     uint32_t    page_tokens       = 16;
-    uint32_t    queue_depth       = 32;
+    uint32_t    queue_depth       = 64;
     uint32_t    staging_mib       = 64;        // total double-buffered CUDA-pinned staging budget
     bool        persist_index     = true;
     bool        use_direct_io     = true;

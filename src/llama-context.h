@@ -921,6 +921,7 @@ struct llama_context {
     int32_t flash_kv_sparse_valid_end = 0;
     int32_t flash_kv_sparse_prefix_checked = -1; // -1 unchecked, 0 invalid, 1 contiguous single-seq
     bool flash_kv_sparse_mask_initialized = false;
+    int64_t flash_kv_sparse_mask_last_valid_end = -1;
     std::vector<ggml_fp16_t> flash_kv_sparse_mask_f16;
     std::vector<float> flash_kv_sparse_mask_f32;
     struct ggml_tensor * inp_K_shift = nullptr;     // I32 [kv_size]

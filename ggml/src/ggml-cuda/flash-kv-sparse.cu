@@ -114,7 +114,7 @@ struct flash_kv_sparse_dev_scratch {
     uint32_t max_n_pages      = 0;
     uint32_t max_top_k_pages  = 0;
 
-    float *   d_scores       = nullptr; // [max_n_hq * max_n_pages]
+    half *    d_scores       = nullptr; // [max_n_hq * max_n_pages]
     float *   d_head_max     = nullptr; // [max_n_hq]
     float *   d_head_sum     = nullptr; // [max_n_hq]
     uint8_t * d_wanted_flags = nullptr; // [max_n_pages]
@@ -628,7 +628,7 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
         const int8_t * __restrict__ d_k_span_q8,
         const half2 * __restrict__ d_k_scales,
         const uint8_t * __restrict__ d_page_valid,
-        float * __restrict__ d_scores,
+        half * __restrict__ d_scores,
         float * __restrict__ d_head_max,
         float * __restrict__ d_head_sum,
         uint32_t max_n_pages,
@@ -745,7 +745,7 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                 if (lane16 == 0u) {
                     #pragma unroll
                     for (int g = 0; g < GQA; ++g) {
-                        d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = -INFINITY;
+                        d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = __float2half(-INFINITY);
                     }
                 }
                 continue;
@@ -789,7 +789,7 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                     v += __shfl_down_sync(half_mask, v, offset, 16);
                 }
                 if (lane16 == 0u) {
-                    d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = v;
+                    d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = __float2half(v);
                     if (isfinite(v)) {
                         if (v > w_max[g]) w_max[g] = v;
                         w_sum[g] += v;
@@ -818,7 +818,7 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                 if (lane == 0u) {
                     #pragma unroll
                     for (int g = 0; g < GQA; ++g) {
-                        d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = -INFINITY;
+                        d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = __float2half(-INFINITY);
                     }
                 }
                 continue;
@@ -867,7 +867,7 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                     v += __shfl_down_sync(0xffffffffu, v, offset);
                 }
                 if (lane == 0u) {
-                    d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = v;
+                    d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = __float2half(v);
                     if (isfinite(v)) {
                         if (v > w_max[g]) w_max[g] = v;
                         w_sum[g] += v;
@@ -910,7 +910,7 @@ __global__ void flash_kv_sparse_score_pages_generic_q8_kernel(
         const int8_t * __restrict__ d_k_span_q8,
         const half2 * __restrict__ d_k_scales,
         const uint8_t * __restrict__ d_page_valid,
-        float * __restrict__ d_scores,
+        half * __restrict__ d_scores,
         float * __restrict__ d_head_max,
         float * __restrict__ d_head_sum,
         uint32_t max_n_pages,
@@ -962,7 +962,7 @@ __global__ void flash_kv_sparse_score_pages_generic_q8_kernel(
         for (uint32_t mi = mi_begin + warp_id; mi < mi_end; mi += k_warps_per_blk) {
             const uint32_t p = mid_begin + mi;
             if (d_page_valid[p] == 0u) {
-                if (lane == 0u) d_scores[(size_t) hq * max_n_pages + mi] = -INFINITY;
+                if (lane == 0u) d_scores[(size_t) hq * max_n_pages + mi] = __float2half(-INFINITY);
                 continue;
             }
             const size_t base_q  = (size_t) p * page_q  + (size_t) hkv * d_pad;
@@ -980,7 +980,7 @@ __global__ void flash_kv_sparse_score_pages_generic_q8_kernel(
                 acc += __shfl_down_sync(0xffffffffu, acc, offset);
             }
             if (lane == 0u) {
-                d_scores[(size_t) hq * max_n_pages + mi] = acc;
+                d_scores[(size_t) hq * max_n_pages + mi] = __float2half(acc);
                 if (isfinite(acc)) {
                     if (acc > wm) wm = acc;
                     ws += acc;
@@ -1324,7 +1324,7 @@ static __device__ __forceinline__ void flash_kv_sparse_finish_lru_block(
 // -----------------------------------------------------------------------------
 __global__ void flash_kv_sparse_resolve_cache_kernel(
         const flash_kv_sparse_pass_arg * __restrict__ d_arg,
-        float * __restrict__ d_scores,
+        half * __restrict__ d_scores,
         const float * __restrict__ d_head_max,
         const float * __restrict__ d_head_sum,
         uint8_t * __restrict__ d_wanted_flags,
@@ -1416,7 +1416,7 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
             if (threadIdx.x == 0) s_picked = n_mid;
             __syncthreads();
         } else {
-            float * agg_g = d_scores;
+            float * agg_g = reinterpret_cast<float *>(d_scores);
             float r_agg[k_resolve_reg_slots];
             uint32_t r_res_mask = 0u;
             uint32_t r_cnt = 0u;
@@ -1432,7 +1432,7 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
                     const float hb = use_sh_hmax
                         ? s_hbias[hq]
                         : (0.10f * fmaxf(mh - d_head_sum[hq] * inv_n_mid, 0.0f));
-                    const float diff = (d_scores[(size_t) hq * max_n_pages + mi] - mh) + hb;
+                    const float diff = (__half2float(d_scores[(size_t) hq * max_n_pages + mi]) - mh) + hb;
                     if (diff > best_norm) best_norm = diff;
                 }
                 const uint32_t p = mid_begin + mi;
@@ -1615,7 +1615,7 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
 // 4A: Parallel head aggregation -> L2-resident d_agg[n_mid], global [min, max], clear flags.
 __global__ void flash_kv_sparse_mb_agg_kernel(
         const flash_kv_sparse_pass_arg * __restrict__ d_arg,
-        const float * __restrict__ d_scores,
+        const half * __restrict__ d_scores,
         const float * __restrict__ d_head_max,
         const float * __restrict__ d_head_sum,
         uint8_t * __restrict__ d_wanted_flags,
@@ -1691,7 +1691,7 @@ __global__ void flash_kv_sparse_mb_agg_kernel(
             const float hb = use_sh_hmax
                 ? s_hbias[hq]
                 : (0.10f * fmaxf(mh - d_head_sum[hq] * inv_n_mid, 0.0f));
-            const float diff = (d_scores[(size_t) hq * max_n_pages + mi] - mh) + hb;
+            const float diff = (__half2float(d_scores[(size_t) hq * max_n_pages + mi]) - mh) + hb;
             if (diff > best_norm) best_norm = diff;
         }
         d_agg[mi] = best_norm;
@@ -2479,7 +2479,7 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
                 }
                 return true;
             };
-            if (!alloc_buf(&ds.d_scores, (size_t) ds.max_n_hq * ds.max_n_pages * sizeof(float)) ||
+            if (!alloc_buf(&ds.d_scores, std::max<size_t>(2u, ds.max_n_hq) * (size_t) ds.max_n_pages * sizeof(half)) ||
                 !alloc_buf(&ds.d_head_max, (size_t) ds.max_n_hq * sizeof(float)) ||
                 !alloc_buf(&ds.d_head_sum, (size_t) ds.max_n_hq * sizeof(float)) ||
                 !alloc_buf(&ds.d_wanted_flags, (size_t) ds.max_n_pages * sizeof(uint8_t)) ||

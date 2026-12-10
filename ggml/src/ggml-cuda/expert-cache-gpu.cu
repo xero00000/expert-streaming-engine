@@ -420,9 +420,19 @@ __global__ void gpu_expert_resolve_kernel(
     __syncwarp();
 
     const uint32_t step = s_step;
-    if (use_lfu && (step & 63u) == 0u) {
-        for (int32_t e = lane; e < n_expert; e += WARP_SIZE) {
-            d_expert_freq[e] >>= 1;
+    if ((step & 63u) == 0u) {
+        if (use_lfu) {
+            for (int32_t e = lane; e < n_expert; e += WARP_SIZE) {
+                d_expert_freq[e] >>= 1;
+            }
+        }
+        if (policy == GGML_GPU_EXPERT_POLICY_SLRU && probation_slots > 0 && probation_slots < n_slots) {
+            const uint32_t stale_window = (uint32_t) (n_slots * 2);
+            for (int32_t s = lane; s < n_slots; s += WARP_SIZE) {
+                if (d_slot_hits[s] > 0u && (step - d_slot_last_used[s]) > stale_window) {
+                    d_slot_hits[s] >>= 1;
+                }
+            }
         }
         __syncwarp();
     }
@@ -489,6 +499,7 @@ __global__ void gpu_expert_resolve_kernel(
                     if (d_slot_prefetched[sl] != 0u) {
                         d_slot_prefetched[sl] = 0u;
                         pf_hits++;
+                        d_slot_hits[sl] += 1u; // consumed lookahead prefetch counts toward Hot-tier promotion
                     } else {
                         d_slot_hits[sl] += 1u; // promote to hot tier in-place (zero copy!)
                     }
@@ -572,7 +583,7 @@ __global__ void gpu_expert_resolve_kernel(
                 const bool is_hot = (d_slot_hits[s] >= min_hot_hits);
                 const uint64_t tier = evict_hot_first ? (is_hot ? 1ULL : 2ULL) : (is_hot ? 2ULL : 1ULL);
                 const uint64_t f_bucket = use_lfu
-                    ? (uint64_t) (d_expert_freq[cur_e] < 15u ? d_expert_freq[cur_e] : 15u)
+                    ? (uint64_t) d_expert_freq[cur_e]
                     : 0ULL;
                 key = (tier << 48) | (f_bucket << 32) | (uint64_t) lu;
             }
@@ -759,7 +770,7 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
                     continue; // NEVER evict Hot slots for speculative prefetch!
                 }
                 const uint64_t f_bucket = use_lfu
-                    ? (uint64_t) (d_expert_freq[cur_e] < 15u ? d_expert_freq[cur_e] : 15u)
+                    ? (uint64_t) d_expert_freq[cur_e]
                     : 0ULL;
                 key = (1ULL << 48) | (f_bucket << 32) | (uint64_t) d_slot_last_used[s];
             }
@@ -2705,6 +2716,16 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
     }
 }
 
+__global__ static void gpu_expert_invalidate_dropped_slots_kernel(
+        int32_t * __restrict__ d_expert_to_slot,
+        uint32_t n_expert,
+        int32_t  new_slots) {
+    const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e < n_expert && d_expert_to_slot[e] >= new_slots) {
+        d_expert_to_slot[e] = -1;
+    }
+}
+
 GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
         struct ggml_cuda_gpu_expert_cache * cache,
         const struct ggml_gpu_expert_layer_desc * new_desc) {
@@ -2766,19 +2787,9 @@ GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
         CUDA_CHECK(cudaMemsetAsync(st.d_slot_prefetched + new_slots, 0x00, dropped * sizeof(uint8_t),  0));
         CUDA_CHECK(cudaMemsetAsync(st.d_prefill_slot_e  + new_slots, 0xff, dropped * sizeof(int32_t),  0));
 
-        std::vector<int32_t> h_e2s(st.desc.n_expert, -1);
-        CUDA_CHECK(cudaMemcpyAsync(h_e2s.data(), st.d_expert_to_slot, (size_t) st.desc.n_expert * sizeof(int32_t), cudaMemcpyDeviceToHost, 0));
-        CUDA_CHECK(cudaStreamSynchronize(0));
-        bool dirty = false;
-        for (uint32_t e = 0; e < st.desc.n_expert; ++e) {
-            if (h_e2s[e] >= (int32_t) new_slots) {
-                h_e2s[e] = -1;
-                dirty = true;
-            }
-        }
-        if (dirty) {
-            CUDA_CHECK(cudaMemcpyAsync(st.d_expert_to_slot, h_e2s.data(), (size_t) st.desc.n_expert * sizeof(int32_t), cudaMemcpyHostToDevice, 0));
-        }
+        const uint32_t inv_blocks = (st.desc.n_expert + 255u) / 256u;
+        gpu_expert_invalidate_dropped_slots_kernel<<<inv_blocks, 256, 0, 0>>>(
+                st.d_expert_to_slot, st.desc.n_expert, (int32_t) new_slots);
         st.prefill_layout_ready   = false;
         st.prefill_resident_valid = false;
         st.prefill_res_in_flight  = false;
@@ -2803,6 +2814,42 @@ GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
 
     // Ensure D2D copy from old weight buffers completes before caller frees them.
     CUDA_CHECK(cudaStreamSynchronize(0));
+    return true;
+}
+
+GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_get_layer_pressure(
+        const struct ggml_cuda_gpu_expert_cache * cache,
+        int layer_idx,
+        uint64_t * out_misses,
+        uint64_t * out_tail_weight) {
+    if (out_misses) *out_misses = 0;
+    if (out_tail_weight) *out_tail_weight = 0;
+    if (!cache || layer_idx < 0 || (size_t) layer_idx >= cache->layer_to_entry.size()) {
+        return false;
+    }
+    const int32_t entry = cache->layer_to_entry[(size_t) layer_idx];
+    if (entry < 0 || (size_t) entry >= cache->layers.size()) {
+        return false;
+    }
+    const auto & st = cache->layers[(size_t) entry];
+    ggml_cuda_set_device(st.desc.device);
+    if (out_misses && st.d_stats) {
+        unsigned long long h_stats[k_stats_len] = {};
+        if (cudaMemcpy(h_stats, st.d_stats, sizeof(h_stats), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            *out_misses = (uint64_t) h_stats[2];
+        }
+    }
+    if (out_tail_weight && st.d_prefill_freq && st.prefill_ubatch_seen > 0u && st.desc.n_slots < st.desc.n_expert) {
+        std::vector<uint32_t> freqs((size_t) st.desc.n_expert, 0u);
+        if (cudaMemcpy(freqs.data(), st.d_prefill_freq, (size_t) st.desc.n_expert * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::sort(freqs.begin(), freqs.end(), std::greater<uint32_t>());
+            uint64_t tail = 0;
+            for (size_t i = (size_t) st.desc.n_slots; i < freqs.size(); ++i) {
+                tail += (uint64_t) freqs[i];
+            }
+            *out_tail_weight = tail;
+        }
+    }
     return true;
 }
 

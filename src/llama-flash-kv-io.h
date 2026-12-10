@@ -79,8 +79,8 @@ struct io_batch_handle {
 struct io_link_config {
     std::string path;
     uint64_t    capacity_bytes     = 0;
-    uint32_t    queue_depth        = 32;
-    uint32_t    max_coalesce_bytes = 262144; // 256 KiB measured NVMe sweet spot
+    uint32_t    queue_depth        = 64;
+    uint32_t    max_coalesce_bytes = 1048576; // 1 MiB NVMe coalesce ceiling
     bool        use_direct_io      = true;
     bool        create_or_truncate = false;
     io_backend  backend            = io_backend::auto_select;

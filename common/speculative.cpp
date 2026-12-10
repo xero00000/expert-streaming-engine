@@ -811,7 +811,7 @@ struct common_speculative_state_ngram_mod : public common_speculative_state {
         const double f = (double)mod.get_used() / (double)mod.size();
         LOG_INF("%s: ngram_mod occupancy = %zu/%zu (%.2f)\n", __func__, mod.get_used(), mod.size(), f);
 
-        constexpr double f_thold = 0.25;
+        constexpr double f_thold = 0.50;
         if (f > f_thold) {
             LOG_WRN("%s: ngram_mod occupancy %.2f exceeds threshold (%.2f) - resetting\n", __func__, f, f_thold);
 
@@ -835,8 +835,8 @@ struct common_speculative_state_ngram_mod : public common_speculative_state {
 
         const size_t n = mod.get_n();
 
-        // add new ngrams in chunks
-        if (i_last + 32 < cur_len) {
+        // add new ngrams in short increments so self-repetitions are captured promptly
+        if (i_last + 8 < cur_len) {
             for (size_t i = i_last; i < cur_len - n; ++i) {
                 mod.add(prompt_tgt.data() + i);
             }
@@ -1435,7 +1435,11 @@ common_speculative * common_speculative_init(
         common_params_speculative stage_params = params.with_stage_overrides(stage);
 
         if (stage.type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD && !stage_params.ngram_mod) {
-            stage_params.ngram_mod = std::make_shared<common_ngram_mod>(stage_params.ngram_size_n, 4*1024*1024);
+            const uint32_t ctx_len = ctx_tgt ? llama_n_ctx(ctx_tgt) : 0u;
+            const size_t ngram_cap = (ctx_len > 524288u) ? (16u * 1024u * 1024u)
+                                   : (ctx_len > 131072u) ? (8u * 1024u * 1024u)
+                                                         : (4u * 1024u * 1024u);
+            stage_params.ngram_mod = std::make_shared<common_ngram_mod>(stage_params.ngram_size_n, ngram_cap);
 
             LOG_INF("%s: initialized ngram_mod with n=%d, size=%zu (%.3f MB)\n", __func__,
                     stage_params.ngram_size_n, stage_params.ngram_mod->size(),
