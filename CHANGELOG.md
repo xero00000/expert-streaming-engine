@@ -6,6 +6,48 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-10
+
+### Added
+
+- **Post-Prefill Idle VRAM Reclamation & Stream-Ordered Mempool Live Resize**
+  (`ggml/include/ggml-alloc.h`, `ggml/include/ggml-backend.h`, `ggml/include/ggml-cuda.{h,cu}`,
+  `ggml/src/ggml-alloc.c`, `ggml/src/ggml-backend.cpp`,
+  `ggml/src/ggml-cuda/expert-cache-gpu.{cu,cuh}`, `src/llama-context.h`, `src/llama.cpp`):
+  - Releases idle prefill compute buffers (`ggml_backend_sched_release_compute_buffers`),
+    trims the CUDA scratch pool (`ggml_backend_cuda_trim_pool`), and reclaims idle FlashKV
+    dense staging buffers during Phase 6B sparse decode (`llama_flash_kv_reclaim_staging`),
+    expanding per-layer GPU expert caches in-place via rolling `cudaMallocAsync`/D2D copies
+    (`+379 MiB` to `+2,341 MiB` VRAM, 0 PCIe bytes, `40–134 ms`).
+  - Automatically shrinks slabs and restores FlashKV staging on subsequent multi-token
+    turns (`n_tokens > GGML_GPU_EXPERT_MAX_BATCH`) while keeping expanded caches active
+    across speculative verification batches (`ESE_EXPERT_GPU_NO_RECLAIM=1` disables).
+- **LFU-SLRU Eviction, Universal Shared-FFN Overlap & Race-Free Decode Resolve**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `src/llama-build-context.cpp`):
+  - Adds decaying per-expert access frequency tie-breaking (`d_expert_freq`, softly seeded
+    from prefill histograms) to SLRU eviction (`ESE_EXPERT_GPU_CACHE_NO_LFU=1` disables).
+  - Overlaps Shared Expert FFN execution concurrently with 8-CTA forked UVA miss gathers
+    inside a single CUDA Graph (`ESE_EXPERT_GPU_CACHE_NO_SHARED_OVERLAP=1` disables), and
+    executes `gpu_expert_resolve_kernel` inline on `compute_stream` immediately after
+    `route_ready_node` to prevent `ggml_gallocr` aliasing of routing IDs.
+- **Opt-In Cross-Layer Speculative Lookahead Prefetch**
+  (`src/graphs/build_qwen4exp.cpp`, `src/graphs/build_gemma4.cpp`):
+  - Pre-attention `GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD` (`ESE_EXPERT_GPU_LOOKAHEAD=1`
+    or `probe`) prefetches predicted misses into Probation slots without evicting Hot slots
+    (lifting `Gemma-4-26B` 120K decode to **82.05 tok/s** and **`94.7%`** zero-stall hit rate).
+- **Full Documentation Audit & CI Badge Fix**
+  - Updated all primary guides under `docs/` and fixed the broken CI badge in `README.md`.
+
+### Verified
+
+- **32K RULER Quality Suite (`Qwen4-35B-A3B`)**: **100.0% (`4/4` tasks, `7/7` items)** across
+  `MK-NIAH`, `MQ-NIAH`, `VT-4hop`, and `AGG-Freq` on Dense `f16`, Dense `q4_0`, ESE FlashKV
+  Phase 6B Sparse `f16` (**90.1 tok/s** TG), and Phase 6B Sparse `q4_0` (**84.3 tok/s** TG).
+- **Single 10 GB RTX 3080 (`4K → 1M`)**: `Qwen4-35B-A3B` reaches **94.74 tok/s TG** at 120K
+  (`-n 256`, `f16` KV), **64.06 tok/s TG** at 250K (`f16` KV), **44.53 tok/s TG** at 509K
+  (`4,141` expanded slots, `83.1%` hit), and **26.16 tok/s TG / 182.88 tok/s PP** at **1M
+  (1,007,088 tokens)** (`2,710` expanded slots, `105,467×` FlashKV reduction, **100% NIAH PASS**).
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

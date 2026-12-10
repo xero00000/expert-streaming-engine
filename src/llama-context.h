@@ -196,12 +196,22 @@ struct llama_kv_cache {
     // Authoritative full KV for streamed layers resides in k_l/v_l (CUDA-pinned host RAM).
     // stream.k_l[il] / stream.v_l[il] are VRAM alias headers pointing into per-device
     // 1- or 2-slot ping-pong staging buffers owned by `bufs`.
+    struct flash_kv_stage_dev {
+        int                   device        = -1;
+        size_t                total_bytes   = 0;
+        size_t                slot_stride   = 0;
+        size_t                aligned_max_k = 0;
+        ggml_backend_buffer_t buf           = nullptr;
+    };
+
     struct flash_kv_stream_state {
         std::vector<int32_t> layer_device; // -1 if resident, >=0 CUDA device id if streamed
         std::vector<int32_t> layer_slot;   // 0 or 1 ping-pong slot on layer_device
         std::vector<uint8_t> layer_nvme;   // 1 if streamed layer is backed by NVMe swap ring
         std::vector<struct ggml_tensor *> k_l;
         std::vector<struct ggml_tensor *> v_l;
+        std::vector<flash_kv_stage_dev> stage_devs;
+        bool stage_reclaimed = false;
         // Phase 6: compact per-layer resident sparse VRAM caches (top_k_pages * page_tokens rows).
         std::vector<struct ggml_tensor *> sparse_k_l;
         std::vector<struct ggml_tensor *> sparse_v_l;
@@ -469,6 +479,13 @@ struct llama_kv_cache {
             stream.gpu_sparse_destroy(stream.gpu_sparse);
             stream.gpu_sparse = nullptr;
         }
+        for (flash_kv_stage_dev & sd : stream.stage_devs) {
+            if (sd.buf) {
+                ggml_backend_buffer_free(sd.buf);
+                sd.buf = nullptr;
+            }
+        }
+        stream.stage_devs.clear();
         for (struct ggml_context * ctx : ctxs) {
             ggml_free(ctx);
         }
@@ -1078,22 +1095,26 @@ struct llama_context {
     // ESE v0.7.0: GPU-resident zero-sync MoE expert cache (compact per-layer VRAM slices
     // + UVA-pinned host expert gather + GPU LRU/SLRU inside whole-model CUDA Graphs).
     struct gpu_expert_layer_tensors {
-        int32_t              device        = -1;
-        uint32_t             n_slots       = 0;
-        uint32_t             n_expert      = 0;
-        uint32_t             n_expert_used = 0;
-        ggml_backend_t       backend       = nullptr;
-        struct ggml_tensor * orig_up_gate  = nullptr;
-        struct ggml_tensor * orig_up       = nullptr;
-        struct ggml_tensor * orig_gate     = nullptr;
-        struct ggml_tensor * orig_down     = nullptr;
-        struct ggml_tensor * orig_down_s   = nullptr;
-        struct ggml_tensor * vram_up_gate  = nullptr;
-        struct ggml_tensor * vram_up       = nullptr;
-        struct ggml_tensor * vram_gate     = nullptr;
-        struct ggml_tensor * vram_down     = nullptr;
-        struct ggml_tensor * vram_down_s   = nullptr;
-        struct ggml_tensor * vram_remap_ids = nullptr;
+        int32_t               device        = -1;
+        uint32_t              n_slots       = 0;
+        uint32_t              base_n_slots  = 0;
+        uint32_t              n_expert      = 0;
+        uint32_t              n_expert_used = 0;
+        size_t                bytes_per_slot = 0;
+        ggml_backend_t        backend       = nullptr;
+        struct ggml_context * weight_ctx    = nullptr;
+        ggml_backend_buffer_t weight_buf    = nullptr;
+        struct ggml_tensor *  orig_up_gate  = nullptr;
+        struct ggml_tensor *  orig_up       = nullptr;
+        struct ggml_tensor *  orig_gate     = nullptr;
+        struct ggml_tensor *  orig_down     = nullptr;
+        struct ggml_tensor *  orig_down_s   = nullptr;
+        struct ggml_tensor *  vram_up_gate  = nullptr;
+        struct ggml_tensor *  vram_up       = nullptr;
+        struct ggml_tensor *  vram_gate     = nullptr;
+        struct ggml_tensor *  vram_down     = nullptr;
+        struct ggml_tensor *  vram_down_s   = nullptr;
+        struct ggml_tensor *  vram_remap_ids = nullptr;
     };
     struct gpu_expert_cache_state {
         struct ggml_cuda_gpu_expert_cache * handle = nullptr;
@@ -1101,10 +1122,12 @@ struct llama_context {
         std::vector<struct ggml_context *>    ctxs;
         std::vector<ggml_backend_buffer_t>    bufs;
         std::vector<gpu_expert_layer_tensors> layers;
-        uint64_t                              vram_weight_bytes = 0;
-        uint32_t                              n_active_layers   = 0;
-        uint32_t                              total_slots       = 0;
-        bool                                  active            = false;
+        uint64_t                              vram_weight_bytes      = 0;
+        uint32_t                              n_active_layers        = 0;
+        uint32_t                              total_slots            = 0;
+        uint32_t                              base_total_slots       = 0;
+        bool                                  active                 = false;
+        bool                                  decode_reclaimed       = false;
     } gpu_expert_cache;
     std::vector<ggml_gpu_expert_step> gpu_expert_steps;
     const struct ggml_cgraph *        gpu_expert_graph = nullptr;

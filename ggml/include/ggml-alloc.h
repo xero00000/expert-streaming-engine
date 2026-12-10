@@ -73,6 +73,10 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// Release all backing compute buffers held by the graph allocator so idle prefill
+// VRAM can be reclaimed during decode; the next reserve/alloc allocates fresh buffers.
+GGML_API void ggml_gallocr_release_buffers(ggml_gallocr_t galloc);
+
 struct ggml_gallocr_buffer_stats {
     uint64_t allocated_bytes;
     uint64_t peak_allocated_bytes;

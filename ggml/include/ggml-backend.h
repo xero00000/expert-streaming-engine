@@ -212,6 +212,10 @@ extern "C" {
     // Initialize backend buffers from a measure graph
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph);
 
+    // Synchronize and release all compute & handoff buffers held by the scheduler
+    // (re-allocated automatically on the next alloc_graph / reserve call).
+    GGML_API void                 ggml_backend_sched_release_compute_buffers(ggml_backend_sched_t sched);
+
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
     GGML_API int                  ggml_backend_sched_get_backend_idx(ggml_backend_sched_t sched, ggml_backend_buffer_t buffer);

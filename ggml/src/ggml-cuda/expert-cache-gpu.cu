@@ -46,6 +46,58 @@ namespace {
 constexpr uint32_t k_resolve_threads = WARP_SIZE; // 1 warp = 32 threads, zero __syncthreads()!
 constexpr uint32_t k_gather_blocks   = 64u;
 constexpr uint32_t k_gather_threads  = 256u;
+constexpr uint32_t k_stats_len       = 14u;
+constexpr int32_t  k_max_pred_k      = 32;
+
+static bool is_lfu_slru_enabled() {
+    static const bool enabled = []() -> bool {
+        const char * e = std::getenv("ESE_EXPERT_GPU_CACHE_NO_LFU");
+        return !(e != nullptr && std::strcmp(e, "1") == 0);
+    }();
+    return enabled;
+}
+
+static int get_lookahead_mode() {
+    static const int mode = []() -> int {
+        const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD");
+        if (!e || !e[0] || std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) {
+            return 0;
+        }
+        if (std::strcmp(e, "probe") == 0) {
+            return 2;
+        }
+        return 1;
+    }();
+    return mode;
+}
+
+static int32_t get_lookahead_k(int32_t n_expert, int32_t n_expert_used, bool probe_mode) {
+    if (probe_mode) {
+        return std::min<int32_t>(24, n_expert);
+    }
+    static const int32_t env_k = []() -> int32_t {
+        const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_K");
+        if (!e || !e[0]) return 0;
+        const int v = std::atoi(e);
+        return (v >= 1 && v <= k_max_pred_k) ? (int32_t) v : 0;
+    }();
+    const int32_t def_k = n_expert_used > 0 ? n_expert_used : 8;
+    const int32_t eff_k = env_k > 0 ? env_k : def_k;
+    return std::min<int32_t>(std::min<int32_t>(eff_k, k_max_pred_k), n_expert);
+}
+
+static int32_t get_lookahead_max_pf(uint64_t expert_total_bytes) {
+    static const int32_t env_max = []() -> int32_t {
+        const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_MAX");
+        if (!e || !e[0]) return -1;
+        const int v = std::atoi(e);
+        return (v >= 0 && v <= 16) ? (int32_t) v : -1;
+    }();
+    if (env_max >= 0) {
+        return env_max;
+    }
+    return (expert_total_bytes <= 2ULL * 1024ULL * 1024ULL) ? 2 : 2;
+}
 
 static uint32_t get_gather_blocks() {
     static const uint32_t cached = []() -> uint32_t {
@@ -54,6 +106,20 @@ static uint32_t get_gather_blocks() {
             if (v >= 8 && v <= 256) return (uint32_t) v;
         }
         return k_gather_blocks;
+    }();
+    return cached;
+}
+
+// Overlapped UVA gathers on aux_stream (concurrent with Attention / DeltaNet / Shared FFN)
+// use far fewer CTAs (default 8 = ~12% of an RTX 3080) so they saturate PCIe 4.0 x16 without
+// starving compute_stream's SMs!
+static uint32_t get_overlap_gather_blocks() {
+    static const uint32_t cached = []() -> uint32_t {
+        if (const char * e = std::getenv("ESE_EXPERT_GPU_CACHE_OVERLAP_BLOCKS")) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 256) return (uint32_t) v;
+        }
+        return 8u;
     }();
     return cached;
 }
@@ -93,20 +159,24 @@ struct gpu_expert_layer_state {
     cudaEvent_t ev_pp_comp[2] = { nullptr, nullptr };
 
     // Device-resident metadata (typically < 10 KiB per layer)
-    int32_t  * d_expert_to_slot = nullptr; // [n_expert]
-    int32_t  * d_slot_to_expert = nullptr; // [n_slots]
-    uint32_t * d_slot_last_used = nullptr; // [n_slots]
-    uint32_t * d_slot_hits      = nullptr; // [n_slots] hits since load (0 = probation, >=1 = hot)
-    int32_t  * d_miss_expert    = nullptr; // [n_slots]
-    int32_t  * d_miss_slot      = nullptr; // [n_slots]
-    int32_t  * d_n_misses       = nullptr; // [1]
-    uint32_t * d_step_counter   = nullptr; // [1]
-    uint32_t * d_prefill_freq   = nullptr; // [n_expert] prefill routing histogram for warm seeding
+    int32_t  * d_expert_to_slot  = nullptr; // [n_expert]
+    int32_t  * d_slot_to_expert  = nullptr; // [n_slots]
+    uint32_t * d_slot_last_used  = nullptr; // [n_slots]
+    uint32_t * d_slot_hits       = nullptr; // [n_slots] hits since load (0 = probation, >=1 = hot)
+    uint8_t  * d_expert_freq     = nullptr; // [n_expert] decaying access frequency (LFU-SLRU tie-breaker)
+    uint8_t  * d_slot_prefetched = nullptr; // [n_slots] 1 if loaded by lookahead prefetch & not yet consumed
+    int32_t  * d_pred_ids        = nullptr; // [k_max_pred_k] latest lookahead predicted Top-K expert IDs
+    int32_t  * d_miss_expert     = nullptr; // [n_slots]
+    int32_t  * d_miss_slot       = nullptr; // [n_slots]
+    int32_t  * d_n_misses        = nullptr; // [1]
+    uint32_t * d_step_counter    = nullptr; // [1]
+    uint32_t * d_prefill_freq    = nullptr; // [n_expert] prefill routing histogram for warm seeding
     int32_t  * d_prefill_e2chunk = nullptr; // [n_expert] 0=resident, 1..K=stream chunk
     int32_t  * d_prefill_e2local = nullptr; // [n_expert] local slot within chunk
     int32_t  * d_prefill_slot_e  = nullptr; // [n_slots]  logical expert per VRAM slot for instant adopt
-    // [0]=steps, [1]=hits, [2]=misses, [3]=evictions, [4]=miss_bytes, [5]=seeded_experts
-    unsigned long long * d_stats = nullptr; // [6]
+    // [0]=steps, [1]=hits, [2]=misses, [3]=evictions, [4]=miss_bytes, [5]=seeded_experts,
+    // [6]=pf_issued, [7]=pf_hits, [8]=pf_bytes, [9]=probe_misses, [10..13]=probe_hit_k{8,12,16,24}
+    unsigned long long * d_stats = nullptr; // [k_stats_len]
 };
 
 static size_t query_os_page_size() {
@@ -297,6 +367,9 @@ __global__ void gpu_expert_resolve_kernel(
         int32_t * __restrict__ d_slot_to_expert,
         uint32_t * __restrict__ d_slot_last_used,
         uint32_t * __restrict__ d_slot_hits,
+        uint8_t  * __restrict__ d_expert_freq,
+        uint8_t  * __restrict__ d_slot_prefetched,
+        const int32_t * __restrict__ d_pred_ids,
         int32_t * __restrict__ d_miss_expert,
         int32_t * __restrict__ d_miss_slot,
         int32_t * __restrict__ d_n_misses,
@@ -310,7 +383,9 @@ __global__ void gpu_expert_resolve_kernel(
         uint32_t policy,
         int32_t  probation_slots,
         uint32_t min_hot_hits,
-        uint64_t expert_total_bytes) {
+        uint64_t expert_total_bytes,
+        int32_t  use_lfu,
+        int32_t  probe_mode) {
     __shared__ int32_t  s_ids[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_slot[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_dup_of[GGML_GPU_EXPERT_MAX_TOPK];
@@ -319,16 +394,35 @@ __global__ void gpu_expert_resolve_kernel(
     __shared__ int32_t  s_n_misses;
     __shared__ uint32_t s_step;
     __shared__ uint32_t s_hits;
+    __shared__ uint32_t s_pf_hits;
     __shared__ uint32_t s_evictions;
     __shared__ int32_t  s_hot_count;
+    __shared__ uint32_t s_probe_m;
+    __shared__ uint32_t s_probe_k8;
+    __shared__ uint32_t s_probe_k12;
+    __shared__ uint32_t s_probe_k16;
+    __shared__ uint32_t s_probe_k24;
 
     const int32_t lane    = (int32_t) threadIdx.x;
     const int32_t total_k = n_tokens * n_expert_used;
     const bool    use_o1_dedup = (n_expert <= GGML_GPU_EXPERT_MAX_EXPERTS);
 
+    if (lane == 0) {
+        const uint32_t step = (*d_step_counter) + 1u;
+        *d_step_counter = step;
+        s_step = step;
+    }
     if (use_o1_dedup) {
         for (int32_t e = lane; e < n_expert; e += WARP_SIZE) {
             s_seen_first[e] = -1;
+        }
+    }
+    __syncwarp();
+
+    const uint32_t step = s_step;
+    if (use_lfu && (step & 63u) == 0u) {
+        for (int32_t e = lane; e < n_expert; e += WARP_SIZE) {
+            d_expert_freq[e] >>= 1;
         }
         __syncwarp();
     }
@@ -336,12 +430,14 @@ __global__ void gpu_expert_resolve_kernel(
     // Step 1: lane 0 reads routed IDs across [n_tokens, n_expert_used], deduplicates in O(1),
     // and locks all resident hits before any eviction occurs.
     if (lane == 0) {
-        const uint32_t step = (*d_step_counter) + 1u;
-        *d_step_counter = step;
-        s_step = step;
-
-        uint32_t hits   = 0u;
-        int32_t  misses = 0;
+        uint32_t hits      = 0u;
+        uint32_t pf_hits   = 0u;
+        int32_t  misses    = 0;
+        uint32_t probe_m   = 0u;
+        uint32_t probe_k8  = 0u;
+        uint32_t probe_k12 = 0u;
+        uint32_t probe_k16 = 0u;
+        uint32_t probe_k24 = 0u;
 
         for (int32_t t = 0; t < n_tokens; ++t) {
             const int32_t * row_ids = d_ids + (size_t) t * (size_t) ids_row_stride;
@@ -380,27 +476,57 @@ __global__ void gpu_expert_resolve_kernel(
                     continue;
                 }
 
+                if (use_lfu) {
+                    const uint8_t f = d_expert_freq[e];
+                    if (f < 255u) {
+                        d_expert_freq[e] = (uint8_t) (f + 1u);
+                    }
+                }
+
                 const int32_t sl = d_expert_to_slot[e];
                 if (sl >= 0) {
                     d_slot_last_used[sl] = step; // lock against eviction this step
-                    d_slot_hits[sl]     += 1u;   // promote to hot tier in-place (zero copy!)
+                    if (d_slot_prefetched[sl] != 0u) {
+                        d_slot_prefetched[sl] = 0u;
+                        pf_hits++;
+                    } else {
+                        d_slot_hits[sl] += 1u; // promote to hot tier in-place (zero copy!)
+                    }
                     s_slot[j] = sl;
                     hits++;
                 } else {
                     s_slot[j] = -1;
                     s_miss_pos[misses] = j;
                     misses++;
+                    if (probe_mode && n_tokens == 1) {
+                        probe_m++;
+                        const int32_t lim = n_expert < 24 ? n_expert : 24;
+                        for (int32_t p = 0; p < lim; ++p) {
+                            if (d_pred_ids[p] == e) {
+                                if (p < 8)  probe_k8++;
+                                if (p < 12) probe_k12++;
+                                if (p < 16) probe_k16++;
+                                probe_k24++;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
         s_n_misses  = misses;
         s_hits      = hits;
+        s_pf_hits   = pf_hits;
         s_evictions = 0u;
+        s_probe_m   = probe_m;
+        s_probe_k8  = probe_k8;
+        s_probe_k12 = probe_k12;
+        s_probe_k16 = probe_k16;
+        s_probe_k24 = probe_k24;
     }
     __syncwarp();
 
     const int32_t  n_misses = s_n_misses;
-    const uint32_t step     = s_step;
     const bool     use_slru = (policy == GGML_GPU_EXPERT_POLICY_SLRU && probation_slots > 0 && probation_slots < n_slots);
     const int32_t  max_hot  = use_slru ? (n_slots - probation_slots) : n_slots;
 
@@ -439,13 +565,16 @@ __global__ void gpu_expert_resolve_kernel(
             uint64_t key;
             if (cur_e < 0) {
                 // Empty slots always beat eviction.
-                key = (0ULL << 32) | (uint64_t) (uint32_t) s;
+                key = (0ULL << 48) | (uint64_t) (uint32_t) s;
             } else if (!use_slru) {
-                key = (1ULL << 32) | (uint64_t) lu;
+                key = (1ULL << 48) | (uint64_t) lu;
             } else {
                 const bool is_hot = (d_slot_hits[s] >= min_hot_hits);
                 const uint64_t tier = evict_hot_first ? (is_hot ? 1ULL : 2ULL) : (is_hot ? 2ULL : 1ULL);
-                key = (tier << 32) | (uint64_t) lu;
+                const uint64_t f_bucket = use_lfu
+                    ? (uint64_t) (d_expert_freq[cur_e] < 15u ? d_expert_freq[cur_e] : 15u)
+                    : 0ULL;
+                key = (tier << 48) | (f_bucket << 32) | (uint64_t) lu;
             }
 
             if (key < best_key || (key == best_key && (best_slot < 0 || s < best_slot))) {
@@ -477,13 +606,14 @@ __global__ void gpu_expert_resolve_kernel(
                 d_expert_to_slot[old_e] = -1;
                 s_evictions++;
             }
-            d_slot_to_expert[f_slot] = e;
-            d_expert_to_slot[e]      = f_slot;
-            d_slot_last_used[f_slot] = step;
-            d_slot_hits[f_slot]      = 0u; // enters probation until reused while resident
-            s_slot[j]                = f_slot;
-            d_miss_expert[m]         = e;
-            d_miss_slot[m]           = f_slot;
+            d_slot_to_expert[f_slot]  = e;
+            d_expert_to_slot[e]       = f_slot;
+            d_slot_last_used[f_slot]  = step;
+            d_slot_hits[f_slot]       = 0u; // enters probation until reused while resident
+            d_slot_prefetched[f_slot] = 0u;
+            s_slot[j]                 = f_slot;
+            d_miss_expert[m]          = e;
+            d_miss_slot[m]            = f_slot;
         }
         __syncwarp();
     }
@@ -501,6 +631,184 @@ __global__ void gpu_expert_resolve_kernel(
         d_stats[2] += (unsigned long long) n_misses;
         d_stats[3] += (unsigned long long) s_evictions;
         d_stats[4] += (unsigned long long) n_misses * (unsigned long long) expert_total_bytes;
+        d_stats[7] += (unsigned long long) s_pf_hits;
+        if (probe_mode && n_tokens == 1 && s_probe_m > 0u) {
+            d_stats[9]  += (unsigned long long) s_probe_m;
+            d_stats[10] += (unsigned long long) s_probe_k8;
+            d_stats[11] += (unsigned long long) s_probe_k12;
+            d_stats[12] += (unsigned long long) s_probe_k16;
+            d_stats[13] += (unsigned long long) s_probe_k24;
+        }
+    }
+}
+
+// 1-warp pre-attention lookahead predictor + Probation-only victim selector (< 1.5 us).
+// Consumes F32 `d_pred_logits` [n_expert] on compute_stream immediately after the lookahead
+// router GEMV so gallocr can safely reuse `d_pred_logits`, writes Top-K IDs to `d_pred_ids`,
+// and (in live mode) admits up to `max_pf` predicted misses into empty or non-protected
+// Probation slots (NEVER evicting Hot slots!) for overlapped UVA gather on aux_stream.
+__global__ void gpu_expert_prefetch_lookahead_kernel(
+        const float * __restrict__ d_pred_logits,
+        int32_t  * __restrict__ d_pred_ids,
+        int32_t  * __restrict__ d_expert_to_slot,
+        int32_t  * __restrict__ d_slot_to_expert,
+        uint32_t * __restrict__ d_slot_last_used,
+        uint32_t * __restrict__ d_slot_hits,
+        uint8_t  * __restrict__ d_slot_prefetched,
+        const uint8_t * __restrict__ d_expert_freq,
+        int32_t  * __restrict__ d_miss_expert,
+        int32_t  * __restrict__ d_miss_slot,
+        int32_t  * __restrict__ d_n_misses,
+        const uint32_t * __restrict__ d_step_counter,
+        unsigned long long * __restrict__ d_stats,
+        int32_t  n_expert,
+        int32_t  n_slots,
+        int32_t  pred_k,
+        int32_t  max_pf,
+        uint32_t min_hot_hits,
+        uint64_t expert_total_bytes,
+        int32_t  use_lfu,
+        int32_t  probe_only) {
+    __shared__ float    s_logits[GGML_GPU_EXPERT_MAX_EXPERTS];
+    __shared__ int32_t  s_pred[k_max_pred_k];
+    __shared__ int32_t  s_pf_exp[k_max_pred_k];
+    __shared__ uint32_t s_protect[GGML_GPU_EXPERT_MAX_EXPERTS / 32];
+    __shared__ int32_t  s_n_pf;
+    __shared__ uint32_t s_cur_step;
+
+    const int32_t lane   = (int32_t) threadIdx.x;
+    const int32_t eff_ne = n_expert <= GGML_GPU_EXPERT_MAX_EXPERTS ? n_expert : GGML_GPU_EXPERT_MAX_EXPERTS;
+    const int32_t eff_k  = pred_k <= k_max_pred_k ? (pred_k <= eff_ne ? pred_k : eff_ne) : k_max_pred_k;
+
+    for (int32_t e = lane; e < eff_ne; e += WARP_SIZE) {
+        s_logits[e] = d_pred_logits[e];
+    }
+    s_protect[lane] = 0u;
+    __syncwarp();
+
+    for (int32_t k = 0; k < eff_k; ++k) {
+        float   best_v = -INFINITY;
+        int32_t best_e = -1;
+        for (int32_t e = lane; e < eff_ne; e += WARP_SIZE) {
+            const float v = s_logits[e];
+            if (v > best_v || (v == best_v && (best_e < 0 || e < best_e))) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+        #pragma unroll
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            const float   ov = __shfl_down_sync(0xffffffffu, best_v, offset);
+            const int32_t oe = __shfl_down_sync(0xffffffffu, best_e, offset);
+            if (ov > best_v || (ov == best_v && oe >= 0 && (best_e < 0 || oe < best_e))) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            if (best_e >= 0) {
+                s_logits[best_e] = -INFINITY;
+            }
+            s_pred[k]     = best_e;
+            d_pred_ids[k] = best_e;
+        }
+        __syncwarp();
+    }
+
+    if (probe_only != 0 || max_pf <= 0) {
+        if (lane == 0) {
+            *d_n_misses = 0;
+        }
+        return;
+    }
+
+    if (lane == 0) {
+        s_cur_step = *d_step_counter;
+        int32_t n_pf = 0;
+        for (int32_t k = 0; k < eff_k; ++k) {
+            const int32_t e = s_pred[k];
+            if (e < 0 || e >= n_expert) continue;
+            const int32_t sl = d_expert_to_slot[e];
+            if (sl >= 0 && sl < n_slots) {
+                s_protect[sl >> 5] |= (1u << (sl & 31));
+            } else if (n_pf < max_pf) {
+                s_pf_exp[n_pf++] = e;
+            }
+        }
+        s_n_pf = n_pf;
+    }
+    __syncwarp();
+
+    const int32_t n_pf = s_n_pf;
+    int32_t n_actual   = 0;
+
+    for (int32_t m = 0; m < n_pf; ++m) {
+        uint64_t best_key  = UINT64_MAX;
+        int32_t  best_slot = -1;
+
+        for (int32_t s = lane; s < n_slots; s += WARP_SIZE) {
+            if ((s_protect[s >> 5] >> (s & 31)) & 1u) {
+                continue;
+            }
+            const int32_t cur_e = d_slot_to_expert[s];
+            uint64_t key;
+            if (cur_e < 0) {
+                key = (0ULL << 48) | (uint64_t) (uint32_t) s;
+            } else {
+                if (d_slot_hits[s] >= min_hot_hits) {
+                    continue; // NEVER evict Hot slots for speculative prefetch!
+                }
+                const uint64_t f_bucket = use_lfu
+                    ? (uint64_t) (d_expert_freq[cur_e] < 15u ? d_expert_freq[cur_e] : 15u)
+                    : 0ULL;
+                key = (1ULL << 48) | (f_bucket << 32) | (uint64_t) d_slot_last_used[s];
+            }
+            if (key < best_key || (key == best_key && (best_slot < 0 || s < best_slot))) {
+                best_key  = key;
+                best_slot = s;
+            }
+        }
+
+        #pragma unroll
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            const uint64_t o_key  = __shfl_down_sync(0xffffffffu, best_key, offset);
+            const int32_t  o_slot = __shfl_down_sync(0xffffffffu, best_slot, offset);
+            if (o_key < best_key || (o_key == best_key && o_slot >= 0 && (best_slot < 0 || o_slot < best_slot))) {
+                best_key  = o_key;
+                best_slot = o_slot;
+            }
+        }
+
+        const int32_t chosen = __shfl_sync(0xffffffffu, best_slot, 0);
+        if (chosen < 0) {
+            break; // no empty or unprotected Probation slot available
+        }
+
+        if (lane == 0) {
+            const int32_t e     = s_pf_exp[m];
+            const int32_t old_e = d_slot_to_expert[chosen];
+            if (old_e >= 0) {
+                d_expert_to_slot[old_e] = -1;
+            }
+            d_slot_to_expert[chosen]  = e;
+            d_expert_to_slot[e]       = chosen;
+            d_slot_last_used[chosen]  = s_cur_step;
+            d_slot_hits[chosen]       = 0u;
+            d_slot_prefetched[chosen] = 1u;
+            s_protect[chosen >> 5]   |= (1u << (chosen & 31));
+            d_miss_expert[n_actual]   = e;
+            d_miss_slot[n_actual]     = chosen;
+            n_actual++;
+        }
+        __syncwarp();
+    }
+
+    if (lane == 0) {
+        *d_n_misses = n_actual;
+        if (n_actual > 0) {
+            d_stats[6] += (unsigned long long) n_actual;
+            d_stats[8] += (unsigned long long) n_actual * (unsigned long long) expert_total_bytes;
+        }
     }
 }
 
@@ -515,6 +823,8 @@ __global__ void gpu_expert_adopt_prefill_slots_kernel(
         int32_t  * __restrict__ d_slot_to_expert,
         uint32_t * __restrict__ d_slot_last_used,
         uint32_t * __restrict__ d_slot_hits,
+        uint8_t  * __restrict__ d_expert_freq,
+        uint8_t  * __restrict__ d_slot_prefetched,
         int32_t  * __restrict__ d_n_misses,
         uint32_t * __restrict__ d_step_counter,
         unsigned long long * __restrict__ d_stats,
@@ -525,6 +835,7 @@ __global__ void gpu_expert_adopt_prefill_slots_kernel(
     __shared__ uint32_t s_freq[GGML_GPU_EXPERT_MAX_EXPERTS];
     __shared__ uint64_t s_sum_freq;
     __shared__ uint32_t s_cnt_nz;
+    __shared__ uint32_t s_max_freq;
     __shared__ uint32_t s_adopted;
 
     const int32_t tid    = (int32_t) threadIdx.x;
@@ -533,31 +844,48 @@ __global__ void gpu_expert_adopt_prefill_slots_kernel(
     if (tid == 0) {
         s_sum_freq = 0ULL;
         s_cnt_nz   = 0u;
+        s_max_freq = 0u;
         s_adopted  = 0u;
     }
     __syncthreads();
 
     for (int32_t e = tid; e < n_expert; e += (int32_t) blockDim.x) {
         const uint32_t f = d_prefill_freq[e];
-        d_prefill_freq[e] = 0u;
+        d_prefill_freq[e]   = 0u;
         d_expert_to_slot[e] = -1;
+        d_expert_freq[e]    = 0u;
         if (e < eff_ne) {
             s_freq[e] = f;
         }
         if (f > 0u) {
             atomicAdd(reinterpret_cast<unsigned long long *>(&s_sum_freq), (unsigned long long) f);
             atomicAdd(&s_cnt_nz, 1u);
+            atomicMax(&s_max_freq, f);
         }
     }
     for (int32_t s = tid; s < n_slots; s += (int32_t) blockDim.x) {
-        d_slot_to_expert[s] = -1;
-        d_slot_last_used[s] = 0u;
-        d_slot_hits[s]      = 0u;
+        d_slot_to_expert[s]  = -1;
+        d_slot_last_used[s]  = 0u;
+        d_slot_hits[s]       = 0u;
+        d_slot_prefetched[s] = 0u;
     }
     __syncthreads();
 
+    const uint32_t max_f      = s_max_freq;
     const uint32_t mean_f     = (s_cnt_nz > 0u) ? (uint32_t) (s_sum_freq / (uint64_t) s_cnt_nz) : 1u;
     const uint32_t hot_thresh = mean_f > 1u ? mean_f : 1u;
+
+    if (max_f > 0u) {
+        for (int32_t e = tid; e < eff_ne; e += (int32_t) blockDim.x) {
+            const uint32_t f = s_freq[e];
+            if (f > 0u) {
+                uint32_t scaled = (uint32_t) (((uint64_t) f * 8ULL + (uint64_t) max_f / 2ULL) / (uint64_t) max_f);
+                if (scaled < 1u) scaled = 1u;
+                if (scaled > 8u) scaled = 8u;
+                d_expert_freq[e] = (uint8_t) scaled;
+            }
+        }
+    }
 
     for (int32_t s = tid; s < n_slots; s += (int32_t) blockDim.x) {
         const int32_t e = d_prefill_slot_e[s];
@@ -587,17 +915,21 @@ __global__ void gpu_expert_invalidate_cache_meta_kernel(
         int32_t * __restrict__ d_slot_to_expert,
         uint32_t * __restrict__ d_slot_last_used,
         uint32_t * __restrict__ d_slot_hits,
+        uint8_t  * __restrict__ d_expert_freq,
+        uint8_t  * __restrict__ d_slot_prefetched,
         int32_t * __restrict__ d_n_misses,
         uint32_t * __restrict__ d_step_counter,
         int32_t n_expert,
         int32_t n_slots) {
     for (int32_t e = (int32_t) threadIdx.x; e < n_expert; e += (int32_t) blockDim.x) {
         d_expert_to_slot[e] = -1;
+        d_expert_freq[e]    = 0u;
     }
     for (int32_t s = (int32_t) threadIdx.x; s < n_slots; s += (int32_t) blockDim.x) {
-        d_slot_to_expert[s] = -1;
-        d_slot_last_used[s] = 0u;
-        d_slot_hits[s]      = 0u;
+        d_slot_to_expert[s]  = -1;
+        d_slot_last_used[s]  = 0u;
+        d_slot_hits[s]       = 0u;
+        d_slot_prefetched[s] = 0u;
     }
     if (threadIdx.x == 0) {
         *d_n_misses     = 0;
@@ -704,6 +1036,8 @@ __global__ void gpu_expert_seed_from_freq_kernel(
         int32_t * __restrict__ d_slot_to_expert,
         uint32_t * __restrict__ d_slot_last_used,
         uint32_t * __restrict__ d_slot_hits,
+        uint8_t  * __restrict__ d_expert_freq,
+        uint8_t  * __restrict__ d_slot_prefetched,
         int32_t * __restrict__ d_miss_expert,
         int32_t * __restrict__ d_miss_slot,
         int32_t * __restrict__ d_n_misses,
@@ -715,10 +1049,12 @@ __global__ void gpu_expert_seed_from_freq_kernel(
         int32_t  probation_slots,
         uint32_t min_hot_hits) {
     __shared__ uint32_t s_freq[GGML_GPU_EXPERT_MAX_EXPERTS];
+    __shared__ uint32_t s_raw_freq[GGML_GPU_EXPERT_MAX_EXPERTS];
     __shared__ uint32_t s_wval[8];
     __shared__ int32_t  s_widx[8];
     __shared__ int32_t  s_best_e;
     __shared__ uint32_t s_best_f;
+    __shared__ uint32_t s_max_f;
     __shared__ int32_t  s_empty_slots[GGML_GPU_EXPERT_MAX_EXPERTS];
     __shared__ int32_t  s_n_empty;
     __shared__ uint32_t s_base_step;
@@ -730,6 +1066,7 @@ __global__ void gpu_expert_seed_from_freq_kernel(
 
     if (tid == 0) {
         s_n_empty   = 0;
+        s_max_f     = 0u;
         s_base_step = *d_step_counter;
     }
     __syncthreads();
@@ -738,7 +1075,9 @@ __global__ void gpu_expert_seed_from_freq_kernel(
     for (int32_t e = tid; e < eff_ne; e += (int32_t) blockDim.x) {
         uint32_t f = d_prefill_freq[e];
         d_prefill_freq[e] = 0u;
+        s_raw_freq[e]     = f;
         if (f > 0u) {
+            atomicMax(&s_max_f, f);
             const int32_t sl = d_expert_to_slot[e];
             if (sl >= 0) {
                 d_slot_hits[sl] += 1u;
@@ -761,6 +1100,24 @@ __global__ void gpu_expert_seed_from_freq_kernel(
             }
         }
         s_n_empty = ne_empty;
+    }
+    __syncthreads();
+
+    // Softly seed decayed LFU frequency table (1..8) from prefill routing histogram.
+    if (s_max_f > 0u) {
+        const uint32_t mf = s_max_f;
+        for (int32_t e = tid; e < eff_ne; e += (int32_t) blockDim.x) {
+            const uint32_t rf = s_raw_freq[e];
+            if (rf > 0u) {
+                uint32_t scaled = (uint32_t) (((uint64_t) rf * 8ULL + (uint64_t) mf / 2ULL) / (uint64_t) mf);
+                if (scaled < 1u) scaled = 1u;
+                if (scaled > 8u) scaled = 8u;
+                const uint8_t cur_f = d_expert_freq[e];
+                if (scaled > (uint32_t) cur_f) {
+                    d_expert_freq[e] = (uint8_t) scaled;
+                }
+            }
+        }
     }
     __syncthreads();
 
@@ -817,14 +1174,15 @@ __global__ void gpu_expert_seed_from_freq_kernel(
             if (gf > 0u && ge >= 0) {
                 s_freq[ge] = 0u;
                 const int32_t sl = s_empty_slots[m];
-                d_slot_to_expert[sl] = ge;
-                d_expert_to_slot[ge] = sl;
+                d_slot_to_expert[sl]  = ge;
+                d_expert_to_slot[ge]  = sl;
                 // Highest-frequency seeded experts get newest timestamps and enter Hot tier immediately.
                 const uint32_t lu = s_base_step + (uint32_t) (n_empty - m);
-                d_slot_last_used[sl] = lu;
-                d_slot_hits[sl]      = (was_cold && use_slru && m < max_hot) ? min_hot_hits : 0u;
-                d_miss_expert[m]     = ge;
-                d_miss_slot[m]       = sl;
+                d_slot_last_used[sl]  = lu;
+                d_slot_hits[sl]       = (was_cold && use_slru && m < max_hot) ? min_hot_hits : 0u;
+                d_slot_prefetched[sl] = 0u;
+                d_miss_expert[m]      = ge;
+                d_miss_slot[m]        = sl;
             }
         }
         __syncthreads();
@@ -924,17 +1282,21 @@ __global__ void gpu_expert_gather_misses_uva_kernel(
 
 static void reset_layer_device_state(gpu_expert_layer_state & st) {
     ggml_cuda_set_device(st.desc.device);
-    CUDA_CHECK(cudaMemset(st.d_expert_to_slot, 0xff, (size_t) st.desc.n_expert * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(st.d_slot_to_expert, 0xff, (size_t) st.desc.n_slots  * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(st.d_slot_last_used, 0x00, (size_t) st.desc.n_slots  * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(st.d_slot_hits,      0x00, (size_t) st.desc.n_slots  * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(st.d_n_misses,       0x00, sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(st.d_step_counter,   0x00, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(st.d_prefill_freq,   0x00, (size_t) st.desc.n_expert * sizeof(uint32_t)));
+    const size_t slot_cap = std::max<size_t>(st.desc.n_expert, st.desc.n_slots);
+    CUDA_CHECK(cudaMemset(st.d_expert_to_slot,  0xff, (size_t) st.desc.n_expert * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(st.d_slot_to_expert,  0xff, slot_cap * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(st.d_slot_last_used,  0x00, slot_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(st.d_slot_hits,       0x00, slot_cap * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(st.d_expert_freq,     0x00, (size_t) st.desc.n_expert * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMemset(st.d_slot_prefetched, 0x00, slot_cap * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMemset(st.d_pred_ids,        0xff, (size_t) k_max_pred_k     * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(st.d_n_misses,        0x00, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(st.d_step_counter,    0x00, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(st.d_prefill_freq,    0x00, (size_t) st.desc.n_expert * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(st.d_prefill_e2chunk, 0xff, (size_t) st.desc.n_expert * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(st.d_prefill_e2local, 0xff, (size_t) st.desc.n_expert * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(st.d_prefill_slot_e,  0xff, (size_t) st.desc.n_slots  * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(st.d_stats,          0x00, 6u * sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMemset(st.d_prefill_slot_e,  0xff, slot_cap * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(st.d_stats,           0x00, k_stats_len * sizeof(unsigned long long)));
     st.prefill_R                = 0;
     st.prefill_B                = 0;
     st.prefill_n_stream_chunks  = 0;
@@ -974,6 +1336,9 @@ static void free_layer_device_state(gpu_expert_layer_state & st) {
     safe_free(st.d_slot_to_expert);
     safe_free(st.d_slot_last_used);
     safe_free(st.d_slot_hits);
+    safe_free(st.d_expert_freq);
+    safe_free(st.d_slot_prefetched);
+    safe_free(st.d_pred_ids);
     safe_free(st.d_miss_expert);
     safe_free(st.d_miss_slot);
     safe_free(st.d_n_misses);
@@ -1039,6 +1404,8 @@ void ggml_cuda_gpu_expert_prepare_decode_handoff(
                     st.d_slot_to_expert,
                     st.d_slot_last_used,
                     st.d_slot_hits,
+                    st.d_expert_freq,
+                    st.d_slot_prefetched,
                     st.d_n_misses,
                     st.d_step_counter,
                     (int32_t) st.desc.n_expert,
@@ -1049,6 +1416,8 @@ void ggml_cuda_gpu_expert_prepare_decode_handoff(
                     st.d_slot_to_expert,
                     st.d_slot_last_used,
                     st.d_slot_hits,
+                    st.d_expert_freq,
+                    st.d_slot_prefetched,
                     st.d_n_misses,
                     st.d_step_counter,
                     (int32_t) st.desc.n_expert,
@@ -1059,6 +1428,8 @@ void ggml_cuda_gpu_expert_prepare_decode_handoff(
                     st.d_slot_to_expert,
                     st.d_slot_last_used,
                     st.d_slot_hits,
+                    st.d_expert_freq,
+                    st.d_slot_prefetched,
                     st.d_miss_expert,
                     st.d_miss_slot,
                     st.d_n_misses,
@@ -1097,6 +1468,8 @@ void ggml_cuda_gpu_expert_prepare_decode_handoff(
                     st.d_slot_to_expert,
                     st.d_slot_last_used,
                     st.d_slot_hits,
+                    st.d_expert_freq,
+                    st.d_slot_prefetched,
                     st.d_n_misses,
                     st.d_step_counter,
                     st.d_stats,
@@ -1115,9 +1488,108 @@ void ggml_cuda_gpu_expert_prepare_decode_handoff(
     }
 }
 
+bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
+        const ggml_gpu_expert_step & step,
+        cudaStream_t compute_stream,
+        cudaStream_t aux_stream,
+        cudaEvent_t  ready_event,
+        cudaEvent_t  done_event) {
+    if (step.mode != GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD ||
+        !step.cache || !step.ids_tensor || !step.ids_tensor->data ||
+        step.ids_tensor->type != GGML_TYPE_F32) {
+        return false;
+    }
+    ggml_cuda_gpu_expert_cache * cache = step.cache;
+    if (step.layer_idx < 0 || (size_t) step.layer_idx >= cache->layer_to_entry.size()) {
+        return false;
+    }
+    const int32_t entry = cache->layer_to_entry[(size_t) step.layer_idx];
+    if (entry < 0 || (size_t) entry >= cache->layers.size()) {
+        return false;
+    }
+    gpu_expert_layer_state & st = cache->layers[(size_t) entry];
+    if (st.desc.n_slots >= st.desc.n_expert ||
+        step.ids_tensor->ne[0] < (int64_t) st.desc.n_expert) {
+        return false;
+    }
+
+    const int la_mode   = get_lookahead_mode();
+    const bool probe    = (la_mode == 2);
+    const int32_t pred_k = get_lookahead_k(
+            (int32_t) st.desc.n_expert,
+            (int32_t) (step.n_expert_used > 0 ? step.n_expert_used : st.desc.n_expert_used),
+            probe);
+    const int32_t max_pf = probe ? 0 : get_lookahead_max_pf(st.expert_total_bytes);
+    const int32_t use_lfu = is_lfu_slru_enabled() ? 1 : 0;
+
+    gpu_expert_prefetch_lookahead_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
+            reinterpret_cast<const float *>(step.ids_tensor->data),
+            st.d_pred_ids,
+            st.d_expert_to_slot,
+            st.d_slot_to_expert,
+            st.d_slot_last_used,
+            st.d_slot_hits,
+            st.d_slot_prefetched,
+            st.d_expert_freq,
+            st.d_miss_expert,
+            st.d_miss_slot,
+            st.d_n_misses,
+            st.d_step_counter,
+            st.d_stats,
+            (int32_t) st.desc.n_expert,
+            (int32_t) st.desc.n_slots,
+            pred_k,
+            max_pf,
+            st.min_hot_obs > 1u ? (st.min_hot_obs - 1u) : 1u,
+            st.expert_total_bytes,
+            use_lfu,
+            probe ? 1 : 0);
+
+    if (probe || max_pf <= 0) {
+        return false;
+    }
+
+    gather_component_args cargs[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
+    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+        cargs[c].host_base   = reinterpret_cast<const uint8_t *>(st.dev_host_ptr[c]);
+        cargs[c].vram_base   = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]);
+        cargs[c].slice_bytes = st.desc.slice_bytes[c];
+    }
+
+    if (aux_stream != nullptr && aux_stream != compute_stream &&
+        ready_event != nullptr && done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord(ready_event, compute_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ready_event, 0));
+        gpu_expert_gather_misses_uva_kernel<<<get_overlap_gather_blocks(), k_gather_threads, 0, aux_stream>>>(
+                st.d_n_misses,
+                st.d_miss_expert,
+                st.d_miss_slot,
+                st.desc.n_components,
+                cargs[0],
+                cargs[1],
+                cargs[2]);
+        CUDA_CHECK(cudaEventRecord(done_event, aux_stream));
+        return true;
+    }
+
+    gpu_expert_gather_misses_uva_kernel<<<get_gather_blocks(), k_gather_threads, 0, compute_stream>>>(
+            st.d_n_misses,
+            st.d_miss_expert,
+            st.d_miss_slot,
+            st.desc.n_components,
+            cargs[0],
+            cargs[1],
+            cargs[2]);
+    return false;
+}
+
 void ggml_cuda_gpu_expert_prepare(
         const ggml_gpu_expert_step & step,
         cudaStream_t compute_stream) {
+    if (step.mode == GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD) {
+        (void) ggml_cuda_gpu_expert_prefetch_lookahead_async(step, compute_stream, nullptr, nullptr, nullptr);
+        return;
+    }
     if (!step.cache || !step.ids_tensor || !step.ids_tensor->data) {
         return;
     }
@@ -1158,6 +1630,8 @@ void ggml_cuda_gpu_expert_prepare(
                     st.d_slot_to_expert,
                     st.d_slot_last_used,
                     st.d_slot_hits,
+                    st.d_expert_freq,
+                    st.d_slot_prefetched,
                     st.d_miss_expert,
                     st.d_miss_slot,
                     st.d_n_misses,
@@ -1193,6 +1667,9 @@ void ggml_cuda_gpu_expert_prepare(
         ? reinterpret_cast<int32_t *>(step.remap_ids_tensor->data)
         : st.desc.d_remap_ids;
 
+    const int32_t use_lfu    = is_lfu_slru_enabled() ? 1 : 0;
+    const int32_t probe_mode = (get_lookahead_mode() == 2) ? 1 : 0;
+
     gpu_expert_resolve_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
             d_ids,
             d_remap,
@@ -1200,6 +1677,9 @@ void ggml_cuda_gpu_expert_prepare(
             st.d_slot_to_expert,
             st.d_slot_last_used,
             st.d_slot_hits,
+            st.d_expert_freq,
+            st.d_slot_prefetched,
+            st.d_pred_ids,
             st.d_miss_expert,
             st.d_miss_slot,
             st.d_n_misses,
@@ -1213,7 +1693,9 @@ void ggml_cuda_gpu_expert_prepare(
             st.policy,
             (int32_t) st.probation_slots,
             st.min_hot_obs > 1u ? (st.min_hot_obs - 1u) : 1u,
-            st.expert_total_bytes);
+            st.expert_total_bytes,
+            use_lfu,
+            probe_mode);
 
     gather_component_args cargs[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
     for (uint32_t c = 0; c < st.desc.n_components; ++c) {
@@ -1230,6 +1712,96 @@ void ggml_cuda_gpu_expert_prepare(
             cargs[0],
             cargs[1],
             cargs[2]);
+}
+
+void ggml_cuda_gpu_expert_prepare_decode_async(
+        const ggml_gpu_expert_step & step,
+        cudaStream_t compute_stream,
+        cudaStream_t aux_stream,
+        cudaEvent_t  route_event,
+        cudaEvent_t  done_event) {
+    if (step.mode != GGML_GPU_EXPERT_STEP_DECODE ||
+        !step.cache || !step.ids_tensor || !step.ids_tensor->data) {
+        return;
+    }
+    ggml_cuda_gpu_expert_cache * cache = step.cache;
+    if (step.layer_idx < 0 || (size_t) step.layer_idx >= cache->layer_to_entry.size()) {
+        return;
+    }
+    const int32_t entry = cache->layer_to_entry[(size_t) step.layer_idx];
+    if (entry < 0 || (size_t) entry >= cache->layers.size()) {
+        return;
+    }
+    gpu_expert_layer_state & st = cache->layers[(size_t) entry];
+    const int32_t k_used = (int32_t) std::min<uint32_t>(
+            step.n_expert_used > 0 ? step.n_expert_used : st.desc.n_expert_used,
+            st.desc.n_expert_used);
+    const int32_t n_tok = (int32_t) (step.n_tokens > 0u ? step.n_tokens : 1u);
+    const int32_t row_stride = (int32_t) (step.ids_row_stride_elems > 0u
+            ? step.ids_row_stride_elems
+            : (uint32_t) k_used);
+    if (k_used <= 0 || n_tok <= 0) {
+        return;
+    }
+
+    st.prefill_resident_valid = false;
+
+    const int32_t * d_ids = reinterpret_cast<const int32_t *>(step.ids_tensor->data);
+    int32_t * d_remap = (step.remap_ids_tensor && step.remap_ids_tensor->data)
+        ? reinterpret_cast<int32_t *>(step.remap_ids_tensor->data)
+        : st.desc.d_remap_ids;
+
+    const int32_t use_lfu    = is_lfu_slru_enabled() ? 1 : 0;
+    const int32_t probe_mode = (get_lookahead_mode() == 2) ? 1 : 0;
+
+    // 1) Resolve on compute_stream immediately while step.ids_tensor->data is live!
+    gpu_expert_resolve_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
+            d_ids,
+            d_remap,
+            st.d_expert_to_slot,
+            st.d_slot_to_expert,
+            st.d_slot_last_used,
+            st.d_slot_hits,
+            st.d_expert_freq,
+            st.d_slot_prefetched,
+            st.d_pred_ids,
+            st.d_miss_expert,
+            st.d_miss_slot,
+            st.d_n_misses,
+            st.d_step_counter,
+            st.d_stats,
+            (int32_t) st.desc.n_expert,
+            (int32_t) st.desc.n_slots,
+            k_used,
+            n_tok,
+            row_stride,
+            st.policy,
+            (int32_t) st.probation_slots,
+            st.min_hot_obs > 1u ? (st.min_hot_obs - 1u) : 1u,
+            st.expert_total_bytes,
+            use_lfu,
+            probe_mode);
+
+    gather_component_args cargs[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
+    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+        cargs[c].host_base   = reinterpret_cast<const uint8_t *>(st.dev_host_ptr[c]);
+        cargs[c].vram_base   = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]);
+        cargs[c].slice_bytes = st.desc.slice_bytes[c];
+    }
+
+    // 2) Fork ONLY the UVA miss gather (reading persistent d_n_misses/d_miss_*) onto aux_stream!
+    // Use compact overlap CTA count so Shared/Dense FFN on compute_stream retains ~88% of GPU SMs.
+    CUDA_CHECK(cudaEventRecord(route_event, compute_stream));
+    CUDA_CHECK(cudaStreamWaitEvent(aux_stream, route_event, 0));
+    gpu_expert_gather_misses_uva_kernel<<<get_overlap_gather_blocks(), k_gather_threads, 0, aux_stream>>>(
+            st.d_n_misses,
+            st.d_miss_expert,
+            st.d_miss_slot,
+            st.desc.n_components,
+            cargs[0],
+            cargs[1],
+            cargs[2]);
+    CUDA_CHECK(cudaEventRecord(done_event, aux_stream));
 }
 
 void ggml_cuda_gpu_expert_prepare_prefill_async(
@@ -1283,6 +1855,8 @@ void ggml_cuda_gpu_expert_prepare_prefill_async(
             st.d_slot_to_expert,
             st.d_slot_last_used,
             st.d_slot_hits,
+            st.d_expert_freq,
+            st.d_slot_prefetched,
             st.d_miss_expert,
             st.d_miss_slot,
             st.d_n_misses,
@@ -2051,19 +2625,25 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
             return true;
         };
 
+        // Pre-size tiny per-slot metadata arrays to max(n_expert, n_slots) (~6 KiB/layer)
+        // so live post-prefill D2D cache resizing requires ZERO metadata cudaMalloc/cudaFree!
+        const size_t slot_cap = std::max<size_t>(st.desc.n_expert, st.desc.n_slots);
         ok = alloc_dev(st.d_expert_to_slot,  (size_t) st.desc.n_expert * sizeof(int32_t)) &&
-             alloc_dev(st.d_slot_to_expert,  (size_t) st.desc.n_slots  * sizeof(int32_t)) &&
-             alloc_dev(st.d_slot_last_used,  (size_t) st.desc.n_slots  * sizeof(uint32_t)) &&
-             alloc_dev(st.d_slot_hits,       (size_t) st.desc.n_slots  * sizeof(uint32_t)) &&
-             alloc_dev(st.d_miss_expert,     (size_t) st.desc.n_slots  * sizeof(int32_t)) &&
-             alloc_dev(st.d_miss_slot,       (size_t) st.desc.n_slots  * sizeof(int32_t)) &&
+             alloc_dev(st.d_slot_to_expert,  slot_cap * sizeof(int32_t)) &&
+             alloc_dev(st.d_slot_last_used,  slot_cap * sizeof(uint32_t)) &&
+             alloc_dev(st.d_slot_hits,       slot_cap * sizeof(uint32_t)) &&
+             alloc_dev(st.d_expert_freq,     (size_t) st.desc.n_expert * sizeof(uint8_t)) &&
+             alloc_dev(st.d_slot_prefetched, slot_cap * sizeof(uint8_t)) &&
+             alloc_dev(st.d_pred_ids,        (size_t) k_max_pred_k     * sizeof(int32_t)) &&
+             alloc_dev(st.d_miss_expert,     slot_cap * sizeof(int32_t)) &&
+             alloc_dev(st.d_miss_slot,       slot_cap * sizeof(int32_t)) &&
              alloc_dev(st.d_n_misses,        sizeof(int32_t)) &&
              alloc_dev(st.d_step_counter,    sizeof(uint32_t)) &&
              alloc_dev(st.d_prefill_freq,    (size_t) st.desc.n_expert * sizeof(uint32_t)) &&
              alloc_dev(st.d_prefill_e2chunk, (size_t) st.desc.n_expert * sizeof(int32_t)) &&
              alloc_dev(st.d_prefill_e2local, (size_t) st.desc.n_expert * sizeof(int32_t)) &&
-             alloc_dev(st.d_prefill_slot_e,  (size_t) st.desc.n_slots  * sizeof(int32_t)) &&
-             alloc_dev(st.d_stats,           6u * sizeof(unsigned long long));
+             alloc_dev(st.d_prefill_slot_e,  slot_cap * sizeof(int32_t)) &&
+             alloc_dev(st.d_stats,           k_stats_len * sizeof(unsigned long long));
         if (ok) {
             auto mk_ev = [](cudaEvent_t & ev) -> bool {
                 if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
@@ -2125,6 +2705,107 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
     }
 }
 
+GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
+        struct ggml_cuda_gpu_expert_cache * cache,
+        const struct ggml_gpu_expert_layer_desc * new_desc) {
+    if (!cache || !new_desc) {
+        return false;
+    }
+    if (new_desc->layer_idx < 0 || (size_t) new_desc->layer_idx >= cache->layer_to_entry.size()) {
+        return false;
+    }
+    const int32_t entry = cache->layer_to_entry[(size_t) new_desc->layer_idx];
+    if (entry < 0 || (size_t) entry >= cache->layers.size()) {
+        return false;
+    }
+    gpu_expert_layer_state & st = cache->layers[(size_t) entry];
+    if (new_desc->device != st.desc.device ||
+        new_desc->n_expert != st.desc.n_expert ||
+        new_desc->n_components != st.desc.n_components ||
+        new_desc->n_slots < st.desc.n_expert_used ||
+        new_desc->n_slots > st.desc.n_expert ||
+        new_desc->d_remap_ids == nullptr) {
+        return false;
+    }
+    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+        if (!new_desc->vram_data[c] || new_desc->slice_bytes[c] != st.desc.slice_bytes[c]) {
+            return false;
+        }
+    }
+
+    ggml_cuda_set_device(st.desc.device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const uint32_t old_slots  = st.desc.n_slots;
+    const uint32_t new_slots  = new_desc->n_slots;
+    const uint32_t keep_slots = std::min<uint32_t>(old_slots, new_slots);
+
+    // 1) Copy warm weight slices VRAM->VRAM asynchronously (760 GB/s D2D, ~0.14 ms/layer, 0 PCIe).
+    // Per-slot metadata arrays were pre-sized to n_expert at creation, so ZERO metadata
+    // cudaMalloc/cudaFree/copies are needed here!
+    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+        const size_t copy_bytes = (size_t) keep_slots * st.desc.slice_bytes[c];
+        if (copy_bytes > 0 && new_desc->vram_data[c] != st.desc.vram_data[c]) {
+            CUDA_CHECK(cudaMemcpyAsync(new_desc->vram_data[c], st.desc.vram_data[c], copy_bytes, cudaMemcpyDeviceToDevice, 0));
+        }
+    }
+
+    // 2) Update only the exposed or dropped metadata tail in-place.
+    if (new_slots > old_slots) {
+        const size_t delta = (size_t) (new_slots - old_slots);
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_to_expert  + old_slots, 0xff, delta * sizeof(int32_t),  0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_last_used  + old_slots, 0x00, delta * sizeof(uint32_t), 0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_hits       + old_slots, 0x00, delta * sizeof(uint32_t), 0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_prefetched + old_slots, 0x00, delta * sizeof(uint8_t),  0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_prefill_slot_e  + old_slots, 0xff, delta * sizeof(int32_t),  0));
+    } else if (new_slots < old_slots) {
+        const size_t dropped = (size_t) (old_slots - new_slots);
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_to_expert  + new_slots, 0xff, dropped * sizeof(int32_t),  0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_last_used  + new_slots, 0x00, dropped * sizeof(uint32_t), 0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_hits       + new_slots, 0x00, dropped * sizeof(uint32_t), 0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_slot_prefetched + new_slots, 0x00, dropped * sizeof(uint8_t),  0));
+        CUDA_CHECK(cudaMemsetAsync(st.d_prefill_slot_e  + new_slots, 0xff, dropped * sizeof(int32_t),  0));
+
+        std::vector<int32_t> h_e2s(st.desc.n_expert, -1);
+        CUDA_CHECK(cudaMemcpyAsync(h_e2s.data(), st.d_expert_to_slot, (size_t) st.desc.n_expert * sizeof(int32_t), cudaMemcpyDeviceToHost, 0));
+        CUDA_CHECK(cudaStreamSynchronize(0));
+        bool dirty = false;
+        for (uint32_t e = 0; e < st.desc.n_expert; ++e) {
+            if (h_e2s[e] >= (int32_t) new_slots) {
+                h_e2s[e] = -1;
+                dirty = true;
+            }
+        }
+        if (dirty) {
+            CUDA_CHECK(cudaMemcpyAsync(st.d_expert_to_slot, h_e2s.data(), (size_t) st.desc.n_expert * sizeof(int32_t), cudaMemcpyHostToDevice, 0));
+        }
+        st.prefill_layout_ready   = false;
+        st.prefill_resident_valid = false;
+        st.prefill_res_in_flight  = false;
+        st.prefill_prefetched_pp  = 0;
+    }
+
+    st.desc.n_slots     = new_slots;
+    st.desc.d_remap_ids = new_desc->d_remap_ids;
+    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+        st.desc.vram_data[c] = new_desc->vram_data[c];
+    }
+    if (st.policy == GGML_GPU_EXPERT_POLICY_SLRU && st.desc.n_slots > st.desc.n_expert_used + 2u) {
+        uint32_t prob = std::max<uint32_t>(st.desc.n_expert_used, st.desc.n_slots / 4u);
+        if (prob >= st.desc.n_slots) {
+            prob = st.desc.n_expert_used;
+        }
+        st.probation_slots = (st.desc.n_slots > prob) ? prob : 0u;
+    } else {
+        st.probation_slots = 0u;
+    }
+    st.prefill_slot_map_host.resize((size_t) new_slots, -1);
+
+    // Ensure D2D copy from old weight buffers completes before caller frees them.
+    CUDA_CHECK(cudaStreamSynchronize(0));
+    return true;
+}
+
 GGML_CALL void ggml_backend_cuda_gpu_expert_cache_get_stats(
         const struct ggml_cuda_gpu_expert_cache * cache,
         struct ggml_gpu_expert_stats * out_stats) {
@@ -2143,20 +2824,55 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_get_stats(
     out_stats->n_layers                     = (uint32_t) cache->layers.size();
     out_stats->policy                       = cache->policy;
 
+    const char * diag_layers_env = std::getenv("ESE_EXPERT_GPU_CACHE_DIAG_LAYERS");
+    const bool print_layers = diag_layers_env != nullptr && diag_layers_env[0] != '\0' && diag_layers_env[0] != '0';
+    uint64_t total_probe_m   = 0;
+    uint64_t total_probe_k8  = 0;
+    uint64_t total_probe_k12 = 0;
+    uint64_t total_probe_k16 = 0;
+    uint64_t total_probe_k24 = 0;
     for (const auto & st : cache->layers) {
         if (!st.d_stats) continue;
         ggml_cuda_set_device(st.desc.device);
-        unsigned long long h_stats[6] = { 0, 0, 0, 0, 0, 0 };
+        unsigned long long h_stats[k_stats_len] = {};
         if (cudaMemcpy(h_stats, st.d_stats, sizeof(h_stats), cudaMemcpyDeviceToHost) == cudaSuccess) {
-            out_stats->steps          += (uint64_t) h_stats[0];
-            out_stats->hits           += (uint64_t) h_stats[1];
-            out_stats->misses         += (uint64_t) h_stats[2];
-            out_stats->evictions      += (uint64_t) h_stats[3];
-            out_stats->miss_bytes     += (uint64_t) h_stats[4];
-            out_stats->seeded_experts += (uint64_t) h_stats[5];
+            out_stats->steps           += (uint64_t) h_stats[0];
+            out_stats->hits            += (uint64_t) h_stats[1];
+            out_stats->misses          += (uint64_t) h_stats[2];
+            out_stats->evictions       += (uint64_t) h_stats[3];
+            out_stats->miss_bytes      += (uint64_t) h_stats[4];
+            out_stats->seeded_experts  += (uint64_t) h_stats[5];
+            out_stats->prefetch_issued += (uint64_t) h_stats[6];
+            out_stats->prefetch_hits   += (uint64_t) h_stats[7];
+            out_stats->prefetch_bytes  += (uint64_t) h_stats[8];
+            total_probe_m              += (uint64_t) h_stats[9];
+            total_probe_k8             += (uint64_t) h_stats[10];
+            total_probe_k12            += (uint64_t) h_stats[11];
+            total_probe_k16            += (uint64_t) h_stats[12];
+            total_probe_k24            += (uint64_t) h_stats[13];
+            if (print_layers && h_stats[0] > 0ULL) {
+                const double hr = (h_stats[1] + h_stats[2]) > 0ULL
+                    ? 100.0 * (double) h_stats[1] / (double) (h_stats[1] + h_stats[2])
+                    : 0.0;
+                const double raw_hr = (h_stats[1] + h_stats[2]) > 0ULL && h_stats[1] >= h_stats[7]
+                    ? 100.0 * (double) (h_stats[1] - h_stats[7]) / (double) (h_stats[1] + h_stats[2])
+                    : hr;
+                std::fprintf(stderr, "gpu_expert_layer[%2d]: slots=%3u/%u steps=%llu hits=%llu (raw=%.1f%%, eff=%.1f%%) misses=%llu pf=%llu/%llu evict=%llu\n",
+                        st.desc.layer_idx, st.desc.n_slots, st.desc.n_expert,
+                        h_stats[0], h_stats[1], raw_hr, hr, h_stats[2], h_stats[7], h_stats[6], h_stats[3]);
+            }
         } else {
             (void) cudaGetLastError();
         }
+    }
+    if (total_probe_m > 0) {
+        std::fprintf(stderr,
+                "gpu_expert_lookahead_probe: demand_misses=%llu recall@8=%.1f%% recall@12=%.1f%% recall@16=%.1f%% recall@24=%.1f%%\n",
+                (unsigned long long) total_probe_m,
+                100.0 * (double) total_probe_k8  / (double) total_probe_m,
+                100.0 * (double) total_probe_k12 / (double) total_probe_m,
+                100.0 * (double) total_probe_k16 / (double) total_probe_m,
+                100.0 * (double) total_probe_k24 / (double) total_probe_m);
     }
 }
 

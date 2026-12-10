@@ -1,164 +1,120 @@
-# ESE engineering guide
+# ESE Engineering Guide
 
-This guide retains the command-line, memory-policy and historical validation
-material previously in the project README. New to local AI? Start with the
-[beginner guide](START_HERE.md). For the current unpublished candidate, use the
-[candidate review](RELEASE_CANDIDATE_REVIEW_20261021.md); historical benchmark
-figures below retain their original versions and workloads.
+This guide covers command-line builds, native memory policies, GPU-resident MoE expert streaming, FlashKV long-context controls, and validation status. New to local AI? Start with the [beginner guide](START_HERE.md).
 
-## Command-line quick start
+---
 
-Requirements: Python 3.10+, CMake, a C++ compiler, and optionally an NVIDIA
-CUDA toolchain. Linux is supported directly; Windows uses the MSVC Build Tools
-and PowerShell.
+## 1. Command-Line Quick Start
+
+Requirements: Python 3.10+, CMake, a C++ compiler, and optionally an NVIDIA CUDA toolkit. Linux is supported directly; Windows uses the Visual Studio 2022 C++ Build Tools and PowerShell.
 
 ```bash
 git clone https://github.com/xero00000/expert-streaming-engine.git
 cd expert-streaming-engine
 
 ./ese doctor
-./ese build                    # auto-detect CUDA; use --backend cpu to force CPU
-./ese plan /models/model.gguf  # inspect the complete command without running it
+./ese build                    # auto-detects CUDA; use --backend cpu to force CPU
+./ese plan /models/model.gguf  # inspect hardware fit and exact native command
 ./ese serve /models/model.gguf
 ```
 
-On Windows, run the same workflow from PowerShell with the included launcher:
+Windows PowerShell equivalent:
 
 ```powershell
 .\ese.cmd doctor
-.\ese.cmd build --backend cpu
+.\ese.cmd build --backend cpu   # or --backend cuda with NVIDIA CUDA toolkit
 .\ese.cmd plan C:\Models\model.gguf
 .\ese.cmd serve C:\Models\model.gguf
 ```
 
-Use `--backend cuda` when the Windows CUDA toolkit and a supported NVIDIA GPU
-are available.
+The server listens on `http://127.0.0.1:8080` by default (`curl http://127.0.0.1:8080/health`). Split GGUFs are validated automatically from any shard.
 
-The server listens on `http://127.0.0.1:8080` by default. Check it with:
+---
+
+## 2. High-Performance Native Recipes (`llama-cli` / `llama-server`)
+
+### GPU-Resident Zero-Sync MoE Expert Streaming + FlashKV Phase 6B
 
 ```bash
-curl http://127.0.0.1:8080/health
+# Single 10 GB GPU: 35B MoE at 120K f16 KV (all decode inside 1 CUDA Graph)
+llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  --flash-kv-stream --flash-kv-sparse \
+  -c 131072 -b 512 -ub 512 -fa on -t 16
+
+# Single 10 GB GPU: 35B MoE at 1M (1,048,576) context with native zero-scratch q4_0 KV
+llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  --flash-kv-stream --flash-kv-sparse \
+  -ctk q4_0 -ctv q4_0 -c 1048576 -b 512 -ub 256 -fa on -t 16
+
+# Single 10 GB GPU: Gemma-4-26B at 120K f16 KV with SWA compression
+llama-cli -m gemma-4-26B-A4B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  --swa-compress --flash-kv-stream --flash-kv-sparse \
+  -c 131072 -b 512 -ub 512 -fa on -t 16
+
+# 3-Tier NVMe Prefix Cache + NVMe KV Live Swap (when KV exceeds system RAM)
+llama-server -m model.gguf -c 131072 -ngl 999 -fa on \
+  --flash-kv-dir /path/to/nvme-cache --flash-kv-ram-mib 2048 --flash-kv-disk-mib 16384 \
+  --flash-kv-stream --flash-kv-sparse --flash-kv-host-mib 4096
+
+# Universal Speculative Decoding with GPU-Resident MoE Expert Cache (n_tokens = 1..16)
+llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 -fa on \
+  --spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4
 ```
 
-Split GGUFs are supported: pass any correctly named shard and ESE validates the
-complete set before launch.
+See [Profiles and tuning](ESE_PROFILES.md) for the complete flag reference and environment tuning controls.
 
-## How ESE manages memory
+---
 
-The following sections describe placement, caches and implementation details.
-For choosing a first model, start with the [PC guide](WHAT_CAN_MY_PC_RUN.md).
+## 3. Execution Policies & Native Memory Controller
 
-### Four execution policies
-
-`auto` is recommended. ESE inspects GGUF metadata, all model shards, available
-host RAM, and current per-GPU VRAM before choosing a native policy.
+`./ese serve MODEL.gguf --policy auto` inspects GGUF metadata, all shards, free RAM, and per-GPU VRAM to choose between four execution policies:
 
 | Policy | Use it when | Execution path |
 | --- | --- | --- |
-| `resident` | The model fits safely in VRAM, or is dense | Normal GPU offload and native fit |
-| `hybrid` | You want static CPU/GPU MoE placement | Dense tensors on GPU; experts on CPU; optional GPU MoE tail |
-| `cache` | Sparse weights fit RAM but not VRAM | Bounded RAM leases feeding adaptive per-device VRAM caches |
-| `stream` | Sparse weights exceed the safe RAM budget | Deferred expert storage feeding the same bounded cache hierarchy |
+| `resident` | Model fits safely in VRAM, or is dense | Normal GPU offload (`-ngl 99`) and native `--fit` |
+| `hybrid` | Static CPU/GPU MoE split | Dense tensors on GPU, experts on CPU (+ optional `--gpu-resident-moe N`) |
+| `cache` | MoE fits RAM but not VRAM | Bounded RAM leases feeding per-device GPU expert caches |
+| `stream` | Huge MoE exceeds safe host RAM | Deferred NVMe-backed experts (`--defer-experts`, `GGML_CUDA_NO_PINNED=1`) + bounded RAM/VRAM caches |
 
 ```bash
 ./ese serve MODEL.gguf --policy auto
 ./ese serve MODEL.gguf --policy hybrid --gpu-resident-moe 6
-./ese serve MODEL.gguf --policy cache --expert-ram-cache 4GiB
+./ese serve MODEL.gguf --policy cache --expert-ram-cache 8GiB --expert-vram-cache 4GiB
 ./ese serve MODEL.gguf --policy stream --expert-storage-backend pread
+./ese serve MODEL.gguf -c 131072 -- --flash-kv-stream --flash-kv-sparse --jinja --metrics
 ```
 
-Hardware calibration can propose a mixed CPU/GPU expert split, but ESE will not
-activate it until the exact model, hardware, and launch configuration beats the
-established path with identical deterministic output:
+Direct native launches can also use the native resource controller (`--memory-policy auto --max-ram 40GiB --reserve-vram 1GiB --max-context 128K --metrics`), which computes a deterministic allocation plan before loading weights and exposes live state via `/props` and `/metrics`.
 
-```bash
-./ese calibrate --model MODEL.gguf
-./ese validate-hybrid MODEL.gguf --policy stream
-./ese serve MODEL.gguf --policy stream
-```
+---
 
-On strongly heterogeneous systems where valid per-device calibration disagrees,
-advanced users can test a specific split with
-`./ese validate-hybrid MODEL.gguf --hybrid-candidate N`. The same option on
-`plan` or `serve` remains inert until that exact candidate has passing evidence;
-it cannot bypass missing or stale calibration.
-
-The validator stores no prompts or generated text. It also requires reconciled
-per-layer cache telemetry, mixed CPU/GPU routing, zero forced fallbacks, and CPU
-compute/upload timing that remains within conservative bounds of calibration.
-Its local evidence is private to the user (`0600`) and becomes stale when the
-sampled model contents, hardware topology, or performance-relevant configuration
-changes.
-
-Passing evidence also configures a one-way native serving guard. Rolling CPU and
-upload windows are checked against the calibrated bounds after transfer events
-complete; any contradiction or forced fallback permanently returns subsequent
-graphs to the established path. `GET /props` reports the live
-`expert_hybrid_guard` state and reason for ESE Studio and operators.
-
-Use `./ese plan MODEL.gguf --json` for machine-readable launcher output. Pass
-native `llama-server` options after `--`:
-
-```bash
-./ese serve MODEL.gguf -c 131072 -- --jinja --metrics
-```
-
-## Native memory controller
-
-The launcher discovers hardware and supplies limits; the native runtime makes
-the final allocation decision from real model geometry. Direct native launches
-can use the same interface:
-
-```bash
-build/bin/llama-server -m MODEL.gguf \
-  --memory-policy auto \
-  --max-ram 40GiB \
-  --reserve-vram 1GiB \
-  --min-kv-quality turbo4 \
-  --max-context 128K \
-  --metrics
-```
-
-Before accepting requests, the runtime prints one deterministic JSON plan that
-accounts for:
-
-- dense and routed-expert weights;
-- bounded expert RAM and per-device VRAM caches;
-- KV quality, context, slots, batch, and graph workspace;
-- prompt cache and disk-I/O staging;
-- MTP/draft and multimodal transient modules;
-- a safety reserve on every selected GPU.
-
-The same object is returned by `/props`; `/metrics` reports the selected
-context, planned RAM, transient capacity, and per-device headroom. Requested
-storage backends and KV quality floors fail closed instead of silently falling
-back. Plan transitions use prepare/commit/rollback semantics.
-
-## How data moves
+## 4. How Data Moves
 
 ```text
-GGUF shards on NVMe
+GGUF Shards & FlashKV NVMe Pool (4 KiB O_DIRECT NOCOW)
+        │  io_uring / pread / mmap
+        ▼
+Pinned Host RAM (UVA-mapped MoE experts + authoritative full KV history)
+        │  PCIe DMA (Copy Engine double-buffered prefill / 128-bit UVA decode gather)
+        ▼
+Per-Device GPU VRAM (inside whole-model CUDA Graphs):
+  ├── Dense weights, routers, norms
+  ├── GPU-Resident LFU-SLRU Expert Cache (with Shared/Dense-FFN overlap + post-prefill reclamation)
+  └── FlashKV Phase 6B Sparse KV Cache (Q8 descriptors + 64-SM Top-K + True-LRU GPU pool)
         │
         ▼
-checked expert descriptors ──► bounded RAM leases
-                                      │
-                                      ▼
-                              adaptive GPU caches
-                                      │
-          ┌───────────────────────────┼───────────────────────────┐
-          ▼                           ▼                           ▼
-      resident                    cache/stream                 transient
-    model tensors              routed MoE experts           MTP / mmproj
-          └───────────────────────────┬───────────────────────────┘
-                                      ▼
-                         llama-server / OpenAI API
+llama-server (OpenAI-compatible API) / llama-cli / ESE Studio
 ```
 
-Every cache has a configured capacity. Expert uploads use dedicated CUDA
-transfer streams and event-scoped readiness; in-flight leases cannot be
-evicted. Multi-GPU placement and reserves are accounted per device.
+See [ESE Architecture](ESE_ARCHITECTURE.md) for kernel-level details.
 
-## Useful commands
+---
+
+## 5. Useful Commands
 
 ```bash
 ./ese doctor --json
@@ -166,63 +122,24 @@ evicted. Multi-GPU placement and reserves are accounted per device.
 ./ese plan MODEL.gguf --json
 ./ese serve MODEL.gguf --dry-run
 ./ese serve MODEL.gguf --slots 2 -c 131072
-./ese serve MODEL.gguf --tensor-split 46,54
-./ese serve MODEL.gguf --reserve-vram 2GiB
+./ese serve MODEL.gguf --tensor-split 31,31,38
+./ese serve MODEL.gguf --reserve-vram 1GiB
 ```
 
-Run `./ese <command> --help` for the complete stable launcher interface. The
-full native option reference remains available through
-`build/bin/llama-server --help`.
+Run `./ese <command> --help` for the launcher CLI and `build/bin/llama-server --help` for the full native option surface.
 
-## Validation status
+---
 
-The merged desktop path is covered by Python surface tests, native release
-tests, ASAN/UBSAN lifecycle tests, CPU server builds, and model-backed CUDA
-validation.
+## 6. Validation Status
 
-| Area | Current evidence |
+| Area | Verified evidence |
 | --- | --- |
-| Expert hierarchy | mmap/pread parity, forced eviction, sanitizer coverage, and 1/2/3-GPU execution |
-| CUDA hardware | RTX 2080 SUPER (`sm_75`), RTX 3060 Ti (`sm_86`), and RTX 3080 (`sm_86`) |
-| Global controller | CPU plus real Turing+Ampere three-GPU model load with explicit 1 GiB reserves |
-| Hardware-adaptive MoE | Schema-v3 DeepSeek-V4-Flash gate measured 7.54x; model-backed one-way live revocation and `/props` status reporting |
-| Kimi Linear | Kimi Linear 48B-A3B MXFP4_MOE loads all 610 tensors; CPU/CUDA KDA parity, deterministic generation, 64K allocation, and bounded top-8 sidecar caching verified |
-| Runtime rebalancing | Occupied KV shrink/grow parity, busy-server rejection, injected migration rollback, and post-failure continuation |
-| Transient/speculation | CPU, Turing, Ampere, and model-backed image→text module swapping |
-| Turbo KV foundation | CPU/CUDA codecs, direct attention paths, lifecycle tests, and quality sweeps |
+| **GPU-Resident Expert Cache** | `test-gpu-expert-cache` CUDA unit suite (LRU/SLRU/LFU parity `max_abs_diff = 0.0`, CUDA Graph capture/replay, prefill warm-seeding, double-buffered GPU prefill 2-comp/3-comp, lookahead prefetch + Hot-tier protection, live grow/shrink resize) |
+| **FlashKV Phase 6B & NVMe** | `test-flash-kv-stream` CUDA & CPU suites (Q8 descriptors, 64-SM multi-block Top-K, UVA sparse gather, `io_uring O_DIRECT` prefix restore, NVMe live swap) |
+| **Single-GPU Long Context** | Single 10 GB RTX 3080 (`sm_86`): `Qwen4-35B-A3B` 4K → **1M (1,007,088 tokens)** (`123.09 → 32.34 tok/s`, 100% NIAH recall 60K→1M); `Gemma-4-26B` 4K → 120K (`111.50 → 85.51 tok/s`, NIAH PASS) |
+| **Multi-GPU Heterogeneous** | Turing (`sm_75`, RTX 2080 SUPER PCIe x1) + Ampere (`sm_86`, RTX 3060 Ti PCIe x4 + RTX 3080 PCIe x16) verified end-to-end across `Gemma-4-26B`, `Qwen3.8-27B`, `Qwen4-35B`, `Kimi Linear 48B` |
+| **Cross-Platform CI** | Linux CUDA CTests, Linux CPU-only CTests, Windows x64 MSVC/MinGW builds, 177 Python launcher/surface tests, 49 ESE Studio tests + `tsc` + Rust `clippy`/`test`, documentation link/version invariants |
 
-Ada-or-newer runtime coverage is not claimed: suitable hardware is unavailable
-to the solo maintainer. The runtime must still fail closed rather than inventing
-a synthetic pass.
+*Scope limits:* Ada Lovelace (`sm_89`) and Blackwell (`sm_100+`) GPUs are not locally hardware-tested. Physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified; Android/QNN stays a separate draft ([Android status](android.md)).
 
-The Android/QNN port remains a separate draft until it receives physical-device
-build, parity, memory, and thermal evidence. It has no supported remote branch
-or packaged runtime on `main`; see the [Android status](android.md).
-
-## Reference performance
-
-On the consolidated v0.1.0 candidate, a Qwen3.6 35B-A3B MoE reached median
-throughput of 1,612.46 tok/s for 512-token prompt processing, 1,583.32 tok/s
-for 2,048-token prompt processing, and 116.59 tok/s for 128-token generation
-across an RTX 3060 Ti, RTX 2080 SUPER, and RTX 3080.
-
-The consolidated v0.1.0 candidate ran a Qwen3.5 27B Q4_K_M dense model across
-an RTX 3060 Ti, RTX 2080 SUPER, and RTX 3080. Five-run averages were 660.60
-tok/s for 512-token prompt processing, 666.03 tok/s for 2,048-token prompt
-processing, and 26.78 tok/s for 128-token generation. A live 65,536-context
-server also retained more than its declared 1 GiB reserve on every GPU.
-
-The earlier GPT-OSS 120B F16 expert-streaming record remains available: about
-139–141 tok/s warm prefill and 11.5 tok/s short-context decode on the same CPU
-class and NVMe storage. These are machine- and configuration-specific
-engineering records, not universal performance promises. See
-[reference benchmarks](ESE_BENCHMARKS.md) for exact commands, model hash,
-hardware, repetition statistics, cold/warm behavior, and ablations.
-
-Kimi Linear 48B-A3B MXFP4_MOE now runs through ESE's hybrid KDA/MLA and
-sidecar-cache path. On the reference RTX 3060 Ti + RTX 3080 pair, a 65,536-token
-context allocation and deterministic 32-token decode reached 9.29 tok/s with a
-`4,22` layer split and 2 GiB expert cache per device. This was a short-prompt
-decode test, not evidence of a fully populated 64K prompt; exact results and
-the tested command are in the benchmark document.
-
+See [Reference benchmarks](ESE_BENCHMARKS.md) and [Reproducible launch demonstrations](LAUNCH_DEMO.md) for complete measured tables.

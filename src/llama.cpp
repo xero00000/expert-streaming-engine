@@ -2094,6 +2094,25 @@ llama_context::~llama_context() {
         gpu_expert_cache.destroy_fn(gpu_expert_cache.handle);
         gpu_expert_cache.handle = nullptr;
     }
+    std::vector<int> pooled_devs;
+    for (auto & lt : gpu_expert_cache.layers) {
+        if (lt.weight_buf) {
+            if (lt.device >= 0 && std::find(pooled_devs.begin(), pooled_devs.end(), lt.device) == pooled_devs.end()) {
+                pooled_devs.push_back(lt.device);
+            }
+            ggml_backend_buffer_free(lt.weight_buf);
+            lt.weight_buf = nullptr;
+        }
+        if (lt.weight_ctx) {
+            ggml_free(lt.weight_ctx);
+            lt.weight_ctx = nullptr;
+        }
+    }
+#ifdef GGML_USE_CUDA
+    for (int dev : pooled_devs) {
+        ggml_backend_cuda_mempool_set_hold(dev, false);
+    }
+#endif
     for (ggml_backend_buffer_t buf : gpu_expert_cache.bufs) {
         if (buf) ggml_backend_buffer_free(buf);
     }
@@ -3523,6 +3542,8 @@ static bool llama_kv_cache_init(
         std::vector<size_t> slot_strides((size_t) n_cuda_dev, 0);
         std::vector<size_t> aligned_max_k((size_t) n_cuda_dev, 0);
         uint64_t actual_staging_vram = 0;
+        cache.stream.stage_devs.assign((size_t) n_cuda_dev, {});
+        cache.stream.stage_reclaimed = false;
 
         for (int d = 0; d < n_cuda_dev; ++d) {
             if (stream_n_slots[(size_t) d] <= 0) continue;
@@ -3537,7 +3558,7 @@ static bool llama_kv_cache_init(
                 return false;
             }
             ggml_backend_buffer_clear(sbuf, 0);
-            cache.bufs.push_back(sbuf);
+            cache.stream.stage_devs[(size_t) d] = { d, total_b, stride, ak, sbuf };
             stage_bufs[(size_t) d]    = sbuf;
             slot_strides[(size_t) d]  = stride;
             aligned_max_k[(size_t) d] = ak;
@@ -10310,6 +10331,450 @@ static bool llama_refresh_compute_budgets(llama_context & lctx) {
     return llama_host_refresh_graph_budget(lctx);
 }
 
+#ifdef GGML_USE_CUDA
+static bool llama_flash_kv_will_use_gpu_sparse(const llama_context & lctx, const llama_batch & u_batch) {
+    const auto & kv = lctx.kv_self;
+    if (u_batch.n_tokens != 1 || !kv.stream.active || kv.stream.gpu_sparse == nullptr || kv.stream.sparse == nullptr) {
+        return false;
+    }
+    if (lctx.model.hparams.f_max_alibi_bias != 0.0f || lctx.cparams.n_seq_max != 1) {
+        return false;
+    }
+    if (lctx.model.arch == LLM_ARCH_QWEN4EXP) {
+        const auto layout = llama_qwen4exp_attention_layout(lctx, u_batch);
+        if (layout.size() != 1 || !layout[0].identity_order || layout[0].query_count != 1) {
+            return false;
+        }
+    }
+    bool any_streamed = false;
+    const int n_layer = (int) lctx.model.hparams.n_layer;
+    for (int il = 0; il < n_layer; ++il) {
+        if (!kv.is_streamed(il)) continue;
+        any_streamed = true;
+        if (!kv.has_gpu_sparse(il) || lctx.model.hparams.swa_layers[il] != 0) {
+            return false;
+        }
+    }
+    if (!any_streamed) {
+        return false;
+    }
+    const uint32_t ptoks = kv.stream.sparse->page_tokens();
+    const uint32_t topk  = kv.stream.sparse->default_top_k_pages();
+    const uint32_t poolk = kv.stream.sparse_pool_pages >= topk ? kv.stream.sparse_pool_pages : topk;
+    if (topk < 3u || kv.head >= kv.cells.size()) {
+        return false;
+    }
+    const uint32_t tpages = (kv.head / ptoks) + 1u;
+    if (tpages <= poolk) {
+        return false;
+    }
+    const uint32_t pad = llama_kv_cache::get_padding(lctx.cparams.flash_attn);
+    const int32_t compact_n_kv = (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad);
+    if (compact_n_kv >= (int32_t) kv.n) {
+        return false;
+    }
+    const auto & cur_cell = kv.cells[kv.head];
+    if (cur_cell.is_empty() || cur_cell.seq_id.size() != 1) {
+        return false;
+    }
+    const llama_seq_id seq0 = *cur_cell.seq_id.begin();
+    const llama_pos q_pos = cur_cell.pos;
+    for (uint32_t r = 0; r < kv.head; ++r) {
+        const auto & c = kv.cells[r];
+        if (c.is_empty() || c.pos < 0 || c.pos > q_pos || !c.has_seq_id(seq0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t llama_flash_kv_reclaim_staging(llama_kv_cache & kv) {
+    if (!kv.stream.active || kv.stream.stage_reclaimed || kv.stream.stage_devs.empty()) {
+        return 0;
+    }
+    size_t freed = 0;
+    for (auto & sd : kv.stream.stage_devs) {
+        if (sd.buf != nullptr) {
+            freed += ggml_backend_buffer_get_size(sd.buf);
+            ggml_backend_buffer_free(sd.buf);
+            sd.buf = nullptr;
+        }
+    }
+    for (size_t il = 0; il < kv.stream.k_l.size(); ++il) {
+        if (kv.stream.k_l[il]) {
+            kv.stream.k_l[il]->buffer = nullptr;
+            kv.stream.k_l[il]->data   = nullptr;
+        }
+        if (il < kv.stream.v_l.size() && kv.stream.v_l[il]) {
+            kv.stream.v_l[il]->buffer = nullptr;
+            kv.stream.v_l[il]->data   = nullptr;
+        }
+    }
+    kv.stream.stage_reclaimed = true;
+    return freed;
+}
+
+static bool llama_flash_kv_restore_staging(llama_kv_cache & kv) {
+    if (!kv.stream.active || !kv.stream.stage_reclaimed) {
+        return true;
+    }
+    for (auto & sd : kv.stream.stage_devs) {
+        if (sd.device < 0 || sd.total_bytes == 0) continue;
+        ggml_backend_buffer_t sbuf = ggml_backend_buft_alloc_buffer(
+                ggml_backend_cuda_buffer_type(sd.device), sd.total_bytes);
+        if (!sbuf) {
+            LLAMA_LOG_ERROR("%s: failed to restore %.2f MiB FlashKV VRAM staging buffer on CUDA%d\n",
+                    __func__, sd.total_bytes / (1024.0 * 1024.0), sd.device);
+            return false;
+        }
+        ggml_backend_buffer_clear(sbuf, 0);
+        sd.buf = sbuf;
+    }
+    for (size_t il = 0; il < kv.stream.k_l.size(); ++il) {
+        if (!kv.is_streamed((int) il)) continue;
+        const int d    = kv.stream.layer_device[il];
+        const int slot = kv.stream.layer_slot[il];
+        if (d < 0 || (size_t) d >= kv.stream.stage_devs.size() || !kv.stream.stage_devs[(size_t) d].buf) {
+            continue;
+        }
+        const auto & sd = kv.stream.stage_devs[(size_t) d];
+        char * base      = (char *) ggml_backend_buffer_get_base(sd.buf);
+        char * slot_base = base + (size_t) slot * sd.slot_stride;
+        if (kv.stream.k_l[il]) {
+            kv.stream.k_l[il]->buffer = sd.buf;
+            kv.stream.k_l[il]->data   = slot_base;
+        }
+        if (il < kv.stream.v_l.size() && kv.stream.v_l[il]) {
+            kv.stream.v_l[il]->buffer = sd.buf;
+            kv.stream.v_l[il]->data   = slot_base + sd.aligned_max_k;
+        }
+    }
+    kv.stream.stage_reclaimed = false;
+    return true;
+}
+
+static bool llama_gpu_expert_cache_resize_layer_host(llama_context & lctx, int32_t il, uint32_t target_slots) {
+    auto & gec = lctx.gpu_expert_cache;
+    if (!gec.active || !gec.handle || il < 0 || (size_t) il >= gec.layers.size()) {
+        return false;
+    }
+    auto & lt = gec.layers[(size_t) il];
+    if (lt.device < 0 || lt.n_slots == target_slots) {
+        return true;
+    }
+    if (target_slots < lt.n_expert_used || target_slots > lt.n_expert) {
+        return false;
+    }
+
+    const bool fused_ug = (lt.orig_up_gate != nullptr);
+    const size_t n_tensors = fused_ug ? 4u : 5u;
+    ggml_init_params gp = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors + 2048u,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * new_ctx = ggml_init(gp);
+    if (!new_ctx) {
+        return false;
+    }
+
+    ggml_tensor * new_ug   = nullptr;
+    ggml_tensor * new_up   = nullptr;
+    ggml_tensor * new_gate = nullptr;
+    if (fused_ug) {
+        new_ug = ggml_new_tensor_3d(new_ctx, lt.orig_up_gate->type,
+                lt.orig_up_gate->ne[0], lt.orig_up_gate->ne[1], (int64_t) target_slots);
+        ggml_format_name(new_ug, "gec_up_gate.%d", il);
+    } else {
+        new_up = ggml_new_tensor_3d(new_ctx, lt.orig_up->type,
+                lt.orig_up->ne[0], lt.orig_up->ne[1], (int64_t) target_slots);
+        ggml_format_name(new_up, "gec_up.%d", il);
+        new_gate = ggml_new_tensor_3d(new_ctx, lt.orig_gate->type,
+                lt.orig_gate->ne[0], lt.orig_gate->ne[1], (int64_t) target_slots);
+        ggml_format_name(new_gate, "gec_gate.%d", il);
+    }
+    ggml_tensor * new_down = ggml_new_tensor_3d(new_ctx, lt.orig_down->type,
+            lt.orig_down->ne[0], lt.orig_down->ne[1], (int64_t) target_slots);
+    ggml_format_name(new_down, "gec_down.%d", il);
+
+    ggml_backend_buffer_t new_buf = ggml_backend_cuda_alloc_ctx_tensors_pooled(new_ctx, lt.device);
+    if (!new_buf) {
+        ggml_free(new_ctx);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    ggml_gpu_expert_layer_desc nd = {};
+    nd.layer_idx     = il;
+    nd.device        = lt.device;
+    nd.n_expert      = lt.n_expert;
+    nd.n_expert_used = lt.n_expert_used;
+    nd.n_slots       = target_slots;
+    nd.d_remap_ids   = reinterpret_cast<int32_t *>(lt.vram_remap_ids->data);
+    if (fused_ug) {
+        nd.n_components   = 2u;
+        nd.host_data[0]   = lt.orig_up_gate->data;
+        nd.vram_data[0]   = new_ug->data;
+        nd.slice_bytes[0] = lt.orig_up_gate->nb[2];
+        nd.host_data[1]   = lt.orig_down->data;
+        nd.vram_data[1]   = new_down->data;
+        nd.slice_bytes[1] = lt.orig_down->nb[2];
+    } else {
+        nd.n_components   = 3u;
+        nd.host_data[0]   = lt.orig_up->data;
+        nd.vram_data[0]   = new_up->data;
+        nd.slice_bytes[0] = lt.orig_up->nb[2];
+        nd.host_data[1]   = lt.orig_gate->data;
+        nd.vram_data[1]   = new_gate->data;
+        nd.slice_bytes[1] = lt.orig_gate->nb[2];
+        nd.host_data[2]   = lt.orig_down->data;
+        nd.vram_data[2]   = new_down->data;
+        nd.slice_bytes[2] = lt.orig_down->nb[2];
+    }
+
+    if (!ggml_backend_cuda_gpu_expert_cache_resize_layer(gec.handle, &nd)) {
+        ggml_backend_buffer_free(new_buf);
+        ggml_free(new_ctx);
+        return false;
+    }
+
+    const uint64_t old_bytes = lt.weight_buf ? (uint64_t) ggml_backend_buffer_get_size(lt.weight_buf) : 0u;
+    const uint64_t new_bytes = (uint64_t) ggml_backend_buffer_get_size(new_buf);
+    const uint32_t old_slots = lt.n_slots;
+
+    if (lt.weight_buf) ggml_backend_buffer_free(lt.weight_buf);
+    if (lt.weight_ctx) ggml_free(lt.weight_ctx);
+
+    lt.weight_ctx   = new_ctx;
+    lt.weight_buf   = new_buf;
+    lt.vram_up_gate = new_ug;
+    lt.vram_up      = new_up;
+    lt.vram_gate    = new_gate;
+    lt.vram_down    = new_down;
+    lt.n_slots      = target_slots;
+
+    if (gec.vram_weight_bytes >= old_bytes) {
+        gec.vram_weight_bytes -= old_bytes;
+    }
+    gec.vram_weight_bytes += new_bytes;
+    gec.total_slots = gec.total_slots - old_slots + target_slots;
+    return true;
+}
+
+// ESE v0.9.0: Reclaim idle prefill VRAM (large compute buffers, prefill CUDA scratch pool,
+// and idle FlashKV dense staging buffers during Phase 6B sparse decode) and expand per-layer
+// GPU expert caches via fast rolling VRAM->VRAM D2D copies (~5-8 ms total, 0 PCIe bytes).
+static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, const llama_batch & u_batch) {
+    static const bool disabled = []() {
+        const char * e = std::getenv("ESE_EXPERT_GPU_NO_RECLAIM");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    auto & gec = lctx.gpu_expert_cache;
+    if (disabled || !gec.active || gec.decode_reclaimed || !gec.handle || lctx.cparams.warmup) {
+        return;
+    }
+
+    // Check if any layer has room to grow (skip on 100%-resident multi-GPU setups).
+    std::map<int32_t, std::vector<int32_t>> exp_by_dev;
+    for (size_t il = 0; il < gec.layers.size(); ++il) {
+        const auto & lt = gec.layers[il];
+        if (lt.device >= 0 && lt.n_slots < lt.n_expert) {
+            exp_by_dev[lt.device].push_back((int32_t) il);
+        }
+    }
+    if (exp_by_dev.empty()) {
+        return;
+    }
+
+    const bool will_sparse = llama_flash_kv_will_use_gpu_sparse(lctx, u_batch);
+    size_t compute_vram = 0;
+    for (ggml_backend_t b : lctx.backends) {
+        if (ggml_backend_is_cuda(b)) {
+            compute_vram += ggml_backend_sched_get_buffer_size(lctx.sched, b);
+        }
+    }
+    size_t stage_vram = 0;
+    if (will_sparse && !lctx.kv_self.stream.stage_reclaimed) {
+        for (const auto & sd : lctx.kv_self.stream.stage_devs) {
+            if (sd.buf != nullptr) {
+                stage_vram += ggml_backend_buffer_get_size(sd.buf);
+            }
+        }
+    }
+    // Only reclaim if there is meaningful prefill/staging VRAM to recover (>= 160 MiB).
+    if (compute_vram + stage_vram < 160ULL * 1024ULL * 1024ULL) {
+        return;
+    }
+
+    const int64_t t0_us = ggml_time_us();
+    lctx.prev.reset();
+    lctx.prev_mtp.reset();
+    ggml_backend_sched_release_compute_buffers(lctx.sched);
+
+    size_t pool_freed = 0;
+    for (ggml_backend_t b : lctx.backends) {
+        if (ggml_backend_is_cuda(b)) {
+            pool_freed += ggml_backend_cuda_trim_pool(b);
+        }
+    }
+    size_t stage_freed = will_sparse ? llama_flash_kv_reclaim_staging(lctx.kv_self) : 0u;
+
+    const uint32_t old_total_slots = gec.total_slots;
+    const uint64_t old_weight_bytes = gec.vram_weight_bytes;
+    uint32_t min_slots = UINT32_MAX, max_slots = 0;
+
+    for (auto & kv : exp_by_dev) {
+        const int dev = kv.first;
+        const auto & layers_d = kv.second;
+
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_cuda_get_device_memory(dev, &free_b, &total_b);
+
+        size_t cur_dev_weight_bytes = 0;
+        size_t max_layer_base_bytes = 0;
+        for (const auto & lt : gec.layers) {
+            if (lt.device == dev && lt.weight_buf) {
+                const size_t lb = ggml_backend_buffer_get_size(lt.weight_buf);
+                cur_dev_weight_bytes += lb;
+                if (lb > max_layer_base_bytes) max_layer_base_bytes = lb;
+            }
+        }
+
+        // Single-token decode needs far less compute/pool VRAM than ub=256..512 prefill:
+        // keep 384 MiB safety floor (or user reserve) + 512 MiB decode compute, CUDA Graph,
+        // and speculative journal headroom.
+        const size_t base_floor = std::max<size_t>(
+                (size_t) lctx.cparams.expert_vram_reserve_bytes,
+                384ULL * 1024ULL * 1024ULL);
+        const size_t decode_reserve = std::max<size_t>(
+                base_floor + 512ULL * 1024ULL * 1024ULL,
+                max_layer_base_bytes + 512ULL * 1024ULL * 1024ULL);
+        const size_t extra_vram = free_b > decode_reserve ? (free_b - decode_reserve) : 0u;
+        const size_t cap_rem = (size_t) lctx.cparams.expert_vram_cache_bytes > cur_dev_weight_bytes
+                ? ((size_t) lctx.cparams.expert_vram_cache_bytes - cur_dev_weight_bytes) : 0u;
+        const size_t usable_extra = std::min<size_t>(extra_vram, cap_rem);
+        if (usable_extra < 32ULL * 1024ULL * 1024ULL) {
+            continue;
+        }
+
+        // Distribute reclaimed VRAM evenly (+1 slot round-robin) across expandable layers on `dev`.
+        std::vector<uint32_t> targets(layers_d.size());
+        for (size_t i = 0; i < layers_d.size(); ++i) {
+            targets[i] = gec.layers[(size_t) layers_d[i]].n_slots;
+        }
+        size_t planned_extra = 0;
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            for (size_t i = 0; i < layers_d.size(); ++i) {
+                const auto & lt = gec.layers[(size_t) layers_d[i]];
+                if (targets[i] < lt.n_expert && planned_extra + lt.bytes_per_slot <= usable_extra) {
+                    targets[i]++;
+                    planned_extra += lt.bytes_per_slot;
+                    grew = true;
+                }
+            }
+        }
+
+        // Rolling per-layer D2D resize using stream-ordered CUDA mempool reuse:
+        // peak extra VRAM is only 1 single layer (~140-240 MiB) and all layers reuse mapped
+        // physical pages in ~15-25 ms total without kernel page-table teardown!
+        ggml_backend_cuda_mempool_set_hold(dev, true);
+        for (size_t i = 0; i < layers_d.size(); ++i) {
+            const int32_t il = layers_d[i];
+            if (targets[i] > gec.layers[(size_t) il].n_slots) {
+                if (!llama_gpu_expert_cache_resize_layer_host(lctx, il, targets[i])) {
+                    break; // gracefully stop growing on this device if fragmented
+                }
+            }
+        }
+        ggml_backend_cuda_mempool_set_hold(dev, false);
+    }
+
+    for (const auto & lt : gec.layers) {
+        if (lt.device >= 0) {
+            min_slots = std::min(min_slots, lt.n_slots);
+            max_slots = std::max(max_slots, lt.n_slots);
+        }
+    }
+
+    gec.decode_reclaimed = true;
+    (void) llama_refresh_compute_budgets(lctx);
+
+    const double elapsed_ms = (double) (ggml_time_us() - t0_us) / 1000.0;
+    const double added_mib  = gec.vram_weight_bytes > old_weight_bytes
+            ? (double) (gec.vram_weight_bytes - old_weight_bytes) / (1024.0 * 1024.0) : 0.0;
+    if (gec.total_slots > old_total_slots || stage_freed > 0) {
+        LLAMA_LOG_INFO("%s: reclaimed idle prefill VRAM (compute=%.1f + pool=%.1f + flashkv_stage=%.1f MiB) "
+                "-> expanded GPU expert cache %u -> %u slots [%u-%u/layer] (+%.1f MiB VRAM, 0 PCIe) in %.1f ms\n",
+                __func__,
+                compute_vram / (1024.0 * 1024.0),
+                pool_freed / (1024.0 * 1024.0),
+                stage_freed / (1024.0 * 1024.0),
+                old_total_slots, gec.total_slots, min_slots, max_slots, added_mib, elapsed_ms);
+    }
+}
+
+static bool llama_gpu_expert_cache_restore_for_prefill(llama_context & lctx) {
+    auto & gec = lctx.gpu_expert_cache;
+    if (!gec.decode_reclaimed) {
+        return true;
+    }
+    const int64_t t0_us = ggml_time_us();
+    lctx.prev.reset();
+    lctx.prev_mtp.reset();
+    ggml_backend_sched_release_compute_buffers(lctx.sched);
+    for (ggml_backend_t b : lctx.backends) {
+        if (ggml_backend_is_cuda(b)) {
+            (void) ggml_backend_cuda_trim_pool(b);
+        }
+    }
+
+    std::vector<int> shrink_devs;
+    for (const auto & lt : gec.layers) {
+        if (lt.device >= 0 && lt.n_slots != lt.base_n_slots &&
+            std::find(shrink_devs.begin(), shrink_devs.end(), lt.device) == shrink_devs.end()) {
+            shrink_devs.push_back(lt.device);
+        }
+    }
+    for (int dev : shrink_devs) {
+        ggml_backend_cuda_mempool_set_hold(dev, true);
+    }
+    const uint32_t old_total_slots = gec.total_slots;
+    bool shrink_ok = true;
+    for (size_t il = 0; il < gec.layers.size(); ++il) {
+        auto & lt = gec.layers[il];
+        if (lt.device >= 0 && lt.n_slots != lt.base_n_slots) {
+            if (!llama_gpu_expert_cache_resize_layer_host(lctx, (int32_t) il, lt.base_n_slots)) {
+                LLAMA_LOG_ERROR("%s: failed to shrink layer %zu expert cache %u -> %u slots\n",
+                        __func__, il, lt.n_slots, lt.base_n_slots);
+                shrink_ok = false;
+                break;
+            }
+        }
+    }
+    for (int dev : shrink_devs) {
+        ggml_backend_cuda_mempool_set_hold(dev, false);
+    }
+    if (!shrink_ok) {
+        return false;
+    }
+
+    if (lctx.kv_self.stream.stage_reclaimed) {
+        if (!llama_flash_kv_restore_staging(lctx.kv_self)) {
+            return false;
+        }
+    }
+    gec.decode_reclaimed = false;
+    (void) llama_refresh_compute_budgets(lctx);
+
+    const double elapsed_ms = (double) (ggml_time_us() - t0_us) / 1000.0;
+    LLAMA_LOG_INFO("%s: restored prefill VRAM layout (GPU expert cache %u -> %u slots) in %.1f ms\n",
+            __func__, old_total_slots, gec.total_slots, elapsed_ms);
+    return true;
+}
+#endif
+
 static ggml_status llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
@@ -10907,6 +11372,26 @@ static int llama_decode_internal(
         // CPU-MoE scheduling policy and enable the bounded VRAM cache only for
         // a true single-token decode API call.
         llama_set_expert_decode_policy(lctx, n_tokens_all == 1);
+#ifdef GGML_USE_CUDA
+        if (lctx.gpu_expert_cache.active && !cparams.warmup && cparams.mtp_op_type == MTP_OP_NONE) {
+            if (n_tokens_all == 1) {
+                if (lctx.gpu_expert_cache.decode_reclaimed) {
+                    if (lctx.kv_self.stream.stage_reclaimed && !llama_flash_kv_will_use_gpu_sparse(lctx, u_batch)) {
+                        if (!llama_gpu_expert_cache_restore_for_prefill(lctx)) {
+                            return GGML_STATUS_ALLOC_FAILED;
+                        }
+                    }
+                } else {
+                    llama_gpu_expert_cache_reclaim_for_decode(lctx, u_batch);
+                }
+            } else if (lctx.gpu_expert_cache.decode_reclaimed &&
+                    (n_tokens_all > GGML_GPU_EXPERT_MAX_BATCH || lctx.kv_self.stream.stage_reclaimed)) {
+                if (!llama_gpu_expert_cache_restore_for_prefill(lctx)) {
+                    return GGML_STATUS_ALLOC_FAILED;
+                }
+            }
+        }
+#endif
         ggml_cgraph * gf = nullptr;
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         const uint64_t state_hash      = model_state_hash(lctx);
@@ -14212,9 +14697,12 @@ static struct llama_context * llama_init_from_model(
                             for (auto & kv : sel_by_dev) {
                                 const int dev = kv.first;
                                 const auto & list = kv.second;
-                                const size_t n_tensors_dev = list.size() * 5u + 4u;
+                                // Permanent per-device metadata context holds fixed-address vram_remap_ids
+                                // and optional vram_down_s (< 100 KiB), while each layer's weight tensors
+                                // live in its own per-layer buffer for fast rolling VRAM->VRAM live resize!
+                                const size_t n_meta_tensors_dev = list.size() * 2u + 4u;
                                 ggml_init_params gp = {
-                                    /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors_dev + 4096u,
+                                    /*.mem_size   =*/ ggml_tensor_overhead() * n_meta_tensors_dev + 4096u,
                                     /*.mem_buffer =*/ nullptr,
                                     /*.no_alloc   =*/ true,
                                 };
@@ -14227,35 +14715,59 @@ static struct llama_context * llama_init_from_model(
 
                                 for (const auto & c : list) {
                                     auto & lt = gec.layers[(size_t) c.il];
-                                    lt.device        = dev;
-                                    lt.n_slots       = c.n_slots;
-                                    lt.n_expert      = c.n_expert;
-                                    lt.n_expert_used = c.n_expert_used;
-                                    lt.backend       = dev_backends[(size_t) dev];
-                                    lt.orig_up_gate  = c.up_gate;
-                                    lt.orig_up       = c.up;
-                                    lt.orig_gate     = c.gate;
-                                    lt.orig_down     = c.down;
-                                    lt.orig_down_s   = c.down_s;
+                                    lt.device         = dev;
+                                    lt.n_slots        = c.n_slots;
+                                    lt.base_n_slots   = c.n_slots;
+                                    lt.n_expert       = c.n_expert;
+                                    lt.n_expert_used  = c.n_expert_used;
+                                    lt.bytes_per_slot = c.bytes_per_slot;
+                                    lt.backend        = dev_backends[(size_t) dev];
+                                    lt.orig_up_gate   = c.up_gate;
+                                    lt.orig_up        = c.up;
+                                    lt.orig_gate      = c.gate;
+                                    lt.orig_down      = c.down;
+                                    lt.orig_down_s    = c.down_s;
 
-                                    if (c.fused_up_gate) {
-                                        lt.vram_up_gate = ggml_new_tensor_3d(gctx, c.up_gate->type, c.up_gate->ne[0], c.up_gate->ne[1], (int64_t) c.n_slots);
-                                        ggml_format_name(lt.vram_up_gate, "gec_up_gate.%d", c.il);
-                                    } else {
-                                        lt.vram_up = ggml_new_tensor_3d(gctx, c.up->type, c.up->ne[0], c.up->ne[1], (int64_t) c.n_slots);
-                                        ggml_format_name(lt.vram_up, "gec_up.%d", c.il);
-                                        lt.vram_gate = ggml_new_tensor_3d(gctx, c.gate->type, c.gate->ne[0], c.gate->ne[1], (int64_t) c.n_slots);
-                                        ggml_format_name(lt.vram_gate, "gec_gate.%d", c.il);
-                                    }
-                                    lt.vram_down = ggml_new_tensor_3d(gctx, c.down->type, c.down->ne[0], c.down->ne[1], (int64_t) c.n_slots);
-                                    ggml_format_name(lt.vram_down, "gec_down.%d", c.il);
                                     if (c.down_s != nullptr) {
                                         lt.vram_down_s = ggml_dup_tensor(gctx, c.down_s);
                                         ggml_format_name(lt.vram_down_s, "gec_down_s.%d", c.il);
                                     }
                                     lt.vram_remap_ids = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, (int64_t) c.n_expert_used, GGML_GPU_EXPERT_MAX_BATCH);
                                     ggml_format_name(lt.vram_remap_ids, "gec_remap.%d", c.il);
+
+                                    const size_t n_wt = c.fused_up_gate ? 4u : 5u;
+                                    ggml_init_params wp = {
+                                        /*.mem_size   =*/ ggml_tensor_overhead() * n_wt + 2048u,
+                                        /*.mem_buffer =*/ nullptr,
+                                        /*.no_alloc   =*/ true,
+                                    };
+                                    lt.weight_ctx = ggml_init(wp);
+                                    if (!lt.weight_ctx) {
+                                        alloc_ok = false;
+                                        break;
+                                    }
+                                    if (c.fused_up_gate) {
+                                        lt.vram_up_gate = ggml_new_tensor_3d(lt.weight_ctx, c.up_gate->type, c.up_gate->ne[0], c.up_gate->ne[1], (int64_t) c.n_slots);
+                                        ggml_format_name(lt.vram_up_gate, "gec_up_gate.%d", c.il);
+                                    } else {
+                                        lt.vram_up = ggml_new_tensor_3d(lt.weight_ctx, c.up->type, c.up->ne[0], c.up->ne[1], (int64_t) c.n_slots);
+                                        ggml_format_name(lt.vram_up, "gec_up.%d", c.il);
+                                        lt.vram_gate = ggml_new_tensor_3d(lt.weight_ctx, c.gate->type, c.gate->ne[0], c.gate->ne[1], (int64_t) c.n_slots);
+                                        ggml_format_name(lt.vram_gate, "gec_gate.%d", c.il);
+                                    }
+                                    lt.vram_down = ggml_new_tensor_3d(lt.weight_ctx, c.down->type, c.down->ne[0], c.down->ne[1], (int64_t) c.n_slots);
+                                    ggml_format_name(lt.vram_down, "gec_down.%d", c.il);
+
+                                    lt.weight_buf = ggml_backend_cuda_alloc_ctx_tensors_pooled(lt.weight_ctx, dev);
+                                    if (!lt.weight_buf) {
+                                        alloc_ok = false;
+                                        break;
+                                    }
+                                    ggml_backend_buffer_set_usage(lt.weight_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                                    gec.vram_weight_bytes += (uint64_t) ggml_backend_buffer_get_size(lt.weight_buf);
                                 }
+                                ggml_backend_cuda_mempool_set_hold(dev, false);
+                                if (!alloc_ok) break;
 
                                 ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(
                                         gctx, ggml_backend_cuda_buffer_type(dev));
@@ -14332,11 +14844,12 @@ static struct llama_context * llama_init_from_model(
                                             descs.data(), (int) descs.size(), ge_policy, min_hot_obs)
                                     : nullptr;
                             if (ge_handle != nullptr) {
-                                gec.handle          = ge_handle;
-                                gec.destroy_fn      = ggml_backend_cuda_gpu_expert_cache_destroy;
-                                gec.n_active_layers = (uint32_t) descs.size();
-                                gec.total_slots     = total_slots;
-                                gec.active          = true;
+                                gec.handle           = ge_handle;
+                                gec.destroy_fn       = ggml_backend_cuda_gpu_expert_cache_destroy;
+                                gec.n_active_layers  = (uint32_t) descs.size();
+                                gec.total_slots      = total_slots;
+                                gec.base_total_slots = total_slots;
+                                gec.active           = true;
 
                                 // Disable redundant host-driven sched active expert cache.
                                 ggml_backend_sched_set_expert_cache_capacity(
@@ -14365,6 +14878,16 @@ static struct llama_context * llama_init_from_model(
                                         (int) cparams.fused_mmad);
                             } else {
                                 // Clean rollback -> host-driven sched active expert cache stays active.
+                                for (auto & lt : gec.layers) {
+                                    if (lt.weight_buf) {
+                                        ggml_backend_buffer_free(lt.weight_buf);
+                                        lt.weight_buf = nullptr;
+                                    }
+                                    if (lt.weight_ctx) {
+                                        ggml_free(lt.weight_ctx);
+                                        lt.weight_ctx = nullptr;
+                                    }
+                                }
                                 for (ggml_backend_buffer_t buf : gec.bufs) {
                                     if (buf) ggml_backend_buffer_free(buf);
                                 }
@@ -14505,16 +15028,37 @@ void llama_free(struct llama_context * ctx) {
             const double miss_mib = est.miss_bytes / (1024.0 * 1024.0);
             const double miss_mib_per_tok = (est.n_layers > 0 && est.steps > 0)
                 ? (miss_mib * (double) est.n_layers / (double) est.steps) : 0.0;
-            LLAMA_LOG_INFO("%s: GPU-resident expert cache stats (%s): steps=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64
-                    " (hit_rate=%.1f%%, evictions=%" PRIu64 ", seeded=%" PRIu64 ", miss_dma=%.1f MiB total, %.1f MiB/tok; "
-                    "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB)\n",
-                    __func__,
-                    est.policy == GGML_GPU_EXPERT_POLICY_SLRU ? "slru" : "lru",
-                    est.steps, est.hits, est.misses, hit_pct, est.evictions,
-                    est.seeded_experts, miss_mib, miss_mib_per_tok,
-                    est.prefill_chunks,
-                    est.prefill_stream_bytes / (1024.0 * 1024.0),
-                    est.prefill_resident_saved_bytes / (1024.0 * 1024.0));
+            const char * no_lfu_env = std::getenv("ESE_EXPERT_GPU_CACHE_NO_LFU");
+            const bool lfu_on = !(no_lfu_env != nullptr && std::strcmp(no_lfu_env, "1") == 0);
+            const char * policy_name = est.policy == GGML_GPU_EXPERT_POLICY_SLRU
+                ? (lfu_on ? "lfu-slru" : "slru") : "lru";
+            if (est.prefetch_issued > 0) {
+                const uint64_t raw_hits = est.hits >= est.prefetch_hits ? (est.hits - est.prefetch_hits) : 0;
+                const double raw_hit_pct = total_lookups > 0 ? (100.0 * (double) raw_hits / (double) total_lookups) : 0.0;
+                const double pf_prec = 100.0 * (double) est.prefetch_hits / (double) est.prefetch_issued;
+                const double pf_mib = est.prefetch_bytes / (1024.0 * 1024.0);
+                LLAMA_LOG_INFO("%s: GPU-resident expert cache stats (%s): steps=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64
+                        " (zero_stall_hit=%.1f%%, raw_hit=%.1f%%, pf_hits=%" PRIu64 "/%" PRIu64 " [%.1f%% prec], evictions=%" PRIu64 ", seeded=%" PRIu64
+                        ", miss_dma=%.1f MiB [%.1f MiB/tok] + pf_dma=%.1f MiB; "
+                        "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB)\n",
+                        __func__, policy_name,
+                        est.steps, est.hits, est.misses, hit_pct, raw_hit_pct,
+                        est.prefetch_hits, est.prefetch_issued, pf_prec,
+                        est.evictions, est.seeded_experts, miss_mib, miss_mib_per_tok, pf_mib,
+                        est.prefill_chunks,
+                        est.prefill_stream_bytes / (1024.0 * 1024.0),
+                        est.prefill_resident_saved_bytes / (1024.0 * 1024.0));
+            } else {
+                LLAMA_LOG_INFO("%s: GPU-resident expert cache stats (%s): steps=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64
+                        " (hit_rate=%.1f%%, evictions=%" PRIu64 ", seeded=%" PRIu64 ", miss_dma=%.1f MiB total, %.1f MiB/tok; "
+                        "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB)\n",
+                        __func__, policy_name,
+                        est.steps, est.hits, est.misses, hit_pct, est.evictions,
+                        est.seeded_experts, miss_mib, miss_mib_per_tok,
+                        est.prefill_chunks,
+                        est.prefill_stream_bytes / (1024.0 * 1024.0),
+                        est.prefill_resident_saved_bytes / (1024.0 * 1024.0));
+            }
         }
     }
     if (ctx && ctx->kv_self.stream.gpu_sparse) {

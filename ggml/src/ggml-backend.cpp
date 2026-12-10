@@ -7325,6 +7325,21 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return ggml_backend_sched_reserve_prepared(sched);
 }
 
+void ggml_backend_sched_release_compute_buffers(ggml_backend_sched_t sched) {
+    if (!sched) {
+        return;
+    }
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset(sched);
+    for (int i = 0; i < sched->n_backends; ++i) {
+        if (sched->input_memory_bufs[i]) {
+            ggml_backend_buffer_free(sched->input_memory_bufs[i]);
+            sched->input_memory_bufs[i] = nullptr;
+        }
+    }
+    ggml_gallocr_release_buffers(sched->galloc);
+}
+
 static bool ggml_sched_prepare_graph(ggml_backend_sched_t sched) try {
     for (auto & item : sched->own_cpy   ) item = false;
     for (auto & item : sched->needs_sync) item = true;

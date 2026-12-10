@@ -1,70 +1,56 @@
 # What can my PC run?
 
-Start with the PC you have. The complete model file does not always need to fit
-in your GPU’s memory: supported sparse models can keep a bounded set of expert
-weights in RAM/VRAM and read others from SSD. That saves resident weight memory;
-it can also increase latency. Dense models do not gain the same expert-streaming
-advantage.
+You do not need every weight of a large Mixture-of-Experts (MoE) model — or every token of a 128K–1M KV cache — to fit permanently inside GPU VRAM.
 
-## Check your hardware before downloading
+ESE combines three memory tiers so consumer PCs can run far bigger models and longer contexts than static VRAM placement allows:
 
-Run `ese doctor` (Windows: `ese.exe doctor`) to see available RAM and GPUs. Use
-available memory, not just the installed capacity: the desktop and other apps
-already consume some. Make sure the SSD can hold **every model shard**, plus
-room for downloads and normal system use.
+1. **GPU-Resident Zero-Sync MoE Expert Streaming** — keeps dense layers + an adaptive GPU VRAM cache of hot experts on the GPU inside CUDA Graphs, streaming cold misses from UVA-pinned system RAM at line rate (PCIe 4.0 x16 ≈ 23 GB/s) and double-buffering GPU prefill over the same VRAM slab.
+2. **ESE FlashKV Phase 6B** — stores full long-context KV history in pinned RAM (or NVMe via `--flash-kv-host-mib`), maintains a compact GPU-resident sparse page cache (~2K–4K active tokens/layer selected via Q8 min/max descriptors), and optionally persists 4 KiB-aligned `io_uring O_DIRECT` NVMe prefix caches (`--flash-kv-dir`).
+3. **Bounded RAM / SSD Expert Streaming** — when a huge MoE model exceeds even system RAM, `--defer-experts` + `--expert-ram-cache-mib` streams experts on demand from NVMe without blowing out host memory.
 
-In Studio’s Model hub, recommendations are memory-fit estimates. A model being
-selectable or estimated to fit does not mean its 64K workload has been tested.
+Dense (non-MoE) models benefit from **FlashKV** (long contexts that would otherwise OOM VRAM), `--swa-compress`, universal GPU argmax, and speculative decoding, though they do not use expert streaming.
 
-## Choose the runtime
+## Check your hardware first
 
-| Your PC | Package | What to check |
+Run `ese doctor` (Windows: `ese.exe doctor`) to inspect free RAM and NVIDIA GPUs. Always budget from **available** memory — your OS desktop, browser, and other apps already consume VRAM and RAM. Make sure your SSD has space for **every model shard** plus normal free-space margin.
+
+## Practical hardware tiers
+
+| Your PC | Recommended package | What fits well |
 | --- | --- | --- |
-| CPU-only machine | Linux `cpu`, or the Windows installer with its separate CPU runtime | Model architecture, available RAM, SSD read speed and measured CPU throughput |
-| NVIDIA gaming GPU with limited VRAM | Linux `cuda`, or the Windows installer | NVIDIA driver, free VRAM, host RAM and SSD; use an exact tested profile when available |
-| Larger NVIDIA GPU or several GPUs | CUDA runtime | Per-card headroom and the actual selected devices; adding VRAM does not guarantee proportional speed |
+| **CPU-only PC** (16–64 GB RAM) | Linux `_cpu` or Windows installer (auto CPU runtime) | Small-to-medium dense models (3B–14B Q4) and small active-parameter MoE models (`-cmoe`) bounded by RAM bandwidth |
+| **Single 8–10 GB NVIDIA GPU** + 32–48 GB RAM (e.g., RTX 3060 Ti / 3070 / 3080) | Linux `_cuda` or Windows installer | Dense 7B–14B resident; **26B–35B MoE** (`Gemma-4-26B-A4B`, `Qwen3/Qwen4-35B-A3B`) via GPU-resident expert cache + FlashKV from **4K up to 1M context** |
+| **Single 12–24 GB NVIDIA GPU** + 32–64 GB RAM | Linux `_cuda` or Windows installer | Dense 14B–32B resident (plus 128K–256K+ via FlashKV); 35B–70B+ MoE with very high expert VRAM cache hit rates |
+| **Multi-GPU heterogeneous rig** (e.g., mixed 8–10 GB Turing/Ampere cards) | Linux `_cuda` | 26B–35B models 100% VRAM-resident or 48B–120B+ MoE models split across GPUs with per-device expert caches and FlashKV (even across slow PCIe x1/x4 risers) |
 
-AMD/Intel accelerator execution is not qualified by this release’s hardware
-checks. Linux CPU operation remains an option on those PCs.
+*Platform limits:* Linux CPU and Linux NVIDIA CUDA (`sm_75` Turing and `sm_86` Ampere verified) are qualified end-to-end. Windows installation, CPU fallback, and signed NSIS updates pass locally; physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified.
 
-## Inspect a 64K plan
+## Inspect a plan before launching
 
-After downloading a supported GGUF, inspect it without starting the model:
+Check exact memory budgets without loading weights:
 
 ```bash
 ese plan /models/model.gguf --context 65536
 ```
 
-For split GGUFs, keep all correctly named shards together. Pass one shard and
-ESE validates the complete set. Check the selected policy, context, KV type,
-RAM expert cache, GPU cache and device list before launching.
+For split GGUFs, keep all shards (`-00001-of-0000N.gguf`) in the same folder and pass the first shard. Review the selected policy (`resident`, `hybrid`, `cache`, or `stream`), KV type, expert VRAM/RAM budgets, and device split before starting.
 
-`resident` uses ordinary model placement when it fits. `cache` retains expert
-weights within RAM/VRAM budgets. `stream` defers expert weights to storage.
-These are implementation choices, not speed ratings. A lower-bit model may
-consume fewer bytes but produce different answers; record the exact quant.
+## Separate a capacity setting from a measured workload
 
-## Separate a limit from a measured result
+Requesting `-c 131072` only allocates capacity. To verify real long-context performance on your PC, measure:
 
-A context setting of 65,536 means capacity was requested. To demonstrate a useful
-64K workload, record the actual prompt-token count, generation after that fill,
-time to first token, sustained speed and a retrieval check at several depths.
-Longer context also needs cache/workspace memory and can slow attention.
+- actual filled prompt tokens and wall-clock **time to first token (TTFT)**;
+- sustained decode throughput (`tok/s`) after filling the context;
+- retrieval accuracy (for example needle-in-a-haystack or multi-needle checks across prompt depths);
+- separate host RSS and GPU VRAM peaks.
 
-A RAM-cache setting is not total process RAM. Read peak RSS, the OS/cgroup memory
-measurement and GPU process memory separately. A benchmark on a 48 GiB host
-with a 16 GiB process limit is a constrained test; it is not a physical 16 GiB
-PC test, and shared page-cache effects must be disclosed.
+## Verified configurations
 
-## Tested configurations
-
-| Configuration | Completed verification | Limit |
+| Configuration | Measured evidence | Scope & limits |
 | --- | --- | --- |
-| Linux CPU AppImage/DEB/RPM | Loader/launcher, driverless small-model API and cache controls; Ubuntu/Fedora package installation | Small generated test model; no large-model CPU speed claim |
-| Linux CUDA AppImage/DEB/RPM | Native dependencies, small-model API/cache controls, NVIDIA GPU identity and package installation | Exact recorded controls; no universal model or filled-64K claim |
-| Windows MSI/NSIS | Actual installation, CPU fallback, runtime identities and short reference-output checks; signed NSIS installed-update checks | No Authenticode signatures; physical Windows GPU inference is deferred and unqualified |
-| New low-memory flagship | Pending | Publish the exact model and hardware row only after actual filled-64K and sustained checks pass |
+| **Single 10 GB RTX 3080** (`CUDA_VISIBLE_DEVICES=2`, 46 GiB RAM, Ryzen 9 5950X) | `Qwen4-35B-A3B IQ3_XXS` (`14 GiB` + `11.5 GiB` Engram): **109.92–113.9 tok/s** at 4K, **91.21–97.5 tok/s** at 60K, **82.09–94.74 tok/s** at 120K, **64.06 tok/s** (`f16` KV) / **66.72 tok/s** (`q4_0` KV) at 250K, **44.53 tok/s** at 509K, **26.16 tok/s** at **1M (1,007,088 tokens)** — 100% NIAH recall 60K→1M + **100% 32K RULER** (`MK-NIAH`, `MQ-NIAH`, `VT-4hop`, `AGG-Freq`). `Gemma-4-26B IQ4_XS`: **96.60 tok/s** at 4K, **82.05–88.24 tok/s** at 120K (NIAH PASS). | Linux CUDA (`sm_86`, PCIe 4.0 x16); requires sufficient host RAM (~20–32 GiB) for UVA-pinned experts + FlashKV host pages unless NVMe swap (`--flash-kv-host-mib`) is enabled |
+| **3-GPU Heterogeneous Rig** (RTX 3060 Ti x4 + RTX 2080 SUPER x1 + RTX 3080 x16) | `Gemma-4-26B` 20K–200K (`108.25 → 87.94 tok/s`, NIAH PASS), `Qwen3.8-27B Q4_K_M` 60K–120K (`25.89 → 24.51 tok/s`, full `f16` KV), `Qwen4-35B` 250K (`65.53 tok/s`, 4.03× All-VRAM). | Linux CUDA (`sm_75` + `sm_86`); Ada/Blackwell GPUs are not locally hardware-tested |
+| **Linux CPU packages** (AppImage / DEB / RPM) | Launcher, driverless API/chat, bounded cache controls, and Ubuntu 24.04 / Fedora 44 package installs verified. | Small-model functional verification; large-model CPU throughput varies with DDR bandwidth |
+| **Windows x64 installers** (NSIS / MSI) | Installation, CPU fallback, reference output parity, and signed NSIS updates verified locally. | Unsigned Authenticode (separate updater signature); physical Windows NVIDIA inference remains unqualified |
 
-See the [launch demo](LAUNCH_DEMO.md) for the reproducible flagship record,
-[installation](install.md) for package choices, and
-[reference benchmarks](ESE_BENCHMARKS.md) for historical measurements.
+See [Reference benchmarks](ESE_BENCHMARKS.md), [Reproducible launch demo](LAUNCH_DEMO.md), [Profiles and tuning](ESE_PROFILES.md), and [Installation](install.md).

@@ -3,22 +3,22 @@
 ESE Studio gives you a model library, local chat and measured configuration
 sweeps. Each package includes the matching ESE launcher and native server.
 
-These instructions describe **v0.8.0**. All six Linux packages and both Windows
+These instructions describe **v0.9.0**. All six Linux packages and both Windows
 installers pass their recorded local software checks. AppImage and NSIS updater
 signatures verify. Physical Windows NVIDIA inference is deferred and remains
-unqualified. The [v0.8.0 candidate release notes](releases/v0.8.0.md)
+unqualified. The [v0.9.0 candidate release notes](releases/v0.9.0.md)
 retain the verified scope, hashes and limits.
 
 Download the package and checksums for the same version from the
-[versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v0.8.0).
+[versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v0.9.0).
 
 ## Pick the package for your PC
 
 | System | Download | Requirements |
 | --- | --- | --- |
-| Linux, CPU-only | `ESE-Studio_0.8.0_linux-x86_64_cpu.AppImage`, `.deb` or `.rpm` | x86_64, Python 3.10+, system OpenMP and a graphical session for Studio |
+| Linux, CPU-only | `ESE-Studio_0.9.0_linux-x86_64_cpu.AppImage`, `.deb` or `.rpm` | x86_64, Python 3.10+, system OpenMP and a graphical session for Studio |
 | Linux, NVIDIA GPU | The same filename with `_cuda` instead of `_cpu` | Compatible NVIDIA driver; CUDA toolkit not required to run the package |
-| Windows | `ESE-Studio_0.8.0_windows-x64-setup.exe` or `ESE-Studio_0.8.0_windows-x64.msi` | x64 Windows; NVIDIA driver for CUDA, or automatic selection of the separate CPU runtime |
+| Windows | `ESE-Studio_0.9.0_windows-x64-setup.exe` or `ESE-Studio_0.9.0_windows-x64.msi` | x64 Windows; NVIDIA driver for CUDA, or automatic selection of the separate CPU runtime |
 
 Windows packages include both runtimes. Python, CMake, MSVC and the CUDA toolkit
 are not required to run the installed Windows application.
@@ -39,16 +39,16 @@ The AppImage is convenient for trying Studio without a system-wide install:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS
-chmod +x ESE-Studio_0.8.0_linux-x86_64_cpu.AppImage
-./ESE-Studio_0.8.0_linux-x86_64_cpu.AppImage
+chmod +x ESE-Studio_0.9.0_linux-x86_64_cpu.AppImage
+./ESE-Studio_0.9.0_linux-x86_64_cpu.AppImage
 ```
 
 Replace `_cpu` with `_cuda` for NVIDIA acceleration. For package-manager
 integration use either:
 
 ```bash
-sudo apt install ./ESE-Studio_0.8.0_linux-x86_64_cpu.deb
-sudo dnf install ./ESE-Studio_0.8.0_linux-x86_64_cpu.rpm
+sudo apt install ./ESE-Studio_0.9.0_linux-x86_64_cpu.deb
+sudo dnf install ./ESE-Studio_0.9.0_linux-x86_64_cpu.rpm
 ```
 
 DEB/RPM packages declare Python/OpenMP dependencies. AppImage users provide
@@ -61,7 +61,7 @@ are not established by those installation checks.
 In PowerShell, compare the hash with the matching line in `SHA256SUMS`:
 
 ```powershell
-Get-FileHash .\ESE-Studio_0.8.0_windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ESE-Studio_0.9.0_windows-x64-setup.exe -Algorithm SHA256
 ```
 
 Run the setup EXE (recommended) or MSI after verifying its hash. Both actual

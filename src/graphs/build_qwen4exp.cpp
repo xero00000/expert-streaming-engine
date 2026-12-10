@@ -244,6 +244,54 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 hidden_size, stream_count, hparams.f_norm_rms_eps);
         cb(attn_gr.mixed_input, "qwen4exp_attn_input", il);
 
+        // ESE v0.9.0: Pre-attention cross-layer lookahead router for GPU-resident expert prefetch.
+        // Computes predicted routing logits from the pre-attention residual stream so predicted
+        // cache misses can stream over PCIe concurrently with DeltaNet / FlashKV Attention!
+        if (!is_mtp && n_tokens == 1 && lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
+            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
+            lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
+            lctx.gpu_expert_cache.layers[(size_t) il].n_slots >= (uint32_t) n_expert_used &&
+            lctx.gpu_expert_cache.layers[(size_t) il].n_slots < (uint32_t) n_expert &&
+            layer.ffn_gate_inp != nullptr &&
+            layer.ffn_gate_inp->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(layer.ffn_gate_inp->buffer) &&
+            layer.qwen4exp_hc_ffn_norm != nullptr &&
+            layer.qwen4exp_hc_ffn_down != nullptr &&
+            layer.qwen4exp_hc_ffn_up != nullptr) {
+            static const bool lookahead_enabled = []() {
+                const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
+            if (lookahead_enabled) {
+                static const bool full_gr = []() {
+                    const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_FULL_GR");
+                    return e != nullptr && std::strcmp(e, "1") == 0;
+                }();
+                ggml_tensor * pred_in = attn_gr.mixed_input;
+                if (full_gr) {
+                    const auto pred_gr = qwen4exp_build_gated_residual(ctx0, hidden,
+                            layer.qwen4exp_hc_ffn_norm, layer.qwen4exp_hc_ffn_down,
+                            layer.qwen4exp_hc_ffn_up, nullptr,
+                            hidden_size, stream_count, hparams.f_norm_rms_eps);
+                    pred_in = pred_gr.mixed_input;
+                }
+                ggml_tensor * pred_logits = llm_build_lora_mm(
+                        lctx, ctx0, layer.ffn_gate_inp, pred_in);
+                ggml_build_forward_expand(gf, pred_logits);
+                ggml_gpu_expert_step pf_step = {};
+                pf_step.cache            = lctx.gpu_expert_cache.handle;
+                pf_step.layer_idx        = il;
+                pf_step.device           = lctx.gpu_expert_cache.layers[(size_t) il].device;
+                pf_step.n_expert_used    = (uint32_t) n_expert_used;
+                pf_step.n_tokens         = 1u;
+                pf_step.mode             = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
+                pf_step.ids_tensor       = pred_logits;
+                pf_step.route_ready_node = pred_logits;
+                lctx.gpu_expert_steps.push_back(pf_step);
+            }
+        }
+
         ggml_tensor * block_output = nullptr;
         if (hparams.is_recurrent(il)) {
             block_output = delta->build_qwen4exp_attn_linear(

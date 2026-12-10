@@ -1,82 +1,63 @@
 # Your first local AI conversation
 
-ESE Studio is the desktop app. ESE is the engine that loads and runs the model.
-A model is the downloaded AI you will talk to. You choose the model; Studio
-helps you find it, launch it and start a conversation.
+**ESE Studio** is the desktop app. **ESE** (Expert Streaming Engine) is the native inference engine that loads and runs your model across your NVIDIA GPU(s), system RAM, and NVMe SSD.
+
+You choose the model; Studio helps you find one that fits your hardware, launch it, and chat locally with full privacy.
 
 ## 1. Install the right package
 
-Open the [releases page](https://github.com/xero00000/expert-streaming-engine/releases)
-and choose v0.2.1 for these instructions. Older releases have their own
-instructions and verified scope.
+Open the [latest release page](https://github.com/xero00000/expert-streaming-engine/releases/latest) and follow the [installation guide](install.md) for your operating system:
 
-Follow the [installation guide](install.md) for your system. Linux has separate
-CPU and NVIDIA CUDA packages. Windows installers contain both runtimes and can
-select the CPU runtime when NVIDIA hardware is unavailable. Physical Windows
-GPU inference remains unqualified for the current release.
+- **Linux (NVIDIA GPU):** download the `_cuda` AppImage, DEB, or RPM package. The CUDA runtime libraries are bundled; only a compatible NVIDIA driver is required.
+- **Linux (CPU-only):** download the `_cpu` AppImage, DEB, or RPM package.
+- **Windows x64:** download the Setup EXE (recommended) or MSI installer. Both include the CUDA and CPU runtimes, falling back to CPU when NVIDIA hardware is unavailable. *(Physical Windows GPU inference remains unqualified for the current release.)*
 
-Download the checksum file for the same release and verify your package before
-running it. The installation guide includes the exact commands. Model files
-are downloaded separately and can be much larger than the app.
+Download `SHA256SUMS` from the same release and verify your package before running it. Model files (GGUFs) are downloaded separately.
 
-## 2. Find a model your PC can try
+## 2. Find a model your PC can run
 
-Open **ESE Studio**. The optional **Help improve ESE** sharing choice starts off;
-you can leave it off and continue.
+Open **ESE Studio**. The optional **Help improve ESE** benchmark-sharing switch starts off; you can leave it off and continue.
 
-Already have model files? In **Models**, choose **Add model folder** and select
-their folder. Otherwise, open **Model hub** to search Hugging Face for GGUF
-models and choose a download folder. Use a model whose architecture ESE supports
-and begin with a smaller file that fits your available memory.
+- **Already have GGUF files?** In **Models**, click **Add model folder** and point Studio at your directory.
+- **Need a model?** Open **Model hub** to search Hugging Face for GGUF models and choose a download folder.
 
-A **GGUF** is a model file. You may see several versions of one model: a
-**quantization** is a version that uses a different amount of memory, which can
-also change answer quality. Studio groups these choices and estimates their
-memory fit. A recommendation is an estimate, not a speed or quality guarantee.
+A **GGUF** is a single-file (or split-shard) model format, usually offered in several **quantizations** (`Q4_K_M`, `IQ4_XS`, `IQ3_XXS`, `Q8_0`, etc.) that trade file size for fidelity. Studio reads your hardware via `ese doctor` and labels each quant as **Resident** (fits in VRAM), **Hybrid / Cache** (streams routed MoE experts from RAM into a GPU VRAM cache), or **Streamed** (streams from SSD/RAM).
 
-Keep every part of a split model in the same folder. Leave space for the full
-download, temporary files and your normal computer use. If Studio marks a model
-**Validation gated**, choose another supported model for your first launch.
+> **Tip:** With **GPU-Resident MoE Expert Streaming** and **FlashKV**, a single 8–10 GB NVIDIA GPU paired with 32–48 GB system RAM can comfortably run 26B–35B sparse MoE models (such as Gemma-4-26B-A4B or Qwen3/Qwen4-35B-A3B) even at long context lengths (64K–1M tokens).
+
+Keep every shard of a split model (`-00001-of-00002.gguf`, etc.) in the same folder.
 
 [Check what your PC can run →](WHAT_CAN_MY_PC_RUN.md)
 
 ## 3. Launch it and say hello
 
-In **Models**, select your model and review **Inspect plan**. The plan shows
-how ESE intends to use memory; it does not run a benchmark. Start with a modest
-context size — the amount of conversation the model can keep in view — and
-increase it after checking that your normal workload runs well.
+In **Models**, select your model and review **Inspect plan**. The plan shows the exact memory layout ESE will use (GPU VRAM, RAM cache, KV cache, and context size) before launching anything.
 
-Choose **Start model** and wait for the server to become ready. Open **Chat**
-and send a short prompt, for example:
+Start with a moderate context size (for example `8192` or `32768`), then scale up to `65536`–`131072+` (with FlashKV streaming enabled for long contexts) once you confirm normal replies work well.
+
+Click **Start model** and wait for the server to become ready. Open **Chat** and send a test prompt, for example:
 
 > Explain how a rainbow forms in three simple sentences.
 
-The answer is generated by the model running on your computer. You can stop a
-reply, regenerate it and clear the conversation. The Chat screen keeps its
-history on your device.
+The answer is generated completely locally on your computer. You can stop a reply, regenerate it, or clear the conversation; chat history stays on your device.
 
-## Make the next launch easier
+## 4. Tune for your hardware
 
-Once your first conversation works, explore **Config sweeper**. Its Quick mode
-tries real launches and measures candidate settings; it can still take time
-with a large model. Review the measured results and save a verified profile
-for future launches. A preview describes planned tests, while a verified
-result records a completed trial.
+Once your first conversation works, try **Config sweeper**:
 
-For more controls, read the [Studio guide](../studio/README.md). For terminal
-commands and APIs, use the [engineering guide](ENGINEERING_GUIDE.md).
+- **Quick / Standard / Exhaustive sweeps** launch the real `llama-server`, verify stability and throughput, and let you promote the winning settings into a saved profile with one click.
+- A **preview** shows planned trials; a **verified result** records actual measured tokens/sec on your machine.
 
-## If something gets in the way
+For CLI flags (`--expert-vram-cache-mib`, `--flash-kv-stream`, `--flash-kv-sparse`, `--flash-kv-dir`, `--swa-compress`, `--spec-type`), see [Profiles and tuning](ESE_PROFILES.md) and the [Engineering guide](ENGINEERING_GUIDE.md). For desktop app details, read the [Studio guide](../studio/README.md).
+
+## Troubleshooting
 
 | What you see | What to try |
 | --- | --- |
-| No models in the library | Add the folder containing your GGUF files; check that all download parts are complete |
-| A model marked Validation gated | Use a supported model; experimental production gates remain in place |
-| Not enough memory | Close other GPU-heavy apps, select a smaller model file or lower context, then inspect the plan again |
-| Slow replies | Check model size, available RAM, SSD activity and actual GPU use; streaming trades memory for data movement |
-| A package is missing from a release | Check that the instructions match the published version; use the package list for that exact version |
+| No models in the library | Add the folder containing your `.gguf` files and verify all split shards are present and completely downloaded |
+| Not enough memory / OOM | Close other GPU-heavy apps, lower context size, enable FlashKV streaming (`--flash-kv-stream --flash-kv-sparse`), or choose a smaller quant |
+| Slow long-context replies | Enable FlashKV sparse streaming (`--flash-kv-stream --flash-kv-sparse`) and `--swa-compress` on sliding-window models like Gemma-4; avoid `-nkvo` host KV fallback |
+| Slow MoE replies | Ensure GPU-resident expert caching is active (`-cmoe --expert-vram-cache-mib N` on CUDA) rather than pure CPU-only MoE |
+| Missing release package | Verify you are viewing the matching version on the [releases page](https://github.com/xero00000/expert-streaming-engine/releases) |
 
-Model searches/downloads use Hugging Face and update checks use GitHub. Chat
-uses the local ESE endpoint. Any external agent apps you add have their own
-network behavior. Benchmark sharing is optional and off by default.
+Model searches/downloads contact Hugging Face and update checks contact GitHub. Chat connects only to your local ESE server. Benchmark sharing is optional and off by default.

@@ -11,6 +11,30 @@ void ggml_cuda_gpu_expert_prepare(
         const ggml_gpu_expert_step & step,
         cudaStream_t compute_stream);
 
+// Asynchronous decode resolve + overlapped UVA miss gather (100% CUDA Graph capturable):
+// Runs 1-warp `gpu_expert_resolve_kernel` on `compute_stream` immediately after `route_ready_node`
+// finishes (consuming `step.ids_tensor` before ggml_gallocr can reuse its buffer), then forks
+// ONLY the vectorized UVA miss gather onto `aux_stream` so misses overlap with weights/Shared/Dense FFN.
+void ggml_cuda_gpu_expert_prepare_decode_async(
+        const ggml_gpu_expert_step & step,
+        cudaStream_t compute_stream,
+        cudaStream_t aux_stream,
+        cudaEvent_t  route_event,
+        cudaEvent_t  done_event);
+
+// Pre-attention cross-layer speculative lookahead prefetch (100% CUDA Graph capturable):
+// Executes 1-warp Top-K prediction + Probation-only victim selection on `compute_stream`
+// immediately after `step.ids_tensor` (`pred_logits`, F32) finishes (before gallocr can
+// reuse `pred_logits`'s memory), then forks the vectorized UVA gather onto `aux_stream`
+// so predicted cache misses stream over PCIe concurrently with Attention / DeltaNet.
+// Returns true iff work was forked onto `aux_stream` (and `done_event` was recorded).
+bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
+        const ggml_gpu_expert_step & step,
+        cudaStream_t compute_stream,
+        cudaStream_t aux_stream,
+        cudaEvent_t  ready_event,
+        cudaEvent_t  done_event);
+
 // One-time handoff from GPU-streamed prefill to decode (runs OUTSIDE CUDA Graph capture!).
 // For any layer marked cache_dirty_from_prefill, adopts all already-resident VRAM slots
 // in < 1 us (0 PCIe bytes) or bulk-reseeds if ESE_EXPERT_GPU_PREFILL_RESEED=1.

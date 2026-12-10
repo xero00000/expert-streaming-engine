@@ -933,6 +933,32 @@ bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
     return ggml_gallocr_reserve_n(galloc, graph, NULL, NULL);
 }
 
+void ggml_gallocr_release_buffers(ggml_gallocr_t galloc) {
+    if (!galloc) {
+        return;
+    }
+    for (int i = 0; i < galloc->n_buffers; ++i) {
+        if (!galloc->buffers[i]) {
+            continue;
+        }
+        bool alias = false;
+        for (int j = 0; j < i; ++j) {
+            if (galloc->buffers[j] == galloc->buffers[i]) {
+                alias = true;
+                break;
+            }
+        }
+        if (!alias) {
+            ggml_backend_buffer_free(galloc->buffers[i]);
+            ggml_memory_budget_release(galloc->ledgers[i], galloc->charges[i]);
+        }
+        galloc->buffers[i] = NULL;
+        galloc->charges[i] = 0;
+    }
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
+}
+
 static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor * tensor, struct tensor_alloc * tensor_alloc) {
     int buffer_id = tensor_alloc->buffer_id;
     assert(tensor->data || tensor->view_src || ggml_backend_buffer_get_alloc_size(galloc->buffers[buffer_id], tensor) <= tensor_alloc->size_max);

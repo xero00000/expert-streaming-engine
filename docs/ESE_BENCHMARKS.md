@@ -1,242 +1,102 @@
 # ESE Reference Benchmarks
 
-These measurements are retained as engineering evidence for promoted settings. They are not normalized across projects and are not promises for other hardware.
+All measurements below are actual runs on recorded hardware and quantizations. They are engineering evidence for the exact configurations listed, not universal promises for other GPUs or quants.
 
-## v0.1.0 candidate: Qwen3.6 35B-A3B MoE
+---
 
-Measured on 2026-08-21 from commit `6c4d7d9db7eff21a1faa9a548486343743638b98`.
-ESE identified 40 blocks, 256 experts, and the `qwen35moe` architecture. The
-18,178,317,280-byte mixed-Q2K imatrix GGUF contains 34,660,610,688 total
-parameters with about 3B active parameters per token. The runtime reports its
-quantization class as `Q4_K - Medium`.
+## 1. Current Flagship Benchmarks (v0.9.0)
 
-| Component | Configuration |
-| --- | --- |
-| Model | Qwen3.6 35B-A3B mixed-Q2K imatrix GGUF |
-| Model SHA-256 | `9b9bdc97b9a4c84dfbd92a9dca78a2905f9181bbb49e0e2d4d1f26b30ff9438c` |
-| CPU / RAM | Ryzen 9 5950X, 16 cores / 32 threads; 46 GiB RAM |
-| GPUs | RTX 3060 Ti + RTX 2080 SUPER + RTX 3080; layer split `31/31/38` |
-| Driver / CUDA | NVIDIA 595.84; CUDA 13.2 build toolkit |
-| Model storage | ST4000VX016-3CV104 SATA, Btrfs |
-| Build | GCC/G++ 12.4, CUDA architectures `75;86`, ESE build 4817 |
+### Reference Test Rig
+- **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
+- **GPUs:** GPU 0: RTX 3060 Ti 8 GB (`sm_86`, PCIe x4, 2.8 GB/s) · GPU 1: RTX 2080 SUPER 8 GB (`sm_75`, PCIe x1, 0.75 GB/s) · GPU 2: RTX 3080 10 GB (`sm_86`, PCIe 4.0 x16, 23.4 GB/s)
+- **Software:** Linux x86_64, CUDA 13.2, greedy decode (`-fa on --temp 0 --seed 42 --ignore-eos`)
+- **Stock baseline:** Upstream `ik_llama.cpp` (`acb18b1da8`) compiled with identical CUDA flags on the same machine
 
-Command (the absolute model path is shortened to `$MODEL`):
+### Single 10 GB RTX 3080 (`CUDA_VISIBLE_DEVICES=2`) — `Qwen4-35B-A3B` 4K → 1M Context
 
-```bash
-CUDA_VISIBLE_DEVICES=0,1,2 ./llama-bench \
-  -m "$MODEL" -p 512,2048 -n 128 -b 1024 -ub 512 \
-  -ctk q8_0 -ctv q8_0 -t 8 -ngl 999 \
-  -sm layer -ts 31/31/38 -fa 1 -r 5 -w 1 -o json
-```
+Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`-streamed Engram table; 40 layers, 256 experts, top-8 active). Needle `EMERALD-9472-FALCON` placed at 50% prompt depth (up to **503,544 tokens deep** at 1M). For comparison, 3-GPU 26 GB All-VRAM runs 4K at **119.58 tok/s**. All 60K–1M rows match `-n 64` decode (`-n 128` at 4K; steady-state TG excludes the one-time `40–134 ms` post-prefill VRAM resize).
 
-All 40 layers were GPU-resident with fused MoE enabled. Five measured
-repetitions followed one warmup:
+| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v0.8.0 (TG / PP · TTFT) | **ESE v0.9.0 (TG / Steady · PP · TTFT)** | Expanded Slots / Hit | FlashKV Red. | NIAH |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **4K** (`-c 4096`, `-n 128`) | `f16` | OOM (`-ngl 999`) | 123.09 tok/s | **109.92** / **113.9 tok/s** | 5,197 / 92.5% | Resident | — |
+| **60K** (`59,368` / `-c 65536`) | `f16` | 40.39 tok/s | 98.38 / 992.48 (`59.8 s`) | **91.21** / **97.5** · **999.14 tok/s** (`59.4 s`) | 5,118 / 92.3% | 11,580× | **PASS** |
+| **60K** (`59,368` / `-c 65536`, `-ub 1024`) | `q4_0` | — | 104.42 / 1,426.17 (`41.6 s`) | **87.94** / **94.9** · **1,476.27 tok/s** (`40.2 s`) | 5,159 / 90.9% | 15,491× | **PASS** |
+| **120K** (`118,648` / `-c 131072`) | `f16` | 37.09 tok/s | 89.89 / 867.20 (`136.8 s`) | **82.09** / **87.2** · **807.09 tok/s** (`147.0 s`) *(94.74 @ `-n 256`)* | 4,874 / 90.5% *(92.8%)* | 19,554× | **PASS** |
+| **250K** (`254,488` / `-c 262144`) | `f16` | OOM (`f16`) | — | **64.06** / **70.3** · **615.09 tok/s** (`6.9 min`) | 4,766 / 88.3% | 36,444× | **PASS** |
+| **250K** (`254,488` / `-c 262144`) | `q4_0` | — | 65.61 / 659.05 (`6.4 min`) | **66.72** / **70.7** · **682.22 tok/s** (`6.2 min`) | 4,860 / 89.7% | 30,648× | **PASS** |
+| **509K** (`508,888` / `-c 524288`) | `q4_0` | 27.75 tok/s | 56.00 / 422.20 (`20.1 min`) | **44.53** / **47.0** · **407.96 tok/s** (`20.8 min`) | 4,141 / 83.1% | 82,127× | **PASS** |
+| **1M** (`1,007,088` / `-c 1048576`, `-ub 256`) | `q4_0` | OOM (`q4_0`) | 32.34 / 180.53 (`93.0 min`) | **26.16** / **27.7** · **182.88 tok/s** (`91.8 min`) | 2,710 / 77.3% | **105,467×** | **PASS** |
 
-| Workload | Mean | Median | Minimum | Std. dev. |
-| --- | ---: | ---: | ---: | ---: |
-| 512-token prompt processing | 1,504.41 tok/s | 1,612.46 tok/s | 1,063.13 tok/s | 246.75 |
-| 2,048-token prompt processing | 1,581.07 tok/s | 1,583.32 tok/s | 1,568.04 tok/s | 9.30 |
-| 128-token generation | 118.02 tok/s | 116.59 tok/s | 114.96 tok/s | 3.13 |
+### 32K RULER Long-Context Quality Validation (`Qwen4-35B-A3B`, Single RTX 3080)
 
-The first measured 512-token repetition was the low outlier; the other four
-were 1,607–1,623 tok/s. Startup from the external SATA model store is excluded
-from these steady-state measurements. `ese plan` selected `resident` because
-the 16.93 GiB file fit within the safe share of 24.22 GiB detected free VRAM.
+| Configuration (`-c 32768`, `~27.3K` tokens) | `MK-NIAH` | `MQ-NIAH` | `VT-4hop` | `AGG-Freq` | Overall Score | Avg PP | `MQ-NIAH` TG |
+| --- | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| **Dense VRAM `f16` KV** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,027.0 tok/s | 63.6 tok/s |
+| **Dense VRAM `q4_0` KV** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,067.3 tok/s | 70.8 tok/s |
+| **ESE FlashKV Phase 6B Sparse `f16`** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,065.1 tok/s | **90.1 tok/s** |
+| **ESE FlashKV Phase 6B Sparse `q4_0`** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,078.9 tok/s | **84.3 tok/s** |
 
-## v0.1.0 candidate: Qwen3.5 27B dense
+### Single 10 GB RTX 3080 — `Gemma-4-26B` & Speculative Decode (v0.9.0)
 
-Measured on 2026-08-21 from commit `6c4d7d9db7eff21a1faa9a548486343743638b98`
-(clean native sources; release-document changes did not affect the benchmark binary).
-This is a dense-model, all-GPU throughput baseline for the consolidated release,
-not an expert-streaming result.
+| Workload | Config | Result | Notes |
+| --- | --- | ---: | --- |
+| `Gemma-4-26B-A4B IQ4_XS` (`4K`) | `f16` KV, `--expert-vram-cache-mib 9000` | **96.60 tok/s** (`100.2` steady) | `+1,090.7 MiB` reclaimed (`1,323 → 1,678` slots, `90.9%` hit) |
+| `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 64`) | `120,931` tok, `f16` KV, `--swa-compress --flash-kv-sparse` | **76.80 tok/s** (`82.9` steady) | `+1,416.3 MiB` reclaimed (`1,322 → 1,783` slots, `89.9%` hit, **NIAH PASS**) |
+| `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 64`, Lookahead) | Same + `ESE_EXPERT_GPU_LOOKAHEAD=1` (`K=8, MAX=1`) | **82.05 tok/s** (`779.51` PP) | **`94.7%` zero-stall hit** (`90.5%` raw, `1,854` slots, **NIAH PASS**) |
+| `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 256`) | `120,931` tok, `f16` KV, `--swa-compress --flash-kv-sparse` | **88.24 tok/s TG / 787.77 PP** | `1,329 → 1,864` slots (`92.1%` hit), `99.9%` FlashKV hit, **NIAH PASS** |
+| `Qwen4-35B-A3B` Speculative (`4K`, v0.8.0) | `--spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4` | **225.15 tok/s** (`4.44 ms/tok`) | Multi-token GPU expert cache inside CUDA Graphs (`90.9%` hit) |
+| `Gemma-4-26B-A4B Q8_0` (`26.4 GiB`, v0.8.0) | Double-buffered GPU-streamed prefill | **646.94 tok/s PP** (`21.24 GB/s`) | `1.63×` CPU MoE prefill |
 
-| Component | Configuration |
-| --- | --- |
-| Model | Qwen3.5 27B Q4_K_M, 26,895,998,464 parameters, 16,536,406,016 bytes |
-| Model SHA-256 | `3445102e9cde5d562508642c100a2f5ac3368a5a3f748442811d7a95daee3bec` |
-| CPU / RAM | Ryzen 9 5950X, 16 cores / 32 threads; 46 GiB RAM |
-| GPU 0 | RTX 3060 Ti, 8 GiB, `sm_86` |
-| GPU 1 | RTX 2080 SUPER, 8 GiB, `sm_75` |
-| GPU 2 | RTX 3080, 10 GiB, `sm_86` |
-| Driver / CUDA | NVIDIA 595.84; CUDA 13.2 build toolkit |
-| Storage | WDC WDS100T2B0C-00PXH0 NVMe |
-| Build | GCC/G++ 12.4, CUDA architectures `75;86`, ESE build 4817 |
+### Multi-GPU Head-to-Head — FlashKV Phase 6 Sparse vs All-VRAM vs Host-KV (`-nkvo`) vs Stock `ik_llama.cpp`
 
-Command (the absolute model path is shortened to `$MODEL`):
+| Model & Prompt Context | Stock `ik_llama` All-VRAM | Stock / ESE `-nkvo` | ESE All-VRAM | **ESE Phase 6 Sparse** | Speedup | NIAH |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Gemma-4-26B IQ4_XS** · **20K** (`f16`) | 91.66 tok/s (`7,040 MiB`) | — | 101.68 tok/s (`940 MiB`\*) | **105.39 tok/s** (`804 MiB`\*) | **+15.0% vs stock** | **PASS** |
+| **Gemma-4-26B IQ4_XS** · **60K** (`f16`) | OOM (`14,080 MiB`) | 0.14 / 1.13 tok/s | 81.56 tok/s (`1,580 MiB`\*) | **108.25 tok/s** (`1,228 MiB`\*) | **+32.7% vs VRAM · 773× vs `-nkvo`** | **PASS** |
+| **Gemma-4-26B IQ4_XS** · **120K** (`f16`) | OOM (`28,160 MiB`) | TIMEOUT (>900s) | 58.30 tok/s (`2,860 MiB`\*) | **96.27 tok/s** (`2,076 MiB`\*) | **+65.1% vs VRAM** | **PASS** |
+| **Gemma-4-26B IQ4_XS** · **200K** (`f16`) | OOM (`56,320 MiB`) | — | OOM (`5,420 MiB`\*) | **87.94 tok/s** (`3,772 MiB`\*, `99.8%` hit) | **Runs where VRAM OOMs** | **PASS** |
+| **Qwen3.8-27B Q4_K_M** · **60K** (`f16`) | 22.11 tok/s (`4,246 MiB`) | — | 22.41 tok/s (`4,246 MiB`) | **25.89 tok/s** (`1,430 MiB`, `99.8%` hit) | **+17.1% vs stock** | **PASS** |
+| **Qwen3.8-27B Q4_K_M** · **120K** (`f16`) | OOM (`8,342 MiB`; `q4_0`: 16.37) | TIMEOUT (>900s) | OOM (`q4_0`: 16.61) | **24.51 tok/s** (`2,454 MiB` full `f16`) | **+49.7% vs stock `q4_0`** | **PASS** |
+| **Qwen4-35B IQ3_XXS** · **60K** (`f16`) | — | — | 48.14 tok/s (`1,503 MiB`) | **103.84 tok/s** (`607 MiB`, `99.8%` hit) | **2.16× vs VRAM** | **PASS** |
+| **Qwen4-35B IQ3_XXS** · **250K** (`f16`) | — | — | 16.27 tok/s (`5,823 MiB`) | **65.53 tok/s** (`1,999 MiB`, `99.6%` hit) | **4.03× vs VRAM** | **PASS** |
 
-```bash
-CUDA_VISIBLE_DEVICES=0,1,2 ./llama-bench \
-  -m "$MODEL" -p 512,2048 -n 128 -b 1024 -ub 512 \
-  -ctk q8_0 -ctv q8_0 -t 8 -ngl 999 \
-  -sm layer -ts 31/31/38 -fa 1 -r 5 -w 1 -o json
-```
+*\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Five measured repetitions followed one warmup:
+Full per-release logs and isolated microbenchmarks are in [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
-| Workload | Mean | Median | Minimum | Std. dev. |
-| --- | ---: | ---: | ---: | ---: |
-| 512-token prompt processing | 660.60 tok/s | 672.64 tok/s | 609.80 tok/s | 28.42 |
-| 2,048-token prompt processing | 666.03 tok/s | 666.75 tok/s | 663.65 tok/s | 1.58 |
-| 128-token generation | 26.78 tok/s | 26.74 tok/s | 26.72 tok/s | 0.08 |
+---
 
-### Live resource-controller check
+## 2. Historical Engineering Records (v0.1.0 – v0.2.x)
 
-The same model was started through `ese serve` with a 65,536-token context,
-one slot, F16 KV, all 66 layers on the GPUs, and an explicit 1 GiB reserve on
-each device. The native controller selected the same plan on repeated input,
-the server became ready in about 12 seconds, and `/props` plus `/metrics`
-reported the selected plan. After the model, 4 GiB KV cache, and compute buffers
-were allocated, `nvidia-smi` reported:
+Retained as reproducible historical baselines for the initial consolidation and disk-streaming milestones.
 
-| Device | VRAM used | VRAM free | Required reserve |
-| --- | ---: | ---: | ---: |
-| RTX 3060 Ti | 6,586 MiB | 1,257 MiB | 1,024 MiB |
-| RTX 2080 SUPER | 6,636 MiB | 1,151 MiB | 1,024 MiB |
-| RTX 3080 | 8,202 MiB | 1,673 MiB | 1,024 MiB |
+### Qwen3.6 35B-A3B MoE (v0.1.0, 3-GPU Resident)
+- Model: `Qwen3.6-35B-A3B` mixed-Q2K imatrix GGUF (16.93 GiB, SHA-256 `9b9bdc97b9a4c84dfbd92a9dca78a2905f9181bbb49e0e2d4d1f26b30ff9438c`), 3-GPU split `31/31/38`, `q8_0` KV, 5 repetitions.
+- Median results: **1,612.46 tok/s** (512 PP), **1,583.32 tok/s** (2,048 PP), **116.59 tok/s** (128 TG).
 
-This verifies the release controller's reserve invariant on the available
-Turing and Ampere hardware. It does not claim Ada-or-newer coverage.
+### Qwen3.5 27B Dense Q4_K_M (v0.1.0, 3-GPU Resident)
+- Model: `Qwen3.5-27B Q4_K_M` (15.40 GiB, SHA-256 `3445102e9cde5d562508642c100a2f5ac3368a5a3f748442811d7a95daee3bec`), 3-GPU split `31/31/38`, `q8_0` KV, 5 repetitions.
+- Median results: **672.64 tok/s** (512 PP), **666.75 tok/s** (2,048 PP), **26.74 tok/s** (128 TG).
 
-## GPT-OSS 120B F16
+### GPT-OSS 120B F16 (61 GiB Disk-Backed MoE Streaming)
+- Hardware: Dual Ampere (8 GB + 10 GB), Ryzen 9 5950X, 46 GiB DDR4, NVMe; 30 deferred CPU MoE + 6 GPU-resident MoE layers, `GGML_CUDA_NO_PINNED=1`, 64K `q8_0` KV.
+- Results: **139–141 tok/s** warm prefill (4.7K–22K), **11.5 tok/s** short-context decode, **8.9 tok/s** at 22K filled context, **13–16 s** deferred-mmap startup, 27K needle retrieval PASS.
 
-Reference machine:
+### Kimi Linear 48B-A3B MXFP4_MOE (25.3 GiB Hybrid KDA/MLA Sidecar Streaming)
+- Model: `Kimi-Linear-48B-A3B-Instruct.MXFP4_MOE.gguf` (SHA-256 `3c3a000f566e68dfccd7925e49cf16602be830b72aecf844c15b6ae840e72a04`), dual Ampere `4,22` split, 2 GiB expert VRAM cache/device, `-c 65536`.
+- Results: **9.29 tok/s** deterministic 32-token decode (`0` forced fallbacks, CPU/CUDA KDA parity within `4.47e-08`).
 
-| Component | Configuration |
-| --- | --- |
-| Model | GPT-OSS 120B F16 GGUF, about 61 GiB |
-| GPU | dual Ampere, about 8 GiB + 10 GiB |
-| CPU | Ryzen 9 5950X, 16 cores / 32 threads |
-| RAM | about 47 GiB usable DDR4 |
-| Storage | NVMe |
-| Main slot | 64K context, Q8 K/V |
-| Placement | 30 CPU/deferred MoE layers + 6 GPU-resident MoE layers |
+---
 
-Recorded promoted results:
-
-| Metric | Result |
-| --- | ---: |
-| Warm prefill, 4.7K–22K prompts | about 139–141 tok/s |
-| Short-context decode | about 11.5 tok/s |
-| Decode at about 22K filled context | about 8.9 tok/s |
-| Deferred-mmap startup | about 13–16 s |
-| Needle retrieval, 27K / 40% depth | pass |
-
-## Memory-path ablations
-
-Fixed 23-token prompt, 48-token deterministic decode:
-
-| Configuration | Startup | Decode |
-| --- | ---: | ---: |
-| All 36 MoE layers deferred, no prefetch | about 13 s | 1.31 tok/s |
-| Current-route `MADV_WILLNEED` | about 13 s | 4.04 tok/s |
-| 30 deferred + 6 GPU-resident MoE layers | about 13 s | 7.62 tok/s |
-| 28 CPU/deferred + 8 GPU-resident MoE layers | about 15 s | 9.41 tok/s |
-
-The cold/warm difference demonstrates why a bounded hot set matters:
-
-| Request | Decode | Observation |
-| --- | ---: | --- |
-| First five-token completion | 0.40 tok/s | cold expert pages |
-| Identical second request | 26.7 tok/s | warm page cache |
-
-A direct read of roughly 1.77 GiB of expert slices for one uncached token measured around 1.2 seconds on the reference NVMe. Pure per-token storage streaming without locality or prefetch is therefore not an interactive design.
-
-## Startup safeguard
-
-The promoted stream path sets:
-
-```text
-GGML_CUDA_NO_PINNED=1
-```
-
-On the reference host, allowing CUDA's pinned-buffer preference could turn CPU MoE into an approximately 58–59 GiB host allocation and increase readiness from roughly 13 seconds to roughly 505 seconds. Deferred paging only works as intended when the runtime does not recreate a whole-model pinned allocation.
-
-## Prefill sweep
-
-64K Q8 K/V, six GPU-resident MoE layers, warm 4,747-token prompt:
-
-| Batch / ubatch / batch threads | Prefill |
-| --- | ---: |
-| 128 / 64 / 8 | 57.8 tok/s |
-| 256 / 128 / 8 | 72.2 tok/s |
-| 512 / 256 / 8 | 85.8 tok/s |
-| 512 / 512 / 8 | 98.1 tok/s |
-| 512 / 256 / 16 | 115.5 tok/s |
-| 1024 / 512 / 16 | 120.1 tok/s |
-| 1024 / 512 / 32 | 139.0 tok/s |
-
-Forced PCIe GPU weight-streaming prefill measured about 23.6–38.4 tok/s on this host and was rejected in favor of CPU-MoE prefill.
-
-## KV sweep
-
-On the one-thousand-token fast slot, Q8 K/V improved the documented repeated workload average from roughly 11.96 tok/s with F16 K/V to roughly 12.81 tok/s, about a 7.1% gain. Q4 did not win that particular sweep.
-
-This result is one reason the unified launcher defaults to `q8_0` rather than assuming lower KV precision is always faster.
-
-## v2 candidate: Kimi Linear 48B-A3B
-
-This gate used `Kimi-Linear-48B-A3B-Instruct.MXFP4_MOE.gguf` (SHA-256
-`3c3a000f566e68dfccd7925e49cf16602be830b72aecf844c15b6ae840e72a04`), a
-27-layer, 49.123B-parameter model with 20 KDA layers, seven MLA layers, 256
-experts, and top-8 routing. The file contains 610 tensors and is 25.331 GiB.
-
-The tested host had 46 GiB RAM, an RTX 3060 Ti 8 GiB (`sm_86`), RTX 2080 SUPER
-8 GiB (`sm_75`), and RTX 3080 10 GiB (`sm_86`). The promoted short-prompt
-decode profile intentionally used only the two Ampere GPUs:
-
-```bash
-GGML_CUDA_NO_PINNED=1 CUDA_VISIBLE_DEVICES=0,2 llama-cli \
-  -m Kimi-Linear-48B-A3B-Instruct.MXFP4_MOE.gguf \
-  -c 65536 -b 128 -ub 32 -ngl 99 -sm layer -ts 4,22 \
-  -cmoe --defer-experts \
-  --expert-ram-cache-mib 8192 \
-  --expert-vram-cache-mib 2048 \
-  --expert-vram-reserve-mib 768 \
-  --expert-storage-backend pread --expert-sidecar-only \
-  --expert-cache-min-observations 1 \
-  --no-warmup --temp 0 --seed 1234 -n 32 \
-  -p 'The capital of France is'
-```
-
-| Measurement | Result |
-| --- | ---: |
-| Context allocated | 65,536 tokens |
-| Five-token prompt processing | 4.69 tok/s |
-| 32-token generation | 9.29 tok/s |
-| Expert-cache slots | 570 per GPU |
-| Aggregate cache hits / misses | 3,229 / 3,219 |
-| Forced fallbacks / rejected admissions | 0 / 0 |
-
-The generated continuation was deterministic across repeated runs:
-`The capital of France is Paris. The capital of Italy is Rome. The capital of
-Germany is Berlin.` Both runs had SHA-256
-`f9af01b0e54b872d6cb619331565f86e5986288164f76dfac0f309996f6dd196`.
-CPU and CUDA KDA unit outputs agreed within `4.47035e-08` on all three GPUs,
-and ESE's first token matched the independent upstream reference output.
-
-This is a 64K allocation and short-prompt decode gate, not a fully populated
-64K prompt benchmark. KDA prefill still uses the correctness-first sequential
-kernel; improving long-prompt KDA throughput remains separate performance
-work. Increasing the cache from the former accidental 64-slot limit eliminated
-short-run evictions, while the 32-token workload exercises sustained bounded
-eviction and sidecar reload behavior.
-
-## Benchmark acceptance template
+## 3. Benchmark Acceptance Checklist
 
 New performance claims should record:
-
-- exact commit and dirty state;
-- model SHA or exact source revision;
-- quantization and shard layout;
-- CPU, RAM, storage, GPU, driver, and interconnect;
-- complete command and relevant environment;
-- cold and warm status;
-- context fill and generated-token count;
-- prompt-processing and decode separately;
-- median plus low tail across repeated prompts;
-- model output or parity evidence;
-- peak RAM and per-device VRAM;
-- cache hits, misses, evictions, and bytes read;
-- whether the intended native path was proven active.
-
-Lossless engine changes require parity evidence. Lossy KV changes additionally require KLD, perplexity, and task-quality comparisons against an F16 reference.
+- exact commit and clean/dirty state;
+- exact model quant and shard layout;
+- CPU, RAM, GPU(s), VRAM, driver, and PCIe link width;
+- full command and environment variables;
+- matched KV precision and decode length (`-n`) against every baseline;
+- separate prompt processing (`PP tok/s` + exact wall-clock TTFT) and decode (`TG tok/s`);
+- quality / retrieval validation (NIAH, RULER, perplexity, or bit-exact parity);
+- separate raw cache hit rate vs speculative prefetch hit rate when lookahead is active;
+- explicit OOM / timeout failures where baselines cannot run.

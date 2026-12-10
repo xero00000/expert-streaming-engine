@@ -57,6 +57,20 @@ GGML_API GGML_CALL void ggml_backend_cuda_log_set_callback(ggml_log_callback log
 
 GGML_API GGML_CALL void ggml_backend_cuda_invalidate_graphs(const void * model);
 
+// Release idle scratch memory held by the CUDA backend's device pool (returns freed bytes).
+GGML_API GGML_CALL size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend);
+
+// Allocate context tensors on `device` backed by CUDA's stream-ordered memory pool
+// (cudaMallocAsync/cudaFreeAsync when supported, automatic fallback to cudaMalloc)
+// so live rolling VRAM slab resizing reuses mapped physical pages in ~15-20 ms.
+GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_ctx_tensors_pooled(
+        struct ggml_context * ctx,
+        int device);
+
+// Control whether `device`'s default CUDA mempool retains freed slabs for immediate
+// rolling reuse (hold=true) or syncs stream 0 and trims unused pages back to CUDA (hold=false).
+GGML_API GGML_CALL void ggml_backend_cuda_mempool_set_hold(int device, bool hold);
+
 GGML_API GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice, const float * imatrix);
 
 GGML_CALL bool ggml_backend_cuda_copy_all_inputs_to_cpu(ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,

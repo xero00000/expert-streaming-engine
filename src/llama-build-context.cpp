@@ -2059,7 +2059,7 @@ llm_expert_gating_func_type   gating_op,
             step.first_moe_node       = first_node;
             step.ids_tensor           = ge_ids;
             step.remap_ids_tensor     = ge_layer->vram_remap_ids;
-            step.route_ready_node     = (overlap_tensor != nullptr) ? ge_route_prod : nullptr;
+            step.route_ready_node     = ge_route_prod;
             lctx.gpu_expert_steps.push_back(step);
         };
 
@@ -2828,6 +2828,56 @@ llm_expert_gating_func_type   gating_op,
             cb(pre_shared_gate, "shared_expert_gate", il);
             ggml_build_forward_expand(graph, pre_shared_gate);
         }
+        // ESE v0.9.0: Universal Shared-FFN overlap for GPU-resident expert streaming.
+        // Build `shared_out` without expanding it yet and pass it as `overlap_tensor` into
+        // `llm_build_moe_ffn` so the MoE router runs FIRST (preserving pre_shared_gate GEMV
+        // fusion), forks any residual expert miss gather onto GGML_CUDA_GPU_EXPERT_STREAM,
+        // and executes the entire Shared Expert FFN concurrently inside 1 single CUDA Graph!
+        ggml_tensor * pre_shared_out = nullptr;
+        if (!split_up_shexp && up_shexp && gate_shexp && down_shexp &&
+            lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
+            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
+            lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
+            cur->ne[1] <= GGML_GPU_EXPERT_MAX_BATCH &&
+            cur->ne[1] * n_expert_used <= (int64_t) lctx.gpu_expert_cache.layers[(size_t) il].n_slots &&
+            cur->ne[1] * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
+            lctx.gpu_expert_cache.layers[(size_t) il].n_slots < (uint32_t) n_expert) {
+            static const bool disable_shared_overlap = []() {
+                const char * e = std::getenv("ESE_EXPERT_GPU_CACHE_NO_SHARED_OVERLAP");
+                return e != nullptr && std::strcmp(e, "1") == 0;
+            }();
+            if (!disable_shared_overlap) {
+                pre_shared_out = llm_build_ffn(ctx, lctx, nullptr, cur,
+                        up_shexp,   up_b_shexp,   nullptr,
+                        gate_shexp, gate_b_shexp, nullptr,
+                        down_shexp, down_b_shexp, nullptr,
+                        nullptr, type_op_shexp, LLM_FFN_PAR, cb, il, nullptr);
+                cb(pre_shared_out, "ffn_shexp_out", il);
+                if (shexp_gate) {
+                    auto shared_gate = pre_shared_gate
+                        ? pre_shared_gate
+                        : llm_build_lora_mm(lctx, ctx, shexp_gate, cur,
+                                qwen4exp_explicit_arithmetic(lctx) ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
+                    if (!pre_shared_gate) {
+                        cb(shared_gate, "shared_expert_gate", il);
+                    }
+                    if (shared_gate->ne[0] == 1 &&
+                        shared_gate->ne[1] == pre_shared_out->ne[1] &&
+                        shared_gate->ne[2] == pre_shared_out->ne[2] &&
+                        shared_gate->ne[3] == pre_shared_out->ne[3] &&
+                        shared_gate->type == GGML_TYPE_F32 &&
+                        pre_shared_out->type == GGML_TYPE_F32) {
+                        pre_shared_out = ggml_fused_mul_unary(ctx, shared_gate, pre_shared_out, GGML_UNARY_OP_SIGMOID);
+                    } else {
+                        shared_gate = ggml_sigmoid(ctx, shared_gate);
+                        cb(shared_gate, "shared_expert_gate_sigmoid", il);
+                        pre_shared_out = ggml_mul(ctx, pre_shared_out, shared_gate);
+                    }
+                    cb(pre_shared_out, "ffn_shexp_gated", il);
+                }
+            }
+        }
         //int n_before = graph->n_nodes;
         auto routed_out = llm_build_moe_ffn(ctx, lctx, cur,
                     the_gate_inp, the_gate_inp_b,
@@ -2837,7 +2887,8 @@ llm_expert_gating_func_type   gating_op,
                     the_exp_probs_b,
                     n_expert, n_expert_used,
                     type_op, norm_w, scale_w, w_scale,
-                    gating_op, cb, il, graph, false, up_gate_exps, up_gate_exps_b);
+                    gating_op, cb, il, graph, false, up_gate_exps, up_gate_exps_b,
+                    nullptr, nullptr, nullptr, pre_shared_out);
         cb(routed_out, "routed_out", il);
         if (add_input) {
             routed_out = ggml_add(ctx, routed_out, input);
@@ -2913,6 +2964,9 @@ llm_expert_gating_func_type   gating_op,
                 }
                 GGML_ASSERT(!results.empty());
                 cur = ggml_reduce(ctx, results.data(), split_up_shexp->n_device, GGML_OP_ADD);
+                cb(cur, "ffn_out", il);
+            } else if (pre_shared_out != nullptr) {
+                cur = ggml_add(ctx, routed_out, pre_shared_out);
                 cb(cur, "ffn_out", il);
             } else {
                 auto shared_out = llm_build_ffn(ctx, lctx, nullptr, cur,

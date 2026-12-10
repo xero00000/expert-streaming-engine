@@ -180,6 +180,22 @@ Autotunes the active stage parameters and reports the best configuration back as
 ## Statistics
 Each speculative decoding implementation prints statistics.
 
+## ESE Compatibility with GPU-Resident MoE Expert Streaming
+
+ESE's GPU-resident zero-sync MoE expert cache (`-cmoe --expert-vram-cache-mib N`) natively supports multi-token speculative verification batches (`n_tokens = 1..16`, up to `256` routed experts per layer with O(1) cross-token deduplication) inside whole-model CUDA Graphs — without falling back to CPU MoE or splitting graphs.
+
+Example on a single 10 GB RTX 3080 (`Qwen4-35B-A3B`, measured **225.15 tok/s** with `ngram-mod` in v0.8.0):
+
+```bash
+./llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 -fa on \
+  --spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4
+```
+
+*Tip:* Keep `n_max` within `<= 15` (so the verification batch `n_draft + 1 <= 16`) to stay on the CUDA-Graph-captured GPU expert cache path.
+
+## Detailed Statistics Format
+
 ```
 draft acceptance rate = 0.57576 (  171 accepted /   297 generated)
 statistics ngram_simple: #calls = 15, #gen drafts = 5, #acc drafts = 5, #gen tokens = 187, #acc tokens = 73

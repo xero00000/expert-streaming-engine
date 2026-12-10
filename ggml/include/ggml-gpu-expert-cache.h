@@ -27,6 +27,7 @@ enum ggml_gpu_expert_step_mode {
     GGML_GPU_EXPERT_STEP_PREFILL_SEED        = 2, // accumulate histogram + bulk-seed top experts (CPU MoE fallback)
     GGML_GPU_EXPERT_STEP_PREFILL_STREAM      = 3, // GPU-streamed double-buffered chunked MoE prefill + observe
     GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED = 4, // GPU-streamed chunked MoE prefill + final warm-seed for decode
+    GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD  = 5, // pre-attention lookahead router -> async prefetch on copy stream
 };
 
 struct ggml_cuda_gpu_expert_cache;
@@ -74,6 +75,9 @@ struct ggml_gpu_expert_stats {
     uint64_t evictions;
     uint64_t miss_bytes;
     uint64_t seeded_experts;
+    uint64_t prefetch_issued;
+    uint64_t prefetch_hits;
+    uint64_t prefetch_bytes;
     uint64_t prefill_chunks;
     uint64_t prefill_stream_bytes;
     uint64_t prefill_resident_saved_bytes;
@@ -95,6 +99,14 @@ GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_destroy(
 
 GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
         struct ggml_cuda_gpu_expert_cache * cache);
+
+// Live resize a single layer's VRAM slot count (growing after prefill VRAM reclamation or
+// shrinking back before a multi-turn prefill). D2D-copies min(old_slots, new_slots) warm
+// resident expert weight slices from the layer's old VRAM slab into `new_desc->vram_data`
+// and updates device metadata in-place without unpinning host weights or losing stats.
+GGML_API GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
+        struct ggml_cuda_gpu_expert_cache * cache,
+        const struct ggml_gpu_expert_layer_desc * new_desc);
 
 GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_get_stats(
         const struct ggml_cuda_gpu_expert_cache * cache,

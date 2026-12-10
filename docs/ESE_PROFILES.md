@@ -1,272 +1,138 @@
 # ESE Profiles and Tuning
 
-The recommended entry point is:
+The easiest way to run ESE is through the launcher:
 
 ```bash
-./ese serve MODEL.gguf
+./ese plan MODEL.gguf   # inspect hardware fit, memory layout, and exact command
+./ese serve MODEL.gguf  # launch the OpenAI-compatible server
 ```
 
-Use `./ese plan MODEL.gguf` first. It shows the selected policy, model and shard size, RAM/VRAM, GGUF architecture metadata, environment variables, and exact native command.
+For maximum long-context and single-GPU MoE performance, you can also invoke `llama-cli` / `llama-server` directly with ESE's GPU-resident expert streaming and FlashKV flags below.
 
-## Resident policy
+---
 
-Use when weights fit safely in VRAM or for a normal dense-model launch:
+## 1. GPU-Resident Zero-Sync MoE Expert Streaming (Recommended for MoE on 8–16 GB GPUs)
+
+When an MoE model's dense layers fit in VRAM but its routed experts exceed VRAM (for example a 26B–35B MoE on an 8–10 GB GPU, or a 70B–120B MoE on 16–24 GB), enable the GPU-resident expert cache with `-cmoe` (or `-ot exps=CPU`) plus `--expert-vram-cache-mib`:
 
 ```bash
-./ese serve MODEL.gguf --policy resident
+llama-cli -m moe-model.gguf \
+  -ngl 999 -cmoe -fa on \
+  --expert-vram-cache-mib 8192 \
+  -c 4096 -b 512 -ub 512 -t 16
 ```
 
-Core behavior:
+Key behaviors:
+- Automatically sizes per-layer VRAM expert slabs to fill up to `--expert-vram-cache-mib` while respecting `--expert-vram-reserve-mib` and dynamic CUDA pool headroom.
+- Pins host expert tensors once via UVA (`cudaHostRegister`), uses **double-buffered GPU-streamed prefill** with Top-`R` pinned residents, hands off to decode in `< 1 µs` (`0` PCIe bytes), and runs single-token and multi-token speculative decode (`n_tokens = 1..16`) inside whole-model CUDA Graphs.
+- Reclaims idle prefill compute buffers and idle FlashKV staging buffers on transition to single-token decode to expand per-layer expert cache slots automatically.
 
-```text
--ngl 99
--fa on
--ctk TYPE -ctv TYPE
-```
+Diagnostic & tuning environment variables:
+- `ESE_EXPERT_GPU_CACHE_POLICY=slru|lru` — eviction policy (default `slru` with LFU tie-breaker).
+- `ESE_EXPERT_GPU_CACHE_RAM_RESERVE_MIB=N` — host RAM headroom required before UVA pinning (default `4096` MiB).
+- `ESE_EXPERT_GPU_NO_RECLAIM=1` — disable post-prefill idle VRAM reclamation for A/B comparison.
+- `ESE_EXPERT_GPU_CACHE_DIAG_LAYERS=1` — print per-layer slot counts and hit rates on exit.
 
-For a dense model above the conservative free-VRAM threshold, the launcher adds native `--fit` so the engine calculates offload rather than forcing a full allocation.
+---
 
-## Hybrid policy
+## 2. FlashKV Long Context (64K → 1M Tokens on Consumer GPUs)
 
-Use when you explicitly want static CPU/GPU expert placement:
+Combine **FlashKV live streaming** (`--flash-kv-stream`) with **Phase 6B GPU-resident sparse decode** (`--flash-kv-sparse`) so KV caches up to 1M tokens run at high speed without VRAM OOM or `-nkvo` host-KV collapse:
 
 ```bash
-./ese serve MODEL.gguf --policy hybrid
+# 120K f16 KV + GPU-resident expert streaming on a single 10 GB RTX 3080
+llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  --flash-kv-stream --flash-kv-sparse \
+  -c 131072 -b 512 -ub 512 -fa on -t 16
+
+# 1M (1,048,576) context on a single 10 GB RTX 3080 using native zero-scratch q4_0 KV
+llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  --flash-kv-stream --flash-kv-sparse \
+  -ctk q4_0 -ctv q4_0 -c 1048576 -b 512 -ub 256 -fa on -t 16
 ```
 
-Safe default:
-
-```text
--ngl 99
---cpu-moe
-```
-
-Dense and non-expert tensors use normal GPU offload while routed experts remain in CPU memory.
-Unlike `cache`, this policy does not adapt expert residency from observed routes.
-
-Retain a measured final MoE tail on GPU:
+### Sliding-Window Models (Gemma-4)
+Always pair Gemma-4 long contexts with `--swa-compress` so the 25 sliding-window layers allocate only their 1,024-token window instead of full `n_ctx` (`7.5×` smaller KV):
 
 ```bash
-./ese serve MODEL.gguf \
-  --policy hybrid \
-  --gpu-resident-moe 6
+llama-cli -m gemma-4-26B-A4B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  --swa-compress --flash-kv-stream --flash-kv-sparse \
+  -c 131072 -b 512 -ub 512 -fa on -t 16
 ```
 
-For a 36-block GGUF this produces:
+### FlashKV Flag Reference
 
-```text
---n-cpu-moe 30
-```
+| Flag | Purpose |
+| --- | --- |
+| `--flash-kv-stream` | Stream all eligible full-attention KV layers via CUDA ping-pong staging (shorthand for `--flash-kv-vram-mib 1`) |
+| `--flash-kv-vram-mib N` | Explicit live KV VRAM budget in MiB (`0` = disabled, `1` = stream all eligible layers) |
+| `--flash-kv-sparse` | Enable Phase 6B GPU-resident sparse KV page cache (shorthand for `--flash-kv-top-k-pages 128`, 2,048 active tokens/layer) |
+| `--flash-kv-top-k-pages N` | Override number of active sparse KV pages per layer during decode (each page = 16 tokens by default) |
+| `--flash-kv-dir PATH` | Enable 3-tier `io_uring O_DIRECT NOCOW` NVMe/RAM paged KV prefix cache (`8.7×–49.4×` faster warm TTFT) |
+| `--flash-kv-ram-mib N` | Warm RAM pool size in MiB for `--flash-kv-dir` (default `2048`) |
+| `--flash-kv-disk-mib N` | NVMe pool capacity in MiB for `--flash-kv-dir` (default `16384`) |
+| `--flash-kv-host-mib N` | Cap live streaming host RAM in MiB (`0` = RAM-only, `1` = spill all streamed layers to NVMe in `--flash-kv-dir`) |
+| `--swa-compress` | Compact sliding-window attention KV layers to their window size instead of full `n_ctx` |
 
-The launcher requires a readable GGUF block count before translating this option. It does not guess layer geometry.
+---
 
-## Cache policy
+## 3. Speculative Decoding
 
-Use when a sparse model fits the safe host-RAM budget but its experts do not
-fit VRAM:
+ESE's GPU-resident expert cache supports multi-token speculative verification (`n_tokens = 1..16`) inside CUDA Graphs. For code editing, RAG, summarization, and structured output, self-speculative `ngram-mod` requires zero draft model VRAM:
 
 ```bash
-./ese serve MODEL.gguf --policy cache
+llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 9000 -fa on \
+  --spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4
 ```
 
-The launcher enables the unified bounded expert hierarchy:
+See [Speculative decoding](speculative.md) for `draft`, `mtp`, `suffix`, and two-stage configurations.
 
-```text
-NVMe/model shards -> RAM leases -> per-device VRAM cache
-```
+---
 
-The default storage backend is `mmap`. RAM and per-device VRAM capacities are
-calculated conservatively, or can be set explicitly:
+## 4. Launcher Execution Policies (`ese serve`)
+
+`./ese serve MODEL.gguf --policy auto` automatically inspects GGUF metadata, shards, RAM, and per-GPU VRAM to choose one of four policies:
+
+| Policy | When to use | Core flags |
+| --- | --- | --- |
+| `resident` | Model fits safely in VRAM, or is dense | `-ngl 99 -fa on -ctk TYPE -ctv TYPE` (adds `--fit` if dense exceeds VRAM) |
+| `hybrid` | Static CPU/GPU MoE split | `-ngl 99 --cpu-moe` (optional `--gpu-resident-moe N`) |
+| `cache` | MoE fits RAM but not VRAM | Bounded RAM leases + per-device VRAM expert cache (`--expert-ram-cache`, `--expert-vram-cache`) |
+| `stream` | Huge MoE exceeds safe host RAM | `GGML_CUDA_NO_PINNED=1 --defer-experts --cpu-moe` + bounded RAM/VRAM caches (`pread` default) |
+
+Examples:
 
 ```bash
-./ese serve MODEL.gguf \
-  --policy cache \
-  --expert-ram-cache 4GiB \
-  --expert-ram-staging 64MiB \
-  --expert-vram-cache 1GiB \
-  --expert-cache-min-observations 2
+./ese serve MODEL.gguf --policy resident --kv f16
+./ese serve MODEL.gguf --policy hybrid --gpu-resident-moe 6
+./ese serve MODEL.gguf --policy cache --expert-ram-cache 8GiB --expert-vram-cache 4GiB
+./ese serve MODEL.gguf --policy stream --expert-storage-backend pread
+./ese serve MODEL.gguf -c 131072 -- --flash-kv-stream --flash-kv-sparse --jinja --metrics
 ```
 
-The RAM limit is a hard arena bound. The VRAM limit is applied independently
-to every participating GPU and is reduced as needed to retain the configured
-free-memory reserve.
+Everything after `--` is forwarded verbatim to `llama-server`.
 
-## Stream policy
+---
 
-Use when a sparse model exceeds the safe host-RAM budget:
+## 5. Multi-GPU Splits, Batching, and Threads
 
-```bash
-./ese serve MODEL.gguf --policy stream
-```
+- **Multi-GPU split:** Auto mode derives `--tensor-split` from currently free VRAM per card (override with `--tensor-split 31,31,38`). Heterogeneous cards (e.g., Turing `sm_75` + Ampere `sm_86`, mixed PCIe x1/x4/x16 links) are supported with per-device expert caches and FlashKV staging.
+- **Batching:** `-b 512 -ub 512` (or `-ub 1024` for maximum prefill throughput at 60K–120K; use `-ub 256` at 1M context on 10 GB cards to maximize VRAM headroom).
+- **Threads:** Decode typically peaks near physical core count (`-t 8` to `-t 16`), while CPU-MoE fallback prefill scales with wider `-tb` thread counts.
+- **JSON plans:** Use `./ese plan MODEL.gguf --json` to inspect every detected input and generated native argument.
 
-The launcher sets:
+---
 
-```text
-GGML_CUDA_NO_PINNED=1
-```
+## 6. Troubleshooting
 
-and adds the same bounded controller used by `cache`, with `pread` as the
-default storage backend:
-
-```text
---defer-experts
---cpu-moe
-```
-
-Keep a known-good GPU tail when capacity permits:
-
-```bash
-./ese serve /models/gpt-oss-120b-F16.gguf \
-  --policy stream \
-  --gpu-resident-moe 6 \
-  -c 65536 \
-  --kv q8_0
-```
-
-Route-aware page-cache prefetch remains opt-in and requires mmap storage:
-
-```bash
-./ese serve MODEL.gguf \
-  --policy stream \
-  --expert-storage-backend mmap \
-  --prefetch-tail 4
-```
-
-This sets `LLAMA_EXPERT_PREFETCH_TAIL=4`. The fired top-k stays first; the extra near-miss experts are advisory asynchronous work.
-
-## KV selection
-
-The launcher's explicit `--kv` selector deliberately exposes stable native
-types only:
-
-- `q8_0` for the normal path;
-- `q4_0` when context exceeds 131K or detected usable VRAM is very low.
-
-Override directly:
-
-```bash
-./ese serve MODEL.gguf --kv f16
-./ese serve MODEL.gguf --kv q8_0
-./ese serve MODEL.gguf --kv q4_0
-```
-
-The native resource controller can select checked internal Turbo tiers while
-respecting `--min-kv-quality`; incompatible model geometry removes a tier from
-consideration instead of falling back. Turbo/TCQ names remain absent from the
-legacy public cache-type parser until their remaining promotion gates pass.
-
-## Multi-GPU split
-
-With two or more NVIDIA GPUs, auto mode calculates `--tensor-split` from currently free memory, not nominal card size.
-
-```text
-GPU 0 free: 7 GiB
-GPU 1 free: 9 GiB
-derived split: 44,56
-```
-
-Override after measuring a better model-specific split:
-
-```bash
-./ese serve MODEL.gguf --tensor-split 46,54
-```
-
-Each participating device has its own capacity and reserve. Expert uploads use
-dedicated transfer streams and event dependencies, while placement follows the
-normal graph/tensor split. The Phase 2 acceptance matrix passed on one, two,
-and three GPUs across Turing and Ampere. Ada-or-newer runtime coverage is
-explicitly not claimed because suitable hardware is unavailable to the solo
-maintainer.
-
-## Context and reserve
-
-The default context is 65,536 and the planner retains a 1 GiB VRAM reserve when selecting an automatic KV type.
-
-```bash
-./ese serve MODEL.gguf -c 131072 --reserve-vram 2GiB
-```
-
-The native runtime remains the authority on actual allocations.
-
-## Threads and batching
-
-Defaults:
-
-- decode threads: up to 8, approximately half detected logical CPUs;
-- batch threads: up to 32;
-- hybrid/cache/stream batch: 1024;
-- hybrid/cache/stream ubatch: 512.
-
-Override after measuring your host:
-
-```bash
-./ese serve MODEL.gguf \
-  --threads 8 \
-  --batch-threads 32 \
-  --batch-size 1024 \
-  --ubatch-size 512
-```
-
-Decode and prefill often want different thread counts. Large CPU-MoE prefill can benefit from wide batch threads and large ubatches; decode can regress when every logical core is used.
-
-## Native options
-
-Everything after `--` is appended verbatim:
-
-```bash
-./ese serve MODEL.gguf -- \
-  --jinja \
-  --metrics \
-  --log-verbosity 1
-```
-
-Stable ESE policy options belong before `--`; experimental native flags remain available after it.
-
-## JSON plans
-
-```bash
-./ese plan MODEL.gguf --json
-```
-
-The JSON includes policy and reason, shards and total size, architecture metadata, RAM/per-GPU VRAM, environment, argument vector, and a shell-rendered command.
-
-## Troubleshooting
-
-### Startup allocates most host RAM
-
-Verify the cache/stream plan contains `GGML_CUDA_NO_PINNED=1` and a non-zero
-`--expert-ram-cache-mib` bound. A `stream` plan must additionally contain
-`--defer-experts`.
-
-### Hybrid mode is too slow
-
-Measure a small GPU tail with `--gpu-resident-moe N`. Increase gradually; a tail that does not fit can prevent startup.
-
-For route-adaptive placement instead, use `--policy cache` and inspect the
-per-device hit, admission, eviction, and transfer telemetry.
-
-### Stream prefetch is rejected
-
-`--prefetch-tail N` is a page-cache hint and therefore requires
-`--expert-storage-backend mmap`. The normal `stream` default is `pread` and
-does not enable speculative prefetch.
-
-### Auto chose the wrong policy
-
-Force `--policy` and attach `./ese plan MODEL --json` plus the server startup log to the issue.
-
-### Split GGUF is incomplete
-
-Point `ese` at any correctly named shard. It validates all `-00001-of-000NN.gguf` files before launch.
-
-### Server binary is missing
-
-```bash
-./ese build
-```
-
-or:
-
-```bash
-ESE_SERVER=/path/to/llama-server ./ese serve MODEL.gguf
-```
+| Symptom | Fix |
+| --- | --- |
+| CUDA pool allocation rejected during huge prefill | Lower `-ub` (e.g., `-ub 256`), raise `--expert-vram-reserve-mib 512`, or enable `-ctk q4_0 -ctv q4_0` with `--flash-kv-stream --flash-kv-sparse` |
+| Host RAM insufficient for UVA expert pinning | Free host RAM, pass `--flash-kv-host-mib 4096 --flash-kv-dir /nvme/cache` to spill KV to NVMe, or use `--policy stream --defer-experts` |
+| Long-context Gemma-4 uses too much KV VRAM | Add `--swa-compress` alongside `--flash-kv-stream --flash-kv-sparse` |
+| Split GGUF fails to load | Keep all `-00001-of-000NN.gguf` shards in the same directory; for Qwen4 Engram pass `--ngram-file <engram-file>` |
+| Missing `llama-server` binary | Run `./ese build` or point `ESE_SERVER=/path/to/llama-server` |
