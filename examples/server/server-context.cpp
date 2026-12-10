@@ -1815,15 +1815,22 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             (int)tokens.size(), ret->n_kept_prompt, ret->n_discarded_prompt, cache_ram_n_min, f_keep, cache_ram_similarity);
         if (llama_flash_kv_is_enabled(ctx) &&
                 task.type == SERVER_TASK_TYPE_COMPLETION &&
-                !task.tokens.has_mtmd &&
-                system_tokens.empty()) {
+                !task.tokens.has_mtmd) {
+            auto build_full_toks = [&](const llama_tokens & user_toks) -> llama_tokens {
+                if (system_tokens.empty()) return user_toks;
+                llama_tokens full;
+                full.reserve(system_tokens.size() + user_toks.size());
+                full.insert(full.end(), system_tokens.begin(), system_tokens.end());
+                full.insert(full.end(), user_toks.begin(), user_toks.end());
+                return full;
+            };
             // Save the slot's existing prefix (including any generated turns) before evicting it.
             if (!tokens.empty() && !tokens.has_mtmd && ret->n_discarded_prompt == 0 &&
                     ret->ga_n == 1 && f_keep < 1.0f) {
-                const auto & slot_toks = tokens.get_text_tokens();
+                const llama_tokens full_slot_toks = build_full_toks(tokens.get_text_tokens());
                 const int64_t t_sv = ggml_time_us();
                 const size_t n_saved = llama_flash_kv_save_seq(
-                        ctx, ret->id, slot_toks.data(), slot_toks.size());
+                        ctx, ret->id, full_slot_toks.data(), full_slot_toks.size());
                 if (n_saved > 0) {
                     LLAMA_LOG_INFO("FlashKV saved %zu pages from slot %d in %.2f ms (async NVMe write-behind)\n",
                             n_saved, ret->id, (ggml_time_us() - t_sv) / 1000.0);
@@ -1841,20 +1848,24 @@ server_slot* server_context::get_available_slot(const server_task& task) {
                 }
             }
 
-            const size_t max_restore = task_toks.size() > 0 ? task_toks.size() - 1 : 0;
-            size_t restored_tokens = vram_lcp;
+            const llama_tokens full_task_toks = build_full_toks(task_toks);
+            const size_t full_vram_lcp = system_tokens.size() + vram_lcp;
+            const size_t max_restore = full_task_toks.size() > 0 ? full_task_toks.size() - 1 : 0;
+            size_t restored_tokens = full_vram_lcp;
             const int64_t t_ld = ggml_time_us();
             if (llama_flash_kv_restore_prefix(ctx, ret->id,
-                    task_toks.data(), task_toks.size(),
-                    max_restore, vram_lcp, &restored_tokens)) {
+                    full_task_toks.data(), full_task_toks.size(),
+                    max_restore, full_vram_lcp, &restored_tokens) &&
+                    restored_tokens >= system_tokens.size()) {
+                const size_t restored_user = restored_tokens - system_tokens.size();
                 const llama_tokens restored_vec(
-                        task_toks.begin(), task_toks.begin() + restored_tokens);
+                        task_toks.begin(), task_toks.begin() + restored_user);
                 ret->cache_tokens = server_tokens(restored_vec, false);
                 ret->n_discarded_prompt = 0;
                 ret->n_kept_prompt = 0;
                 clear_checkpoints_and_spill(ret->server_cached_prompt.checkpoints);
                 LLAMA_LOG_INFO("FlashKV restored %zu prefix tokens (delta +%zu) into slot %d in %.2f ms\n",
-                        restored_tokens, restored_tokens - vram_lcp, ret->id,
+                        restored_tokens, restored_tokens - full_vram_lcp, ret->id,
                         (ggml_time_us() - t_ld) / 1000.0);
             }
         }
@@ -6038,11 +6049,12 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     // at the final full-page boundary so DeltaNet/SSM state matches exact page end.
                     if (llama_flash_kv_is_enabled(ctx) && llama_model_has_recurrent(model) &&
                             !slot.prompt_tokens.has_mtmd && slot.n_discarded_prompt == 0 &&
-                            slot.ga_n == 1 && system_tokens.empty()) {
+                            slot.ga_n == 1) {
                         const uint32_t pt = llama_flash_kv_page_tokens(ctx);
-                        if (pt > 0 && slot.n_prompt_tokens > int32_t(pt)) {
-                            const int32_t align_target = ((slot.n_prompt_tokens - 1) / int32_t(pt)) * int32_t(pt);
-                            if (slot.n_past_prompt == align_target) {
+                        const int32_t sys_len = (int32_t) system_tokens.size();
+                        if (pt > 0 && sys_len + slot.n_prompt_tokens > int32_t(pt)) {
+                            const int32_t align_target = ((sys_len + slot.n_prompt_tokens - 1) / int32_t(pt)) * int32_t(pt);
+                            if (sys_len + slot.n_past_prompt == align_target) {
                                 break;
                             }
                         }
@@ -6970,18 +6982,27 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
     }
 
     // Persist newly prefilled full KV pages to FlashKV (zero-cost dedup skip + async NVMe write-behind).
-    if (llama_flash_kv_is_enabled(ctx) && system_tokens.empty()) {
+    if (llama_flash_kv_is_enabled(ctx)) {
         for (auto & slot : slots) {
             if (slot.prompt_batch_i1 <= slot.prompt_batch_i0 || slot.embedding ||
                     slot.cache_tokens.has_mtmd || slot.n_discarded_prompt != 0 || slot.ga_n != 1) {
                 continue;
             }
             const auto & cached_toks = slot.cache_tokens.get_text_tokens();
-            const size_t n_saved = llama_flash_kv_save_seq(
-                    ctx, slot.id, cached_toks.data(), cached_toks.size());
+            llama_tokens full_cached_toks;
+            const llama_token * save_ptr = cached_toks.data();
+            size_t save_len = cached_toks.size();
+            if (!system_tokens.empty()) {
+                full_cached_toks.reserve(system_tokens.size() + cached_toks.size());
+                full_cached_toks.insert(full_cached_toks.end(), system_tokens.begin(), system_tokens.end());
+                full_cached_toks.insert(full_cached_toks.end(), cached_toks.begin(), cached_toks.end());
+                save_ptr = full_cached_toks.data();
+                save_len = full_cached_toks.size();
+            }
+            const size_t n_saved = llama_flash_kv_save_seq(ctx, slot.id, save_ptr, save_len);
             if (n_saved > 0) {
                 LLAMA_LOG_DEBUG("FlashKV saved %zu newly prefilled pages for slot %d (%zu tokens)\n",
-                        n_saved, slot.id, cached_toks.size());
+                        n_saved, slot.id, save_len);
             }
         }
     }

@@ -820,16 +820,22 @@ struct ggml_backend_cuda_buffer_context {
     std::string name;
     const uint64_t allocation_id;
     bool from_mempool = false;
+    struct ggml_cuda_vmm_slab * vmm_slab = nullptr;
 
-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, bool from_mempool = false) :
+    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, bool from_mempool = false, struct ggml_cuda_vmm_slab * vmm_slab = nullptr) :
         device(device), dev_ptr(dev_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)),
         allocation_id(ggml_cuda_next_allocation_id.fetch_add(1, std::memory_order_relaxed)),
-        from_mempool(from_mempool) {
+        from_mempool(from_mempool),
+        vmm_slab(vmm_slab) {
         GGML_ASSERT(allocation_id != 0);
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        if (vmm_slab != nullptr) {
+            ggml_backend_cuda_vmm_slab_destroy(vmm_slab);
+            return;
+        }
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 11020
         if (from_mempool) {
             ggml_cuda_set_device(device);
@@ -1516,6 +1522,173 @@ GGML_CALL void ggml_backend_cuda_mempool_set_hold(int device, bool hold) {
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(hold);
+#endif
+}
+
+struct ggml_cuda_vmm_slab {
+    int         device         = -1;
+    size_t      granularity    = 0;
+    size_t      reserved_bytes = 0;
+    size_t      mapped_bytes   = 0;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    CUdeviceptr base_va        = 0;
+#endif
+};
+
+GGML_CALL struct ggml_cuda_vmm_slab * ggml_backend_cuda_vmm_slab_create(
+        int device, size_t max_bytes, size_t initial_bytes, void ** out_ptr) {
+    if (out_ptr) *out_ptr = nullptr;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+    const auto & dev_info = ggml_cuda_info().devices[device];
+    if (!dev_info.vmm || dev_info.vmm_granularity == 0) {
+        return nullptr;
+    }
+    const size_t gran = dev_info.vmm_granularity;
+    const size_t res_bytes = ((std::max<size_t>(max_bytes, 1u) + gran - 1u) / gran) * gran;
+    ggml_cuda_set_device(device);
+
+    CUdeviceptr va = 0;
+    if (cuMemAddressReserve(&va, res_bytes, 0, 0, 0) != CUDA_SUCCESS || va == 0) {
+        return nullptr;
+    }
+    auto * slab = new ggml_cuda_vmm_slab();
+    slab->device         = device;
+    slab->granularity    = gran;
+    slab->reserved_bytes = res_bytes;
+    slab->mapped_bytes   = 0;
+    slab->base_va        = va;
+
+    if (initial_bytes > 0 && !ggml_backend_cuda_vmm_slab_resize(slab, initial_bytes)) {
+        ggml_backend_cuda_vmm_slab_destroy(slab);
+        return nullptr;
+    }
+    if (out_ptr) *out_ptr = reinterpret_cast<void *>(slab->base_va);
+    return slab;
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(max_bytes);
+    GGML_UNUSED(initial_bytes);
+    return nullptr;
+#endif
+}
+
+GGML_CALL bool ggml_backend_cuda_vmm_slab_resize(
+        struct ggml_cuda_vmm_slab * slab, size_t new_bytes) {
+    if (!slab) return false;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    const size_t gran = slab->granularity;
+    size_t target = ((new_bytes + gran - 1u) / gran) * gran;
+    if (target > slab->reserved_bytes) {
+        return false;
+    }
+    if (target == slab->mapped_bytes) {
+        return true;
+    }
+    ggml_cuda_set_device(slab->device);
+    if (target > slab->mapped_bytes) {
+        CUmemAllocationProp prop = {};
+        prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id   = slab->device;
+
+        CUmemAccessDesc access = {};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id   = slab->device;
+        access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
+        size_t cur = slab->mapped_bytes;
+        while (cur < target) {
+            CUmemGenericAllocationHandle handle = 0;
+            if (cuMemCreate(&handle, gran, &prop, 0) != CUDA_SUCCESS) {
+                while (cur > slab->mapped_bytes) {
+                    cur -= gran;
+                    (void) cuMemUnmap(slab->base_va + cur, gran);
+                }
+                return false;
+            }
+            if (cuMemMap(slab->base_va + cur, gran, 0, handle, 0) != CUDA_SUCCESS) {
+                (void) cuMemRelease(handle);
+                while (cur > slab->mapped_bytes) {
+                    cur -= gran;
+                    (void) cuMemUnmap(slab->base_va + cur, gran);
+                }
+                return false;
+            }
+            (void) cuMemRelease(handle);
+            if (cuMemSetAccess(slab->base_va + cur, gran, &access, 1) != CUDA_SUCCESS) {
+                (void) cuMemUnmap(slab->base_va + cur, gran);
+                while (cur > slab->mapped_bytes) {
+                    cur -= gran;
+                    (void) cuMemUnmap(slab->base_va + cur, gran);
+                }
+                return false;
+            }
+            cur += gran;
+        }
+        slab->mapped_bytes = target;
+        return true;
+    } else {
+        size_t cur = slab->mapped_bytes;
+        while (cur > target) {
+            cur -= gran;
+            CU_CHECK(cuMemUnmap(slab->base_va + cur, gran));
+        }
+        slab->mapped_bytes = target;
+        return true;
+    }
+#else
+    GGML_UNUSED(new_bytes);
+    return false;
+#endif
+}
+
+GGML_CALL size_t ggml_backend_cuda_vmm_slab_mapped_bytes(
+        const struct ggml_cuda_vmm_slab * slab) {
+    return slab ? slab->mapped_bytes : 0u;
+}
+
+GGML_CALL void ggml_backend_cuda_vmm_slab_destroy(
+        struct ggml_cuda_vmm_slab * slab) {
+    if (!slab) return;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    if (slab->base_va != 0) {
+        ggml_cuda_set_device(slab->device);
+        while (slab->mapped_bytes > 0) {
+            slab->mapped_bytes -= slab->granularity;
+            CU_CHECK(cuMemUnmap(slab->base_va + slab->mapped_bytes, slab->granularity));
+        }
+        CU_CHECK(cuMemAddressFree(slab->base_va, slab->reserved_bytes));
+        slab->base_va = 0;
+    }
+#endif
+    delete slab;
+}
+
+GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_wrap_vmm_slab_buffer(
+        int device, struct ggml_cuda_vmm_slab * slab, struct ggml_tensor * tensor, size_t max_bytes) {
+    if (!slab || !tensor) return nullptr;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+    if (!buft) return nullptr;
+    void * base_ptr = reinterpret_cast<void *>(slab->base_va);
+    auto * ctx = new ggml_backend_cuda_buffer_context(device, base_ptr, false, slab);
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, max_bytes);
+    if (!buf) {
+        ctx->vmm_slab = nullptr;
+        delete ctx;
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    tensor->buffer = buf;
+    tensor->data   = base_ptr;
+    return buf;
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(max_bytes);
+    return nullptr;
 #endif
 }
 

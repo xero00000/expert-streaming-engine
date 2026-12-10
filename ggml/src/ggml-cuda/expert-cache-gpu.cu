@@ -2748,26 +2748,32 @@ GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
         new_desc->d_remap_ids == nullptr) {
         return false;
     }
+    bool all_same_ptrs = true;
     for (uint32_t c = 0; c < st.desc.n_components; ++c) {
         if (!new_desc->vram_data[c] || new_desc->slice_bytes[c] != st.desc.slice_bytes[c]) {
             return false;
         }
+        if (new_desc->vram_data[c] != st.desc.vram_data[c]) {
+            all_same_ptrs = false;
+        }
     }
 
     ggml_cuda_set_device(st.desc.device);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    if (!all_same_ptrs) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
 
     const uint32_t old_slots  = st.desc.n_slots;
     const uint32_t new_slots  = new_desc->n_slots;
     const uint32_t keep_slots = std::min<uint32_t>(old_slots, new_slots);
 
-    // 1) Copy warm weight slices VRAM->VRAM asynchronously (760 GB/s D2D, ~0.14 ms/layer, 0 PCIe).
-    // Per-slot metadata arrays were pre-sized to n_expert at creation, so ZERO metadata
-    // cudaMalloc/cudaFree/copies are needed here!
-    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
-        const size_t copy_bytes = (size_t) keep_slots * st.desc.slice_bytes[c];
-        if (copy_bytes > 0 && new_desc->vram_data[c] != st.desc.vram_data[c]) {
-            CUDA_CHECK(cudaMemcpyAsync(new_desc->vram_data[c], st.desc.vram_data[c], copy_bytes, cudaMemcpyDeviceToDevice, 0));
+    // 1) Copy warm weight slices VRAM->VRAM asynchronously (skipped when VMM resized in-place!).
+    if (!all_same_ptrs) {
+        for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+            const size_t copy_bytes = (size_t) keep_slots * st.desc.slice_bytes[c];
+            if (copy_bytes > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(new_desc->vram_data[c], st.desc.vram_data[c], copy_bytes, cudaMemcpyDeviceToDevice, 0));
+            }
         }
     }
 

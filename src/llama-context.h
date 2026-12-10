@@ -1105,6 +1105,8 @@ struct llama_context {
         ggml_backend_t        backend       = nullptr;
         struct ggml_context * weight_ctx    = nullptr;
         ggml_backend_buffer_t weight_buf    = nullptr;
+        struct ggml_cuda_vmm_slab * vmm_slabs[3] = { nullptr, nullptr, nullptr };
+        ggml_backend_buffer_t vmm_bufs[3]   = { nullptr, nullptr, nullptr };
         struct ggml_tensor *  orig_up_gate  = nullptr;
         struct ggml_tensor *  orig_up       = nullptr;
         struct ggml_tensor *  orig_gate     = nullptr;

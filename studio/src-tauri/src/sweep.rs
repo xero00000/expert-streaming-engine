@@ -37,6 +37,10 @@ pub struct SweepPlan {
     pub kv_types: Vec<String>,
     pub batch_sizes: Vec<u32>,
     pub slot_counts: Vec<u32>,
+    #[serde(default)]
+    pub flash_kv_modes: Vec<String>,
+    #[serde(default)]
+    pub speculative_modes: Vec<String>,
     pub promoted_context: u64,
     pub trial_count: usize,
     pub requires_exclusive_gpu: bool,
@@ -54,6 +58,10 @@ pub struct TrialResult {
     pub tensor_split: Option<String>,
     #[serde(default = "default_slots")]
     pub slots: u32,
+    #[serde(default)]
+    pub flash_kv_mode: Option<String>,
+    #[serde(default)]
+    pub speculative_mode: Option<String>,
     pub stable: bool,
     pub tokens_per_second: Option<f64>,
     pub elapsed_seconds: f64,
@@ -207,6 +215,8 @@ impl SweepManager {
                 false,
                 1,
                 1,
+                "auto",
+                "none",
                 &self.cancel,
                 &checkpoint_directory(&self.current().ok().flatten()),
             );
@@ -287,6 +297,16 @@ impl SweepManager {
                             "Benchmarking {promoted} context · {kv_type} KV · batch {batch_size} · {slots} session(s)"
                         );
                     });
+                    let fkv_mode = if plan.flash_kv_modes.iter().any(|m| m == "sparse") && promoted >= 32768 {
+                        "sparse"
+                    } else {
+                        "auto"
+                    };
+                    let spec_mode = if plan.speculative_modes.iter().any(|m| m == "ngram-mod") {
+                        "ngram-mod"
+                    } else {
+                        "none"
+                    };
                     let result = run_trial(
                         &ese_binary,
                         &plan.model_path,
@@ -296,6 +316,8 @@ impl SweepManager {
                         true,
                         repetitions,
                         *slots,
+                        fkv_mode,
+                        spec_mode,
                         &self.cancel,
                         &checkpoint_directory(&self.current().ok().flatten()),
                     );
@@ -549,6 +571,16 @@ pub fn plan(request: &SweepRequest) -> Result<SweepPlan, String> {
     } else {
         vec![1]
     };
+    let flash_kv_modes = if request.max_context >= 32768 && request.preset != "quick" {
+        vec!["auto".into(), "sparse".into()]
+    } else {
+        vec!["auto".into()]
+    };
+    let speculative_modes = if request.objective == "max-throughput" && request.preset != "quick" {
+        vec!["none".into(), "ngram-mod".into()]
+    } else {
+        vec!["none".into()]
+    };
     let promoted_context =
         floor_context((request.max_context as f64 * request.safe_margin as f64) as u64);
     let trial_count =
@@ -561,6 +593,8 @@ pub fn plan(request: &SweepRequest) -> Result<SweepPlan, String> {
         kv_types,
         batch_sizes,
         slot_counts,
+        flash_kv_modes,
+        speculative_modes,
         promoted_context,
         trial_count,
         requires_exclusive_gpu: true,
@@ -606,6 +640,8 @@ fn run_trial(
     benchmark: bool,
     repetitions: usize,
     slots: u32,
+    flash_kv_mode: &str,
+    speculative_mode: &str,
     cancel: &AtomicBool,
     log_root: &Path,
 ) -> TrialResult {
@@ -621,6 +657,8 @@ fn run_trial(
         batch_size,
         tensor_split: None,
         slots,
+        flash_kv_mode: Some(flash_kv_mode.into()),
+        speculative_mode: Some(speculative_mode.into()),
         stable: false,
         tokens_per_second: None,
         elapsed_seconds: 0.0,
@@ -630,13 +668,21 @@ fn run_trial(
 
     let trial = (|| -> Result<Option<f64>, String> {
         let port = free_port()?;
-        let plan_output = Command::new(ese_binary)
+        let mut plan_cmd = Command::new(ese_binary);
+        plan_cmd
             .arg("plan")
             .arg(model)
             .args(["-c", &context.to_string(), "--kv", kv_type])
             .args(["--batch-size", &batch_size.to_string()])
             .args(["--ubatch-size", &batch_size.min(512).to_string()])
-            .args(["--slots", &slots.to_string()])
+            .args(["--slots", &slots.to_string()]);
+        if flash_kv_mode == "sparse" {
+            plan_cmd.args(["--flash-kv-stream", "--flash-kv-sparse"]);
+        }
+        if speculative_mode == "ngram-mod" {
+            plan_cmd.args(["--spec-type", "ngram-mod:n_max=6,n_min=2,ngram_size_n=4"]);
+        }
+        let plan_output = plan_cmd
             .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--json"])
             .output()
             .map_err(|error| format!("failed to run ESE planner: {error}"))?;
@@ -1022,6 +1068,8 @@ mod tests {
             batch_size,
             tensor_split: None,
             slots: 1,
+            flash_kv_mode: None,
+            speculative_mode: None,
             stable: true,
             tokens_per_second: tps,
             elapsed_seconds: elapsed,
@@ -1139,6 +1187,8 @@ mod tests {
             true,
             1,
             slots,
+            "auto",
+            "none",
             &AtomicBool::new(false),
             &log_root,
         );

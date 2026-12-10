@@ -71,6 +71,21 @@ GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_ctx_tensors_poo
 // rolling reuse (hold=true) or syncs stream 0 and trims unused pages back to CUDA (hold=false).
 GGML_API GGML_CALL void ggml_backend_cuda_mempool_set_hold(int device, bool hold);
 
+// Zero-copy CUDA Virtual Memory Management (VMM) resizable slab for MoE expert caches.
+// Reserves contiguous virtual address space for `max_bytes` and maps/unmaps 2 MiB granules
+// in-place without changing the base device pointer or copying existing resident slices.
+struct ggml_cuda_vmm_slab;
+GGML_API GGML_CALL struct ggml_cuda_vmm_slab * ggml_backend_cuda_vmm_slab_create(
+        int device, size_t max_bytes, size_t initial_bytes, void ** out_ptr);
+GGML_API GGML_CALL bool ggml_backend_cuda_vmm_slab_resize(
+        struct ggml_cuda_vmm_slab * slab, size_t new_bytes);
+GGML_API GGML_CALL size_t ggml_backend_cuda_vmm_slab_mapped_bytes(
+        const struct ggml_cuda_vmm_slab * slab);
+GGML_API GGML_CALL void ggml_backend_cuda_vmm_slab_destroy(
+        struct ggml_cuda_vmm_slab * slab);
+GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_wrap_vmm_slab_buffer(
+        int device, struct ggml_cuda_vmm_slab * slab, struct ggml_tensor * tensor, size_t max_bytes);
+
 GGML_API GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice, const float * imatrix);
 
 GGML_CALL bool ggml_backend_cuda_copy_all_inputs_to_cpu(ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,

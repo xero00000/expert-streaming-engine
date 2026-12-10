@@ -62,6 +62,7 @@ struct flash_kv_sparse_pass_arg {
     uint32_t compact_store;
     uint32_t force_cold;
     uint32_t is_seed;         // 1 during final-prefill D2D seed (cold fill, don't count decode stats)
+    uint32_t n_commit_rows;   // 1 for single-token decode; 2..8 for batched speculative verification
     float    sticky_frac;     // span-normalized hysteresis for resident non-peak pages (default 0.25)
     float    peak_frac;       // top score-span fraction protected above boost ceiling (default 0.03)
 };
@@ -471,6 +472,7 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
     const flash_kv_sparse_pass_arg arg = *d_arg;
     const uint32_t write_row     = arg.write_row;
     const uint32_t compact_store = arg.compact_store;
+    const uint32_t n_commit_rows = arg.n_commit_rows > 0u ? arg.n_commit_rows : 1u;
     const uint32_t cur_page      = write_row / page_tokens;
 
     // 0) Fused reset of per-head max/sum + multi-block histogram scratch (zero extra launch!).
@@ -489,13 +491,13 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
         copy_bytes_block(
                 dev_host_k + (size_t) write_row * k_row_bytes,
                 vram_k + (size_t) compact_store * k_row_bytes,
-                k_row_bytes);
+                (size_t) n_commit_rows * k_row_bytes);
     }
     if (vram_v != nullptr && dev_host_v != nullptr && v_row_bytes > 0) {
         copy_bytes_block(
                 dev_host_v + (size_t) write_row * v_row_bytes,
                 vram_v + (size_t) compact_store * v_row_bytes,
-                v_row_bytes);
+                (size_t) n_commit_rows * v_row_bytes);
     }
 
     // 2) Update GPU-resident exact FP32 open-page bounds + seal Q8 descriptor for cur_page.
@@ -509,6 +511,7 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
         const half * vram_k_row_f16 = k_is_f16
             ? reinterpret_cast<const half *>(vram_k + (size_t) compact_store * k_row_bytes)
             : nullptr;
+        const size_t vram_k_row_h_stride = k_row_bytes / sizeof(half);
 
         for (uint32_t hkv = 0u; hkv < n_head_kv; ++hkv) {
             const size_t open_base = (size_t) hkv * D;
@@ -517,26 +520,32 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
 
             for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
                 if (d < D) {
-                    float v = 0.0f;
-                    if (k_cur_f32 != nullptr) {
-                        v = k_cur_f32[(size_t) hkv * D_alloc + d];
-                    } else if (vram_k_row_f16 != nullptr) {
-                        v = __half2float(vram_k_row_f16[(size_t) hkv * D_alloc + d]);
+                    float r_mn = INFINITY;
+                    float r_mx = -INFINITY;
+                    for (uint32_t r = 0u; r < n_commit_rows; ++r) {
+                        float v = 0.0f;
+                        if (k_cur_f32 != nullptr) {
+                            v = k_cur_f32[((size_t) r * n_head_kv + hkv) * D_alloc + d];
+                        } else if (vram_k_row_f16 != nullptr) {
+                            v = __half2float(vram_k_row_f16[(size_t) r * vram_k_row_h_stride + (size_t) hkv * D_alloc + d]);
+                        }
+                        if (v < r_mn) r_mn = v;
+                        if (v > r_mx) r_mx = v;
                     }
                     float mn, mx;
                     if (reset) {
-                        mn = v;
-                        mx = v;
+                        mn = r_mn;
+                        mx = r_mx;
                     } else if (is_open_resume) {
-                        mn = fminf(v, d_open_k_min[open_base + d]);
-                        mx = fmaxf(v, d_open_k_max[open_base + d]);
+                        mn = fminf(r_mn, d_open_k_min[open_base + d]);
+                        mx = fmaxf(r_mx, d_open_k_max[open_base + d]);
                     } else {
                         const uint32_t b = d / k_desc_blk;
                         const half2 sc   = d_k_scales[s_base + b];
                         const float mid0 = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
                         const float spn0 = __high2float(sc) * (float) d_k_span_q8[q_base + d];
-                        mn = fminf(v, mid0 - 2.0f * spn0);
-                        mx = fmaxf(v, mid0 + 2.0f * spn0);
+                        mn = fminf(r_mn, mid0 - 2.0f * spn0);
+                        mx = fmaxf(r_mx, mid0 + 2.0f * spn0);
                     }
                     d_open_k_min[open_base + d] = mn;
                     d_open_k_max[open_base + d] = mx;
@@ -2688,6 +2697,7 @@ void ggml_cuda_flash_kv_sparse_upload_pass_args(
         arg.compact_store  = st.gpu_sparse_compact_store;
         arg.force_cold     = ly->host_force_cold ? 1u : 0u;
         arg.is_seed        = 0u;
+        arg.n_commit_rows  = st.gpu_sparse_n_tokens > 0u ? st.gpu_sparse_n_tokens : 1u;
         arg.sticky_frac    = sticky_frac;
         arg.peak_frac      = peak_frac;
         ly->host_force_cold = false;

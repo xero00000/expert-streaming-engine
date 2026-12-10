@@ -6,6 +6,28 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-10
+
+### Added
+
+- **Zero-Copy `cuMemMap` CUDA VMM Expert Cache** (`ggml/include/ggml-cuda.h`,
+  `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`, `src/llama-context.h`,
+  `src/llama.cpp`):
+  - Added `ggml_cuda_vmm_slab` (`cuMemAddressReserve` / `cuMemCreate` / `cuMemMap` /
+    `cuMemUnmap`) for in-place 2 MiB granule expert cache resizing without D2D copies or
+    `max_layer_base_bytes` headroom (`5,187 -> 5,441` slots in **`26.8 ms`**, `96.8%` hit rate on
+    `Qwen4-35B` `4K`).
+- **Batched Sparse FlashKV Verification (`n_tokens <= 8`)**
+  (`ggml/src/ggml-cuda/flash-kv-sparse.cu`, `src/llama-build-context.cpp`, `src/llama.cpp`):
+  - Extended `flash_kv_sparse_decode_commit_row_kernel` (`n_commit_rows`), `use_sparse_decode`,
+    and causal `inp_KQ_mask_flash_kv_sparse` updates so speculative verification batches compose
+    with Phase 6B Sparse FlashKV (`92.80 tok/s`, `79.2%` token acceptance at `60K` `Qwen4-35B`).
+- **`llama-server` `system_tokens` FlashKV Prefix Cache & Studio Sweeper v2**
+  (`examples/server/server-context.cpp`, `studio/src-tauri/src/sweep.rs`,
+  `studio/src-tauri/src/telemetry.rs`):
+  - Enabled FlashKV prefix save/restore when `--system-prompt` is active, and added
+    `flash_kv_modes` / `speculative_modes` to Studio's `SweepPlan` and `run_trial`.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added
