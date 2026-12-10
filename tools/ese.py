@@ -1272,8 +1272,34 @@ def _default_expert_vram_cache(hardware: HardwareInfo, reserve_vram: int) -> int
     if not hardware.gpus:
         return 0
     usable_per_device = min(max(0, gpu.free_bytes - reserve_vram) for gpu in hardware.gpus)
+    # The native GPU-resident zero-sync expert cache clamps cleanly against exact
+    # post-KV / post-compute free VRAM minus --expert-vram-reserve-mib, so pass
+    # the full usable headroom rather than capping at a legacy 2 GiB slice.
+    return usable_per_device if usable_per_device >= 64 * MIB else 0
+
+
+def _kv_headroom_expert_floor(hardware: HardwareInfo, reserve_vram: int) -> int:
+    if not hardware.gpus:
+        return 0
+    usable_per_device = min(max(0, gpu.free_bytes - reserve_vram) for gpu in hardware.gpus)
     candidate = min(2 * GIB, usable_per_device // 4)
     return candidate if candidate >= 64 * MIB else 0
+
+
+def _default_moe_batch_args(
+    hardware: HardwareInfo,
+    context: int,
+    batch_size: int | None,
+    ubatch_size: int | None,
+) -> tuple[str, ...]:
+    tight_long_ctx = (
+        context >= 524_288
+        and bool(hardware.gpus)
+        and min(gpu.total_bytes for gpu in hardware.gpus) <= 12 * GIB
+    )
+    default_b = 512 if tight_long_ctx else 1024
+    default_ub = 256 if tight_long_ctx else 512
+    return ("-b", str(batch_size or default_b), "-ub", str(ubatch_size or default_ub))
 
 
 _KV_BYTES_PER_ELEMENT: dict[str, float] = {
@@ -1631,7 +1657,21 @@ def build_launch_plan(
         args.extend(
             _moe_placement_args(model, gpu_resident_moe, require_cpu_layer=False)
         )
-        args.extend(("-b", str(batch_size or 1024), "-ub", str(ubatch_size or 512)))
+        vram_cache = (
+            expert_vram_cache
+            if expert_vram_cache is not None
+            else _default_expert_vram_cache(hardware, reserve_vram)
+        )
+        if vram_cache and "--expert-vram-cache-mib" not in set(placement.extra_args):
+            args.extend(
+                (
+                    "--expert-vram-cache-mib",
+                    _mib_ceil(vram_cache, "--expert-vram-cache"),
+                    "--expert-vram-reserve-mib",
+                    _mib_nonnegative(reserve_vram, "--reserve-vram"),
+                )
+            )
+        args.extend(_default_moe_batch_args(hardware, context, batch_size, ubatch_size))
 
     elif selected_policy in ("cache", "stream"):
         if gpu_layers is not None:
@@ -1727,7 +1767,7 @@ def build_launch_plan(
         elif hybrid_gpu_experts:
             hybrid_gpu_experts = 0
             hybrid_selection = "automatic hybrid routing disabled: expert VRAM cache is unavailable"
-        args.extend(("-b", str(batch_size or 1024), "-ub", str(ubatch_size or 512)))
+        args.extend(_default_moe_batch_args(hardware, context, batch_size, ubatch_size))
 
     else:
         raise ESEError(f"unknown policy: {selected_policy}")
@@ -1817,12 +1857,13 @@ def build_launch_plan(
             weights_vram = model.total_bytes
             extra_vram = 0
         else:
-            # Hybrid/cache/stream keep non-expert weights on GPU (~25% conservative estimate) + adaptive expert cache.
+            # Hybrid/cache/stream keep non-expert weights on GPU (~25% conservative estimate) +
+            # a baseline expert VRAM floor (the runtime gives remaining post-KV VRAM to GPU experts).
             weights_vram = min(model.total_bytes, max(model.total_bytes // 4, 256 * MIB))
             extra_vram = (
-                (expert_vram_cache if expert_vram_cache is not None else _default_expert_vram_cache(hardware, reserve_vram))
+                (expert_vram_cache if expert_vram_cache is not None else _kv_headroom_expert_floor(hardware, reserve_vram))
                 * n_gpus
-                if selected_policy in ("cache", "stream")
+                if selected_policy in ("hybrid", "cache", "stream")
                 else 0
             )
         available_kv_vram = max(
@@ -2929,7 +2970,7 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--flash-kv-sparse",
         action="store_true",
-        help="shorthand for --flash-kv-top-k-pages 128 (2,048 active tokens/layer during sparse live decode)",
+        help="shorthand for --flash-kv-top-k-pages 128 (Phase 6B GPU-resident sparse decode, 1M-ready)",
     )
     parser.add_argument(
         "--flash-kv-stream",
@@ -2949,7 +2990,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 0.7.0")
+    parser.add_argument("--version", action="version", version="ese 0.8.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

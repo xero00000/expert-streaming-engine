@@ -444,9 +444,6 @@ extern "C" void ggml_backend_cuda_invalidate_graphs(const void * model) {
     }
 #else
     GGML_UNUSED(model);
-    if (gpu_expert_steps_in_split > 0) {
-        ggml_cuda_gpu_expert_ensure_sync_resources(cuda_ctx);
-    }
 #endif // USE_CUDA_GRAPH
     //for (int i = 0; i < info.device_count; ++i) {
     //    if (info.all_ctx[i]) {
@@ -8097,10 +8094,13 @@ GGML_CALL bool ggml_backend_cuda_batch_delta_net_replay_async(
     return true;
 }
 
+static void ggml_cuda_gpu_expert_drain_prefill_seed(ggml_backend_cuda_context * cuda_ctx);
+
 GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_gpu_expert_drain_prefill_seed(cuda_ctx);
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
     GGML_UNUSED(backend);
@@ -8587,12 +8587,16 @@ struct ggml_cuda_flash_kv_state {
     std::vector<ggml_flash_kv_copy_span> sparse_k_spans;
     std::vector<ggml_flash_kv_copy_span> sparse_v_spans;
 
-    // ESE v0.7.0: GPU-resident zero-sync MoE expert cache plan for the current pass.
+    // ESE v0.7.0+: GPU-resident zero-sync MoE expert cache plan for the current pass.
     std::vector<ggml_gpu_expert_step> gpu_expert_steps;
-    size_t      gpu_expert_next_step = 0;
-    bool        ge_step_forked       = false;
-    cudaEvent_t ge_route_ready       = nullptr;
-    cudaEvent_t ge_gather_done       = nullptr;
+    size_t      gpu_expert_next_step    = 0;
+    bool        ge_step_forked          = false;
+    bool        ge_prefill_seed_pending = false;
+    int32_t     ge_prefill_seed_layer   = -1;
+    cudaEvent_t ge_route_ready          = nullptr;
+    cudaEvent_t ge_gather_done          = nullptr;
+    cudaEvent_t ge_pp_h2d_done[2]       = { nullptr, nullptr };
+    cudaEvent_t ge_pp_comp_done[2]      = { nullptr, nullptr };
 };
 
 struct ggml_cuda_flash_kv_d2h_cb_ctx {
@@ -8645,6 +8649,16 @@ static void ggml_cuda_flash_kv_destroy_state(ggml_backend_cuda_context * cuda_ct
     if (st->ge_gather_done != nullptr) {
         CUDA_CHECK(cudaEventDestroy(st->ge_gather_done));
         st->ge_gather_done = nullptr;
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (st->ge_pp_h2d_done[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(st->ge_pp_h2d_done[s]));
+            st->ge_pp_h2d_done[s] = nullptr;
+        }
+        if (st->ge_pp_comp_done[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(st->ge_pp_comp_done[s]));
+            st->ge_pp_comp_done[s] = nullptr;
+        }
     }
     if (st->sparse_q_host != nullptr) {
         CUDA_CHECK(cudaFreeHost(st->sparse_q_host));
@@ -8846,6 +8860,18 @@ static ggml_cuda_flash_kv_split_info ggml_cuda_inspect_split_flash_kv(
     return info;
 }
 
+static void ggml_cuda_gpu_expert_drain_prefill_seed(ggml_backend_cuda_context * cuda_ctx) {
+    if (!cuda_ctx || !cuda_ctx->flash_kv_state) {
+        return;
+    }
+    ggml_cuda_flash_kv_state * st = cuda_ctx->flash_kv_state;
+    if (st->ge_prefill_seed_pending && st->ge_gather_done != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), st->ge_gather_done, 0));
+        st->ge_prefill_seed_pending = false;
+        st->ge_prefill_seed_layer   = -1;
+    }
+}
+
 static void ggml_cuda_gpu_expert_ensure_sync_resources(ggml_backend_cuda_context * cuda_ctx) {
     ggml_cuda_flash_kv_state * st = cuda_ctx->flash_kv_state;
     if (!st || st->gpu_expert_steps.empty()) {
@@ -8858,26 +8884,50 @@ static void ggml_cuda_gpu_expert_ensure_sync_resources(ggml_backend_cuda_context
     if (st->ge_gather_done == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&st->ge_gather_done, cudaEventDisableTiming));
     }
+    for (int s = 0; s < 2; ++s) {
+        if (st->ge_pp_h2d_done[s] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&st->ge_pp_h2d_done[s], cudaEventDisableTiming));
+        }
+        if (st->ge_pp_comp_done[s] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&st->ge_pp_comp_done[s], cudaEventDisableTiming));
+        }
+    }
     // Pre-create auxiliary overlap stream BEFORE any cudaStreamBeginCapture.
     (void) cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_GPU_EXPERT_STREAM);
 }
 
-static size_t ggml_cuda_count_split_gpu_expert_steps(
+struct ggml_cuda_gpu_expert_split_info {
+    size_t n_steps          = 0;
+    bool   has_prefill_step = false;
+};
+
+static ggml_cuda_gpu_expert_split_info ggml_cuda_inspect_split_gpu_expert_steps(
         const ggml_backend_cuda_context * cuda_ctx,
         const ggml_cgraph * cgraph) {
+    ggml_cuda_gpu_expert_split_info info;
     const ggml_cuda_flash_kv_state * st = cuda_ctx->flash_kv_state;
     if (!st || st->gpu_expert_next_step >= st->gpu_expert_steps.size()) {
-        return 0;
+        return info;
     }
-    size_t idx   = st->gpu_expert_next_step;
-    size_t count = 0;
+    size_t idx = st->gpu_expert_next_step;
     for (int i = 0; i < cgraph->n_nodes && idx < st->gpu_expert_steps.size(); ++i) {
-        if (cgraph->nodes[i] == st->gpu_expert_steps[idx].first_moe_node) {
+        const ggml_gpu_expert_step & step = st->gpu_expert_steps[idx];
+        const bool uses_moe_anchor =
+            step.mode == GGML_GPU_EXPERT_STEP_DECODE ||
+            step.mode == GGML_GPU_EXPERT_STEP_PREFILL_STREAM ||
+            step.mode == GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED;
+        const ggml_tensor * anchor = uses_moe_anchor
+            ? step.first_moe_node
+            : step.route_ready_node;
+        if (anchor != nullptr && cgraph->nodes[i] == anchor) {
+            if (step.mode != GGML_GPU_EXPERT_STEP_DECODE) {
+                info.has_prefill_step = true;
+            }
             idx++;
-            count++;
+            info.n_steps++;
         }
     }
-    return count;
+    return info;
 }
 
 static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
@@ -8907,7 +8957,37 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 ggml_cuda_flash_kv_state * ge_state = cuda_ctx->flash_kv_state;
                 if (ge_state != nullptr && ge_state->gpu_expert_next_step < ge_state->gpu_expert_steps.size()) {
                     const ggml_gpu_expert_step & ge_step = ge_state->gpu_expert_steps[ge_state->gpu_expert_next_step];
-                    if (node == ge_step.first_moe_node) {
+                    if ((ge_step.mode == GGML_GPU_EXPERT_STEP_PREFILL_STREAM ||
+                         ge_step.mode == GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED) &&
+                        node == ge_step.first_moe_node) {
+                        int second_idx = -1;
+                        for (int k = i + 1; k < cgraph->n_nodes; ++k) {
+                            if (ggml_is_noop(cgraph->nodes[k])) continue;
+                            if (cgraph->nodes[k] == ge_step.second_moe_node) {
+                                second_idx = k;
+                            }
+                            break;
+                        }
+                        GGML_ASSERT(second_idx > i);
+                        cudaStream_t copy_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_GPU_EXPERT_STREAM);
+                        const ggml_gpu_expert_step * next_ge_step =
+                            (ge_state->gpu_expert_next_step + 1u < ge_state->gpu_expert_steps.size())
+                            ? &ge_state->gpu_expert_steps[ge_state->gpu_expert_next_step + 1u]
+                            : nullptr;
+                        ggml_cuda_gpu_expert_prefill_stream_fused(
+                                *cuda_ctx, ge_step, next_ge_step, node, cgraph->nodes[second_idx],
+                                copy_stream);
+                        ge_state->gpu_expert_next_step++;
+                        q8_cache_scope.invalidate_range_nodes(cgraph, i, second_idx);
+                        i = second_idx;
+                        continue;
+                    }
+                    if (ge_step.mode == GGML_GPU_EXPERT_STEP_DECODE && node == ge_step.first_moe_node) {
+                        if (ge_state->ge_prefill_seed_pending && ge_state->ge_gather_done != nullptr) {
+                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ge_state->ge_gather_done, 0));
+                            ge_state->ge_prefill_seed_pending = false;
+                            ge_state->ge_prefill_seed_layer   = -1;
+                        }
                         if (ge_state->ge_step_forked) {
                             CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ge_state->ge_gather_done, 0));
                             ge_state->ge_step_forked = false;
@@ -8989,9 +9069,11 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 GGML_ASSERT(ok);
                 q8_cache_scope.invalidate_range_nodes(cgraph, i_before, i);
 
-                // CUDA Graph multi-stream fork: as soon as route_ready_node (top_k) finishes,
-                // fork resolve+UVA gather onto GGML_CUDA_GPU_EXPERT_STREAM so Dense/Shared FFN
-                // executes concurrently on compute_stream until joined at first_moe_node!
+                // GPU-resident expert post-route hook:
+                // - PREFILL_OBSERVE / PREFILL_SEED: tally routing histogram and (on final
+                //   prefill ubatch) warm-seed top experts asynchronously on aux_stream.
+                // - DECODE: fork resolve+UVA gather onto GGML_CUDA_GPU_EXPERT_STREAM so
+                //   Dense/Shared FFN executes concurrently until joined at first_moe_node.
                 if (ge_state != nullptr && !ge_state->ge_step_forked &&
                     ge_state->gpu_expert_next_step < ge_state->gpu_expert_steps.size()) {
                     static const bool disable_ge_overlap = []() {
@@ -8999,7 +9081,42 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                         return e != nullptr && std::strcmp(e, "1") == 0;
                     }();
                     const ggml_gpu_expert_step & ge_step = ge_state->gpu_expert_steps[ge_state->gpu_expert_next_step];
-                    if (!disable_ge_overlap &&
+                    if (ge_step.mode == GGML_GPU_EXPERT_STEP_PREFILL_OBSERVE ||
+                        ge_step.mode == GGML_GPU_EXPERT_STEP_PREFILL_SEED) {
+                        bool hit_route = false;
+                        if (ge_step.route_ready_node != nullptr) {
+                            for (int k = i_before; k <= i; ++k) {
+                                if (cgraph->nodes[k] == ge_step.route_ready_node) {
+                                    hit_route = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hit_route) {
+                            cudaStream_t compute_stream = cuda_ctx->stream();
+                            if (ge_step.mode == GGML_GPU_EXPERT_STEP_PREFILL_SEED &&
+                                !disable_ge_overlap &&
+                                ge_state->ge_route_ready != nullptr &&
+                                ge_state->ge_gather_done != nullptr) {
+                                if (ge_state->ge_prefill_seed_pending &&
+                                    ge_state->ge_prefill_seed_layer == ge_step.layer_idx) {
+                                    CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ge_state->ge_gather_done, 0));
+                                    ge_state->ge_prefill_seed_pending = false;
+                                    ge_state->ge_prefill_seed_layer   = -1;
+                                }
+                                cudaStream_t aux_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_GPU_EXPERT_STREAM);
+                                ggml_cuda_gpu_expert_prepare_prefill_async(
+                                        ge_step, compute_stream, aux_stream,
+                                        ge_state->ge_route_ready, ge_state->ge_gather_done);
+                                ge_state->ge_prefill_seed_pending = true;
+                                ge_state->ge_prefill_seed_layer   = ge_step.layer_idx;
+                            } else {
+                                ggml_cuda_gpu_expert_prepare(ge_step, compute_stream);
+                            }
+                            ge_state->gpu_expert_next_step++;
+                        }
+                    } else if (ge_step.mode == GGML_GPU_EXPERT_STEP_DECODE &&
+                        !disable_ge_overlap &&
                         ge_step.route_ready_node != nullptr &&
                         ge_step.route_ready_node != ge_step.first_moe_node &&
                         ge_state->ge_route_ready != nullptr &&
@@ -9216,7 +9333,8 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 
     const auto fk_split = ggml_cuda_inspect_split_flash_kv(cuda_ctx, cgraph);
     const bool split_has_flash_kv = fk_split.has_any_step;
-    const size_t gpu_expert_steps_in_split = ggml_cuda_count_split_gpu_expert_steps(cuda_ctx, cgraph);
+    const auto ge_split = ggml_cuda_inspect_split_gpu_expert_steps(cuda_ctx, cgraph);
+    const size_t gpu_expert_steps_in_split = ge_split.n_steps;
 
 #ifdef USE_CUDA_GRAPH
     cuda_ctx->cur_graph = nullptr;
@@ -9226,8 +9344,10 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     // Disable CUDA graphs in presence of env var, old GPU, use-case which is changing too rapidly,
     // or previous graph capture failure.
     // Also disable for splits with dense / host-callback FlashKV steps (cross-stream H2D/D2H events),
-    // while KEEPING CUDA Graphs ENABLED for Phase 6 pure GPU-resident sparse decode splits!
-    bool use_cuda_graph = !disable_cuda_graphs_due_to_env && cuda_ctx->use_cuda_graph && !fk_split.needs_disable_cuda_graph;
+    // and prefill expert-seeding splits, while KEEPING CUDA Graphs ENABLED for Phase 6 pure
+    // GPU-resident sparse decode and GPU-resident expert decode splits!
+    bool use_cuda_graph = !disable_cuda_graphs_due_to_env && cuda_ctx->use_cuda_graph &&
+                          !fk_split.needs_disable_cuda_graph && !ge_split.has_prefill_step;
 
     ggml_cuda_graph * graph = nullptr;
     if (use_cuda_graph) {
@@ -9301,6 +9421,22 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 
     if (gpu_expert_steps_in_split > 0) {
         ggml_cuda_gpu_expert_ensure_sync_resources(cuda_ctx);
+        if (cuda_ctx->flash_kv_state != nullptr) {
+            auto * fk = cuda_ctx->flash_kv_state;
+            if (!ge_split.has_prefill_step) {
+                ggml_cuda_gpu_expert_prepare_decode_handoff(
+                        fk->gpu_expert_steps.data() + fk->gpu_expert_next_step,
+                        gpu_expert_steps_in_split,
+                        cuda_ctx->stream());
+            } else {
+                cudaStream_t copy_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_GPU_EXPERT_STREAM);
+                ggml_cuda_gpu_expert_prefill_begin_pass(
+                        fk->gpu_expert_steps.data() + fk->gpu_expert_next_step,
+                        gpu_expert_steps_in_split,
+                        cuda_ctx->stream(),
+                        copy_stream);
+            }
+        }
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {
@@ -9337,6 +9473,22 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     }
     if (gpu_expert_steps_in_split > 0) {
         ggml_cuda_gpu_expert_ensure_sync_resources(cuda_ctx);
+        if (cuda_ctx->flash_kv_state != nullptr) {
+            auto * fk = cuda_ctx->flash_kv_state;
+            if (!ge_split.has_prefill_step) {
+                ggml_cuda_gpu_expert_prepare_decode_handoff(
+                        fk->gpu_expert_steps.data() + fk->gpu_expert_next_step,
+                        gpu_expert_steps_in_split,
+                        cuda_ctx->stream());
+            } else {
+                cudaStream_t copy_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_GPU_EXPERT_STREAM);
+                ggml_cuda_gpu_expert_prefill_begin_pass(
+                        fk->gpu_expert_steps.data() + fk->gpu_expert_next_step,
+                        gpu_expert_steps_in_split,
+                        cuda_ctx->stream(),
+                        copy_stream);
+            }
+        }
     }
 #endif // USE_CUDA_GRAPH
 
@@ -10395,6 +10547,12 @@ GGML_CALL void ggml_backend_cuda_set_gpu_expert_plan(
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     if (n_steps <= 0 || steps == nullptr) {
         if (ggml_cuda_flash_kv_state * st = cuda_ctx->flash_kv_state) {
+            if (st->ge_prefill_seed_pending && st->ge_gather_done != nullptr) {
+                ggml_cuda_set_device(cuda_ctx->device);
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), st->ge_gather_done, 0));
+                st->ge_prefill_seed_pending = false;
+                st->ge_prefill_seed_layer   = -1;
+            }
             st->gpu_expert_steps.clear();
             st->gpu_expert_next_step = 0;
             st->ge_step_forked = false;

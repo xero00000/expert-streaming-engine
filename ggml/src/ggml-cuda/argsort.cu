@@ -473,29 +473,36 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
                               const int        nrows,
                               ggml_sort_order  order,
                               cudaStream_t     stream) {
-    ggml_cuda_pool_alloc<int>   temp_indices_alloc(pool, ncols * nrows);
-    ggml_cuda_pool_alloc<float> temp_keys_alloc(pool, ncols * nrows);
+    if (ncols <= 0 || nrows <= 0) {
+        return;
+    }
+
+    // Row-chunk large batched CUB argsorts (e.g., long-context QSA top-k at 250K-1M
+    // where ncols=64K-262K and nrows=256-512) to cap temporary CUDA pool VRAM at ~64 MiB
+    // instead of 512-1,024+ MiB while preserving bit-exact per-row sorting and saturating all SMs.
+    constexpr size_t max_chunk_elems = 4ULL * 1024ULL * 1024ULL;
+    const int chunk_rows = (nrows > 1 && (size_t) ncols * (size_t) nrows > max_chunk_elems)
+        ? std::max<int>(1, (int) std::min<size_t>((size_t) nrows, max_chunk_elems / (size_t) ncols))
+        : nrows;
+    const size_t alloc_elems = (size_t) ncols * (size_t) chunk_rows;
+
+    ggml_cuda_pool_alloc<int>   temp_indices_alloc(pool, alloc_elems);
+    ggml_cuda_pool_alloc<float> temp_keys_alloc(pool, alloc_elems);
 
     int *   temp_indices = temp_indices_alloc.get();
     float * temp_keys    = temp_keys_alloc.get();
 
     static const int block_size = 256;
-    const dim3 grid_size((ncols + block_size - 1) / block_size, nrows);
-    init_indices<<<grid_size, block_size, 0, stream>>>(temp_indices, ncols, nrows);
 
 #ifdef STRIDED_ITERATOR_AVAILABLE
     auto offset_iterator = cuda::make_strided_iterator(cuda::make_counting_iterator(0), ncols);
 #else
-    // offset_iterator needs to populate nrows + 1 elements, so we also have to ceildiv nrows + 1 by block_size
-    const int                 nrows_offset = nrows + 1;
+    const int                 nrows_offset = chunk_rows + 1;
     ggml_cuda_pool_alloc<int> offsets_alloc(pool, nrows_offset);
     int *                     offset_iterator = offsets_alloc.get();
     const dim3                offset_grid((nrows_offset + block_size - 1) / block_size);
-    init_offsets<<<offset_grid, block_size, 0, stream>>>(offset_iterator, ncols, nrows);
+    init_offsets<<<offset_grid, block_size, 0, stream>>>(offset_iterator, ncols, chunk_rows);
 #endif
-    CUDA_CHECK(cudaMemcpyAsync(temp_keys, x, ncols * nrows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-
-    size_t temp_storage_bytes = 0;
 
     bool is_capturing = false;
 #ifdef USE_CUDA_GRAPH
@@ -507,73 +514,98 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
     is_capturing = (capture_status != cudaStreamCaptureStatusNone);
 #endif  // USE_CUDA_GRAPH
 
-    if (order == GGML_SORT_ORDER_ASC) {
-        if (nrows == 1) {
-            CUDA_CHECK(DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes, temp_keys, temp_keys,  // keys (in-place)
-                                                  temp_indices, dst,  // values (indices)
-                                                  ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
-            CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(
-                nullptr, temp_storage_bytes, temp_keys, temp_keys,  // keys (in-place)
-                temp_indices, dst,                                  // values (indices)
-                ncols * nrows, nrows,                               // num items, num segments
-                offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
+    auto query_temp_bytes = [&](int cur_rows) -> size_t {
+        size_t bytes = 0;
+        const int cur_items = ncols * cur_rows;
+        if (order == GGML_SORT_ORDER_ASC) {
+            if (nrows == 1) {
+                CUDA_CHECK(DeviceRadixSort::SortPairs(nullptr, bytes, temp_keys, temp_keys,
+                                                      temp_indices, dst,
+                                                      ncols, 0, sizeof(float) * 8, stream));
+            } else if (is_capturing) {
+                CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(
+                    nullptr, bytes, temp_keys, temp_keys,
+                    temp_indices, dst,
+                    cur_items, cur_rows,
+                    offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
+            } else {
+                CUDA_CHECK(DeviceSegmentedSort::SortPairs(nullptr, bytes, temp_keys,
+                                                          temp_keys,
+                                                          temp_indices, dst,
+                                                          cur_items, cur_rows,
+                                                          offset_iterator, offset_iterator + 1, stream));
+            }
         } else {
-            CUDA_CHECK(DeviceSegmentedSort::SortPairs(nullptr, temp_storage_bytes, temp_keys,
-                                                      temp_keys,             // keys (in-place)
-                                                      temp_indices, dst,     // values (indices)
-                                                      ncols * nrows, nrows,  // num items, num segments
-                                                      offset_iterator, offset_iterator + 1, stream));
+            if (nrows == 1) {
+                CUDA_CHECK(DeviceRadixSort::SortPairsDescending(nullptr, bytes, temp_keys,
+                                                                temp_keys,
+                                                                temp_indices, dst,
+                                                                ncols, 0, sizeof(float) * 8, stream));
+            } else if (is_capturing) {
+                CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(
+                    nullptr, bytes, temp_keys, temp_keys, temp_indices, dst, cur_items, cur_rows,
+                    offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
+            } else {
+                CUDA_CHECK(DeviceSegmentedSort::SortPairsDescending(nullptr, bytes, temp_keys, temp_keys,
+                                                                    temp_indices, dst, cur_items, cur_rows,
+                                                                    offset_iterator, offset_iterator + 1, stream));
+            }
         }
-    } else {
-        if (nrows == 1) {
-            CUDA_CHECK(DeviceRadixSort::SortPairsDescending(nullptr, temp_storage_bytes, temp_keys,
-                                                            temp_keys,          // keys (in-place)
-                                                            temp_indices, dst,  // values (indices)
-                                                            ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
-            CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(
-                nullptr, temp_storage_bytes, temp_keys, temp_keys, temp_indices, dst, ncols * nrows, nrows,
-                offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
-        } else {
-            CUDA_CHECK(DeviceSegmentedSort::SortPairsDescending(nullptr, temp_storage_bytes, temp_keys, temp_keys,
-                                                                temp_indices, dst, ncols * nrows, nrows,
-                                                                offset_iterator, offset_iterator + 1, stream));
-        }
+        return bytes;
+    };
+
+    size_t temp_storage_bytes = query_temp_bytes(chunk_rows);
+    const int tail_rows = nrows % chunk_rows;
+    if (tail_rows > 0) {
+        temp_storage_bytes = std::max(temp_storage_bytes, query_temp_bytes(tail_rows));
     }
 
     ggml_cuda_pool_alloc<uint8_t> temp_storage_alloc(pool, temp_storage_bytes);
     void *                        d_temp_storage = temp_storage_alloc.get();
 
-    if (order == GGML_SORT_ORDER_ASC) {
-        if (nrows == 1) {
-            CUDA_CHECK(DeviceRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, temp_keys,
-                                                  temp_keys,          // keys (in-place)
-                                                  temp_indices, dst,  // values (indices)
-                                                  ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
-            CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, temp_keys, temp_keys,
-                                                           temp_indices, dst, ncols * nrows, nrows, offset_iterator,
-                                                           offset_iterator + 1, 0, sizeof(float) * 8, stream));
+    for (int row0 = 0; row0 < nrows; row0 += chunk_rows) {
+        const int    cur_rows  = std::min(chunk_rows, nrows - row0);
+        const int    cur_items = ncols * cur_rows;
+        const size_t elem_off  = (size_t) row0 * (size_t) ncols;
+
+        const dim3 grid_size((ncols + block_size - 1) / block_size, cur_rows);
+        init_indices<<<grid_size, block_size, 0, stream>>>(temp_indices, ncols, cur_rows);
+        CUDA_CHECK(cudaMemcpyAsync(temp_keys, x + elem_off, (size_t) cur_items * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+
+        size_t cur_temp_bytes = temp_storage_bytes;
+        int *  cur_dst        = dst + elem_off;
+
+        if (order == GGML_SORT_ORDER_ASC) {
+            if (nrows == 1) {
+                CUDA_CHECK(DeviceRadixSort::SortPairs(d_temp_storage, cur_temp_bytes, temp_keys,
+                                                      temp_keys,
+                                                      temp_indices, cur_dst,
+                                                      ncols, 0, sizeof(float) * 8, stream));
+            } else if (is_capturing) {
+                CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(d_temp_storage, cur_temp_bytes, temp_keys, temp_keys,
+                                                               temp_indices, cur_dst, cur_items, cur_rows, offset_iterator,
+                                                               offset_iterator + 1, 0, sizeof(float) * 8, stream));
+            } else {
+                CUDA_CHECK(DeviceSegmentedSort::SortPairs(d_temp_storage, cur_temp_bytes, temp_keys, temp_keys,
+                                                          temp_indices, cur_dst, cur_items, cur_rows, offset_iterator,
+                                                          offset_iterator + 1, stream));
+            }
         } else {
-            CUDA_CHECK(DeviceSegmentedSort::SortPairs(d_temp_storage, temp_storage_bytes, temp_keys, temp_keys,
-                                                      temp_indices, dst, ncols * nrows, nrows, offset_iterator,
-                                                      offset_iterator + 1, stream));
-        }
-    } else {
-        if (nrows == 1) {
-            CUDA_CHECK(DeviceRadixSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, temp_keys,
-                                                            temp_keys,          // keys (in-place)
-                                                            temp_indices, dst,  // values (indices)
-                                                            ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
-            CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(
-                d_temp_storage, temp_storage_bytes, temp_keys, temp_keys, temp_indices, dst, ncols * nrows, nrows,
-                offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
-        } else {
-            CUDA_CHECK(DeviceSegmentedSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, temp_keys,
-                                                                temp_keys, temp_indices, dst, ncols * nrows, nrows,
-                                                                offset_iterator, offset_iterator + 1, stream));
+            if (nrows == 1) {
+                CUDA_CHECK(DeviceRadixSort::SortPairsDescending(d_temp_storage, cur_temp_bytes, temp_keys,
+                                                                temp_keys,
+                                                                temp_indices, cur_dst,
+                                                                ncols, 0, sizeof(float) * 8, stream));
+            } else if (is_capturing) {
+                CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(
+                    d_temp_storage, cur_temp_bytes, temp_keys, temp_keys, temp_indices, cur_dst, cur_items, cur_rows,
+                    offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
+            } else {
+                CUDA_CHECK(DeviceSegmentedSort::SortPairsDescending(d_temp_storage, cur_temp_bytes, temp_keys,
+                                                                    temp_keys, temp_indices, cur_dst, cur_items, cur_rows,
+                                                                    offset_iterator, offset_iterator + 1, stream));
+            }
         }
     }
 }

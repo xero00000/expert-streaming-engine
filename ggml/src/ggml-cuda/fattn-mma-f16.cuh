@@ -167,11 +167,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_tile(
             *(uint4 *) (tile_KV + i*D2_padded + k/2) = dst;
         }
     }
-    if constexpr (rows_per_warp < tile_A::I) {
-        __syncthreads();
-    } else {
-        __syncwarp();
-    }
+    // Always synchronize across warps after expanding tile_KV: when np < nwarps
+    // (e.g. prefill ncols=32/64) or rows_per_warp < tile_A::I, warps read rows
+    // expanded into tile_KV by other warps.
+    __syncthreads();
 }
 #endif // CP_ASYNC_AVAILABLE
 
@@ -217,6 +216,44 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 #endif // CP_ASYNC_AVAILABLE
 }
 
+template<int ncols1, int nwarps, int KQ_per_iter>
+static __device__ __forceinline__ int flash_attn_ext_f16_next_active_tile(
+        const half2 * const __restrict__ mask_h2,
+        const int stride_mask,
+        const int jt,
+        const int ne01,
+        int kb0,
+        const int kb0_stop) {
+    // Advance kb0 past interior all-(-inf) mask tiles (e.g., QSA / block-sparse prefill where
+    // >99% of KV tiles are -inf = 0xFC00 in FP16) using a single hardware BAR.SYNC.AND per tile,
+    // avoiding wasted K/V VRAM reads, Q4_0/Q8_0 dequantization, and Tensor Core MMAs.
+    constexpr int n_h2_row = KQ_per_iter / 2;
+    constexpr int n_total  = ncols1 * n_h2_row;
+    constexpr int n_thr    = nwarps * WARP_SIZE;
+    const int tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+    for (; kb0 < kb0_stop; ++kb0) {
+        const half2 * m = mask_h2 + kb0 * n_h2_row;
+        int all_neg_inf = 1;
+#pragma unroll
+        for (int idx = tid; idx < n_total; idx += n_thr) {
+            const int j = idx / n_h2_row;
+            if (jt * ncols1 + j >= ne01) {
+                continue;
+            }
+            const int i = idx % n_h2_row;
+            const uint32_t bits = reinterpret_cast<const uint32_t *>(m + j * stride_mask)[i];
+            if (bits != 0xFC00FC00u) {
+                all_neg_inf = 0;
+                break;
+            }
+        }
+        if (!__syncthreads_and(all_neg_inf)) {
+            return kb0;
+        }
+    }
+    return kb0_stop;
+}
+
 template<int D, int ncols1, int ncols2, int nwarps, int KQ_per_iter, int ntiles, ggml_type type_KV, bool use_logit_softcap, bool needs_fixup, bool is_fixup, bool last_iter>
 static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const float2 * const __restrict__ Q_f2,
@@ -242,7 +279,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         tile_C_VKQ   * const __restrict__ VKQ_C,
         float        * const __restrict__ KQ_max,
         float        * const __restrict__ KQ_rowsum,
-        const int kb0) {
+        const int kb0,
+        const int kb0_next) {
 #ifdef INT8_MMA_AVAILABLE
     constexpr int cols_per_warp   = ntiles * tile_B::I;
     constexpr int cols_per_thread = ntiles == 1 ? 2 : ntiles;
@@ -484,23 +522,25 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
 
 #ifdef CP_ASYNC_AVAILABLE
-    // Preload K tile for next iteration:
+    // Preload K tile for next active iteration:
     cp_async_wait_all();
     __syncthreads();
     if (!last_iter) {
+        const int k_VKQ_next = kb0_next * KQ_per_iter;
         if (ncols2 > 1 || mask_h2) {
-            flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + (k_VKQ_0 + KQ_per_iter)/2, tile_mask, stride_mask);
+            flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + k_VKQ_next/2, tile_mask, stride_mask);
         }
         if constexpr (type_KV == GGML_TYPE_F16) {
-            flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(K_h2 + (k_VKQ_0 + KQ_per_iter)*stride_KV, tile_K, stride_KV);
+            flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(K_h2 + k_VKQ_next*stride_KV, tile_K, stride_KV);
         } else {
-            flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(K_h2, k_VKQ_0 + KQ_per_iter, stride_KV, raw_K);
+            flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(K_h2, k_VKQ_next, stride_KV, raw_K);
         }
     }
     if constexpr (type_KV != GGML_TYPE_F16) {
         flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, stride_V, raw_V, tile_V);
     }
 #else
+    GGML_UNUSED(kb0_next);
     flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
     __syncthreads();
 #endif // CP_ASYNC_AVAILABLE
@@ -540,7 +580,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     GGML_UNUSED(stride_mask); GGML_UNUSED(jt); GGML_UNUSED(tile_K);
     GGML_UNUSED(tile_K_end); GGML_UNUSED(tile_mask); GGML_UNUSED(Q_B);
     GGML_UNUSED(VKQ_C); GGML_UNUSED(KQ_max); GGML_UNUSED(KQ_rowsum);
-    GGML_UNUSED(kb0);
+    GGML_UNUSED(kb0); GGML_UNUSED(kb0_next);
     NO_DEVICE_CODE;
 #endif // INT8_MMA_AVAILABLE
 }
@@ -671,31 +711,44 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     __syncthreads();
 
-    // Preload mask and K data for first iteration when using cp_async:
+    const bool can_skip_mask_tiles = (mask_h2 != nullptr && slope > 0.0f && (kb0_stop - kb0_start) > 1);
+    int kb0 = can_skip_mask_tiles
+        ? flash_attn_ext_f16_next_active_tile<ncols1, nwarps, KQ_per_iter>(mask_h2, stride_mask, jt, ne01, kb0_start, kb0_stop)
+        : kb0_start;
+
+    if (kb0 < kb0_stop) {
+        // Preload mask and K data for first active iteration when using cp_async:
 #ifdef CP_ASYNC_AVAILABLE
-    if (ncols2 > 1 || mask_h2) {
-        flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + kb0_start*KQ_per_iter/2, tile_mask, stride_mask);
-    }
-    if constexpr (type_KV == GGML_TYPE_F16) {
-        flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(K_h2 + kb0_start*KQ_per_iter*stride_KV, tile_K, stride_KV);
-    } else {
-        char * raw_K = (char *) tile_K_end;
-        flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(K_h2, kb0_start*KQ_per_iter, stride_KV, raw_K);
-    }
+        if (ncols2 > 1 || mask_h2) {
+            flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + kb0*KQ_per_iter/2, tile_mask, stride_mask);
+        }
+        if constexpr (type_KV == GGML_TYPE_F16) {
+            flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(K_h2 + kb0*KQ_per_iter*stride_KV, tile_K, stride_KV);
+        } else {
+            char * raw_K = (char *) tile_K_end;
+            flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(K_h2, kb0*KQ_per_iter, stride_KV, raw_K);
+        }
 #endif // CP_ASYNC_AVAILABLE
 
-    // Iterate over ne11 == previous tokens:
-    for (int kb0 = kb0_start; kb0 < kb0_stop-1; ++kb0) {
-        constexpr bool last_iter = false;
-        flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, needs_fixup, is_fixup, last_iter>
-                         (Q_f2, K_h2, V_h2, mask_h2, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
-             ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0);
-    }
-    { // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
-        constexpr bool last_iter = true;
-        flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, needs_fixup, is_fixup, last_iter>
-                         (Q_f2, K_h2, V_h2, mask_h2, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
-             ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0_stop-1);
+        // Iterate over active ne11 tiles (skipping all-(-inf) sparse mask tiles):
+        while (true) {
+            const int kb0_next = can_skip_mask_tiles
+                ? flash_attn_ext_f16_next_active_tile<ncols1, nwarps, KQ_per_iter>(mask_h2, stride_mask, jt, ne01, kb0 + 1, kb0_stop)
+                : (kb0 + 1);
+            if (kb0_next < kb0_stop) {
+                constexpr bool last_iter = false;
+                flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, needs_fixup, is_fixup, last_iter>
+                                 (Q_f2, K_h2, V_h2, mask_h2, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
+                     ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0, kb0_next);
+                kb0 = kb0_next;
+            } else {
+                constexpr bool last_iter = true;
+                flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, needs_fixup, is_fixup, last_iter>
+                                 (Q_f2, K_h2, V_h2, mask_h2, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
+                     ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0, kb0_next);
+                break;
+            }
+        }
     }
 
     // With cp_async there is no __syncthreads at the end of the iter,
@@ -1727,6 +1780,10 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 8, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 8, GGML_TYPE_Q4_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 8, GGML_TYPE_Q8_0)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 8, GGML_TYPE_Q4_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 64, GGML_TYPE_Q8_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(128, 64, GGML_TYPE_Q4_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 64, GGML_TYPE_Q8_0)
+DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2_T(256, 64, GGML_TYPE_Q4_0)
 extern DECL_FATTN_MMA_F16_CASE_T(256, 2, 8, GGML_TYPE_Q8_0);
 extern DECL_FATTN_MMA_F16_CASE_T(256, 4, 8, GGML_TYPE_Q8_0);
 extern DECL_FATTN_MMA_F16_CASE_T(256, 2, 8, GGML_TYPE_Q4_0);

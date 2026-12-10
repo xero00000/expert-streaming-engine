@@ -1,10 +1,13 @@
 export type FlashKvStreamMode = "auto" | "all" | "budget" | "off";
+export type ExpertVramCacheMode = "auto" | "custom" | "off";
 
 export interface FlashKvSettings {
   streamMode: FlashKvStreamMode;
   vramBudgetMib: number;
   hostBudgetMib: number | null;
   sparseTopKPages: number | null;
+  expertVramCacheMode: ExpertVramCacheMode;
+  expertVramCacheMib: number;
   prefixDir: string;
   ramMib: number | null;
   diskMib: number | null;
@@ -17,6 +20,8 @@ export const DEFAULT_FLASH_KV_SETTINGS: FlashKvSettings = {
   vramBudgetMib: 1024,
   hostBudgetMib: null,
   sparseTopKPages: null,
+  expertVramCacheMode: "auto",
+  expertVramCacheMib: 4096,
   prefixDir: "",
   ramMib: 2048,
   diskMib: 16384,
@@ -26,6 +31,12 @@ function normalizeStreamMode(value: unknown): FlashKvStreamMode {
   return value === "auto" || value === "all" || value === "budget" || value === "off"
     ? value
     : DEFAULT_FLASH_KV_SETTINGS.streamMode;
+}
+
+function normalizeExpertCacheMode(value: unknown): ExpertVramCacheMode {
+  return value === "auto" || value === "custom" || value === "off"
+    ? value
+    : DEFAULT_FLASH_KV_SETTINGS.expertVramCacheMode;
 }
 
 function normalizePositiveInt(value: unknown, fallback: number, min = 1): number {
@@ -50,6 +61,8 @@ export function sanitizeFlashKvSettings(raw: Partial<FlashKvSettings> | null | u
     vramBudgetMib: normalizePositiveInt(raw.vramBudgetMib, DEFAULT_FLASH_KV_SETTINGS.vramBudgetMib, 1),
     hostBudgetMib: raw.hostBudgetMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.hostBudgetMib : normalizeOptionalInt(raw.hostBudgetMib, 1),
     sparseTopKPages: raw.sparseTopKPages === undefined ? DEFAULT_FLASH_KV_SETTINGS.sparseTopKPages : normalizeOptionalInt(raw.sparseTopKPages, 4),
+    expertVramCacheMode: normalizeExpertCacheMode(raw.expertVramCacheMode),
+    expertVramCacheMib: normalizePositiveInt(raw.expertVramCacheMib, DEFAULT_FLASH_KV_SETTINGS.expertVramCacheMib, 64),
     prefixDir: typeof raw.prefixDir === "string" ? raw.prefixDir.trim() : "",
     ramMib: raw.ramMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.ramMib : normalizeOptionalInt(raw.ramMib, 0),
     diskMib: raw.diskMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.diskMib : normalizeOptionalInt(raw.diskMib, 1),
@@ -82,6 +95,12 @@ export function buildFlashKvArgs(settings: FlashKvSettings): string[] {
     args.push("--flash-kv-top-k-pages", String(clean.sparseTopKPages));
   }
 
+  if (clean.expertVramCacheMode === "custom") {
+    args.push("--expert-vram-cache", `${clean.expertVramCacheMib}MiB`);
+  } else if (clean.expertVramCacheMode === "off") {
+    args.push("--expert-vram-cache", "0");
+  }
+
   if (clean.prefixDir) {
     args.push("--flash-kv-dir", clean.prefixDir);
     if (clean.hostBudgetMib !== null && clean.streamMode !== "off") {
@@ -110,6 +129,11 @@ export function summarizeFlashKv(settings: FlashKvSettings): string {
   const parts: string[] = [`FlashKV: ${streamLabel}`];
   if (clean.sparseTopKPages !== null && clean.streamMode !== "off") {
     parts.push(`Sparse Top-${clean.sparseTopKPages}`);
+  }
+  if (clean.expertVramCacheMode === "custom") {
+    parts.push(`Expert VRAM ${clean.expertVramCacheMib} MiB`);
+  } else if (clean.expertVramCacheMode === "off") {
+    parts.push("Expert VRAM off");
   }
   if (clean.prefixDir) {
     if (clean.hostBudgetMib !== null && clean.streamMode !== "off") {

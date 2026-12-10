@@ -154,23 +154,40 @@ static void glm45_flash_attention(ggml_backend_cuda_context & ctx, ggml_tensor *
 template <int D, int ncols2>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    static const bool disable_native_qkv_prefill = []() {
+        const char * e = std::getenv("ESE_CUDA_DISABLE_FATTN_NATIVE_QKV_PREFILL");
+        return e && e[0] && e[0] != '0';
+    }();
+    constexpr int min_rows_unpack = 8192;
+    const bool native_qkv_ok = (D == 128 || D == 256) &&
+                               ggml_nrows(K) >= min_rows_unpack &&
+                               K->type == V->type &&
+                               (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
+                               cp_async_available(ggml_cuda_info().devices[ctx.device].cc);
 
     // Keep short verification batches on the scalar decode tile. The launch
     // gives each query tile an independent scalar-equivalent Stream-K partition.
     if (ggml_cuda_fattn_stable_batch_enabled() && Q->ne[1] <= 32) {
+        if constexpr (D == 128 || D == 256) {
+            if (native_qkv_ok && !disable_native_qkv_prefill) {
+                if (K->type == GGML_TYPE_Q8_0) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, 8/ncols2, ncols2, GGML_TYPE_Q8_0>(ctx, dst);
+                } else {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, 8/ncols2, ncols2, GGML_TYPE_Q4_0>(ctx, dst);
+                }
+                return;
+            }
+        }
         ggml_cuda_flash_attn_ext_mma_f16_case<D, 8/ncols2, ncols2>(ctx, dst);
         return;
     }
 
     if (Q->ne[1] <= 8/ncols2) {
         if constexpr (D == 128 || D == 256) {
-            const ggml_tensor * K = dst->src[1];
-            const ggml_tensor * V = dst->src[2];
-            // With fewer K/V rows the conversion to f16 can be faster.
-            constexpr int min_rows_unpack = 8192;
-            if (Q->ne[1] == 1 && ggml_nrows(K) >= min_rows_unpack && K->type == V->type &&
-                    (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
-                    cp_async_available(ggml_cuda_info().devices[ctx.device].cc)) {
+            if (native_qkv_ok && (Q->ne[1] == 1 || !disable_native_qkv_prefill)) {
                 if (K->type == GGML_TYPE_Q8_0) {
                     ggml_cuda_flash_attn_ext_mma_f16_case<D, 8/ncols2, ncols2, GGML_TYPE_Q8_0>(ctx, dst);
                 } else {
@@ -189,13 +206,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
                 const char * e = std::getenv("ESE_CUDA_DISABLE_FATTN_Q80_SPEC");
                 return e && e[0] && e[0] != '0';
             }();
-            constexpr int min_rows_unpack = 8192;
-            const ggml_tensor * K = dst->src[1];
-            const ggml_tensor * V = dst->src[2];
-            return !disable_qkv_spec && ggml_nrows(K) >= min_rows_unpack &&
-                   K->type == V->type &&
-                   (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
-                   cp_async_available(ggml_cuda_info().devices[ctx.device].cc);
+            return !disable_qkv_spec && native_qkv_ok;
         }
         return false;
     };
@@ -203,10 +214,21 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if (Q->ne[1] <= 16/ncols2) {
         if constexpr (D == 256 && ncols2 == 8) {
             if (can_use_native_qkv_spec()) {
-                if (dst->src[1]->type == GGML_TYPE_Q8_0) {
+                if (K->type == GGML_TYPE_Q8_0) {
                     ggml_cuda_flash_attn_ext_mma_f16_case<256, 2, 8, GGML_TYPE_Q8_0>(ctx, dst);
                 } else {
                     ggml_cuda_flash_attn_ext_mma_f16_case<256, 2, 8, GGML_TYPE_Q4_0>(ctx, dst);
+                }
+                return;
+            }
+        }
+        if constexpr (D == 128 || D == 256) {
+            // Avoid full-context FP16 K/V dequantization scratch on long-context tail ubatches.
+            if (native_qkv_ok && !disable_native_qkv_prefill) {
+                if (K->type == GGML_TYPE_Q8_0) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, 64/ncols2, ncols2, GGML_TYPE_Q8_0>(ctx, dst);
+                } else {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, 64/ncols2, ncols2, GGML_TYPE_Q4_0>(ctx, dst);
                 }
                 return;
             }
@@ -218,7 +240,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if (Q->ne[1] <= 32/ncols2) {
         if constexpr (D == 256 && ncols2 == 8) {
             if (can_use_native_qkv_spec()) {
-                if (dst->src[1]->type == GGML_TYPE_Q8_0) {
+                if (K->type == GGML_TYPE_Q8_0) {
                     ggml_cuda_flash_attn_ext_mma_f16_case<256, 4, 8, GGML_TYPE_Q8_0>(ctx, dst);
                 } else {
                     ggml_cuda_flash_attn_ext_mma_f16_case<256, 4, 8, GGML_TYPE_Q4_0>(ctx, dst);
@@ -226,8 +248,29 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
                 return;
             }
         }
+        if constexpr (D == 128 || D == 256) {
+            if (native_qkv_ok && !disable_native_qkv_prefill) {
+                if (K->type == GGML_TYPE_Q8_0) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, 64/ncols2, ncols2, GGML_TYPE_Q8_0>(ctx, dst);
+                } else {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, 64/ncols2, ncols2, GGML_TYPE_Q4_0>(ctx, dst);
+                }
+                return;
+            }
+        }
         ggml_cuda_flash_attn_ext_mma_f16_case<D, 32/ncols2, ncols2>(ctx, dst);
         return;
+    }
+
+    if constexpr (D == 128 || D == 256) {
+        if (native_qkv_ok && !disable_native_qkv_prefill) {
+            if (K->type == GGML_TYPE_Q8_0) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<D, 64/ncols2, ncols2, GGML_TYPE_Q8_0>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16_case<D, 64/ncols2, ncols2, GGML_TYPE_Q4_0>(ctx, dst);
+            }
+            return;
+        }
     }
 
     ggml_cuda_flash_attn_ext_mma_f16_case<D, 64/ncols2, ncols2>(ctx, dst);

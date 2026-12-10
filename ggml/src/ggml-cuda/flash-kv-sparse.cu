@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * ESE FlashKV Phase 6: GPU-Resident Per-Layer Sparse KV Page Cache.
+ * ESE FlashKV Phase 6 / 6B: GPU-Resident Per-Layer Sparse KV Page Cache.
  *
  * Eliminates all per-layer CPU synchronization, CPU page scoring, per-span
  * cudaMemcpyAsync loops, and CUDA Graph invalidation by executing the entire
@@ -10,12 +10,17 @@
  *      - [sink .. sink+recent-2]             : recent completed-page ring
  *      - [sink+recent-1 .. C-2]              : True-LRU oversized middle pool
  *      - [C-1]                               : active open page
- *   2) GPU-resident FP16 K min/max descriptors updated directly from post-RoPE
- *      FP32 k_cur (zero CPU dequantization for F16 / Q8_0 / Q4_0 / TurboKV).
- *   3) Zero-spill templated GQA-shared vectorized 128-bit Quest (beta=0.5)
- *      scoring reading each K descriptor ONCE per KV head across 32 page tiles.
- *   4) Register-resident peak-normalized aggregation with peak-protected sticky
- *      hysteresis + 16-step binary-search Top-K + 256-thread parallel True-LRU.
+ *   2) Compact Q8 per-64-dim block GPU-resident K mid/span descriptors
+ *      (1.94x smaller VRAM and ~2x higher scoring bandwidth than FP16 min/max),
+ *      backed by an exact FP32 open-page accumulator for zero drift across
+ *      incremental prefill/decode token updates.
+ *   3) Zero-spill templated GQA-shared __dp4a Quest (beta=0.5) scoring reading
+ *      each Q8 K descriptor ONCE per KV head across 64 page tiles.
+ *   4) Exact peak-normalized sharpness-weighted aggregation + peak-protected
+ *      sticky hysteresis + Top-K + 256-thread parallel True-LRU:
+ *      - <= 2048 pages (<= 32K allocated): single-block register-resident path.
+ *      - >  2048 pages (64K..1M+): multi-block (64-SM) parallel aggregation +
+ *        2048-bin histogram Top-K + exact float tie-break (~40x faster at 1M).
  *   5) Vectorized 128-bit UVA direct gather reading ONLY cache-miss pages from
  *      pinned host RAM, plus final-prefill VRAM->VRAM (D2D) warm seeding.
  */
@@ -32,11 +37,16 @@
 
 namespace {
 
-constexpr uint32_t k_score_page_tiles  = 32u;
+constexpr uint32_t k_desc_blk          = 64u;   // 64 dims per Q8 mid/span descriptor scale block
+constexpr uint32_t k_desc_blk_i32      = k_desc_blk / 4u; // 16 int32s per 64-dim block
+constexpr uint32_t k_score_page_tiles  = 64u;
+constexpr uint32_t k_mb_blocks         = 64u;   // multi-block Top-K grid size (saturates all SMs)
+constexpr uint32_t k_hist_bins         = 2048u; // 11-bit histogram bins (8 KiB shared mem)
+constexpr uint32_t k_mb_page_threshold = 2048u; // use multi-block Top-K when allocated n_pages > 2048 (32K+)
 constexpr uint32_t k_gather_blocks     = 32u;
 constexpr uint32_t k_block_threads     = 256u;
 constexpr uint32_t k_warps_per_blk     = k_block_threads / WARP_SIZE;
-constexpr uint32_t k_resolve_reg_slots = 32u;  // 256 * 32 = 8192 pages (128K tok) in registers
+constexpr uint32_t k_resolve_reg_slots = 32u;   // 256 * 32 = 8192 pages in registers
 constexpr uint32_t k_max_shared_hmax   = 128u;
 constexpr uint32_t k_max_shared_pool   = 1024u;
 
@@ -61,11 +71,23 @@ struct flash_kv_sparse_gpu_layer {
     int32_t  local_idx  = -1; // index inside device's pass_args array
     void *   dev_host_k = nullptr;
     void *   dev_host_v = nullptr;
+    uint32_t d_pad      = 0;  // head_dim_k rounded up to multiple of k_desc_blk (64)
+    uint32_t n_blks     = 0;  // d_pad / k_desc_blk
 
-    // GPU-resident K min/max descriptors [n_pages * n_head_kv * head_dim_k]
-    half *    d_k_min      = nullptr;
-    half *    d_k_max      = nullptr;
+    // Compact Q8 per-64-dim block GPU-resident K mid/span descriptors:
+    //   d_k_mid_q8  : [n_pages * n_head_kv * d_pad] int8_t in [-127, 127]
+    //   d_k_span_q8 : [n_pages * n_head_kv * d_pad] int8_t in [0, 127]
+    //   d_k_scales  : [n_pages * n_head_kv * n_blks] half2 (s_mid, s_span)
+    int8_t *  d_k_mid_q8   = nullptr;
+    int8_t *  d_k_span_q8  = nullptr;
+    half2 *   d_k_scales   = nullptr;
     uint8_t * d_page_valid = nullptr;
+
+    // Exact FP32 open-page accumulator [n_head_kv * head_dim_k] for zero quantization drift
+    // across incremental ubatch/decode token updates into the active open page.
+    float *   d_open_k_min   = nullptr;
+    float *   d_open_k_max   = nullptr;
+    int32_t * d_open_page_id = nullptr; // [1], -1 if none
 
     // O(1) VRAM page-table state
     int32_t *  d_slot_to_page      = nullptr; // [top_k_pages]
@@ -98,6 +120,14 @@ struct flash_kv_sparse_dev_scratch {
     uint8_t * d_wanted_flags = nullptr; // [max_n_pages]
     int32_t * d_wanted_pages = nullptr; // [max_top_k_pages]
 
+    // Multi-block histogram Top-K scratch (allocated when max_n_pages > k_mb_page_threshold)
+    float *    d_agg        = nullptr; // [max_n_pages]
+    int32_t *  d_agg_minmax = nullptr; // [2]: ordered float min, ordered float max
+    uint32_t * d_hist       = nullptr; // [k_hist_bins]
+    // d_cut_info: [0]=b_cut, [1]=n_strict, [2]=n_ties, [3]=skip_topk, [4]=is_cold
+    uint32_t * d_cut_info   = nullptr; // [5]
+    int32_t *  d_tie_pages  = nullptr; // [max_n_pages]
+
     flash_kv_sparse_pass_arg * d_pass_args = nullptr; // [n_layers] device
     flash_kv_sparse_pass_arg * h_pass_args = nullptr; // [n_layers] pinned host
     bool                       h_pass_pinned = false;
@@ -115,6 +145,16 @@ struct ggml_cuda_flash_kv_sparse_cache {
 
 namespace {
 
+static __device__ __forceinline__ int32_t float_to_ordered(float f) {
+    const int32_t i = __float_as_int(f);
+    return i >= 0 ? i : (int32_t) ((uint32_t) i ^ 0x7fffffffu);
+}
+
+static __device__ __forceinline__ float ordered_to_float(int32_t o) {
+    const int32_t i = o >= 0 ? o : (int32_t) ((uint32_t) o ^ 0x7fffffffu);
+    return __int_as_float(i);
+}
+
 static __device__ __forceinline__ void atomic_max_float(float * addr, float val) {
     if (!isfinite(val)) return;
     int * addr_i = reinterpret_cast<int *>(addr);
@@ -126,6 +166,20 @@ static __device__ __forceinline__ void atomic_max_float(float * addr, float val)
         old = atomicCAS(addr_i, assumed, __float_as_int(val));
         if (old == assumed) break;
     }
+}
+
+static __device__ __forceinline__ int8_t clamp_i8_signed(float v) {
+    int q = __float2int_rn(v);
+    if (q >  127) q =  127;
+    if (q < -127) q = -127;
+    return (int8_t) q;
+}
+
+static __device__ __forceinline__ int8_t clamp_i8_nonneg(float v) {
+    int q = __float2int_rn(v);
+    if (q > 127) q = 127;
+    if (q <   0) q =   0;
+    return (int8_t) q;
 }
 
 static __device__ __forceinline__ void copy_bytes_block(
@@ -162,15 +216,114 @@ static __device__ __forceinline__ void copy_bytes_block(
     }
 }
 
+// Block-cooperative quantization of [0..d_pad) FP32 (s_mid, s_span) arrays in shared
+// memory into Q8 per-64-dim block arrays (d_k_mid_q8, d_k_span_q8, d_k_scales).
+// Requires blockDim.x == 256 (8 warps); uses warps cooperatively per 64-dim block.
+static __device__ __forceinline__ void quantize_mid_span_block_coop(
+        const float * __restrict__ s_mid,
+        const float * __restrict__ s_span,
+        int8_t * __restrict__ dst_mid_q8,
+        int8_t * __restrict__ dst_span_q8,
+        half2 * __restrict__ dst_scales,
+        uint32_t n_blks) {
+    const uint32_t warp_id = threadIdx.x / WARP_SIZE;
+    const uint32_t lane    = threadIdx.x % WARP_SIZE;
+    for (uint32_t b = warp_id; b < n_blks; b += k_warps_per_blk) {
+        const uint32_t off0 = b * k_desc_blk + lane;
+        const uint32_t off1 = off0 + WARP_SIZE;
+        const float m0 = s_mid[off0];
+        const float m1 = s_mid[off1];
+        const float u0 = s_span[off0];
+        const float u1 = s_span[off1];
+
+        float max_m = fmaxf(fabsf(m0), fabsf(m1));
+        float max_u = fmaxf(u0, u1);
+        #pragma unroll
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            max_m = fmaxf(max_m, __shfl_xor_sync(0xffffffffu, max_m, offset));
+            max_u = fmaxf(max_u, __shfl_xor_sync(0xffffffffu, max_u, offset));
+        }
+
+        const float s_m    = max_m * (1.0f / 127.0f);
+        const float s_u    = max_u * (1.0f / 127.0f);
+        const float inv_sm = max_m > 0.0f ? (127.0f / max_m) : 0.0f;
+        const float inv_su = max_u > 0.0f ? (127.0f / max_u) : 0.0f;
+
+        dst_mid_q8[off0]  = clamp_i8_signed(m0 * inv_sm);
+        dst_mid_q8[off1]  = clamp_i8_signed(m1 * inv_sm);
+        dst_span_q8[off0] = clamp_i8_nonneg(u0 * inv_su);
+        dst_span_q8[off1] = clamp_i8_nonneg(u1 * inv_su);
+
+        if (lane == 0u) {
+            dst_scales[b] = __halves2half2(__float2half(s_m), __float2half(s_u));
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
-// Kernel 1: Prefill / dense-step descriptor update directly from post-RoPE k_cur
+// Kernel 0: Convert uploaded FP16 k_min/k_max -> Q8 per-64-dim mid/span descriptors
+// Grid: (n_chunk_pages, n_head_kv), Block: 256 threads
+// Dynamic smem: 2 * d_pad * sizeof(float)
+// -----------------------------------------------------------------------------
+__global__ void flash_kv_sparse_quantize_f16_desc_kernel(
+        const half * __restrict__ src_k_min,
+        const half * __restrict__ src_k_max,
+        int8_t * __restrict__ d_k_mid_q8,
+        int8_t * __restrict__ d_k_span_q8,
+        half2 * __restrict__ d_k_scales,
+        uint32_t page_offset,
+        uint32_t chunk_pages,
+        uint32_t n_head_kv,
+        uint32_t D,
+        uint32_t d_pad,
+        uint32_t n_blks) {
+    const uint32_t lp  = blockIdx.x;
+    const uint32_t hkv = blockIdx.y;
+    if (lp >= chunk_pages || hkv >= n_head_kv) return;
+
+    extern __shared__ float smem[];
+    float * s_mid  = smem;
+    float * s_span = smem + d_pad;
+
+    const size_t src_base = ((size_t) lp * n_head_kv + hkv) * D;
+    for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
+        if (d < D) {
+            const float mn = __half2float(src_k_min[src_base + d]);
+            const float mx = __half2float(src_k_max[src_base + d]);
+            s_mid[d]  = 0.5f * (mx + mn);
+            s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+        } else {
+            s_mid[d]  = 0.0f;
+            s_span[d] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t p = page_offset + lp;
+    const size_t dst_q_base = ((size_t) p * n_head_kv + hkv) * d_pad;
+    const size_t dst_s_base = ((size_t) p * n_head_kv + hkv) * n_blks;
+    quantize_mid_span_block_coop(
+            s_mid, s_span,
+            d_k_mid_q8  + dst_q_base,
+            d_k_span_q8 + dst_q_base,
+            d_k_scales  + dst_s_base,
+            n_blks);
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 1: Prefill / dense-step Q8 descriptor update directly from post-RoPE k_cur
 // Grid: (n_touched_pages, n_head_kv), Block: 256 threads
+// Dynamic smem: 2 * d_pad * sizeof(float)
 // -----------------------------------------------------------------------------
 __global__ void flash_kv_sparse_update_desc_prefill_kernel(
         const float * __restrict__ k_cur_f32,
         const half * __restrict__ stage_k_f16,
-        half * __restrict__ d_k_min,
-        half * __restrict__ d_k_max,
+        int8_t * __restrict__ d_k_mid_q8,
+        int8_t * __restrict__ d_k_span_q8,
+        half2 * __restrict__ d_k_scales,
+        float * __restrict__ d_open_k_min,
+        float * __restrict__ d_open_k_max,
+        int32_t * __restrict__ d_open_page_id,
         uint8_t * __restrict__ d_page_valid,
         int32_t * __restrict__ d_cache_initialized,
         uint32_t row_start,
@@ -180,59 +333,97 @@ __global__ void flash_kv_sparse_update_desc_prefill_kernel(
         uint32_t n_pages,
         uint32_t n_head_kv,
         uint32_t D,
-        uint32_t D_alloc) {
+        uint32_t D_alloc,
+        uint32_t d_pad,
+        uint32_t n_blks) {
     const uint32_t p   = first_page + blockIdx.x;
     const uint32_t hkv = blockIdx.y;
     if (p >= n_pages || hkv >= n_head_kv) {
         return;
     }
 
-    const uint32_t page_r0 = p * page_tokens;
-    const uint32_t r_begin = row_start > page_r0 ? row_start : page_r0;
+    const uint32_t page_r0   = p * page_tokens;
+    const uint32_t r_begin   = row_start > page_r0 ? row_start : page_r0;
     const uint32_t r_end_raw = row_start + n_tokens;
-    const uint32_t page_r1 = page_r0 + page_tokens;
-    const uint32_t r_end   = r_end_raw < page_r1 ? r_end_raw : page_r1;
+    const uint32_t page_r1   = page_r0 + page_tokens;
+    const uint32_t r_end     = r_end_raw < page_r1 ? r_end_raw : page_r1;
     if (r_begin >= r_end) {
         return;
     }
 
-    const bool reset = (d_page_valid[p] == 0u) || (r_begin == page_r0);
-    const size_t base_off = ((size_t) p * n_head_kv + hkv) * D;
+    extern __shared__ float smem[];
+    float * s_mid  = smem;
+    float * s_span = smem + d_pad;
 
-    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
-        float mn, mx;
-        uint32_t r = r_begin;
-        if (reset) {
-            float v0;
-            if (k_cur_f32 != nullptr) {
-                v0 = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
+    const bool reset          = (d_page_valid[p] == 0u) || (r_begin == page_r0);
+    const bool is_open_resume = !reset && (*d_open_page_id == (int32_t) p);
+    const bool keep_open      = (r_end < page_r1);
+
+    const size_t open_base = (size_t) hkv * D;
+    const size_t q_base    = ((size_t) p * n_head_kv + hkv) * d_pad;
+    const size_t s_base    = ((size_t) p * n_head_kv + hkv) * n_blks;
+
+    for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
+        if (d < D) {
+            float mn, mx;
+            uint32_t r = r_begin;
+            if (reset) {
+                float v0;
+                if (k_cur_f32 != nullptr) {
+                    v0 = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
+                } else {
+                    v0 = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+                }
+                mn = v0;
+                mx = v0;
+                ++r;
+            } else if (is_open_resume) {
+                mn = d_open_k_min[open_base + d];
+                mx = d_open_k_max[open_base + d];
             } else {
-                v0 = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+                const uint32_t b = d / k_desc_blk;
+                const half2 sc   = d_k_scales[s_base + b];
+                const float mid  = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
+                const float spn  = __high2float(sc) * (float) d_k_span_q8[q_base + d];
+                mn = mid - 2.0f * spn;
+                mx = mid + 2.0f * spn;
             }
-            mn = v0;
-            mx = v0;
-            ++r;
+            for (; r < r_end; ++r) {
+                float v;
+                if (k_cur_f32 != nullptr) {
+                    v = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
+                } else {
+                    v = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+                }
+                mn = fminf(mn, v);
+                mx = fmaxf(mx, v);
+            }
+            if (keep_open) {
+                d_open_k_min[open_base + d] = mn;
+                d_open_k_max[open_base + d] = mx;
+            }
+            s_mid[d]  = 0.5f * (mx + mn);
+            s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
         } else {
-            mn = __half2float(d_k_min[base_off + d]);
-            mx = __half2float(d_k_max[base_off + d]);
+            s_mid[d]  = 0.0f;
+            s_span[d] = 0.0f;
         }
-        for (; r < r_end; ++r) {
-            float v;
-            if (k_cur_f32 != nullptr) {
-                v = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
-            } else {
-                v = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
-            }
-            mn = fminf(mn, v);
-            mx = fmaxf(mx, v);
-        }
-        d_k_min[base_off + d] = __float2half(mn);
-        d_k_max[base_off + d] = __float2half(mx);
     }
-
     __syncthreads();
+
+    quantize_mid_span_block_coop(
+            s_mid, s_span,
+            d_k_mid_q8  + q_base,
+            d_k_span_q8 + q_base,
+            d_k_scales  + s_base,
+            n_blks);
+    __syncthreads();
+
     if (threadIdx.x == 0 && hkv == 0) {
         d_page_valid[p] = 1u;
+        if (keep_open) {
+            *d_open_page_id = (int32_t) p;
+        }
         if (blockIdx.x == 0) {
             *d_cache_initialized = 0;
         }
@@ -240,9 +431,10 @@ __global__ void flash_kv_sparse_update_desc_prefill_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 2: Decode 1-row UVA writeback to authoritative host KV + GPU desc update
-//           + fused reset of d_head_max (eliminating a separate kernel launch!).
+// Kernel 2: Decode 1-row UVA writeback to authoritative host KV + GPU Q8 desc
+//           update + fused reset of d_head_max/sum & multi-block Top-K scratch.
 // Grid: 1 block, Block: 256 threads (CUDA Graph safe).
+// Dynamic smem: 2 * d_pad * sizeof(float)
 // -----------------------------------------------------------------------------
 __global__ void flash_kv_sparse_decode_commit_row_kernel(
         const flash_kv_sparse_pass_arg * __restrict__ d_arg,
@@ -254,27 +446,42 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
         size_t v_row_bytes,
         const float * __restrict__ k_cur_f32,
         bool k_is_f16,
-        half * __restrict__ d_k_min,
-        half * __restrict__ d_k_max,
+        int8_t * __restrict__ d_k_mid_q8,
+        int8_t * __restrict__ d_k_span_q8,
+        half2 * __restrict__ d_k_scales,
+        float * __restrict__ d_open_k_min,
+        float * __restrict__ d_open_k_max,
+        int32_t * __restrict__ d_open_page_id,
         uint8_t * __restrict__ d_page_valid,
         int32_t * __restrict__ d_cache_initialized,
+        const int32_t * __restrict__ d_slot_to_page,
         float * __restrict__ d_head_max,
         float * __restrict__ d_head_sum,
+        int32_t * __restrict__ d_agg_minmax,
+        uint32_t * __restrict__ d_hist,
+        uint32_t * __restrict__ d_cut_info,
         uint32_t n_head_q,
         uint32_t page_tokens,
         uint32_t n_pages,
         uint32_t n_head_kv,
         uint32_t D,
-        uint32_t D_alloc) {
+        uint32_t D_alloc,
+        uint32_t d_pad,
+        uint32_t n_blks) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
     const uint32_t write_row     = arg.write_row;
     const uint32_t compact_store = arg.compact_store;
     const uint32_t cur_page      = write_row / page_tokens;
 
-    // 0) Fused reset of per-head max/sum arrays for the upcoming score kernel.
+    // 0) Fused reset of per-head max/sum + multi-block histogram scratch (zero extra launch!).
     for (uint32_t hq = threadIdx.x; hq < n_head_q; hq += blockDim.x) {
         d_head_max[hq] = -INFINITY;
         d_head_sum[hq] = 0.0f;
+    }
+    if (d_hist != nullptr) {
+        for (uint32_t b = threadIdx.x; b < k_hist_bins; b += blockDim.x) {
+            d_hist[b] = 0u;
+        }
     }
 
     // 1) Mirror newly written K and V rows from compact VRAM open slot -> UVA host KV.
@@ -291,34 +498,64 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
                 v_row_bytes);
     }
 
-    // 2) Update GPU-resident K min/max descriptor for cur_page.
+    // 2) Update GPU-resident exact FP32 open-page bounds + seal Q8 descriptor for cur_page.
     if (cur_page < n_pages) {
-        const bool reset = (d_page_valid[cur_page] == 0u) || ((write_row % page_tokens) == 0u);
-        const size_t total_elems = (size_t) n_head_kv * D;
-        const size_t p_off = (size_t) cur_page * total_elems;
+        extern __shared__ float smem[];
+        float * s_mid  = smem;
+        float * s_span = smem + d_pad;
+
+        const bool reset          = (d_page_valid[cur_page] == 0u) || ((write_row % page_tokens) == 0u);
+        const bool is_open_resume = !reset && (*d_open_page_id == (int32_t) cur_page);
         const half * vram_k_row_f16 = k_is_f16
             ? reinterpret_cast<const half *>(vram_k + (size_t) compact_store * k_row_bytes)
             : nullptr;
 
-        for (size_t idx = threadIdx.x; idx < total_elems; idx += blockDim.x) {
-            const uint32_t hkv = (uint32_t) (idx / D);
-            const uint32_t d   = (uint32_t) (idx - (size_t) hkv * D);
-            float v = 0.0f;
-            if (k_cur_f32 != nullptr) {
-                v = k_cur_f32[(size_t) hkv * D_alloc + d];
-            } else if (vram_k_row_f16 != nullptr) {
-                v = __half2float(vram_k_row_f16[(size_t) hkv * D_alloc + d]);
+        for (uint32_t hkv = 0u; hkv < n_head_kv; ++hkv) {
+            const size_t open_base = (size_t) hkv * D;
+            const size_t q_base    = ((size_t) cur_page * n_head_kv + hkv) * d_pad;
+            const size_t s_base    = ((size_t) cur_page * n_head_kv + hkv) * n_blks;
+
+            for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
+                if (d < D) {
+                    float v = 0.0f;
+                    if (k_cur_f32 != nullptr) {
+                        v = k_cur_f32[(size_t) hkv * D_alloc + d];
+                    } else if (vram_k_row_f16 != nullptr) {
+                        v = __half2float(vram_k_row_f16[(size_t) hkv * D_alloc + d]);
+                    }
+                    float mn, mx;
+                    if (reset) {
+                        mn = v;
+                        mx = v;
+                    } else if (is_open_resume) {
+                        mn = fminf(v, d_open_k_min[open_base + d]);
+                        mx = fmaxf(v, d_open_k_max[open_base + d]);
+                    } else {
+                        const uint32_t b = d / k_desc_blk;
+                        const half2 sc   = d_k_scales[s_base + b];
+                        const float mid0 = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
+                        const float spn0 = __high2float(sc) * (float) d_k_span_q8[q_base + d];
+                        mn = fminf(v, mid0 - 2.0f * spn0);
+                        mx = fmaxf(v, mid0 + 2.0f * spn0);
+                    }
+                    d_open_k_min[open_base + d] = mn;
+                    d_open_k_max[open_base + d] = mx;
+                    s_mid[d]  = 0.5f * (mx + mn);
+                    s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+                } else {
+                    s_mid[d]  = 0.0f;
+                    s_span[d] = 0.0f;
+                }
             }
-            if (reset) {
-                const half hv = __float2half(v);
-                d_k_min[p_off + idx] = hv;
-                d_k_max[p_off + idx] = hv;
-            } else {
-                const float mn = fminf(v, __half2float(d_k_min[p_off + idx]));
-                const float mx = fmaxf(v, __half2float(d_k_max[p_off + idx]));
-                d_k_min[p_off + idx] = __float2half(mn);
-                d_k_max[p_off + idx] = __float2half(mx);
-            }
+            __syncthreads();
+
+            quantize_mid_span_block_coop(
+                    s_mid, s_span,
+                    d_k_mid_q8  + q_base,
+                    d_k_span_q8 + q_base,
+                    d_k_scales  + s_base,
+                    n_blks);
+            __syncthreads();
         }
     }
 
@@ -326,9 +563,23 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
     if (threadIdx.x == 0) {
         if (cur_page < n_pages) {
             d_page_valid[cur_page] = 1u;
+            *d_open_page_id        = (int32_t) cur_page;
         }
         if (arg.force_cold != 0u) {
             *d_cache_initialized = 0;
+        }
+        if (d_agg_minmax != nullptr && d_cut_info != nullptr) {
+            d_agg_minmax[0] = float_to_ordered(INFINITY);
+            d_agg_minmax[1] = float_to_ordered(-INFINITY);
+            bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized == 0);
+            if (!cold && arg.sink_pages > 0u && d_slot_to_page[0] != 0) {
+                cold = true;
+            }
+            d_cut_info[0] = 0u;
+            d_cut_info[1] = 0u;
+            d_cut_info[2] = 0u;
+            d_cut_info[3] = 0u;
+            d_cut_info[4] = cold ? 1u : 0u;
         }
     }
 }
@@ -337,34 +588,54 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
 __global__ void flash_kv_sparse_reset_head_max_kernel(
         float * __restrict__ d_head_max,
         float * __restrict__ d_head_sum,
+        int32_t * __restrict__ d_agg_minmax,
+        uint32_t * __restrict__ d_hist,
+        uint32_t * __restrict__ d_cut_info,
         uint32_t n_head_q) {
     for (uint32_t hq = threadIdx.x; hq < n_head_q; hq += blockDim.x) {
         d_head_max[hq] = -INFINITY;
         d_head_sum[hq] = 0.0f;
     }
+    if (d_hist != nullptr) {
+        for (uint32_t b = threadIdx.x; b < k_hist_bins; b += blockDim.x) {
+            d_hist[b] = 0u;
+        }
+    }
+    if (threadIdx.x == 0 && d_agg_minmax != nullptr && d_cut_info != nullptr) {
+        d_agg_minmax[0] = float_to_ordered(INFINITY);
+        d_agg_minmax[1] = float_to_ordered(-INFINITY);
+        d_cut_info[0]   = 0u;
+        d_cut_info[1]   = 0u;
+        d_cut_info[2]   = 0u;
+        d_cut_info[3]   = 0u;
+        d_cut_info[4]   = 1u; // prefill seed is always cold
+    }
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 3: Zero-spill templated GQA-shared vectorized 128-bit Quest scoring.
-// Compile-time GQA guarantees acc[GQA] and w_max[GQA] stay 100% in registers
-// (eliminating all local-memory spills) and reads each K min/max descriptor ONCE
-// via 128-bit uint4 loads across 32 page tiles to saturate all SMs.
+// Kernel 3: Zero-spill templated GQA-shared __dp4a Q8 Quest scoring.
+// Quantizes Q once into shared memory per 64-dim block (s_q_i8, s_aq_i8, s_q_scale)
+// and reads compact Q8 K mid/span descriptors ONCE per KV head across 64 page tiles
+// using coalesced 128-byte warp loads + hardware __dp4a (4 MACs/instr).
 // Grid: (n_head_kv, k_score_page_tiles), Block: 256 threads (8 warps).
-// Dynamic smem: GQA * D * sizeof(float).
+// Dynamic smem: GQA * (2 * d_pad + n_blks * 4) bytes (aligned).
 // -----------------------------------------------------------------------------
 template <int GQA>
-__global__ void flash_kv_sparse_score_pages_gqa_tpl_kernel(
+__global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
         const flash_kv_sparse_pass_arg * __restrict__ d_arg,
         const float * __restrict__ q_cur,
-        const half * __restrict__ d_k_min,
-        const half * __restrict__ d_k_max,
+        const int8_t * __restrict__ d_k_mid_q8,
+        const int8_t * __restrict__ d_k_span_q8,
+        const half2 * __restrict__ d_k_scales,
         const uint8_t * __restrict__ d_page_valid,
         float * __restrict__ d_scores,
         float * __restrict__ d_head_max,
         float * __restrict__ d_head_sum,
         uint32_t max_n_pages,
         uint32_t n_head_kv,
-        uint32_t D) {
+        uint32_t D,
+        uint32_t d_pad,
+        uint32_t n_blks) {
     const uint32_t hkv     = blockIdx.x;
     const uint32_t tile_id = blockIdx.y;
     const uint32_t n_tiles = gridDim.y;
@@ -388,31 +659,66 @@ __global__ void flash_kv_sparse_score_pages_gqa_tpl_kernel(
         return;
     }
 
-    extern __shared__ float smem[];
+    const uint32_t d_i32 = d_pad >> 2;
+    extern __shared__ int32_t smem_i32[];
+    int32_t * s_q_i8    = smem_i32;                                             // [GQA * d_i32]
+    int32_t * s_aq_i8   = s_q_i8  + (size_t) GQA * d_i32;                       // [GQA * d_i32]
+    float   * s_q_scale = reinterpret_cast<float *>(s_aq_i8 + (size_t) GQA * d_i32); // [GQA * n_blks]
+
     __shared__ float s_warp_max[GQA][k_warps_per_blk];
     __shared__ float s_warp_sum[GQA][k_warps_per_blk];
 
+    const uint32_t warp_id  = threadIdx.x / WARP_SIZE;
+    const uint32_t lane     = threadIdx.x % WARP_SIZE;
     const uint32_t hq_begin = hkv * (uint32_t) GQA;
-    const size_t   total_q  = (size_t) GQA * D;
-    const float *  q_grp    = q_cur + (size_t) hq_begin * D;
 
-    if ((D & 3u) == 0u && ((reinterpret_cast<uintptr_t>(q_grp) & 15u) == 0u)) {
-        const size_t n_q4 = total_q >> 2;
-        float4 * __restrict__ sq4 = reinterpret_cast<float4 *>(smem);
-        const float4 * __restrict__ gq4 = reinterpret_cast<const float4 *>(q_grp);
-        for (size_t i = threadIdx.x; i < n_q4; i += blockDim.x) {
-            sq4[i] = gq4[i];
+    // Cooperatively quantize all (GQA * n_blks) query 64-dim blocks into shared memory once!
+    const uint32_t total_q_blks = (uint32_t) GQA * n_blks;
+    for (uint32_t qb = warp_id; qb < total_q_blks; qb += k_warps_per_blk) {
+        const uint32_t g = qb / n_blks;
+        const uint32_t b = qb - g * n_blks;
+        const float * q_vec = q_cur + (size_t) (hq_begin + g) * D;
+        const uint32_t d0 = b * k_desc_blk + lane * 2u;
+        const float v0 = (d0      < D) ? q_vec[d0]      : 0.0f;
+        const float v1 = (d0 + 1u < D) ? q_vec[d0 + 1u] : 0.0f;
+
+        float max_q = fmaxf(fabsf(v0), fabsf(v1));
+        #pragma unroll
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            max_q = fmaxf(max_q, __shfl_xor_sync(0xffffffffu, max_q, offset));
         }
-    } else {
-        for (size_t i = threadIdx.x; i < total_q; i += blockDim.x) {
-            smem[i] = q_grp[i];
+
+        const float sq     = max_q * (1.0f / 127.0f);
+        const float inv_sq = max_q > 0.0f ? (127.0f / max_q) : 0.0f;
+        if (lane == 0u) {
+            s_q_scale[(size_t) g * n_blks + b] = sq;
+        }
+
+        const int8_t q0 = clamp_i8_signed(v0 * inv_sq);
+        const int8_t q1 = clamp_i8_signed(v1 * inv_sq);
+        const int8_t a0 = q0 < 0 ? (int8_t) (-q0) : q0;
+        const int8_t a1 = q1 < 0 ? (int8_t) (-q1) : q1;
+
+        const uint16_t qp  = (uint16_t) ((uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8));
+        const uint16_t aqp = (uint16_t) ((uint32_t) (uint8_t) a0 | ((uint32_t) (uint8_t) a1 << 8));
+        // Pair adjacent lanes (even/odd) via shuffle to pack 4 int8s into 1 int32!
+        const uint32_t qp_hi  = __shfl_down_sync(0xffffffffu, (uint32_t) qp,  1);
+        const uint32_t aqp_hi = __shfl_down_sync(0xffffffffu, (uint32_t) aqp, 1);
+        if ((lane & 1u) == 0u) {
+            const uint32_t w = lane >> 1; // 0..15
+            s_q_i8[(size_t) g * d_i32 + b * k_desc_blk_i32 + w]  = (int32_t) ((uint32_t) qp  | (qp_hi  << 16));
+            s_aq_i8[(size_t) g * d_i32 + b * k_desc_blk_i32 + w] = (int32_t) ((uint32_t) aqp | (aqp_hi << 16));
         }
     }
     __syncthreads();
 
-    const uint32_t warp_id = threadIdx.x / WARP_SIZE;
-    const uint32_t lane    = threadIdx.x % WARP_SIZE;
-    const size_t   page_el = (size_t) n_head_kv * D;
+    const int4 * __restrict__ kmid_i4 = reinterpret_cast<const int4 *>(d_k_mid_q8);
+    const int4 * __restrict__ kspn_i4 = reinterpret_cast<const int4 *>(d_k_span_q8);
+    const int4 * __restrict__ sq_i4   = reinterpret_cast<const int4 *>(s_q_i8);
+    const int4 * __restrict__ saq_i4  = reinterpret_cast<const int4 *>(s_aq_i8);
+    const uint32_t d_i4   = d_pad >> 4; // 4 int4s per 64-dim block
+    const size_t page_i4  = (size_t) n_head_kv * d_i4;
+    const size_t page_sc  = (size_t) n_head_kv * n_blks;
 
     float w_max[GQA];
     float w_sum[GQA];
@@ -422,124 +728,150 @@ __global__ void flash_kv_sparse_score_pages_gqa_tpl_kernel(
         w_sum[g] = 0.0f;
     }
 
-    const bool use_vec8 = ((D & 7u) == 0u);
-    const uint32_t d_octs  = D >> 3;
-    const uint32_t d_quads = D >> 2;
-    const uint32_t d_pairs = D >> 1;
+    if (n_blks <= 4u) {
+        // 16-lane half-warp per page (2 pages/warp, 16 pages/block-iter):
+        // Each lane reads 16 dims (128-bit __ldcs int4) -> 100% coalesced 256 B/page,
+        // 4x fewer FP32 FMAs/converts, zero loop iterations for D <= 256!
+        const uint32_t half_id   = (warp_id << 1) | (lane >> 4); // 0..15
+        const uint32_t half_mask = (lane < 16u) ? 0x0000ffffu : 0xffff0000u;
+        const uint32_t lane16    = lane & 15u;
+        const uint32_t blk_idx   = lane16 >> 2;                  // 0..3
+        const uint32_t off_i4    = lane16;                       // blk_idx * 4 + (lane16 & 3)
+        const bool     active_l  = (blk_idx < n_blks);
 
-    for (uint32_t mi = mi_begin + warp_id; mi < mi_end; mi += k_warps_per_blk) {
-        const uint32_t p = mid_begin + mi;
-        if (d_page_valid[p] == 0u) {
-            if (lane == 0u) {
+        for (uint32_t mi = mi_begin + half_id; mi < mi_end; mi += (k_warps_per_blk << 1)) {
+            const uint32_t p = mid_begin + mi;
+            if (d_page_valid[p] == 0u) {
+                if (lane16 == 0u) {
+                    #pragma unroll
+                    for (int g = 0; g < GQA; ++g) {
+                        d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = -INFINITY;
+                    }
+                }
+                continue;
+            }
+
+            float acc[GQA];
+            if (active_l) {
+                const size_t base_i4 = (size_t) p * page_i4 + (size_t) hkv * d_i4;
+                const size_t base_sc = (size_t) p * page_sc + (size_t) hkv * n_blks;
+                const int4  m4 = __ldcs(kmid_i4 + base_i4 + off_i4);
+                const int4  s4 = __ldcs(kspn_i4 + base_i4 + off_i4);
+                const half2 sc = d_k_scales[base_sc + blk_idx];
+                const float sm = __low2float(sc);
+                const float ss = __high2float(sc);
+
                 #pragma unroll
                 for (int g = 0; g < GQA; ++g) {
-                    d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = -INFINITY;
+                    const int4 q4  = sq_i4[(size_t) g * d_i4 + off_i4];
+                    const int4 aq4 = saq_i4[(size_t) g * d_i4 + off_i4];
+                    int32_t dm = ggml_cuda_dp4a(q4.x, m4.x, 0);
+                    int32_t ds = ggml_cuda_dp4a(aq4.x, s4.x, 0);
+                    dm = ggml_cuda_dp4a(q4.y, m4.y, dm);
+                    ds = ggml_cuda_dp4a(aq4.y, s4.y, ds);
+                    dm = ggml_cuda_dp4a(q4.z, m4.z, dm);
+                    ds = ggml_cuda_dp4a(aq4.z, s4.z, ds);
+                    dm = ggml_cuda_dp4a(q4.w, m4.w, dm);
+                    ds = ggml_cuda_dp4a(aq4.w, s4.w, ds);
+                    const float sq = s_q_scale[(size_t) g * n_blks + blk_idx];
+                    acc[g] = sq * fmaf(sm, (float) dm, ss * (float) ds);
                 }
-            }
-            continue;
-        }
-        const size_t base = (size_t) p * page_el + (size_t) hkv * D;
-        float acc[GQA];
-        #pragma unroll
-        for (int g = 0; g < GQA; ++g) {
-            acc[g] = 0.0f;
-        }
-
-        if (use_vec8) {
-            // 128-bit coalesced loads (8 halfs = 4 half2s per lane) + 128-bit float4 smem loads!
-            const uint4 * __restrict__ kmn8 = reinterpret_cast<const uint4 *>(d_k_min + base);
-            const uint4 * __restrict__ kmx8 = reinterpret_cast<const uint4 *>(d_k_max + base);
-            const float4 * __restrict__ sq4 = reinterpret_cast<const float4 *>(smem);
-            for (uint32_t j = lane; j < d_octs; j += WARP_SIZE) {
-                const uint4 mn_raw = kmn8[j];
-                const uint4 mx_raw = kmx8[j];
-                const half2 * mn_h2 = reinterpret_cast<const half2 *>(&mn_raw);
-                const half2 * mx_h2 = reinterpret_cast<const half2 *>(&mx_raw);
-
-                const float2 mn0 = __half22float2(mn_h2[0]);
-                const float2 mx0 = __half22float2(mx_h2[0]);
-                const float2 mn1 = __half22float2(mn_h2[1]);
-                const float2 mx1 = __half22float2(mx_h2[1]);
-                const float2 mn2 = __half22float2(mn_h2[2]);
-                const float2 mx2 = __half22float2(mx_h2[2]);
-                const float2 mn3 = __half22float2(mn_h2[3]);
-                const float2 mx3 = __half22float2(mx_h2[3]);
-
-                const float4 mid0 = make_float4(
-                        0.5f * (mx0.x + mn0.x), 0.5f * (mx0.y + mn0.y),
-                        0.5f * (mx1.x + mn1.x), 0.5f * (mx1.y + mn1.y));
-                const float4 spn0 = make_float4(
-                        0.25f * (mx0.x - mn0.x), 0.25f * (mx0.y - mn0.y),
-                        0.25f * (mx1.x - mn1.x), 0.25f * (mx1.y - mn1.y));
-                const float4 mid1 = make_float4(
-                        0.5f * (mx2.x + mn2.x), 0.5f * (mx2.y + mn2.y),
-                        0.5f * (mx3.x + mn3.x), 0.5f * (mx3.y + mn3.y));
-                const float4 spn1 = make_float4(
-                        0.25f * (mx2.x - mn2.x), 0.25f * (mx2.y - mn2.y),
-                        0.25f * (mx3.x - mn3.x), 0.25f * (mx3.y - mn3.y));
-
-                const uint32_t qidx0 = j << 1;
+            } else {
                 #pragma unroll
-                for (int g = 0; g < GQA; ++g) {
-                    const size_t qbase = (size_t) g * d_quads + qidx0;
-                    const float4 q0 = sq4[qbase];
-                    const float4 q1 = sq4[qbase + 1];
-                    float a = acc[g];
-                    a = fmaf(q0.x, mid0.x, fmaf(fabsf(q0.x), spn0.x, a));
-                    a = fmaf(q0.y, mid0.y, fmaf(fabsf(q0.y), spn0.y, a));
-                    a = fmaf(q0.z, mid0.z, fmaf(fabsf(q0.z), spn0.z, a));
-                    a = fmaf(q0.w, mid0.w, fmaf(fabsf(q0.w), spn0.w, a));
-                    a = fmaf(q1.x, mid1.x, fmaf(fabsf(q1.x), spn1.x, a));
-                    a = fmaf(q1.y, mid1.y, fmaf(fabsf(q1.y), spn1.y, a));
-                    a = fmaf(q1.z, mid1.z, fmaf(fabsf(q1.z), spn1.z, a));
-                    a = fmaf(q1.w, mid1.w, fmaf(fabsf(q1.w), spn1.w, a));
-                    acc[g] = a;
-                }
+                for (int g = 0; g < GQA; ++g) acc[g] = 0.0f;
             }
-        } else if ((D & 1u) == 0u) {
-            const half2 * kmn2 = reinterpret_cast<const half2 *>(d_k_min + base);
-            const half2 * kmx2 = reinterpret_cast<const half2 *>(d_k_max + base);
-            const float2 * sq2 = reinterpret_cast<const float2 *>(smem);
-            for (uint32_t j = lane; j < d_pairs; j += WARP_SIZE) {
-                const float2 mn = __half22float2(kmn2[j]);
-                const float2 mx = __half22float2(kmx2[j]);
-                const float mid_x  = 0.5f  * (mx.x + mn.x);
-                const float span_x = 0.25f * (mx.x - mn.x);
-                const float mid_y  = 0.5f  * (mx.y + mn.y);
-                const float span_y = 0.25f * (mx.y - mn.y);
-                #pragma unroll
-                for (int g = 0; g < GQA; ++g) {
-                    const float2 qv = sq2[(size_t) g * d_pairs + j];
-                    acc[g] = fmaf(qv.x, mid_x, fmaf(fabsf(qv.x), span_x, acc[g]));
-                    acc[g] = fmaf(qv.y, mid_y, fmaf(fabsf(qv.y), span_y, acc[g]));
-                }
-            }
-        } else {
-            for (uint32_t d = lane; d < D; d += WARP_SIZE) {
-                const float mn   = __half2float(d_k_min[base + d]);
-                const float mx   = __half2float(d_k_max[base + d]);
-                const float mid  = 0.5f  * (mx + mn);
-                const float span = 0.25f * (mx - mn);
-                #pragma unroll
-                for (int g = 0; g < GQA; ++g) {
-                    const float qv = smem[(size_t) g * D + d];
-                    acc[g] = fmaf(qv, mid, fmaf(fabsf(qv), span, acc[g]));
-                }
-            }
-        }
 
-        #pragma unroll
-        for (int g = 0; g < GQA; ++g) {
-            float v = acc[g];
             #pragma unroll
-            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                v += __shfl_down_sync(0xffffffffu, v, offset);
+            for (int g = 0; g < GQA; ++g) {
+                float v = acc[g];
+                #pragma unroll
+                for (int offset = 8; offset > 0; offset >>= 1) {
+                    v += __shfl_down_sync(half_mask, v, offset, 16);
+                }
+                if (lane16 == 0u) {
+                    d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = v;
+                    if (isfinite(v)) {
+                        if (v > w_max[g]) w_max[g] = v;
+                        w_sum[g] += v;
+                    }
+                }
             }
+        }
+        // Merge both half-warp accumulators (lane 0 and lane 16) before writing s_warp_max/sum.
+        #pragma unroll
+        for (int g = 0; g < GQA; ++g) {
+            const float om = __shfl_down_sync(0xffffffffu, w_max[g], 16);
+            const float os = __shfl_down_sync(0xffffffffu, w_sum[g], 16);
             if (lane == 0u) {
-                d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = v;
-                if (isfinite(v)) {
-                    if (v > w_max[g]) w_max[g] = v;
-                    w_sum[g] += v;
+                if (om > w_max[g]) w_max[g] = om;
+                w_sum[g] += os;
+            }
+        }
+    } else {
+        // 32-lane full warp per page (D > 256, e.g. D=512 = 8 blocks in 1 single 128-bit load!).
+        const uint32_t lane_blk = lane >> 2; // 0..7
+        const uint32_t lane_qi  = lane & 3u; // 0..3
+
+        for (uint32_t mi = mi_begin + warp_id; mi < mi_end; mi += k_warps_per_blk) {
+            const uint32_t p = mid_begin + mi;
+            if (d_page_valid[p] == 0u) {
+                if (lane == 0u) {
+                    #pragma unroll
+                    for (int g = 0; g < GQA; ++g) {
+                        d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = -INFINITY;
+                    }
+                }
+                continue;
+            }
+
+            const size_t base_i4 = (size_t) p * page_i4 + (size_t) hkv * d_i4;
+            const size_t base_sc = (size_t) p * page_sc + (size_t) hkv * n_blks;
+
+            float acc[GQA];
+            #pragma unroll
+            for (int g = 0; g < GQA; ++g) acc[g] = 0.0f;
+
+            for (uint32_t b = 0u; b < n_blks; b += 8u) {
+                const uint32_t blk_idx = b + lane_blk;
+                if (blk_idx < n_blks) {
+                    const uint32_t off_i4 = (blk_idx << 2) | lane_qi;
+                    const int4  m4 = __ldcs(kmid_i4 + base_i4 + off_i4);
+                    const int4  s4 = __ldcs(kspn_i4 + base_i4 + off_i4);
+                    const half2 sc = d_k_scales[base_sc + blk_idx];
+                    const float sm = __low2float(sc);
+                    const float ss = __high2float(sc);
+
+                    #pragma unroll
+                    for (int g = 0; g < GQA; ++g) {
+                        const int4 q4  = sq_i4[(size_t) g * d_i4 + off_i4];
+                        const int4 aq4 = saq_i4[(size_t) g * d_i4 + off_i4];
+                        int32_t dm = ggml_cuda_dp4a(q4.x, m4.x, 0);
+                        int32_t ds = ggml_cuda_dp4a(aq4.x, s4.x, 0);
+                        dm = ggml_cuda_dp4a(q4.y, m4.y, dm);
+                        ds = ggml_cuda_dp4a(aq4.y, s4.y, ds);
+                        dm = ggml_cuda_dp4a(q4.z, m4.z, dm);
+                        ds = ggml_cuda_dp4a(aq4.z, s4.z, ds);
+                        dm = ggml_cuda_dp4a(q4.w, m4.w, dm);
+                        ds = ggml_cuda_dp4a(aq4.w, s4.w, ds);
+                        const float sq = s_q_scale[(size_t) g * n_blks + blk_idx];
+                        acc[g] = fmaf(sq, fmaf(sm, (float) dm, ss * (float) ds), acc[g]);
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int g = 0; g < GQA; ++g) {
+                float v = acc[g];
+                #pragma unroll
+                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                    v += __shfl_down_sync(0xffffffffu, v, offset);
+                }
+                if (lane == 0u) {
+                    d_scores[(size_t) (hq_begin + g) * max_n_pages + mi] = v;
+                    if (isfinite(v)) {
+                        if (v > w_max[g]) w_max[g] = v;
+                        w_sum[g] += v;
+                    }
                 }
             }
         }
@@ -570,12 +902,13 @@ __global__ void flash_kv_sparse_score_pages_gqa_tpl_kernel(
     }
 }
 
-// Generic fallback scoring kernel for non-standard GQA ratios or huge D*GQA > 44 KiB.
-__global__ void flash_kv_sparse_score_pages_generic_kernel(
+// Generic fallback Q8 scoring kernel for non-standard GQA ratios.
+__global__ void flash_kv_sparse_score_pages_generic_q8_kernel(
         const flash_kv_sparse_pass_arg * __restrict__ d_arg,
         const float * __restrict__ q_cur,
-        const half * __restrict__ d_k_min,
-        const half * __restrict__ d_k_max,
+        const int8_t * __restrict__ d_k_mid_q8,
+        const int8_t * __restrict__ d_k_span_q8,
+        const half2 * __restrict__ d_k_scales,
         const uint8_t * __restrict__ d_page_valid,
         float * __restrict__ d_scores,
         float * __restrict__ d_head_max,
@@ -583,7 +916,9 @@ __global__ void flash_kv_sparse_score_pages_generic_kernel(
         uint32_t max_n_pages,
         uint32_t n_head_q,
         uint32_t n_head_kv,
-        uint32_t D) {
+        uint32_t D,
+        uint32_t d_pad,
+        uint32_t n_blks) {
     const uint32_t hkv     = blockIdx.x;
     const uint32_t tile_id = blockIdx.y;
     const uint32_t n_tiles = gridDim.y;
@@ -612,7 +947,8 @@ __global__ void flash_kv_sparse_score_pages_generic_kernel(
     __shared__ float s_wsum[k_warps_per_blk];
     const uint32_t warp_id = threadIdx.x / WARP_SIZE;
     const uint32_t lane    = threadIdx.x % WARP_SIZE;
-    const size_t   page_el = (size_t) n_head_kv * D;
+    const size_t   page_q  = (size_t) n_head_kv * d_pad;
+    const size_t   page_sc = (size_t) n_head_kv * n_blks;
 
     for (uint32_t g = 0; g < my_gqa; ++g) {
         const uint32_t hq = hq_begin + g;
@@ -629,13 +965,13 @@ __global__ void flash_kv_sparse_score_pages_generic_kernel(
                 if (lane == 0u) d_scores[(size_t) hq * max_n_pages + mi] = -INFINITY;
                 continue;
             }
-            const size_t base = (size_t) p * page_el + (size_t) hkv * D;
+            const size_t base_q  = (size_t) p * page_q  + (size_t) hkv * d_pad;
+            const size_t base_sc = (size_t) p * page_sc + (size_t) hkv * n_blks;
             float acc = 0.0f;
             for (uint32_t d = lane; d < D; d += WARP_SIZE) {
-                const float mn   = __half2float(d_k_min[base + d]);
-                const float mx   = __half2float(d_k_max[base + d]);
-                const float mid  = 0.5f  * (mx + mn);
-                const float span = 0.25f * (mx - mn);
+                const half2 sc = d_k_scales[base_sc + (d / k_desc_blk)];
+                const float mid  = __low2float(sc)  * (float) d_k_mid_q8[base_q + d];
+                const float span = __high2float(sc) * (float) d_k_span_q8[base_q + d];
                 const float qv   = s_q[d];
                 acc = fmaf(qv, mid, fmaf(fabsf(qv), span, acc));
             }
@@ -681,38 +1017,45 @@ static void launch_score_pages_gqa(
     const uint32_t D     = ly.desc.head_dim_k;
     const bool exact_div = (n_hkv > 0u) && ((n_hq % n_hkv) == 0u);
     const uint32_t gqa   = exact_div ? (n_hq / n_hkv) : 0u;
-    const size_t smem_gqa = (size_t) gqa * D * sizeof(float);
+    const size_t smem_gqa = (size_t) gqa * (2u * ly.d_pad + ly.n_blks * sizeof(float));
     const dim3 grid(n_hkv, k_score_page_tiles, 1u);
 
     if (exact_div && smem_gqa <= 44u * 1024u) {
         switch (gqa) {
             case 1u:
-                flash_kv_sparse_score_pages_gqa_tpl_kernel<1><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D);
+                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<1><<<grid, k_block_threads, smem_gqa, stream>>>(
+                        d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+                        ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D, ly.d_pad, ly.n_blks);
                 return;
             case 2u:
-                flash_kv_sparse_score_pages_gqa_tpl_kernel<2><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D);
+                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<2><<<grid, k_block_threads, smem_gqa, stream>>>(
+                        d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+                        ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D, ly.d_pad, ly.n_blks);
                 return;
             case 4u:
-                flash_kv_sparse_score_pages_gqa_tpl_kernel<4><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D);
+                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<4><<<grid, k_block_threads, smem_gqa, stream>>>(
+                        d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+                        ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D, ly.d_pad, ly.n_blks);
                 return;
             case 6u:
-                flash_kv_sparse_score_pages_gqa_tpl_kernel<6><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D);
+                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<6><<<grid, k_block_threads, smem_gqa, stream>>>(
+                        d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+                        ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D, ly.d_pad, ly.n_blks);
                 return;
             case 8u:
-                flash_kv_sparse_score_pages_gqa_tpl_kernel<8><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D);
+                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<8><<<grid, k_block_threads, smem_gqa, stream>>>(
+                        d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+                        ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D, ly.d_pad, ly.n_blks);
                 return;
             case 12u:
-                flash_kv_sparse_score_pages_gqa_tpl_kernel<12><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D);
+                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<12><<<grid, k_block_threads, smem_gqa, stream>>>(
+                        d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+                        ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D, ly.d_pad, ly.n_blks);
                 return;
             case 16u:
-                flash_kv_sparse_score_pages_gqa_tpl_kernel<16><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D);
+                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<16><<<grid, k_block_threads, smem_gqa, stream>>>(
+                        d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+                        ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hkv, D, ly.d_pad, ly.n_blks);
                 return;
             default:
                 break;
@@ -720,23 +1063,26 @@ static void launch_score_pages_gqa(
     }
 
     const size_t smem_fb = (size_t) D * sizeof(float);
-    flash_kv_sparse_score_pages_generic_kernel<<<grid, k_block_threads, smem_fb, stream>>>(
-            d_arg, q_cur, ly.d_k_min, ly.d_k_max, ly.d_page_valid, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hq, n_hkv, D);
+    flash_kv_sparse_score_pages_generic_q8_kernel<<<grid, k_block_threads, smem_fb, stream>>>(
+            d_arg, q_cur, ly.d_k_mid_q8, ly.d_k_span_q8, ly.d_k_scales, ly.d_page_valid,
+            ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.max_n_pages, n_hq, n_hkv, D, ly.d_pad, ly.n_blks);
 }
 
 // -----------------------------------------------------------------------------
-// Kernel 4: Register-resident peak-normalized aggregation (with peak-protected
-// sticky hysteresis) + 16-step register binary-search Top-K + 256-thread parallel
-// True-LRU O(1) VRAM page-table hit/miss resolution (~6 us/layer!).
-// Grid: 1 block, Block: 256 threads (CUDA Graph safe).
+// Shared helper device function: True-LRU cold-start & warm-hit/eviction resolution
+// Called at the end of BOTH the single-block small-context resolve kernel AND
+// Kernel 4E (final stage of the multi-block large-context Top-K pipeline).
 // -----------------------------------------------------------------------------
-__global__ void flash_kv_sparse_resolve_cache_kernel(
-        const flash_kv_sparse_pass_arg * __restrict__ d_arg,
-        float * __restrict__ d_scores,
-        const float * __restrict__ d_head_max,
-        const float * __restrict__ d_head_sum,
+static __device__ __forceinline__ void flash_kv_sparse_finish_lru_block(
+        const flash_kv_sparse_pass_arg & arg,
+        bool cold,
+        uint32_t step,
+        uint32_t eff_budget,
+        uint32_t mid_begin,
+        uint32_t mid_end,
+        uint32_t picked,
         uint8_t * __restrict__ d_wanted_flags,
-        int32_t * __restrict__ d_wanted_pages,
+        const int32_t * __restrict__ d_wanted_pages,
         int32_t * __restrict__ d_slot_to_page,
         int32_t * __restrict__ d_page_to_slot,
         uint32_t * __restrict__ d_slot_last_used,
@@ -745,83 +1091,31 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         int32_t * __restrict__ d_miss_n_rows,
         int32_t * __restrict__ d_n_misses,
         int32_t * __restrict__ d_cache_initialized,
-        uint32_t * __restrict__ d_step_counter,
         unsigned long long * __restrict__ d_stats,
         uint32_t page_tokens,
-        uint32_t max_n_pages,
-        uint32_t n_pages,
-        uint32_t n_head_q) {
-    const flash_kv_sparse_pass_arg arg = *d_arg;
-    const uint32_t total_pages    = arg.total_pages;
-    const uint32_t sink_pages     = arg.sink_pages;
-    const uint32_t recent_pages   = arg.recent_pages;
-    const uint32_t top_k_pages    = arg.top_k_pages;
-    const uint32_t select_k_pages = arg.select_k_pages;
-    const uint32_t mid_begin      = sink_pages;
-    const uint32_t mid_end        = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
-    const uint32_t n_mid          = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
+        uint32_t n_pages) {
+    const uint32_t total_pages     = arg.total_pages;
+    const uint32_t sink_pages      = arg.sink_pages;
+    const uint32_t recent_pages    = arg.recent_pages;
+    const uint32_t top_k_pages     = arg.top_k_pages;
+    const uint32_t recent_ring_cap = recent_pages > 1u ? (recent_pages - 1u) : 0u;
+    const uint32_t mid_slot_begin  = sink_pages + recent_ring_cap;
+    const uint32_t open_slot       = top_k_pages - 1u;
 
-    __shared__ int32_t  s_cold;
-    __shared__ uint32_t s_step;
-    __shared__ uint32_t s_picked;
-    __shared__ uint32_t s_n_miss;
-    __shared__ uint32_t s_hits;
-    __shared__ float    s_hmax[k_max_shared_hmax];
-    __shared__ float    s_hbias[k_max_shared_hmax]; // 0.10 * sharpness_hq = 0.10 * max(head_max - head_mean, 0)
-    __shared__ float    s_wmin[k_warps_per_blk];
-    __shared__ float    s_wmax[k_warps_per_blk];
+    const uint32_t warp_id = threadIdx.x / WARP_SIZE;
+    const uint32_t lane    = threadIdx.x % WARP_SIZE;
+
     __shared__ uint32_t s_wcnt[k_warps_per_blk];
     __shared__ uint32_t s_wlru[k_warps_per_blk];
     __shared__ int32_t  s_wslot[k_warps_per_blk];
     __shared__ uint32_t s_slot_lu[k_max_shared_pool];
     __shared__ int32_t  s_miss_pages[k_max_shared_pool];
-    __shared__ float    s_lo;
-    __shared__ float    s_hi;
+    __shared__ uint32_t s_n_miss;
+    __shared__ uint32_t s_hits;
+    __shared__ int32_t  s_emitted_misses;
 
-    // Cache head_max and sharpness bonus (0.10 * (head_max - head_mean)) into shared memory once!
-    // Sharp retrieval heads strictly outrank flat/noisy heads (never tying at 0.0 even if take < n_head_q),
-    // while keeping every score homogeneous of degree 1 in raw dot scale across all model architectures.
-    const bool use_sh_hmax = (n_head_q <= k_max_shared_hmax);
-    const float inv_n_mid  = n_mid > 0u ? (1.0f / (float) n_mid) : 0.0f;
-    if (use_sh_hmax) {
-        for (uint32_t hq = threadIdx.x; hq < n_head_q; hq += blockDim.x) {
-            const float mh = d_head_max[hq];
-            const float mn = d_head_sum[hq] * inv_n_mid;
-            s_hmax[hq]  = mh;
-            s_hbias[hq] = (isfinite(mh) && isfinite(mn)) ? (0.10f * fmaxf(mh - mn, 0.0f)) : 0.0f;
-        }
-    }
-
-    if (threadIdx.x == 0) {
-        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized == 0);
-        if (!cold && sink_pages > 0u && d_slot_to_page[0] != 0) {
-            cold = true;
-        }
-        s_cold   = cold ? 1 : 0;
-        s_picked = 0u;
-        s_n_miss = 0u;
-        s_hits   = 0u;
-        const uint32_t next_step = (*d_step_counter) + 1u;
-        *d_step_counter = next_step;
-        s_step = next_step;
-    }
-    __syncthreads();
-
-    const bool     cold       = (s_cold != 0);
-    const uint32_t step       = s_step;
-    const uint32_t eff_budget = cold ? top_k_pages : select_k_pages;
-    const uint32_t k_mid      = eff_budget > (sink_pages + recent_pages)
-        ? (eff_budget - sink_pages - recent_pages) : 0u;
-    const uint32_t take       = k_mid < n_mid ? k_mid : n_mid;
-    const float sticky_frac   = cold ? 0.0f : arg.sticky_frac;
-    const float peak_frac     = arg.peak_frac;
-
-    // Parallel clear of wanted flags (and page tables when cold).
-    const uint32_t clear_lim = total_pages < n_pages ? total_pages : n_pages;
-    for (uint32_t p = threadIdx.x; p < clear_lim; p += blockDim.x) {
-        d_wanted_flags[p] = 0u;
-    }
     if (cold) {
+        // Clear page tables cleanly inside the single block before populating.
         for (uint32_t s = threadIdx.x; s < top_k_pages; s += blockDim.x) {
             d_slot_to_page[s]   = -1;
             d_slot_last_used[s] = 0u;
@@ -829,228 +1123,8 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         for (uint32_t p = threadIdx.x; p < n_pages; p += blockDim.x) {
             d_page_to_slot[p] = -1;
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    const uint32_t warp_id = threadIdx.x / WARP_SIZE;
-    const uint32_t lane    = threadIdx.x % WARP_SIZE;
-
-    // 1) Register-resident per-head peak-normalized aggregation + 16-step binary search Top-K.
-    //    For n_mid <= 4096 (64K context), ALL aggregated scores stay in registers (r_agg[16]) —
-    //    ZERO global memory traffic across all 16 binary-search passes + Pass A + Pass B!
-    if (take > 0u) {
-        if (take >= n_mid) {
-            for (uint32_t mi = threadIdx.x; mi < n_mid; mi += blockDim.x) {
-                const uint32_t p = mid_begin + mi;
-                d_wanted_flags[p]  = 1u;
-                d_wanted_pages[mi] = (int32_t) p;
-            }
-            if (threadIdx.x == 0) {
-                s_picked = n_mid;
-            }
-            __syncthreads();
-        } else {
-            float * agg_g = d_scores; // overflow spill only if n_mid > 4096
-            float r_agg[k_resolve_reg_slots];
-            uint32_t r_res_mask = 0u; // bit k = 1 iff thread's k-th page is already resident in VRAM
-            uint32_t r_cnt = 0u;
-            const bool all_in_reg = (n_mid <= k_block_threads * k_resolve_reg_slots);
-
-            float t_min = INFINITY;
-            float t_max = -INFINITY;
-            for (uint32_t mi = threadIdx.x; mi < n_mid; mi += blockDim.x) {
-                float best_norm = -INFINITY;
-                for (uint32_t hq = 0; hq < n_head_q; ++hq) {
-                    const float mh = use_sh_hmax ? s_hmax[hq] : d_head_max[hq];
-                    if (!isfinite(mh)) continue;
-                    const float hb = use_sh_hmax
-                        ? s_hbias[hq]
-                        : (0.10f * fmaxf(mh - d_head_sum[hq] * inv_n_mid, 0.0f));
-                    const float diff = (d_scores[(size_t) hq * max_n_pages + mi] - mh) + hb;
-                    if (diff > best_norm) best_norm = diff;
-                }
-                const uint32_t p = mid_begin + mi;
-                if (r_cnt < k_resolve_reg_slots) {
-                    if (sticky_frac > 0.0f && d_page_to_slot[p] >= 0) {
-                        r_res_mask |= (1u << r_cnt);
-                    }
-                    r_agg[r_cnt++] = best_norm;
-                } else {
-                    agg_g[mi] = best_norm;
-                }
-                if (isfinite(best_norm)) {
-                    if (best_norm < t_min) t_min = best_norm;
-                    if (best_norm > t_max) t_max = best_norm;
-                }
-            }
-
-            // Warp min/max reduction of unboosted scores -> exact layer-local score span [s_lo, s_hi].
-            #pragma unroll
-            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                const float omn = __shfl_down_sync(0xffffffffu, t_min, offset);
-                const float omx = __shfl_down_sync(0xffffffffu, t_max, offset);
-                if (omn < t_min) t_min = omn;
-                if (omx > t_max) t_max = omx;
-            }
-            if (lane == 0u) {
-                s_wmin[warp_id] = t_min;
-                s_wmax[warp_id] = t_max;
-            }
-            __syncthreads();
-
-            if (threadIdx.x == 0) {
-                float gmin = INFINITY, gmax = -INFINITY;
-                #pragma unroll
-                for (uint32_t w = 0; w < k_warps_per_blk; ++w) {
-                    if (s_wmin[w] < gmin) gmin = s_wmin[w];
-                    if (s_wmax[w] > gmax) gmax = s_wmax[w];
-                }
-                if (!isfinite(gmin) || !isfinite(gmax)) {
-                    gmin = -1.0f;
-                    gmax = 0.0f;
-                }
-                s_lo = gmin;
-                s_hi = gmax;
-            }
-            __syncthreads();
-
-            // Apply scale-invariant peak-protected sticky hysteresis in registers (zero extra memory reads!):
-            // Works identically across 1/sqrt(D) models (Qwen, Llama) and unit-scale QK-norm models (Gemma-4).
-            // Any page in the top `peak_frac` of the score span (including every head's #1 peak at 0.0f)
-            // is mathematically guaranteed to outrank boosted resident filler pages.
-            if (sticky_frac > 0.0f) {
-                const float span = fmaxf(s_hi - s_lo, 1e-4f);
-                const float eff_sticky  = sticky_frac * span;
-                const float eff_ceiling = s_hi - peak_frac * span;
-                for (uint32_t k = 0; k < r_cnt; ++k) {
-                    if (((r_res_mask >> k) & 1u) != 0u && isfinite(r_agg[k]) && r_agg[k] < eff_ceiling) {
-                        r_agg[k] = fminf(r_agg[k] + eff_sticky, eff_ceiling);
-                    }
-                }
-                if (!all_in_reg) {
-                    for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
-                        const uint32_t p = mid_begin + mi;
-                        const float v = agg_g[mi];
-                        if (d_page_to_slot[p] >= 0 && isfinite(v) && v < eff_ceiling) {
-                            agg_g[mi] = fminf(v + eff_sticky, eff_ceiling);
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-
-            // 16-step register-resident binary search (~1.5 us total!).
-            for (int iter = 0; iter < 16; ++iter) {
-                const float mid = 0.5f * (s_lo + s_hi);
-                uint32_t cnt = 0u;
-                for (uint32_t k = 0; k < r_cnt; ++k) {
-                    if (r_agg[k] > mid) ++cnt;
-                }
-                if (!all_in_reg) {
-                    for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
-                        if (agg_g[mi] > mid) ++cnt;
-                    }
-                }
-                #pragma unroll
-                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                    cnt += __shfl_down_sync(0xffffffffu, cnt, offset);
-                }
-                if (lane == 0u) s_wcnt[warp_id] = cnt;
-                __syncthreads();
-                if (threadIdx.x == 0) {
-                    uint32_t tot = 0u;
-                    #pragma unroll
-                    for (uint32_t w = 0; w < k_warps_per_blk; ++w) tot += s_wcnt[w];
-                    if (tot >= take) {
-                        s_lo = mid;
-                    } else {
-                        s_hi = mid;
-                    }
-                }
-                __syncthreads();
-            }
-
-            // Pass A: collect strictly > s_hi (guaranteed < take).
-            const float hi_th = s_hi;
-            const float lo_th = s_lo;
-            for (uint32_t k = 0; k < r_cnt; ++k) {
-                if (r_agg[k] > hi_th) {
-                    const uint32_t slot = atomicAdd(&s_picked, 1u);
-                    if (slot < take) {
-                        const uint32_t p = mid_begin + threadIdx.x + k * blockDim.x;
-                        d_wanted_flags[p]    = 1u;
-                        d_wanted_pages[slot] = (int32_t) p;
-                    }
-                }
-            }
-            if (!all_in_reg) {
-                for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
-                    if (agg_g[mi] > hi_th) {
-                        const uint32_t slot = atomicAdd(&s_picked, 1u);
-                        if (slot < take) {
-                            const uint32_t p = mid_begin + mi;
-                            d_wanted_flags[p]    = 1u;
-                            d_wanted_pages[slot] = (int32_t) p;
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-            if (threadIdx.x == 0 && s_picked > take) s_picked = take;
-            __syncthreads();
-
-            // Pass B: fill boundary ties in [lo_th .. hi_th] up to exact `take`.
-            if (s_picked < take) {
-                for (uint32_t k = 0; k < r_cnt; ++k) {
-                    const float v = r_agg[k];
-                    const uint32_t p = mid_begin + threadIdx.x + k * blockDim.x;
-                    if (v >= lo_th && v <= hi_th && d_wanted_flags[p] == 0u) {
-                        const uint32_t slot = atomicAdd(&s_picked, 1u);
-                        if (slot < take) {
-                            d_wanted_flags[p]    = 1u;
-                            d_wanted_pages[slot] = (int32_t) p;
-                        }
-                    }
-                }
-                if (!all_in_reg) {
-                    for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
-                        const float v = agg_g[mi];
-                        const uint32_t p = mid_begin + mi;
-                        if (v >= lo_th && v <= hi_th && d_wanted_flags[p] == 0u) {
-                            const uint32_t slot = atomicAdd(&s_picked, 1u);
-                            if (slot < take) {
-                                d_wanted_flags[p]    = 1u;
-                                d_wanted_pages[slot] = (int32_t) p;
-                            }
-                        }
-                    }
-                }
-                __syncthreads();
-                if (threadIdx.x == 0 && s_picked > take) s_picked = take;
-                __syncthreads();
-            }
-
-            // Pass C safety net for NaN/degenerate ties.
-            if (s_picked < take && threadIdx.x == 0) {
-                for (uint32_t mi = 0; mi < n_mid && s_picked < take; ++mi) {
-                    const uint32_t p = mid_begin + mi;
-                    if (d_wanted_flags[p] == 0u) {
-                        d_wanted_flags[p]          = 1u;
-                        d_wanted_pages[s_picked++] = (int32_t) p;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    const uint32_t picked          = s_picked;
-    const uint32_t recent_ring_cap = recent_pages > 1u ? (recent_pages - 1u) : 0u;
-    const uint32_t mid_slot_begin  = sink_pages + recent_ring_cap;
-    const uint32_t open_slot       = top_k_pages - 1u;
-
-    if (cold) {
-        // 256-thread parallel cold-start table population & miss list construction!
         const uint32_t n_sinks  = sink_pages < total_pages ? sink_pages : total_pages;
         const uint32_t n_recent = (recent_ring_cap > 0u && total_pages >= 2u && total_pages - 1u > mid_end)
             ? (total_pages - 1u - mid_end) : 0u;
@@ -1111,9 +1185,14 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         return;
     }
 
-    // -------------------------------------------------------------------------
+    if (threadIdx.x == 0) {
+        s_n_miss         = 0u;
+        s_hits           = 0u;
+        s_emitted_misses = 0;
+    }
+    __syncthreads();
+
     // Warm steady-state: 256-thread parallel hit marking + True-LRU eviction!
-    // -------------------------------------------------------------------------
     const bool use_sh_pool = (open_slot <= k_max_shared_pool && picked <= k_max_shared_pool);
     uint32_t local_hits = 0u;
     for (uint32_t s = mid_slot_begin + threadIdx.x; s < open_slot; s += blockDim.x) {
@@ -1130,7 +1209,6 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         }
     }
 
-    // Warp-reduce middle hits.
     #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
         local_hits += __shfl_down_sync(0xffffffffu, local_hits, offset);
@@ -1145,7 +1223,6 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         s_hits = tot_hits;
     }
 
-    // Parallel miss compaction into s_miss_pages (or d_miss_src_page if pool > 1024).
     for (uint32_t i = threadIdx.x; i < picked; i += blockDim.x) {
         const int32_t p = d_wanted_pages[i];
         if (d_wanted_flags[p] == 1u) {
@@ -1160,8 +1237,6 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
     __syncthreads();
 
     const uint32_t n_miss_wanted = s_n_miss;
-
-    // INSTANT 0-MISS FAST EXIT (95%+ of warm decode steps!).
     if (n_miss_wanted == 0u) {
         if (threadIdx.x == 0) {
             *d_n_misses = 0;
@@ -1173,11 +1248,6 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         }
         return;
     }
-
-    // Parallel True-LRU victim selection: each miss finds argmin(lu < step) across 256 threads in ~0.3 us!
-    __shared__ int32_t s_emitted_misses;
-    if (threadIdx.x == 0) s_emitted_misses = 0;
-    __syncthreads();
 
     for (uint32_t m = 0u; m < n_miss_wanted; ++m) {
         uint32_t best_lu = 0xffffffffu;
@@ -1209,7 +1279,7 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
             int32_t  vs  = -1;
             #pragma unroll
             for (uint32_t w = 0; w < k_warps_per_blk; ++w) {
-                const int32_t ws = s_wslot[w];
+                const int32_t  ws  = s_wslot[w];
                 const uint32_t wlu = s_wlru[w];
                 if (ws >= 0 && (vs < 0 || wlu < glu || (wlu == glu && ws < vs))) {
                     glu = wlu;
@@ -1228,10 +1298,10 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
                 if (use_sh_pool) {
                     s_slot_lu[vs] = step;
                 }
-                const int32_t out_idx      = s_emitted_misses++;
-                d_miss_src_page[out_idx]   = p;
-                d_miss_dst_slot[out_idx]   = vs;
-                d_miss_n_rows[out_idx]     = (int32_t) page_tokens;
+                const int32_t out_idx    = s_emitted_misses++;
+                d_miss_src_page[out_idx] = p;
+                d_miss_dst_slot[out_idx] = vs;
+                d_miss_n_rows[out_idx]   = (int32_t) page_tokens;
             }
         }
         __syncthreads();
@@ -1245,6 +1315,860 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         d_stats[2] += (unsigned long long) eff_budget;
         d_stats[3] += (unsigned long long) s_hits;
         d_stats[4] += (unsigned long long) n_misses;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 4 (Small Context <= 2048 pages): Single-block register-resident resolve
+// Grid: 1 block, Block: 256 threads (CUDA Graph safe).
+// -----------------------------------------------------------------------------
+__global__ void flash_kv_sparse_resolve_cache_kernel(
+        const flash_kv_sparse_pass_arg * __restrict__ d_arg,
+        float * __restrict__ d_scores,
+        const float * __restrict__ d_head_max,
+        const float * __restrict__ d_head_sum,
+        uint8_t * __restrict__ d_wanted_flags,
+        int32_t * __restrict__ d_wanted_pages,
+        int32_t * __restrict__ d_slot_to_page,
+        int32_t * __restrict__ d_page_to_slot,
+        uint32_t * __restrict__ d_slot_last_used,
+        int32_t * __restrict__ d_miss_src_page,
+        int32_t * __restrict__ d_miss_dst_slot,
+        int32_t * __restrict__ d_miss_n_rows,
+        int32_t * __restrict__ d_n_misses,
+        int32_t * __restrict__ d_cache_initialized,
+        uint32_t * __restrict__ d_step_counter,
+        unsigned long long * __restrict__ d_stats,
+        uint32_t page_tokens,
+        uint32_t max_n_pages,
+        uint32_t n_pages,
+        uint32_t n_head_q) {
+    const flash_kv_sparse_pass_arg arg = *d_arg;
+    const uint32_t total_pages    = arg.total_pages;
+    const uint32_t sink_pages     = arg.sink_pages;
+    const uint32_t recent_pages   = arg.recent_pages;
+    const uint32_t top_k_pages    = arg.top_k_pages;
+    const uint32_t select_k_pages = arg.select_k_pages;
+    const uint32_t mid_begin      = sink_pages;
+    const uint32_t mid_end        = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
+    const uint32_t n_mid          = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
+
+    __shared__ int32_t  s_cold;
+    __shared__ uint32_t s_step;
+    __shared__ uint32_t s_picked;
+    __shared__ float    s_hmax[k_max_shared_hmax];
+    __shared__ float    s_hbias[k_max_shared_hmax];
+    __shared__ float    s_wmin[k_warps_per_blk];
+    __shared__ float    s_wmax[k_warps_per_blk];
+    __shared__ uint32_t s_wcnt[k_warps_per_blk];
+    __shared__ float    s_lo;
+    __shared__ float    s_hi;
+
+    const bool use_sh_hmax = (n_head_q <= k_max_shared_hmax);
+    const float inv_n_mid  = n_mid > 0u ? (1.0f / (float) n_mid) : 0.0f;
+    if (use_sh_hmax) {
+        for (uint32_t hq = threadIdx.x; hq < n_head_q; hq += blockDim.x) {
+            const float mh = d_head_max[hq];
+            const float mn = d_head_sum[hq] * inv_n_mid;
+            s_hmax[hq]  = mh;
+            s_hbias[hq] = (isfinite(mh) && isfinite(mn)) ? (0.10f * fmaxf(mh - mn, 0.0f)) : 0.0f;
+        }
+    }
+
+    if (threadIdx.x == 0) {
+        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized == 0);
+        if (!cold && sink_pages > 0u && d_slot_to_page[0] != 0) {
+            cold = true;
+        }
+        s_cold   = cold ? 1 : 0;
+        s_picked = 0u;
+        const uint32_t next_step = (*d_step_counter) + 1u;
+        *d_step_counter = next_step;
+        s_step = next_step;
+    }
+    __syncthreads();
+
+    const bool     cold       = (s_cold != 0);
+    const uint32_t step       = s_step;
+    const uint32_t eff_budget = cold ? top_k_pages : select_k_pages;
+    const uint32_t k_mid      = eff_budget > (sink_pages + recent_pages)
+        ? (eff_budget - sink_pages - recent_pages) : 0u;
+    const uint32_t take       = k_mid < n_mid ? k_mid : n_mid;
+    const float sticky_frac   = cold ? 0.0f : arg.sticky_frac;
+    const float peak_frac     = arg.peak_frac;
+
+    const uint32_t clear_lim = total_pages < n_pages ? total_pages : n_pages;
+    for (uint32_t p = threadIdx.x; p < clear_lim; p += blockDim.x) {
+        d_wanted_flags[p] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t warp_id = threadIdx.x / WARP_SIZE;
+    const uint32_t lane    = threadIdx.x % WARP_SIZE;
+
+    if (take > 0u) {
+        if (take >= n_mid) {
+            for (uint32_t mi = threadIdx.x; mi < n_mid; mi += blockDim.x) {
+                const uint32_t p = mid_begin + mi;
+                d_wanted_flags[p]  = 1u;
+                d_wanted_pages[mi] = (int32_t) p;
+            }
+            if (threadIdx.x == 0) s_picked = n_mid;
+            __syncthreads();
+        } else {
+            float * agg_g = d_scores;
+            float r_agg[k_resolve_reg_slots];
+            uint32_t r_res_mask = 0u;
+            uint32_t r_cnt = 0u;
+            const bool all_in_reg = (n_mid <= k_block_threads * k_resolve_reg_slots);
+
+            float t_min = INFINITY;
+            float t_max = -INFINITY;
+            for (uint32_t mi = threadIdx.x; mi < n_mid; mi += blockDim.x) {
+                float best_norm = -INFINITY;
+                for (uint32_t hq = 0; hq < n_head_q; ++hq) {
+                    const float mh = use_sh_hmax ? s_hmax[hq] : d_head_max[hq];
+                    if (!isfinite(mh)) continue;
+                    const float hb = use_sh_hmax
+                        ? s_hbias[hq]
+                        : (0.10f * fmaxf(mh - d_head_sum[hq] * inv_n_mid, 0.0f));
+                    const float diff = (d_scores[(size_t) hq * max_n_pages + mi] - mh) + hb;
+                    if (diff > best_norm) best_norm = diff;
+                }
+                const uint32_t p = mid_begin + mi;
+                if (r_cnt < k_resolve_reg_slots) {
+                    if (sticky_frac > 0.0f && d_page_to_slot[p] >= 0) {
+                        r_res_mask |= (1u << r_cnt);
+                    }
+                    r_agg[r_cnt++] = best_norm;
+                } else {
+                    agg_g[mi] = best_norm;
+                }
+                if (isfinite(best_norm)) {
+                    if (best_norm < t_min) t_min = best_norm;
+                    if (best_norm > t_max) t_max = best_norm;
+                }
+            }
+
+            #pragma unroll
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                const float omn = __shfl_down_sync(0xffffffffu, t_min, offset);
+                const float omx = __shfl_down_sync(0xffffffffu, t_max, offset);
+                if (omn < t_min) t_min = omn;
+                if (omx > t_max) t_max = omx;
+            }
+            if (lane == 0u) {
+                s_wmin[warp_id] = t_min;
+                s_wmax[warp_id] = t_max;
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                float gmin = INFINITY, gmax = -INFINITY;
+                #pragma unroll
+                for (uint32_t w = 0; w < k_warps_per_blk; ++w) {
+                    if (s_wmin[w] < gmin) gmin = s_wmin[w];
+                    if (s_wmax[w] > gmax) gmax = s_wmax[w];
+                }
+                if (!isfinite(gmin) || !isfinite(gmax)) {
+                    gmin = -1.0f;
+                    gmax = 0.0f;
+                }
+                s_lo = gmin;
+                s_hi = gmax;
+            }
+            __syncthreads();
+
+            if (sticky_frac > 0.0f) {
+                const float span = fmaxf(s_hi - s_lo, 1e-4f);
+                const float eff_sticky  = sticky_frac * span;
+                const float eff_ceiling = s_hi - peak_frac * span;
+                for (uint32_t k = 0; k < r_cnt; ++k) {
+                    if (((r_res_mask >> k) & 1u) != 0u && isfinite(r_agg[k]) && r_agg[k] < eff_ceiling) {
+                        r_agg[k] = fminf(r_agg[k] + eff_sticky, eff_ceiling);
+                    }
+                }
+                if (!all_in_reg) {
+                    for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
+                        const uint32_t p = mid_begin + mi;
+                        const float v = agg_g[mi];
+                        if (d_page_to_slot[p] >= 0 && isfinite(v) && v < eff_ceiling) {
+                            agg_g[mi] = fminf(v + eff_sticky, eff_ceiling);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            for (int iter = 0; iter < 16; ++iter) {
+                const float mid = 0.5f * (s_lo + s_hi);
+                uint32_t cnt = 0u;
+                for (uint32_t k = 0; k < r_cnt; ++k) {
+                    if (r_agg[k] > mid) ++cnt;
+                }
+                if (!all_in_reg) {
+                    for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
+                        if (agg_g[mi] > mid) ++cnt;
+                    }
+                }
+                #pragma unroll
+                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                    cnt += __shfl_down_sync(0xffffffffu, cnt, offset);
+                }
+                if (lane == 0u) s_wcnt[warp_id] = cnt;
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    uint32_t tot = 0u;
+                    #pragma unroll
+                    for (uint32_t w = 0; w < k_warps_per_blk; ++w) tot += s_wcnt[w];
+                    if (tot >= take) s_lo = mid; else s_hi = mid;
+                }
+                __syncthreads();
+            }
+
+            const float hi_th = s_hi;
+            const float lo_th = s_lo;
+            for (uint32_t k = 0; k < r_cnt; ++k) {
+                if (r_agg[k] > hi_th) {
+                    const uint32_t slot = atomicAdd(&s_picked, 1u);
+                    if (slot < take) {
+                        const uint32_t p = mid_begin + threadIdx.x + k * blockDim.x;
+                        d_wanted_flags[p]    = 1u;
+                        d_wanted_pages[slot] = (int32_t) p;
+                    }
+                }
+            }
+            if (!all_in_reg) {
+                for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
+                    if (agg_g[mi] > hi_th) {
+                        const uint32_t slot = atomicAdd(&s_picked, 1u);
+                        if (slot < take) {
+                            const uint32_t p = mid_begin + mi;
+                            d_wanted_flags[p]    = 1u;
+                            d_wanted_pages[slot] = (int32_t) p;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0 && s_picked > take) s_picked = take;
+            __syncthreads();
+
+            if (s_picked < take) {
+                for (uint32_t k = 0; k < r_cnt; ++k) {
+                    const float v = r_agg[k];
+                    const uint32_t p = mid_begin + threadIdx.x + k * blockDim.x;
+                    if (v >= lo_th && v <= hi_th && d_wanted_flags[p] == 0u) {
+                        const uint32_t slot = atomicAdd(&s_picked, 1u);
+                        if (slot < take) {
+                            d_wanted_flags[p]    = 1u;
+                            d_wanted_pages[slot] = (int32_t) p;
+                        }
+                    }
+                }
+                if (!all_in_reg) {
+                    for (uint32_t mi = threadIdx.x + k_resolve_reg_slots * blockDim.x; mi < n_mid; mi += blockDim.x) {
+                        const float v = agg_g[mi];
+                        const uint32_t p = mid_begin + mi;
+                        if (v >= lo_th && v <= hi_th && d_wanted_flags[p] == 0u) {
+                            const uint32_t slot = atomicAdd(&s_picked, 1u);
+                            if (slot < take) {
+                                d_wanted_flags[p]    = 1u;
+                                d_wanted_pages[slot] = (int32_t) p;
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x == 0 && s_picked > take) s_picked = take;
+                __syncthreads();
+            }
+
+            if (s_picked < take && threadIdx.x == 0) {
+                for (uint32_t mi = 0; mi < n_mid && s_picked < take; ++mi) {
+                    const uint32_t p = mid_begin + mi;
+                    if (d_wanted_flags[p] == 0u) {
+                        d_wanted_flags[p]          = 1u;
+                        d_wanted_pages[s_picked++] = (int32_t) p;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    flash_kv_sparse_finish_lru_block(
+            arg, cold, step, eff_budget, mid_begin, mid_end, s_picked,
+            d_wanted_flags, d_wanted_pages,
+            d_slot_to_page, d_page_to_slot, d_slot_last_used,
+            d_miss_src_page, d_miss_dst_slot, d_miss_n_rows,
+            d_n_misses, d_cache_initialized, d_stats,
+            page_tokens, n_pages);
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 4A..4E (Large Context > 2048 pages, 64K..1M+):
+// Multi-Block (64-SM) Parallel Aggregation + 2048-Bin Histogram Top-K + True-LRU
+// Eliminates the 1-SM bottleneck (~1,234 us -> ~25 us/layer at 1M!).
+// -----------------------------------------------------------------------------
+
+// 4A: Parallel head aggregation -> L2-resident d_agg[n_mid], global [min, max], clear flags.
+__global__ void flash_kv_sparse_mb_agg_kernel(
+        const flash_kv_sparse_pass_arg * __restrict__ d_arg,
+        const float * __restrict__ d_scores,
+        const float * __restrict__ d_head_max,
+        const float * __restrict__ d_head_sum,
+        uint8_t * __restrict__ d_wanted_flags,
+        int32_t * __restrict__ d_wanted_pages,
+        float * __restrict__ d_agg,
+        int32_t * __restrict__ d_agg_minmax,
+        uint32_t * __restrict__ d_cut_info,
+        uint32_t max_n_pages,
+        uint32_t n_pages,
+        uint32_t n_head_q) {
+    const flash_kv_sparse_pass_arg arg = *d_arg;
+    const uint32_t total_pages = arg.total_pages;
+    const uint32_t sink_pages  = arg.sink_pages;
+    const uint32_t recent_pages = arg.recent_pages;
+    const uint32_t mid_begin   = sink_pages;
+    const uint32_t mid_end     = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
+    const uint32_t n_mid       = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
+
+    const bool     cold       = (d_cut_info[4] != 0u);
+    const uint32_t eff_budget = cold ? arg.top_k_pages : arg.select_k_pages;
+    const uint32_t k_mid      = eff_budget > (sink_pages + recent_pages)
+        ? (eff_budget - sink_pages - recent_pages) : 0u;
+    const uint32_t take       = k_mid < n_mid ? k_mid : n_mid;
+
+    const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+
+    // Parallel clear of d_wanted_flags across all 64 SMs!
+    const uint32_t clear_lim = total_pages < n_pages ? total_pages : n_pages;
+    for (uint32_t p = gid; p < clear_lim; p += stride) {
+        d_wanted_flags[p] = 0u;
+    }
+
+    if (take == 0u || take >= n_mid) {
+        if (take >= n_mid && n_mid > 0u) {
+            for (uint32_t mi = gid; mi < n_mid; mi += stride) {
+                const uint32_t p = mid_begin + mi;
+                d_wanted_flags[p]  = 1u;
+                d_wanted_pages[mi] = (int32_t) p;
+            }
+        }
+        if (gid == 0u) {
+            d_cut_info[1] = (take >= n_mid) ? n_mid : 0u;
+            d_cut_info[3] = 1u; // skip histogram stages
+        }
+        return;
+    }
+
+    __shared__ float s_hmax[k_max_shared_hmax];
+    __shared__ float s_hbias[k_max_shared_hmax];
+    __shared__ float s_wmin[k_warps_per_blk];
+    __shared__ float s_wmax[k_warps_per_blk];
+
+    const bool use_sh_hmax = (n_head_q <= k_max_shared_hmax);
+    const float inv_n_mid  = 1.0f / (float) n_mid;
+    if (use_sh_hmax) {
+        for (uint32_t hq = threadIdx.x; hq < n_head_q; hq += blockDim.x) {
+            const float mh = d_head_max[hq];
+            const float mn = d_head_sum[hq] * inv_n_mid;
+            s_hmax[hq]  = mh;
+            s_hbias[hq] = (isfinite(mh) && isfinite(mn)) ? (0.10f * fmaxf(mh - mn, 0.0f)) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float t_min = INFINITY;
+    float t_max = -INFINITY;
+    for (uint32_t mi = gid; mi < n_mid; mi += stride) {
+        float best_norm = -INFINITY;
+        for (uint32_t hq = 0u; hq < n_head_q; ++hq) {
+            const float mh = use_sh_hmax ? s_hmax[hq] : d_head_max[hq];
+            if (!isfinite(mh)) continue;
+            const float hb = use_sh_hmax
+                ? s_hbias[hq]
+                : (0.10f * fmaxf(mh - d_head_sum[hq] * inv_n_mid, 0.0f));
+            const float diff = (d_scores[(size_t) hq * max_n_pages + mi] - mh) + hb;
+            if (diff > best_norm) best_norm = diff;
+        }
+        d_agg[mi] = best_norm;
+        if (isfinite(best_norm)) {
+            if (best_norm < t_min) t_min = best_norm;
+            if (best_norm > t_max) t_max = best_norm;
+        }
+    }
+
+    const uint32_t warp_id = threadIdx.x / WARP_SIZE;
+    const uint32_t lane    = threadIdx.x % WARP_SIZE;
+    #pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        const float omn = __shfl_down_sync(0xffffffffu, t_min, offset);
+        const float omx = __shfl_down_sync(0xffffffffu, t_max, offset);
+        if (omn < t_min) t_min = omn;
+        if (omx > t_max) t_max = omx;
+    }
+    if (lane == 0u) {
+        s_wmin[warp_id] = t_min;
+        s_wmax[warp_id] = t_max;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        float bmin = INFINITY, bmax = -INFINITY;
+        #pragma unroll
+        for (uint32_t w = 0u; w < k_warps_per_blk; ++w) {
+            if (s_wmin[w] < bmin) bmin = s_wmin[w];
+            if (s_wmax[w] > bmax) bmax = s_wmax[w];
+        }
+        if (isfinite(bmin)) atomicMin(&d_agg_minmax[0], float_to_ordered(bmin));
+        if (isfinite(bmax)) atomicMax(&d_agg_minmax[1], float_to_ordered(bmax));
+    }
+}
+
+static __device__ __forceinline__ uint32_t score_to_hist_bin(float v, float gmin, float inv_span) {
+    if (!isfinite(v)) return 0u;
+    const float f = (v - gmin) * inv_span;
+    if (f <= 0.0f) return 0u;
+    const int bi = __float2int_rd(f);
+    if (bi <= 0) return 0u;
+    if (bi >= (int) (k_hist_bins - 1u)) return k_hist_bins - 1u;
+    return (uint32_t) bi;
+}
+
+// 4B: Parallel sticky hysteresis + 2048-bin shared->global histogram across all 64 SMs!
+__global__ void flash_kv_sparse_mb_hist_kernel(
+        const flash_kv_sparse_pass_arg * __restrict__ d_arg,
+        const int32_t * __restrict__ d_page_to_slot,
+        float * __restrict__ d_agg,
+        const int32_t * __restrict__ d_agg_minmax,
+        uint32_t * __restrict__ d_hist,
+        const uint32_t * __restrict__ d_cut_info) {
+    if (d_cut_info[3] != 0u) return;
+
+    const flash_kv_sparse_pass_arg arg = *d_arg;
+    const uint32_t mid_begin = arg.sink_pages;
+    const uint32_t mid_end   = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : mid_begin;
+    const uint32_t n_mid     = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
+    if (n_mid == 0u) return;
+
+    float gmin = ordered_to_float(d_agg_minmax[0]);
+    float gmax = ordered_to_float(d_agg_minmax[1]);
+    if (!isfinite(gmin) || !isfinite(gmax) || gmin > gmax) {
+        gmin = -1.0f;
+        gmax =  0.0f;
+    }
+
+    const bool  cold        = (d_cut_info[4] != 0u);
+    const float sticky_frac = cold ? 0.0f : arg.sticky_frac;
+    const float span        = fmaxf(gmax - gmin, 1e-4f);
+    const float eff_sticky  = sticky_frac * span;
+    const float eff_ceiling = gmax - arg.peak_frac * span;
+    const float inv_span    = (float) (k_hist_bins - 1u) / span;
+
+    __shared__ uint32_t s_hist[k_hist_bins];
+    for (uint32_t b = threadIdx.x; b < k_hist_bins; b += blockDim.x) {
+        s_hist[b] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+
+    for (uint32_t mi = gid; mi < n_mid; mi += stride) {
+        float v = d_agg[mi];
+        if (sticky_frac > 0.0f && isfinite(v) && v < eff_ceiling) {
+            const uint32_t p = mid_begin + mi;
+            if (d_page_to_slot[p] >= 0) {
+                v = fminf(v + eff_sticky, eff_ceiling);
+                d_agg[mi] = v;
+            }
+        }
+        const uint32_t bin = score_to_hist_bin(v, gmin, inv_span);
+        atomicAdd(&s_hist[bin], 1u);
+    }
+    __syncthreads();
+
+    for (uint32_t b = threadIdx.x; b < k_hist_bins; b += blockDim.x) {
+        const uint32_t c = s_hist[b];
+        if (c > 0u) {
+            atomicAdd(&d_hist[b], c);
+        }
+    }
+}
+
+// 4C: Exact cutoff-bin finder via 256-thread shared-memory suffix scan over 2048 bins (~1.5 us!).
+__global__ void flash_kv_sparse_mb_find_cut_kernel(
+        const flash_kv_sparse_pass_arg * __restrict__ d_arg,
+        const uint32_t * __restrict__ d_hist,
+        uint32_t * __restrict__ d_cut_info) {
+    if (d_cut_info[3] != 0u) return;
+
+    const flash_kv_sparse_pass_arg arg = *d_arg;
+    const uint32_t mid_begin = arg.sink_pages;
+    const uint32_t mid_end   = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : mid_begin;
+    const uint32_t n_mid     = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
+    const bool     cold      = (d_cut_info[4] != 0u);
+    const uint32_t eff_budget = cold ? arg.top_k_pages : arg.select_k_pages;
+    const uint32_t k_mid     = eff_budget > (arg.sink_pages + arg.recent_pages)
+        ? (eff_budget - arg.sink_pages - arg.recent_pages) : 0u;
+    const uint32_t take      = k_mid < n_mid ? k_mid : n_mid;
+
+    // 256 threads each summarize 8 consecutive bins in reverse order (from bin 2047 down to 0).
+    constexpr uint32_t k_per_t = k_hist_bins / k_block_threads; // 8
+    __shared__ uint32_t s_wsum[k_warps_per_blk];
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp_id = tid / WARP_SIZE;
+    const uint32_t lane    = tid % WARP_SIZE;
+
+    uint32_t local_bins[k_per_t];
+    uint32_t my_sum = 0u;
+    const uint32_t rev_start = (k_hist_bins - 1u) - tid * k_per_t;
+    #pragma unroll
+    for (uint32_t k = 0u; k < k_per_t; ++k) {
+        const uint32_t c = d_hist[rev_start - k];
+        local_bins[k] = c;
+        my_sum += c;
+    }
+
+    // Inclusive warp prefix scan of my_sum.
+    uint32_t w_inc = my_sum;
+    #pragma unroll
+    for (int offset = 1; offset < WARP_SIZE; offset <<= 1) {
+        const uint32_t prev = __shfl_up_sync(0xffffffffu, w_inc, offset);
+        if (lane >= (uint32_t) offset) w_inc += prev;
+    }
+    if (lane == WARP_SIZE - 1u) s_wsum[warp_id] = w_inc;
+    __syncthreads();
+
+    if (warp_id == 0u) {
+        uint32_t ws = lane < k_warps_per_blk ? s_wsum[lane] : 0u;
+        #pragma unroll
+        for (int offset = 1; offset < k_warps_per_blk; offset <<= 1) {
+            const uint32_t prev = __shfl_up_sync(0xffffffffu, ws, offset);
+            if (lane >= (uint32_t) offset) ws += prev;
+        }
+        if (lane < k_warps_per_blk) s_wsum[lane] = ws;
+    }
+    __syncthreads();
+
+    const uint32_t warp_base = warp_id > 0u ? s_wsum[warp_id - 1u] : 0u;
+    const uint32_t chunk_end = warp_base + w_inc;
+    const uint32_t chunk_beg = chunk_end - my_sum;
+
+    // Exactly one thread spans the threshold (chunk_beg < take <= chunk_end).
+    if (chunk_beg < take && chunk_end >= take) {
+        uint32_t acc = chunk_beg;
+        uint32_t b_cut = 0u;
+        #pragma unroll
+        for (uint32_t k = 0u; k < k_per_t; ++k) {
+            acc += local_bins[k];
+            if (acc >= take) {
+                b_cut = rev_start - k;
+                break;
+            }
+        }
+        d_cut_info[0] = b_cut;
+    }
+}
+
+// 4D: Parallel candidate extraction across all 64 SMs (strictly > b_cut emitted immediately;
+//     boundary bin == b_cut compacted into d_tie_pages).
+__global__ void flash_kv_sparse_mb_extract_kernel(
+        const flash_kv_sparse_pass_arg * __restrict__ d_arg,
+        const float * __restrict__ d_agg,
+        const int32_t * __restrict__ d_agg_minmax,
+        uint32_t * __restrict__ d_cut_info,
+        uint8_t * __restrict__ d_wanted_flags,
+        int32_t * __restrict__ d_wanted_pages,
+        int32_t * __restrict__ d_tie_pages) {
+    if (d_cut_info[3] != 0u) return;
+
+    const flash_kv_sparse_pass_arg arg = *d_arg;
+    const uint32_t mid_begin = arg.sink_pages;
+    const uint32_t mid_end   = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : mid_begin;
+    const uint32_t n_mid     = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
+    if (n_mid == 0u) return;
+
+    const bool     cold       = (d_cut_info[4] != 0u);
+    const uint32_t eff_budget = cold ? arg.top_k_pages : arg.select_k_pages;
+    const uint32_t k_mid      = eff_budget > (arg.sink_pages + arg.recent_pages)
+        ? (eff_budget - arg.sink_pages - arg.recent_pages) : 0u;
+    const uint32_t take       = k_mid < n_mid ? k_mid : n_mid;
+
+    float gmin = ordered_to_float(d_agg_minmax[0]);
+    float gmax = ordered_to_float(d_agg_minmax[1]);
+    if (!isfinite(gmin) || !isfinite(gmax) || gmin > gmax) {
+        gmin = -1.0f;
+        gmax =  0.0f;
+    }
+    const float span     = fmaxf(gmax - gmin, 1e-4f);
+    const float inv_span = (float) (k_hist_bins - 1u) / span;
+    const uint32_t b_cut = d_cut_info[0];
+
+    const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+
+    for (uint32_t mi = gid; mi < n_mid; mi += stride) {
+        const float    v   = d_agg[mi];
+        const uint32_t bin = score_to_hist_bin(v, gmin, inv_span);
+        if (bin > b_cut) {
+            const uint32_t slot = atomicAdd(&d_cut_info[1], 1u);
+            if (slot < take) {
+                const uint32_t p = mid_begin + mi;
+                d_wanted_flags[p]    = 1u;
+                d_wanted_pages[slot] = (int32_t) p;
+            }
+        } else if (bin == b_cut) {
+            const uint32_t tslot = atomicAdd(&d_cut_info[2], 1u);
+            d_tie_pages[tslot] = (int32_t) (mid_begin + mi);
+        }
+    }
+}
+
+// 4E: Exact float tie-break on the tiny boundary bin + 256-thread parallel True-LRU!
+__global__ void flash_kv_sparse_mb_lru_kernel(
+        const flash_kv_sparse_pass_arg * __restrict__ d_arg,
+        const float * __restrict__ d_agg,
+        const uint32_t * __restrict__ d_cut_info,
+        const int32_t * __restrict__ d_tie_pages,
+        uint8_t * __restrict__ d_wanted_flags,
+        int32_t * __restrict__ d_wanted_pages,
+        int32_t * __restrict__ d_slot_to_page,
+        int32_t * __restrict__ d_page_to_slot,
+        uint32_t * __restrict__ d_slot_last_used,
+        int32_t * __restrict__ d_miss_src_page,
+        int32_t * __restrict__ d_miss_dst_slot,
+        int32_t * __restrict__ d_miss_n_rows,
+        int32_t * __restrict__ d_n_misses,
+        int32_t * __restrict__ d_cache_initialized,
+        uint32_t * __restrict__ d_step_counter,
+        unsigned long long * __restrict__ d_stats,
+        uint32_t page_tokens,
+        uint32_t n_pages) {
+    const flash_kv_sparse_pass_arg arg = *d_arg;
+    const uint32_t total_pages = arg.total_pages;
+    const uint32_t sink_pages  = arg.sink_pages;
+    const uint32_t recent_pages = arg.recent_pages;
+    const uint32_t mid_begin   = sink_pages;
+    const uint32_t mid_end     = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
+    const uint32_t n_mid       = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
+
+    const bool     cold       = (d_cut_info[4] != 0u);
+    const uint32_t eff_budget = cold ? arg.top_k_pages : arg.select_k_pages;
+    const uint32_t k_mid      = eff_budget > (sink_pages + recent_pages)
+        ? (eff_budget - sink_pages - recent_pages) : 0u;
+    const uint32_t take       = k_mid < n_mid ? k_mid : n_mid;
+
+    __shared__ uint32_t s_step;
+    __shared__ uint32_t s_picked;
+    __shared__ float    s_wmin[k_warps_per_blk];
+    __shared__ float    s_wmax[k_warps_per_blk];
+    __shared__ uint32_t s_wcnt[k_warps_per_blk];
+    __shared__ float    s_lo;
+    __shared__ float    s_hi;
+
+    if (threadIdx.x == 0u) {
+        const uint32_t next_step = (*d_step_counter) + 1u;
+        *d_step_counter = next_step;
+        s_step   = next_step;
+        const uint32_t n_strict = d_cut_info[1];
+        s_picked = n_strict < take ? n_strict : take;
+    }
+    __syncthreads();
+
+    const uint32_t step = s_step;
+    const uint32_t warp_id = threadIdx.x / WARP_SIZE;
+    const uint32_t lane    = threadIdx.x % WARP_SIZE;
+
+    // Exact float tie-break on d_tie_pages[0 .. n_ties-1] to fill remaining `take - s_picked`.
+    if (d_cut_info[3] == 0u && s_picked < take) {
+        const uint32_t n_ties = d_cut_info[2];
+        const uint32_t rem    = take - s_picked;
+        if (n_ties <= rem) {
+            for (uint32_t i = threadIdx.x; i < n_ties; i += blockDim.x) {
+                const int32_t p = d_tie_pages[i];
+                const uint32_t slot = atomicAdd(&s_picked, 1u);
+                if (slot < take) {
+                    d_wanted_flags[p]    = 1u;
+                    d_wanted_pages[slot] = p;
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0u && s_picked > take) s_picked = take;
+            __syncthreads();
+        } else {
+            // Compute exact [min, max] of the tiny tie bin (~30-200 pages typically).
+            float t_min = INFINITY, t_max = -INFINITY;
+            for (uint32_t i = threadIdx.x; i < n_ties; i += blockDim.x) {
+                const float v = d_agg[(uint32_t) d_tie_pages[i] - mid_begin];
+                if (isfinite(v)) {
+                    if (v < t_min) t_min = v;
+                    if (v > t_max) t_max = v;
+                }
+            }
+            #pragma unroll
+            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                const float omn = __shfl_down_sync(0xffffffffu, t_min, offset);
+                const float omx = __shfl_down_sync(0xffffffffu, t_max, offset);
+                if (omn < t_min) t_min = omn;
+                if (omx > t_max) t_max = omx;
+            }
+            if (lane == 0u) { s_wmin[warp_id] = t_min; s_wmax[warp_id] = t_max; }
+            __syncthreads();
+            if (threadIdx.x == 0u) {
+                float gmin = INFINITY, gmax = -INFINITY;
+                #pragma unroll
+                for (uint32_t w = 0u; w < k_warps_per_blk; ++w) {
+                    if (s_wmin[w] < gmin) gmin = s_wmin[w];
+                    if (s_wmax[w] > gmax) gmax = s_wmax[w];
+                }
+                if (!isfinite(gmin) || !isfinite(gmax)) { gmin = -1.0f; gmax = 0.0f; }
+                s_lo = gmin;
+                s_hi = gmax;
+            }
+            __syncthreads();
+
+            if (s_hi - s_lo > 1e-6f) {
+                for (int iter = 0; iter < 16; ++iter) {
+                    const float mid = 0.5f * (s_lo + s_hi);
+                    uint32_t cnt = 0u;
+                    for (uint32_t i = threadIdx.x; i < n_ties; i += blockDim.x) {
+                        if (d_agg[(uint32_t) d_tie_pages[i] - mid_begin] > mid) ++cnt;
+                    }
+                    #pragma unroll
+                    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                        cnt += __shfl_down_sync(0xffffffffu, cnt, offset);
+                    }
+                    if (lane == 0u) s_wcnt[warp_id] = cnt;
+                    __syncthreads();
+                    if (threadIdx.x == 0u) {
+                        uint32_t tot = 0u;
+                        #pragma unroll
+                        for (uint32_t w = 0u; w < k_warps_per_blk; ++w) tot += s_wcnt[w];
+                        if (tot >= rem) s_lo = mid; else s_hi = mid;
+                    }
+                    __syncthreads();
+                }
+
+                const float hi_th = s_hi;
+                const float lo_th = s_lo;
+                for (uint32_t i = threadIdx.x; i < n_ties; i += blockDim.x) {
+                    const int32_t p = d_tie_pages[i];
+                    if (d_agg[(uint32_t) p - mid_begin] > hi_th) {
+                        const uint32_t slot = atomicAdd(&s_picked, 1u);
+                        if (slot < take) {
+                            d_wanted_flags[p]    = 1u;
+                            d_wanted_pages[slot] = p;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x == 0u && s_picked > take) s_picked = take;
+                __syncthreads();
+
+                if (s_picked < take) {
+                    for (uint32_t i = threadIdx.x; i < n_ties; i += blockDim.x) {
+                        const int32_t p = d_tie_pages[i];
+                        const float   v = d_agg[(uint32_t) p - mid_begin];
+                        if (v >= lo_th && v <= hi_th && d_wanted_flags[p] == 0u) {
+                            const uint32_t slot = atomicAdd(&s_picked, 1u);
+                            if (slot < take) {
+                                d_wanted_flags[p]    = 1u;
+                                d_wanted_pages[slot] = p;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    if (threadIdx.x == 0u && s_picked > take) s_picked = take;
+                    __syncthreads();
+                }
+            } else {
+                // Degenerate all-equal tie bin: take first `rem` entries in parallel!
+                const uint32_t base_slot = s_picked;
+                for (uint32_t i = threadIdx.x; i < rem; i += blockDim.x) {
+                    const int32_t p = d_tie_pages[i];
+                    d_wanted_flags[p]             = 1u;
+                    d_wanted_pages[base_slot + i] = p;
+                }
+                __syncthreads();
+                if (threadIdx.x == 0u) s_picked = take;
+                __syncthreads();
+            }
+        }
+
+        // Safety net for NaN/degenerate cases.
+        if (s_picked < take && threadIdx.x == 0u) {
+            for (uint32_t mi = 0u; mi < n_mid && s_picked < take; ++mi) {
+                const uint32_t p = mid_begin + mi;
+                if (d_wanted_flags[p] == 0u) {
+                    d_wanted_flags[p]          = 1u;
+                    d_wanted_pages[s_picked++] = (int32_t) p;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    flash_kv_sparse_finish_lru_block(
+            arg, cold, step, eff_budget, mid_begin, mid_end, s_picked,
+            d_wanted_flags, d_wanted_pages,
+            d_slot_to_page, d_page_to_slot, d_slot_last_used,
+            d_miss_src_page, d_miss_dst_slot, d_miss_n_rows,
+            d_n_misses, d_cache_initialized, d_stats,
+            page_tokens, n_pages);
+}
+
+static void launch_resolve_cache(
+        const flash_kv_sparse_pass_arg * d_arg,
+        flash_kv_sparse_gpu_layer & ly,
+        flash_kv_sparse_dev_scratch & ds,
+        cudaStream_t stream) {
+    if (ds.d_agg != nullptr && ly.desc.n_pages > k_mb_page_threshold) {
+        flash_kv_sparse_mb_agg_kernel<<<k_mb_blocks, k_block_threads, 0, stream>>>(
+                d_arg, ds.d_scores, ds.d_head_max, ds.d_head_sum,
+                ds.d_wanted_flags, ds.d_wanted_pages,
+                ds.d_agg, ds.d_agg_minmax, ds.d_cut_info,
+                ds.max_n_pages, ly.desc.n_pages, ly.desc.n_head_q);
+        flash_kv_sparse_mb_hist_kernel<<<k_mb_blocks, k_block_threads, 0, stream>>>(
+                d_arg, ly.d_page_to_slot, ds.d_agg, ds.d_agg_minmax, ds.d_hist, ds.d_cut_info);
+        flash_kv_sparse_mb_find_cut_kernel<<<1, k_block_threads, 0, stream>>>(
+                d_arg, ds.d_hist, ds.d_cut_info);
+        flash_kv_sparse_mb_extract_kernel<<<k_mb_blocks, k_block_threads, 0, stream>>>(
+                d_arg, ds.d_agg, ds.d_agg_minmax, ds.d_cut_info,
+                ds.d_wanted_flags, ds.d_wanted_pages, ds.d_tie_pages);
+        flash_kv_sparse_mb_lru_kernel<<<1, k_block_threads, 0, stream>>>(
+                d_arg, ds.d_agg, ds.d_cut_info, ds.d_tie_pages,
+                ds.d_wanted_flags, ds.d_wanted_pages,
+                ly.d_slot_to_page, ly.d_page_to_slot, ly.d_slot_last_used,
+                ly.d_miss_src_page, ly.d_miss_dst_slot, ly.d_miss_n_rows,
+                ly.d_n_misses, ly.d_cache_initialized, ly.d_step_counter, ly.d_stats,
+                ly.desc.page_tokens, ly.desc.n_pages);
+    } else {
+        flash_kv_sparse_resolve_cache_kernel<<<1, k_block_threads, 0, stream>>>(
+                d_arg,
+                ds.d_scores,
+                ds.d_head_max,
+                ds.d_head_sum,
+                ds.d_wanted_flags,
+                ds.d_wanted_pages,
+                ly.d_slot_to_page,
+                ly.d_page_to_slot,
+                ly.d_slot_last_used,
+                ly.d_miss_src_page,
+                ly.d_miss_dst_slot,
+                ly.d_miss_n_rows,
+                ly.d_n_misses,
+                ly.d_cache_initialized,
+                ly.d_step_counter,
+                ly.d_stats,
+                ly.desc.page_tokens,
+                ds.max_n_pages,
+                ly.desc.n_pages,
+                ly.desc.n_head_q);
     }
 }
 
@@ -1365,8 +2289,12 @@ static void free_cache_resources(ggml_cuda_flash_kv_sparse_cache * cache) {
         if (ly.desc.device >= 0) {
             (void) cudaSetDevice(ly.desc.device);
         }
-        if (ly.d_k_min)             cudaFree(ly.d_k_min);
-        if (ly.d_k_max)             cudaFree(ly.d_k_max);
+        if (ly.d_k_mid_q8)          cudaFree(ly.d_k_mid_q8);
+        if (ly.d_k_span_q8)         cudaFree(ly.d_k_span_q8);
+        if (ly.d_k_scales)          cudaFree(ly.d_k_scales);
+        if (ly.d_open_k_min)        cudaFree(ly.d_open_k_min);
+        if (ly.d_open_k_max)        cudaFree(ly.d_open_k_max);
+        if (ly.d_open_page_id)      cudaFree(ly.d_open_page_id);
         if (ly.d_page_valid)        cudaFree(ly.d_page_valid);
         if (ly.d_slot_to_page)      cudaFree(ly.d_slot_to_page);
         if (ly.d_page_to_slot)      cudaFree(ly.d_page_to_slot);
@@ -1389,6 +2317,11 @@ static void free_cache_resources(ggml_cuda_flash_kv_sparse_cache * cache) {
         if (ds.d_head_sum)     cudaFree(ds.d_head_sum);
         if (ds.d_wanted_flags) cudaFree(ds.d_wanted_flags);
         if (ds.d_wanted_pages) cudaFree(ds.d_wanted_pages);
+        if (ds.d_agg)          cudaFree(ds.d_agg);
+        if (ds.d_agg_minmax)   cudaFree(ds.d_agg_minmax);
+        if (ds.d_hist)         cudaFree(ds.d_hist);
+        if (ds.d_cut_info)     cudaFree(ds.d_cut_info);
+        if (ds.d_tie_pages)    cudaFree(ds.d_tie_pages);
         if (ds.d_pass_args)    cudaFree(ds.d_pass_args);
         if (ds.h_pass_args) {
             if (ds.h_pass_pinned) {
@@ -1467,6 +2400,8 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
         ly.desc       = d;
         ly.dev_host_k = dev_hk;
         ly.dev_host_v = dev_hv;
+        ly.d_pad      = (d.head_dim_k + k_desc_blk - 1u) & ~(k_desc_blk - 1u);
+        ly.n_blks     = ly.d_pad / k_desc_blk;
 
         auto & ds = cache->devs[d.device];
         ds.device          = d.device;
@@ -1475,23 +2410,29 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
         ds.max_n_pages     = std::max(ds.max_n_pages, d.n_pages);
         ds.max_top_k_pages = std::max(ds.max_top_k_pages, d.top_k_pages);
 
-        const size_t desc_elems = (size_t) d.n_pages * d.n_head_kv * d.head_dim_k;
-        const size_t desc_bytes = desc_elems * sizeof(half);
+        const size_t q_bytes     = (size_t) d.n_pages * d.n_head_kv * ly.d_pad * sizeof(int8_t);
+        const size_t scale_bytes = (size_t) d.n_pages * d.n_head_kv * ly.n_blks * sizeof(half2);
+        const size_t open_bytes  = (size_t) d.n_head_kv * d.head_dim_k * sizeof(float);
 
         auto alloc_zero = [&](auto ** ptr, size_t bytes) -> bool {
-            if (cudaMalloc((void **) ptr, bytes) != cudaSuccess) {
+            const size_t ab = std::max<size_t>(bytes, 16u);
+            if (cudaMalloc((void **) ptr, ab) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
-            if (cudaMemset(*ptr, 0, bytes) != cudaSuccess) {
+            if (cudaMemset(*ptr, 0, ab) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
             return true;
         };
 
-        if (!alloc_zero(&ly.d_k_min, desc_bytes) ||
-            !alloc_zero(&ly.d_k_max, desc_bytes) ||
+        if (!alloc_zero(&ly.d_k_mid_q8, q_bytes) ||
+            !alloc_zero(&ly.d_k_span_q8, q_bytes) ||
+            !alloc_zero(&ly.d_k_scales, scale_bytes) ||
+            !alloc_zero(&ly.d_open_k_min, open_bytes) ||
+            !alloc_zero(&ly.d_open_k_max, open_bytes) ||
+            !alloc_zero(&ly.d_open_page_id, sizeof(int32_t)) ||
             !alloc_zero(&ly.d_page_valid, d.n_pages * sizeof(uint8_t)) ||
             !alloc_zero(&ly.d_slot_to_page, d.top_k_pages * sizeof(int32_t)) ||
             !alloc_zero(&ly.d_page_to_slot, d.n_pages * sizeof(int32_t)) ||
@@ -1507,10 +2448,11 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
             ok = false;
             break;
         }
+        (void) cudaMemset(ly.d_open_page_id, 0xff, sizeof(int32_t));
         (void) cudaMemset(ly.d_slot_to_page, 0xff, d.top_k_pages * sizeof(int32_t));
         (void) cudaMemset(ly.d_page_to_slot, 0xff, d.n_pages * sizeof(int32_t));
 
-        cache->descriptor_vram_bytes += 2u * desc_bytes + d.n_pages;
+        cache->descriptor_vram_bytes += 2u * q_bytes + scale_bytes + 2u * open_bytes + d.n_pages;
         cache->cache_vram_bytes      += (uint64_t) d.top_k_pages * d.page_tokens * (d.k_row_bytes + d.v_row_bytes);
 
         cache->layer_to_entry[(size_t) d.layer_idx] = (int32_t) cache->layers.size();
@@ -1526,11 +2468,12 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
                 break;
             }
             auto alloc_buf = [&](auto ** ptr, size_t bytes) -> bool {
-                if (cudaMalloc((void **) ptr, std::max<size_t>(bytes, 16u)) != cudaSuccess) {
+                const size_t ab = std::max<size_t>(bytes, 16u);
+                if (cudaMalloc((void **) ptr, ab) != cudaSuccess) {
                     cudaGetLastError();
                     return false;
                 }
-                if (cudaMemset(*ptr, 0, std::max<size_t>(bytes, 16u)) != cudaSuccess) {
+                if (cudaMemset(*ptr, 0, ab) != cudaSuccess) {
                     cudaGetLastError();
                     return false;
                 }
@@ -1544,6 +2487,16 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
                 !alloc_buf(&ds.d_pass_args, (size_t) ds.n_layers * sizeof(flash_kv_sparse_pass_arg))) {
                 ok = false;
                 break;
+            }
+            if (ds.max_n_pages > k_mb_page_threshold) {
+                if (!alloc_buf(&ds.d_agg, (size_t) ds.max_n_pages * sizeof(float)) ||
+                    !alloc_buf(&ds.d_agg_minmax, 2u * sizeof(int32_t)) ||
+                    !alloc_buf(&ds.d_hist, k_hist_bins * sizeof(uint32_t)) ||
+                    !alloc_buf(&ds.d_cut_info, 5u * sizeof(uint32_t)) ||
+                    !alloc_buf(&ds.d_tie_pages, (size_t) ds.max_n_pages * sizeof(int32_t))) {
+                    ok = false;
+                    break;
+                }
             }
             const size_t h_bytes = (size_t) ds.n_layers * sizeof(flash_kv_sparse_pass_arg);
             if (cudaHostAlloc((void **) &ds.h_pass_args, h_bytes, cudaHostAllocDefault) == cudaSuccess) {
@@ -1577,6 +2530,7 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_clear(struct ggml_cuda_flash_kv
         (void) cudaSetDevice(ly.desc.device);
         CUDA_CHECK(cudaMemset(ly.d_page_valid, 0, ly.desc.n_pages * sizeof(uint8_t)));
         CUDA_CHECK(cudaMemset(ly.d_cache_initialized, 0, sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(ly.d_open_page_id, 0xff, sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(ly.d_slot_to_page, 0xff, ly.desc.top_k_pages * sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(ly.d_page_to_slot, 0xff, ly.desc.n_pages * sizeof(int32_t)));
         ly.host_force_cold = true;
@@ -1607,13 +2561,42 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
     auto * ly = find_layer(cache, layer_idx);
     if (!ly || !k_min_f16 || !k_max_f16 || !page_valid) return;
     const uint32_t cnt = std::min(n_pages, ly->desc.n_pages);
-    const size_t bytes = (size_t) cnt * ly->desc.n_head_kv * ly->desc.head_dim_k * sizeof(half);
+    if (cnt == 0u) return;
+
     int prev_dev = 0;
     (void) cudaGetDevice(&prev_dev);
     (void) cudaSetDevice(ly->desc.device);
-    CUDA_CHECK(cudaMemcpy(ly->d_k_min, k_min_f16, bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(ly->d_k_max, k_max_f16, bytes, cudaMemcpyHostToDevice));
+
+    const uint32_t chunk_cap  = std::min<uint32_t>(cnt, 4096u);
+    const size_t   page_elems = (size_t) ly->desc.n_head_kv * ly->desc.head_dim_k;
+    const size_t   chunk_bytes = (size_t) chunk_cap * page_elems * sizeof(half);
+
+    half * d_tmp_min = nullptr;
+    half * d_tmp_max = nullptr;
+    CUDA_CHECK(cudaMalloc((void **) &d_tmp_min, chunk_bytes));
+    CUDA_CHECK(cudaMalloc((void **) &d_tmp_max, chunk_bytes));
+
+    const half * h_min = static_cast<const half *>(k_min_f16);
+    const half * h_max = static_cast<const half *>(k_max_f16);
+    const size_t smem  = 2u * (size_t) ly->d_pad * sizeof(float);
+
+    for (uint32_t off = 0u; off < cnt; off += chunk_cap) {
+        const uint32_t cur = std::min(chunk_cap, cnt - off);
+        const size_t   cb  = (size_t) cur * page_elems * sizeof(half);
+        CUDA_CHECK(cudaMemcpy(d_tmp_min, h_min + (size_t) off * page_elems, cb, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tmp_max, h_max + (size_t) off * page_elems, cb, cudaMemcpyHostToDevice));
+        const dim3 grid(cur, ly->desc.n_head_kv, 1u);
+        flash_kv_sparse_quantize_f16_desc_kernel<<<grid, k_block_threads, smem>>>(
+                d_tmp_min, d_tmp_max,
+                ly->d_k_mid_q8, ly->d_k_span_q8, ly->d_k_scales,
+                off, cur, ly->desc.n_head_kv, ly->desc.head_dim_k, ly->d_pad, ly->n_blks);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaFree(d_tmp_min));
+    CUDA_CHECK(cudaFree(d_tmp_max));
+
     CUDA_CHECK(cudaMemcpy(ly->d_page_valid, page_valid, cnt * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(ly->d_open_page_id, 0xff, sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(ly->d_cache_initialized, 0, sizeof(int32_t)));
     ly->host_force_cold = true;
     (void) cudaSetDevice(prev_dev);
@@ -1668,11 +2651,6 @@ void ggml_cuda_flash_kv_sparse_upload_pass_args(
     auto & ds = cache->devs[device];
     if (ds.device != device || ds.n_layers == 0 || !ds.d_pass_args || !ds.h_pass_args) return;
 
-    // Span-normalized peak-protected sticky hysteresis (automatically scale-invariant across
-    // 1/sqrt(D) models like Qwen/Llama AND unit-scale QK-norm models like Gemma-4):
-    // - sticky_frac (default 0.25): boosts resident non-peak filler pages by 25% of layer score span.
-    // - peak_frac   (default 0.03): protects the top 3% of the score span (including every head's #1
-    //   peak at 0.0) so brand-new needles or topic switches always win immediately.
     static const float sticky_frac = []() {
         const char * env = std::getenv("ESE_FLASH_KV_SPARSE_STICKY");
         if (env && env[0] != '\0') {
@@ -1753,11 +2731,16 @@ void ggml_cuda_flash_kv_sparse_update_desc_prefill(
     if (first_page > last_page) return;
 
     const dim3 grid(last_page - first_page + 1u, ly->desc.n_head_kv, 1u);
-    flash_kv_sparse_update_desc_prefill_kernel<<<grid, k_block_threads, 0, stream>>>(
+    const size_t smem = 2u * (size_t) ly->d_pad * sizeof(float);
+    flash_kv_sparse_update_desc_prefill_kernel<<<grid, k_block_threads, smem, stream>>>(
             k_cur_f32,
             stage_k_f16,
-            ly->d_k_min,
-            ly->d_k_max,
+            ly->d_k_mid_q8,
+            ly->d_k_span_q8,
+            ly->d_k_scales,
+            ly->d_open_k_min,
+            ly->d_open_k_max,
+            ly->d_open_page_id,
             ly->d_page_valid,
             ly->d_cache_initialized,
             row_start,
@@ -1767,7 +2750,9 @@ void ggml_cuda_flash_kv_sparse_update_desc_prefill(
             ly->desc.n_pages,
             ly->desc.n_head_kv,
             ly->desc.head_dim_k,
-            ly->desc.head_dim_k_alloc);
+            ly->desc.head_dim_k_alloc,
+            ly->d_pad,
+            ly->n_blks);
     ly->host_force_cold = true;
 }
 
@@ -1812,37 +2797,15 @@ void ggml_cuda_flash_kv_sparse_prefill_seed(
             cudaMemcpyHostToDevice,
             stream));
 
-    // Use the LAST token's post-RoPE query vector from q_cur [D, n_head_q, n_tokens] to seed the pool!
     const size_t q_tok_elems = (size_t) ly->desc.n_head_q * ly->desc.head_dim_k;
     const float * q_last = static_cast<const float *>(step.sparse_q_node->data) +
                            (size_t) (step.gpu_sparse_n_tokens - 1u) * q_tok_elems;
 
-    flash_kv_sparse_reset_head_max_kernel<<<1, 64, 0, stream>>>(ds.d_head_max, ds.d_head_sum, ly->desc.n_head_q);
+    flash_kv_sparse_reset_head_max_kernel<<<1, k_block_threads, 0, stream>>>(
+            ds.d_head_max, ds.d_head_sum, ds.d_agg_minmax, ds.d_hist, ds.d_cut_info, ly->desc.n_head_q);
     launch_score_pages_gqa(d_arg, q_last, *ly, ds, stream);
+    launch_resolve_cache(d_arg, *ly, ds, stream);
 
-    flash_kv_sparse_resolve_cache_kernel<<<1, k_block_threads, 0, stream>>>(
-            d_arg,
-            ds.d_scores,
-            ds.d_head_max,
-            ds.d_head_sum,
-            ds.d_wanted_flags,
-            ds.d_wanted_pages,
-            ly->d_slot_to_page,
-            ly->d_page_to_slot,
-            ly->d_slot_last_used,
-            ly->d_miss_src_page,
-            ly->d_miss_dst_slot,
-            ly->d_miss_n_rows,
-            ly->d_n_misses,
-            ly->d_cache_initialized,
-            ly->d_step_counter,
-            ly->d_stats,
-            ly->desc.page_tokens,
-            ds.max_n_pages,
-            ly->desc.n_pages,
-            ly->desc.n_head_q);
-
-    // VRAM -> VRAM (D2D) copy directly from stage_k/stage_v into compact sparse VRAM cache!
     flash_kv_sparse_gather_misses_uva_kernel<<<k_gather_blocks, k_block_threads, 0, stream>>>(
             static_cast<const char *>(step.stage_k),
             static_cast<char *>(ly->desc.vram_k),
@@ -1875,8 +2838,8 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
     const bool k_is_f16 = (step.k_cpy_node != nullptr && step.k_cpy_node->src[1] != nullptr &&
                            step.k_cpy_node->src[1]->type == GGML_TYPE_F16);
 
-    // 1) Mirror new K/V row to UVA host RAM + update GPU descriptor + fused reset of d_head_max.
-    flash_kv_sparse_decode_commit_row_kernel<<<1, k_block_threads, 0, stream>>>(
+    const size_t smem_commit = 2u * (size_t) ly->d_pad * sizeof(float);
+    flash_kv_sparse_decode_commit_row_kernel<<<1, k_block_threads, smem_commit, stream>>>(
             d_arg,
             static_cast<const char *>(ly->desc.vram_k),
             static_cast<char *>(ly->dev_host_k),
@@ -1886,46 +2849,32 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
             ly->desc.v_row_bytes,
             k_cur_f32,
             k_is_f16,
-            ly->d_k_min,
-            ly->d_k_max,
+            ly->d_k_mid_q8,
+            ly->d_k_span_q8,
+            ly->d_k_scales,
+            ly->d_open_k_min,
+            ly->d_open_k_max,
+            ly->d_open_page_id,
             ly->d_page_valid,
             ly->d_cache_initialized,
+            ly->d_slot_to_page,
             ds.d_head_max,
             ds.d_head_sum,
+            ds.d_agg_minmax,
+            ds.d_hist,
+            ds.d_cut_info,
             ly->desc.n_head_q,
             ly->desc.page_tokens,
             ly->desc.n_pages,
             ly->desc.n_head_kv,
             ly->desc.head_dim_k,
-            ly->desc.head_dim_k_alloc);
+            ly->desc.head_dim_k_alloc,
+            ly->d_pad,
+            ly->n_blks);
 
-    // 2) Zero-spill templated GQA-shared vectorized 128-bit Quest scoring across 32 page tiles.
     launch_score_pages_gqa(d_arg, static_cast<const float *>(step.sparse_q_node->data), *ly, ds, stream);
+    launch_resolve_cache(d_arg, *ly, ds, stream);
 
-    // 3) Register-resident peak-normalized aggregation + 16-step binary-search Top-K + 256-thread True-LRU.
-    flash_kv_sparse_resolve_cache_kernel<<<1, k_block_threads, 0, stream>>>(
-            d_arg,
-            ds.d_scores,
-            ds.d_head_max,
-            ds.d_head_sum,
-            ds.d_wanted_flags,
-            ds.d_wanted_pages,
-            ly->d_slot_to_page,
-            ly->d_page_to_slot,
-            ly->d_slot_last_used,
-            ly->d_miss_src_page,
-            ly->d_miss_dst_slot,
-            ly->d_miss_n_rows,
-            ly->d_n_misses,
-            ly->d_cache_initialized,
-            ly->d_step_counter,
-            ly->d_stats,
-            ly->desc.page_tokens,
-            ds.max_n_pages,
-            ly->desc.n_pages,
-            ly->desc.n_head_q);
-
-    // 4) Vectorized 128-bit UVA direct gather of ONLY cache-miss pages.
     flash_kv_sparse_gather_misses_uva_kernel<<<k_gather_blocks, k_block_threads, 0, stream>>>(
             static_cast<const char *>(ly->dev_host_k),
             static_cast<char *>(ly->desc.vram_k),

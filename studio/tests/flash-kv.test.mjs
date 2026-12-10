@@ -76,6 +76,8 @@ test("parseFlashKvSettings recovers gracefully from corrupt or partial JSON", ()
       vramBudgetMib: 1024,
       hostBudgetMib: null,
       sparseTopKPages: null,
+      expertVramCacheMode: "auto",
+      expertVramCacheMib: 4096,
       prefixDir: "/nvme/kv",
       ramMib: null,
       diskMib: null,
@@ -147,5 +149,24 @@ test("summarizeFlashKv reflects stream mode and active prefix cache tiers", () =
       prefixDir: "",
     })),
     "FlashKV: Streaming off",
+  );
+});
+
+test("GPU-resident MoE expert VRAM cache override emits expected launcher flags", () => {
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, expertVramCacheMode: "custom", expertVramCacheMib: 5120 }),
+    ["--expert-vram-cache", "5120MiB"],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, expertVramCacheMode: "off" }),
+    ["--expert-vram-cache", "0"],
+  );
+  assert.equal(
+    summarizeFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS, expertVramCacheMode: "custom", expertVramCacheMib: 5120 }),
+    "FlashKV: Auto overflow · Expert VRAM 5120 MiB",
+  );
+  assert.equal(
+    summarizeFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS, expertVramCacheMode: "off" }),
+    "FlashKV: Auto overflow · Expert VRAM off",
   );
 });

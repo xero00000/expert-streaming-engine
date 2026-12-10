@@ -10,3 +10,44 @@
 void ggml_cuda_gpu_expert_prepare(
         const ggml_gpu_expert_step & step,
         cudaStream_t compute_stream);
+
+// One-time handoff from GPU-streamed prefill to decode (runs OUTSIDE CUDA Graph capture!).
+// For any layer marked cache_dirty_from_prefill, adopts all already-resident VRAM slots
+// in < 1 us (0 PCIe bytes) or bulk-reseeds if ESE_EXPERT_GPU_PREFILL_RESEED=1.
+void ggml_cuda_gpu_expert_prepare_decode_handoff(
+        const ggml_gpu_expert_step * steps,
+        size_t n_steps,
+        cudaStream_t compute_stream);
+
+// Asynchronous prefill warm-seeding: observes routing frequencies on compute_stream
+// (immediately consuming step.ids_tensor while live), then forks top-frequency
+// selection + UVA bulk gather onto aux_stream so seeding overlaps with CPU MoE.
+void ggml_cuda_gpu_expert_prepare_prefill_async(
+        const ggml_gpu_expert_step & step,
+        cudaStream_t compute_stream,
+        cudaStream_t aux_stream,
+        cudaEvent_t  route_event,
+        cudaEvent_t  done_event);
+
+// Prepare GPU-streamed prefill pass at split entry:
+// - On ubatch 1, promotes the top-R most frequent experts (from ubatch 0's histogram)
+//   into the pinned resident zone [0..R-1] for ~40-45% PCIe savings & instant warm decode.
+// - Enqueues Layer 0's lookahead H2D DMA onto copy_stream so it overlaps with Layer 0 attention.
+void ggml_cuda_gpu_expert_prefill_begin_pass(
+        const ggml_gpu_expert_step * steps,
+        size_t n_steps,
+        cudaStream_t compute_stream,
+        cudaStream_t copy_stream);
+
+// Execute GPU-streamed double-buffered chunked MoE prefill (up/gate + activation + down)
+// reusing the layer's already-allocated VRAM expert slab (zero extra weight VRAM).
+// Keeps top-R pinned resident experts in VRAM across ubatches, double-buffers the remaining
+// experts over Hardware Copy Engine DMA overlapped with Tensor Core MMQ, and prefetches
+// `next_step`'s first streamed chunks onto copy_stream to eliminate inter-layer PCIe bubbles.
+void ggml_cuda_gpu_expert_prefill_stream_fused(
+        ggml_backend_cuda_context & ctx,
+        const ggml_gpu_expert_step & step,
+        const ggml_gpu_expert_step * next_step,
+        ggml_tensor * par_node,
+        ggml_tensor * down_node,
+        cudaStream_t copy_stream);

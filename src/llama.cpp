@@ -1525,7 +1525,12 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
             }
         }
     }
-    if (gpu_expert_cache.active && u_batch.n_tokens == 1 && !gpu_expert_steps.empty()) {
+    if (gpu_expert_cache.active && !gpu_expert_steps.empty()) {
+        const uint32_t mode0 = gpu_expert_steps[0].mode;
+        if (mode0 == GGML_GPU_EXPERT_STEP_PREFILL_SEED ||
+            mode0 == GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED) {
+            return false;
+        }
         auto the_prev_ge = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
         if (!the_prev_ge || the_prev_ge->graph != gpu_expert_graph) {
             return false;
@@ -14093,11 +14098,24 @@ static struct llama_context * llama_init_from_model(
                             if (cparams.flash_attn) {
                                 const auto & kv = ctx->kv_self;
                                 for (size_t il = 0; il < kv.k_l.size(); ++il) {
+                                    if (kv.k_l[il] == nullptr) continue;
+                                    const ggml_type tk = kv.k_l[il]->type;
+                                    const ggml_type tv = (il < kv.v_l.size() && kv.v_l[il] != nullptr)
+                                            ? kv.v_l[il]->type : GGML_TYPE_F16;
+                                    const int dk = (int) model->hparams.n_embd_head_k((int) il);
+                                    const int dv = (int) model->hparams.n_embd_head_v((int) il);
+                                    const int n_hq  = (int) model->hparams.n_head((int) il);
+                                    const int n_hkv = (int) model->hparams.n_head_kv((int) il);
+                                    const bool gqa5_mma_new = (dk == 128 && n_hkv > 0 && (n_hq / n_hkv) == 5);
+                                    if (!gqa5_mma_new && ggml_backend_cuda_has_native_qkv_fattn(dev, dk, dv, tk, tv)) {
+                                        // Native in-kernel cp.async Q4_0/Q8_0 expansion uses zero full-context K_f16/V_f16 scratch!
+                                        continue;
+                                    }
                                     size_t layer_dq = 0;
-                                    if (kv.k_l[il] != nullptr && kv.k_l[il]->type != GGML_TYPE_F16) {
+                                    if (tk != GGML_TYPE_F16) {
                                         layer_dq += (size_t) kv.rows((int) il) * (size_t) model->hparams.n_embd_k_gqa((int) il) * sizeof(uint16_t);
                                     }
-                                    if (il < kv.v_l.size() && kv.v_l[il] != nullptr && kv.v_l[il]->type != GGML_TYPE_F16) {
+                                    if (il < kv.v_l.size() && kv.v_l[il] != nullptr && tv != GGML_TYPE_F16) {
                                         layer_dq += (size_t) kv.rows((int) il) * (size_t) model->hparams.n_embd_v_gqa((int) il) * sizeof(uint16_t);
                                     }
                                     if (layer_dq > fattn_dequant_bytes) {
@@ -14105,12 +14123,26 @@ static struct llama_context * llama_init_from_model(
                                     }
                                 }
                             }
-                            const size_t base_pool_reserve = (cparams.n_ubatch >= 256u)
-                                    ? (640ULL * 1024ULL * 1024ULL)
-                                    : (512ULL * 1024ULL * 1024ULL);
+                            // Reserve a per-device safety floor (for CUDA Graph instantiation and
+                            // optional post-init speculative checkpoint journals) PLUS additive
+                            // dynamic CUDA pool headroom (GPU MoE prefill scratch + chunked CUB
+                            // argsort + cuBLAS/Stream-K temporaries + any FlashAttention KV dequant
+                            // scratch). Adding headroom on top of max(expert_vram_reserve_bytes,
+                            // base_safety_floor) ensures llama_refresh_compute_budgets() always
+                            // retains usable pool capacity even when expert_vram_reserve_bytes > 0.
+                            const size_t base_safety_floor = (cparams.n_ubatch >= 512u)
+                                    ? (512ULL * 1024ULL * 1024ULL)
+                                    : (384ULL * 1024ULL * 1024ULL);
+                            const size_t dynamic_pool_headroom = (cparams.n_ubatch >= 512u)
+                                    ? (256ULL * 1024ULL * 1024ULL)
+                                    : (cparams.n_ubatch >= 256u)
+                                        ? (192ULL * 1024ULL * 1024ULL)
+                                        : (128ULL * 1024ULL * 1024ULL);
                             const size_t min_reserve = std::max<size_t>(
-                                    (size_t) cparams.expert_vram_reserve_bytes,
-                                    base_pool_reserve + fattn_dequant_bytes + (size_t) cparams.expert_prefill_staging_bytes);
+                                        (size_t) cparams.expert_vram_reserve_bytes, base_safety_floor)
+                                    + dynamic_pool_headroom
+                                    + fattn_dequant_bytes
+                                    + (size_t) cparams.expert_prefill_staging_bytes;
                             const size_t avail_vram = free_b > min_reserve ? (free_b - min_reserve) : 0u;
                             const size_t budget_d   = std::min<size_t>((size_t) cparams.expert_vram_cache_bytes, avail_vram);
 
@@ -14221,7 +14253,7 @@ static struct llama_context * llama_init_from_model(
                                         lt.vram_down_s = ggml_dup_tensor(gctx, c.down_s);
                                         ggml_format_name(lt.vram_down_s, "gec_down_s.%d", c.il);
                                     }
-                                    lt.vram_remap_ids = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, (int64_t) c.n_expert_used, 1);
+                                    lt.vram_remap_ids = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, (int64_t) c.n_expert_used, GGML_GPU_EXPERT_MAX_BATCH);
                                     ggml_format_name(lt.vram_remap_ids, "gec_remap.%d", c.il);
                                 }
 
@@ -14467,18 +14499,22 @@ void llama_free(struct llama_context * ctx) {
     if (ctx && ctx->gpu_expert_cache.handle) {
         ggml_gpu_expert_stats est = {};
         ggml_backend_cuda_gpu_expert_cache_get_stats(ctx->gpu_expert_cache.handle, &est);
-        if (est.steps > 0) {
+        if (est.steps > 0 || est.prefill_chunks > 0) {
             const uint64_t total_lookups = est.hits + est.misses;
             const double hit_pct = total_lookups > 0 ? (100.0 * (double) est.hits / (double) total_lookups) : 0.0;
             const double miss_mib = est.miss_bytes / (1024.0 * 1024.0);
-            const double miss_mib_per_tok = est.n_layers > 0
+            const double miss_mib_per_tok = (est.n_layers > 0 && est.steps > 0)
                 ? (miss_mib * (double) est.n_layers / (double) est.steps) : 0.0;
             LLAMA_LOG_INFO("%s: GPU-resident expert cache stats (%s): steps=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64
-                    " (hit_rate=%.1f%%, evictions=%" PRIu64 ", miss_dma=%.1f MiB total, %.1f MiB/tok)\n",
+                    " (hit_rate=%.1f%%, evictions=%" PRIu64 ", seeded=%" PRIu64 ", miss_dma=%.1f MiB total, %.1f MiB/tok; "
+                    "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB)\n",
                     __func__,
                     est.policy == GGML_GPU_EXPERT_POLICY_SLRU ? "slru" : "lru",
                     est.steps, est.hits, est.misses, hit_pct, est.evictions,
-                    miss_mib, miss_mib_per_tok);
+                    est.seeded_experts, miss_mib, miss_mib_per_tok,
+                    est.prefill_chunks,
+                    est.prefill_stream_bytes / (1024.0 * 1024.0),
+                    est.prefill_resident_saved_bytes / (1024.0 * 1024.0));
         }
     }
     if (ctx && ctx->kv_self.stream.gpu_sparse) {

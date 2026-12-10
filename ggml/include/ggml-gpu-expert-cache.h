@@ -13,11 +13,20 @@ extern "C" {
 
 #define GGML_GPU_EXPERT_MAX_COMPONENTS 3
 #define GGML_GPU_EXPERT_MAX_EXPERTS    1024
-#define GGML_GPU_EXPERT_MAX_TOPK       64
+#define GGML_GPU_EXPERT_MAX_BATCH      16
+#define GGML_GPU_EXPERT_MAX_TOPK       256
 
 enum ggml_gpu_expert_policy {
     GGML_GPU_EXPERT_POLICY_LRU  = 0,
     GGML_GPU_EXPERT_POLICY_SLRU = 1,
+};
+
+enum ggml_gpu_expert_step_mode {
+    GGML_GPU_EXPERT_STEP_DECODE              = 0, // resolve + UVA gather misses + remap_ids (1..16 tokens)
+    GGML_GPU_EXPERT_STEP_PREFILL_OBSERVE     = 1, // accumulate prefill routing histogram (CPU MoE fallback)
+    GGML_GPU_EXPERT_STEP_PREFILL_SEED        = 2, // accumulate histogram + bulk-seed top experts (CPU MoE fallback)
+    GGML_GPU_EXPERT_STEP_PREFILL_STREAM      = 3, // GPU-streamed double-buffered chunked MoE prefill + observe
+    GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED = 4, // GPU-streamed chunked MoE prefill + final warm-seed for decode
 };
 
 struct ggml_cuda_gpu_expert_cache;
@@ -48,10 +57,14 @@ struct ggml_gpu_expert_step {
     int32_t                             layer_idx;
     int32_t                             device;
     uint32_t                            n_expert_used;
+    uint32_t                            n_tokens;             // 1..16 for DECODE, arbitrary ubatch for PREFILL_*
+    uint32_t                            ids_row_stride_elems; // ids_tensor->nb[1] / sizeof(int32_t); 0 => contiguous
+    uint32_t                            mode;                 // enum ggml_gpu_expert_step_mode
     const struct ggml_tensor *          first_moe_node;
+    const struct ggml_tensor *          second_moe_node;  // down-proj MUL_MAT_ID node (for PREFILL_STREAM*)
     const struct ggml_tensor *          ids_tensor;
     struct ggml_tensor *                remap_ids_tensor;
-    const struct ggml_tensor *          route_ready_node; // optional: fork UVA gather right after this node to overlap Dense/Shared FFN
+    const struct ggml_tensor *          route_ready_node; // non-noop producer of ids_tensor (overlap fork or prefill observe/seed)
 };
 
 struct ggml_gpu_expert_stats {
@@ -60,6 +73,10 @@ struct ggml_gpu_expert_stats {
     uint64_t misses;
     uint64_t evictions;
     uint64_t miss_bytes;
+    uint64_t seeded_experts;
+    uint64_t prefill_chunks;
+    uint64_t prefill_stream_bytes;
+    uint64_t prefill_resident_saved_bytes;
     uint64_t pinned_host_bytes;
     uint64_t vram_meta_bytes;
     uint32_t n_layers;
@@ -87,6 +104,24 @@ GGML_API GGML_CALL void ggml_backend_cuda_set_gpu_expert_plan(
         ggml_backend_t backend,
         const struct ggml_gpu_expert_step * steps,
         int n_steps);
+
+// Returns true when `device` supports GPU-streamed double-buffered chunked MoE prefill
+// using indexed Tensor Core MMQ for the given weight types and token batch size.
+GGML_API GGML_CALL bool ggml_backend_cuda_gpu_expert_prefill_supported(
+        int device,
+        enum ggml_type type_up_or_ug,
+        enum ggml_type type_gate_or_none,
+        enum ggml_type type_down,
+        int64_t n_tokens);
+
+// Returns true when `device` supports native zero-scratch quantized-KV FlashAttention
+// prefill/decode (in-kernel cp.async Q4_0/Q8_0 expansion without full-context K_f16/V_f16).
+GGML_API GGML_CALL bool ggml_backend_cuda_has_native_qkv_fattn(
+        int device,
+        int head_dim_k,
+        int head_dim_v,
+        enum ggml_type type_k,
+        enum ggml_type type_v);
 #endif
 
 #ifdef __cplusplus

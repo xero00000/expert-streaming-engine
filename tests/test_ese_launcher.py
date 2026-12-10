@@ -1519,6 +1519,72 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(parsed.flash_kv_sparse)
         self.assertIsNone(parsed.flash_kv_top_k_pages)
 
+    def test_v080_gpu_expert_auto_wiring_and_1m_single_gpu_ubatch_guard(self) -> None:
+        hw_3080 = HardwareInfo(
+            HostMemory(46 * GIB, 38 * GIB),
+            (GPUInfo(0, "RTX 3080", 10 * GIB, 9 * GIB),),
+            16,
+        )
+        qwen4 = ModelInfo(
+            requested_path=Path("/qwen4-35b.gguf"),
+            shards=(Path("/qwen4-35b.gguf"),),
+            total_bytes=14 * GIB,
+            metadata={
+                "general.architecture": "qwen35",
+                "qwen35.block_count": 40,
+                "qwen35.expert_count": 256,
+                "qwen35.expert_used_count": 8,
+                "qwen35.full_attention_interval": 4,
+                "qwen35.attention.head_count": 16,
+                "qwen35.attention.head_count_kv": 4,
+                "qwen35.attention.key_length": 256,
+                "qwen35.attention.value_length": 256,
+            },
+        )
+        # Hybrid policy auto-wires GPU-resident expert cache using full usable VRAM headroom (> 2 GiB).
+        hybrid = build_launch_plan(
+            model=qwen4,
+            hardware=hw_3080,
+            binary=Path("/server"),
+            policy="hybrid",
+            context=65_536,
+        )
+        self.assertIn("--cpu-moe", hybrid.arguments)
+        self.assertIn("--expert-vram-cache-mib", hybrid.arguments)
+        cache_mib = int(hybrid.arguments[hybrid.arguments.index("--expert-vram-cache-mib") + 1])
+        self.assertGreaterEqual(cache_mib, 8192)
+        self.assertEqual(hybrid.arguments[hybrid.arguments.index("-ub") + 1], "512")
+
+        # Explicit --expert-vram-cache 0 disables GPU expert cache cleanly.
+        hybrid_off = build_launch_plan(
+            model=qwen4,
+            hardware=hw_3080,
+            binary=Path("/server"),
+            policy="hybrid",
+            context=65_536,
+            expert_vram_cache=0,
+        )
+        self.assertNotIn("--expert-vram-cache-mib", hybrid_off.arguments)
+
+        # At 1M context on a 10 GB GPU, auto-planning selects -ub 256, q4_0 KV,
+        # GPU-resident expert cache, and FlashKV streaming (and sparse Top-K when opted in).
+        plan_1m = build_launch_plan(
+            model=qwen4,
+            hardware=hw_3080,
+            binary=Path("/server"),
+            policy="auto",
+            context=1_048_576,
+            flash_kv_top_k_pages=128,
+        )
+        self.assertEqual(plan_1m.arguments[plan_1m.arguments.index("-ctk") + 1], "q4_0")
+        self.assertEqual(plan_1m.arguments[plan_1m.arguments.index("-ub") + 1], "256")
+        self.assertEqual(plan_1m.arguments[plan_1m.arguments.index("-b") + 1], "512")
+        self.assertIn("--expert-vram-cache-mib", plan_1m.arguments)
+        self.assertEqual(plan_1m.arguments[plan_1m.arguments.index("--flash-kv-top-k-pages") + 1], "128")
+        self.assertTrue(
+            "--flash-kv-stream" in plan_1m.arguments or "--flash-kv-vram-mib" in plan_1m.arguments
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,79 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
+### Added
+
+- **GPU-Streamed Double-Buffered Chunked MoE Prefill & Instant Decode Handoff**
+  (`ggml/include/ggml-gpu-expert-cache.h`, `ggml/src/ggml-cuda/expert-cache-gpu.{cu,cuh}`,
+  `ggml/src/ggml-cuda.cu`, `src/llama-build-context.cpp`, `src/llama.cpp`,
+  `tests/test-gpu-expert-cache.cpp`):
+  - Reuses the already-allocated per-layer GPU expert cache VRAM slab during prefill
+    with zero extra weight VRAM: Top-`R` frequency-pinned resident experts (promoted once
+    from ubatch 0's histogram) plus two ping-pong `cudaMemcpyAsync` streaming buffers
+    (`B = 12` when `n_slots >= 96`, `B = 8` when `>= 32`) with coalesced contiguous H2D
+    transfers and cross-layer lookahead prefetch across Attention/DeltaNet/Shared FFN.
+  - Sparse-indexed fused SiLU/GELU activation (`gpu_expert_fused_mul_unary_indexed_kernel`)
+    supporting both 2-component (`up_gate + down`) and 3-component (`up + gate + down`)
+    MoE layouts with sorted `ids_dst` reuse (`max_abs_diff = 0.0` vs CPU reference).
+  - Instant `< 1 µs` zero-copy decode handoff (`ggml_cuda_gpu_expert_prepare_decode_handoff`,
+    executed outside CUDA Graph capture) adopting all `n_slots` resident VRAM experts into
+    SLRU Hot/Probation tiers so decode starts warm on token 0.
+  - Multi-token GPU-resident expert decode (`n_tokens = 1..16`, strided `ids_row_stride_elems`
+    support, CUDA Graph capture/replay for `n_tokens = 1..8`), enabling `ngram-mod`
+    speculative decoding at **225.15 tok/s** on a single 10 GB RTX 3080.
+- **ESE FlashKV Phase 6B — Q8 Sparse Descriptors & 64-SM Multi-Block Top-K**
+  (`ggml/src/ggml-cuda/flash-kv-sparse.cu`, `tests/test-flash-kv-stream.cpp`):
+  - Replaces FP16 min/max page descriptors with per-64-dim `int8_t` mid/span + `half2`
+    scale descriptors + exact FP32 open-page accumulators, cutting 1M descriptor VRAM
+    by **-48.4%** (`1,280 → 660.7 MiB` on `Qwen4-35B`).
+  - Vectorized 128-bit `int4` `__ldcs` + `ggml_cuda_dp4a` half-warp scoring and 5-kernel
+    64-SM multi-block histogram Top-K resolve (`>= 2,048` pages), cutting isolated 1M
+    Top-K resolve from `1,234.1 → 25.1 µs/layer` (**49.1× faster**) and total 1M sparse
+    overhead from `1,773.4 → 328.2 µs/layer` (**5.40× faster**).
+- **Native Zero-Scratch `Q4_0`/`Q8_0` FlashAttention Prefill & All-`-inf` Mask-Tile Skipping**
+  (`ggml/src/ggml-cuda/fattn-mma-f16.{cuh,cu}`, `fattn-mma-f16-instance-ncols1_*.cu`,
+  `src/llama.cpp`):
+  - Instantiates `ncols=64` native `cp.async` quantized-KV FlashAttention for
+    `D ∈ {128, 256}` × `{Q8_0, Q4_0}` (`ggml_nrows(K) >= 8192` on Ampere+), reclaiming
+    `1,024 MiB` at 509K and `2,048 MiB` at 1M (`647 → 2,120` GPU-resident expert slots at
+    1M, **3.28×** more) with 32/32 bit-exact parity.
+  - Adds hardware `BAR.SYNC.AND` (`__syncthreads_and`) interior all-`-inf` mask-tile
+    skipping (`flash_attn_ext_f16_next_active_tile`), skipping empty sparse-attention tiles
+    before issuing `cp.async` K/V loads.
+- **Long-Context CUDA Pool & QSA Optimizations**
+  (`ggml/src/ggml-cuda/argsort.cu`, `ggml/src/ggml-cuda/sumrows.cu`, `src/llama.cpp`):
+  - Row-chunks batched CUB `argsort` calls (`> 4M` elements) into `~64 MiB` peak pool
+    slices (**16× lower** peak pool VRAM at 509K–1M) with 64-bit indexing.
+  - Adds a 256-row/block `float4` small-`ncols` kernel (`k_sum_rows_small_f32`) for
+    `ncols <= 16` (`>25×` faster QSA head reduction).
+  - Switches GPU-resident expert cache budgeting to an additive safety floor + dynamic
+    pool headroom formula (`max(expert_vram_reserve_bytes, 512/384 MiB) + 128–256 MiB`).
+- **Auto-Wired Launcher & Studio GPU Expert Cache Controls**
+  (`tools/ese.py`, `studio/src/flash-kv.ts`, `studio/src/App.tsx`,
+  `tests/test_ese_launcher.py`, `studio/tests/flash-kv.test.mjs`):
+  - Auto-wires full usable per-device VRAM headroom into `--expert-vram-cache-mib` for
+    `hybrid` MoE launches (preserving KV headroom at short contexts and auto-selecting
+    `-b 512 -ub 256` at `>= 512K` on `<= 12 GiB` GPUs), and exposes `Auto / Custom / Off`
+    Expert VRAM Cache controls in ESE Studio.
+
+### Changed
+
+- **Single 10 GB RTX 3080 (`Qwen4-35B-A3B`) 4K → 1M benchmarks**: reaches
+  **123.09 tok/s** at 4K (`+6.4%` vs v0.7.0 — **102.9% of 3-GPU 26 GB All-VRAM**),
+  **98.38 tok/s TG / 992.48 tok/s PP** (`59.8 s`) at 60K (`f16`; **104.42 TG / 1,426.17 PP**
+  at `q4_0, -ub 1024`), **89.89 tok/s TG / 867.20 tok/s PP** (`136.8 s`) at 120K (`f16`,
+  **2.42×** stock TG), **65.61 tok/s TG / 659.05 tok/s PP** (`6.4 min`) at 250K (`q4_0`),
+  **56.00 tok/s TG / 422.20 tok/s PP** (`20.1 min`) at 509K (`q4_0`, **+40.6%** TG vs v0.7.0,
+  **2.02×** stock), and **32.34 tok/s TG / 180.53 tok/s PP** (`93.0 min`) at **1M
+  (`1,007,088` tokens)** (`+43.2%` TG, `-36.1 min` TTFT vs v0.7.0) with **100% NIAH recall**
+  across 60K → 1M. On **`Gemma-4-26B-A4B IQ4_XS`**, reaches **111.50 tok/s** at 4K
+  (`+18.6%`) and **85.51 tok/s TG / 872.03 tok/s PP** at 120K (`+26.1%` TG, **NIAH PASS**);
+  **`Gemma-4-26B Q8_0`** (`26.4 GiB`) streams prefill at **646.94 tok/s** (`21.24 GB/s`
+  sustained, `1.63×` CPU MoE).
+- **Refreshed `README.md`** and release metadata for `v0.8.0`.
+
 ## [0.7.0] - 2026-12-09
 
 ### Added

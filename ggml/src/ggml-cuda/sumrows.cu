@@ -6,8 +6,9 @@ static __global__ void k_sum_rows_f32(const float * x, float * dst, const int nc
     const int col = threadIdx.x;
 
     float sum = 0.0f;
+    const size_t base = (size_t) row * (size_t) ncols;
     for (int i = col; i < ncols; i += blockDim.x) {
-        sum += x[row * ncols + i];
+        sum += x[base + i];
     }
 
     sum = warp_reduce_sum(sum);
@@ -18,6 +19,39 @@ static __global__ void k_sum_rows_f32(const float * x, float * dst, const int nc
         } else {
             dst[row] = sum;
         }
+    }
+}
+
+// Fast 1-thread-per-row path for small ncols (e.g., Qwen4 QSA head reduction ncols=4/8
+// across millions of (query, block) rows, where 1-warp-per-row wastes 75-87.5% of lanes
+// and launches millions of tiny blocks).
+template <bool is_mean, int fixed_ncols>
+static __global__ void k_sum_rows_small_f32(const float * __restrict__ x, float * __restrict__ dst, const int ncols, const int nrows) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+
+    const int nc = fixed_ncols > 0 ? fixed_ncols : ncols;
+    const float * row_ptr = x + (size_t) row * (size_t) nc;
+    float sum = 0.0f;
+    if constexpr (fixed_ncols == 4) {
+        const float4 v = reinterpret_cast<const float4 *>(row_ptr)[0];
+        sum = (v.x + v.z) + (v.y + v.w);
+    } else if constexpr (fixed_ncols == 8) {
+        const float4 v0 = reinterpret_cast<const float4 *>(row_ptr)[0];
+        const float4 v1 = reinterpret_cast<const float4 *>(row_ptr)[1];
+        sum = ((v0.x + v1.x) + (v0.z + v1.z)) + ((v0.y + v1.y) + (v0.w + v1.w));
+    } else {
+        for (int i = 0; i < nc; ++i) {
+            sum += row_ptr[i];
+        }
+    }
+
+    if constexpr (is_mean) {
+        dst[row] = sum / (float) nc;
+    } else {
+        dst[row] = sum;
     }
 }
 
@@ -82,6 +116,34 @@ static __global__ void k_sum_rows_clamp_div_f32(const float * __restrict__ x, fl
 }
 
 static void sum_rows_f32_cuda_impl(const float * x, float * dst, const int ncols, const int nrows, bool is_mean, cudaStream_t stream) {
+    if (ncols > 0 && ncols <= 16 && nrows >= 256) {
+        constexpr int block_size = 256;
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 block_nums((nrows + block_size - 1) / block_size, 1, 1);
+        const bool aligned16 = (((uintptr_t) x) & 15u) == 0u;
+        if (ncols == 4 && aligned16) {
+            if (is_mean) {
+                k_sum_rows_small_f32<true, 4><<<block_nums, block_dims, 0, stream>>>(x, dst, 4, nrows);
+            } else {
+                k_sum_rows_small_f32<false, 4><<<block_nums, block_dims, 0, stream>>>(x, dst, 4, nrows);
+            }
+            return;
+        }
+        if (ncols == 8 && aligned16) {
+            if (is_mean) {
+                k_sum_rows_small_f32<true, 8><<<block_nums, block_dims, 0, stream>>>(x, dst, 8, nrows);
+            } else {
+                k_sum_rows_small_f32<false, 8><<<block_nums, block_dims, 0, stream>>>(x, dst, 8, nrows);
+            }
+            return;
+        }
+        if (is_mean) {
+            k_sum_rows_small_f32<true, 0><<<block_nums, block_dims, 0, stream>>>(x, dst, ncols, nrows);
+        } else {
+            k_sum_rows_small_f32<false, 0><<<block_nums, block_dims, 0, stream>>>(x, dst, ncols, nrows);
+        }
+        return;
+    }
     const dim3 block_dims(WARP_SIZE, 1, 1);
     const dim3 block_nums(nrows, 1, 1);
     if (is_mean) {
