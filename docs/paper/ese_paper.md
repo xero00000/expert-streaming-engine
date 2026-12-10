@@ -1,6 +1,6 @@
 # Expert Streaming Engine: Million-Token Mixture-of-Experts Inference on a Single Consumer GPU via Zero-Sync Device-Side Caching and Two-Tier Sparse KV Streaming
 
-**Abstract.** Serving sparse Mixture-of-Experts (MoE) language models at long context lengths on a single consumer GPU is constrained by two independent memory walls: total model weights exceed device VRAM, and KV-cache allocations at 128K–1M tokens exceed both VRAM and PCIe bandwidth. Existing offloading engines either stall on per-layer host-to-device synchronization and CPU-side expert execution (`llama.cpp`, `ik_llama.cpp`, `KTransformers`), or force KV caches onto host memory (`-nkvo`) where quadratic-or-linear attention scans collapse decode throughput to sub-1 tok/s. We present **Expert Streaming Engine (ESE)**, a CUDA-Graph-native inference engine that keeps *both* the active MoE working set and the active KV working set resident on the GPU without host round-trips during steady-state decode. ESE introduces: (1) **GPU-resident zero-sync expert caching** with frequency-weighted segmented LRU (`LFU-SLRU`), inline warp-parallel slot resolution, and 8-CTA asynchronous Unified Virtual Addressing (UVA) miss gathers overlapped against Shared-FFN/Dense-FFN compute inside a single CUDA Graph; (2) **double-buffered GPU-streamed MoE prefill** that reuses the decode VRAM slab via Top-$R$ frequency-pinned residents and ping-pong Hardware Copy Engine transfers, handing off to decode in `< 1 µs` with zero extra DMA; (3) **post-prefill idle VRAM reclamation** using stream-ordered CUDA memory pools (`cudaMallocAsync`) to reclaim prefill compute buffers and FlashKV dense staging slabs for rolling VRAM-to-VRAM expert cache expansion (`+379` to `+2,341 MiB`, `40–134 ms`, `0` PCIe bytes); and (4) **FlashKV Phase 6B**, a three-tier (VRAM / pinned-RAM / `io_uring O_DIRECT` NVMe) KV system with quantized `Q8` page descriptors (`-48.4%` VRAM) and 64-SM multi-block Top-$K$ page selection. Evaluated on a single 10 GB NVIDIA RTX 3080 (PCIe 4.0 x16) serving `Qwen4-35B-A3B` (`25.5 GiB` total model + Engram footprint) and `Gemma-4-26B-A4B`, ESE achieves matched-precision speedups over both stock `ik_llama.cpp` and mainline `llama.cpp`, sustains **1,007,088 tokens (1M context)** on a single 10 GB GPU where baselines OOM, and maintains **100% RULER and LongBench retrieval parity** against Dense `f16` KV baselines.
+**Abstract.** Serving sparse Mixture-of-Experts (MoE) language models at long context lengths on a single consumer GPU is constrained by two independent memory walls: total model weights exceed device VRAM, and KV-cache allocations at 128K–1M tokens exceed both VRAM and PCIe bandwidth. Existing offloading engines either stall on per-layer host-to-device synchronization and CPU-side expert execution (`llama.cpp`, `ik_llama.cpp`, `KTransformers`), or force KV caches onto host memory (`-nkvo`) where quadratic-or-linear attention scans collapse decode throughput to sub-1 tok/s. We present **Expert Streaming Engine (ESE)**, a CUDA-Graph-native inference engine that keeps *both* the active MoE working set and the active KV working set resident on the GPU without host round-trips during steady-state decode. ESE introduces: (1) **GPU-resident zero-sync expert caching** with frequency-weighted segmented LRU (`LFU-SLRU`), inline warp-parallel slot resolution, and 8-CTA asynchronous Unified Virtual Addressing (UVA) miss gathers overlapped against Shared-FFN/Dense-FFN compute inside a single CUDA Graph; (2) **double-buffered GPU-streamed MoE prefill** that reuses the decode VRAM slab via Top-R frequency-pinned residents and ping-pong Hardware Copy Engine transfers, handing off to decode in `< 1 µs` with zero extra DMA; (3) **post-prefill idle VRAM reclamation** using stream-ordered CUDA memory pools (`cudaMallocAsync`) to reclaim prefill compute buffers and FlashKV dense staging slabs for rolling VRAM-to-VRAM expert cache expansion (`+379` to `+2,341 MiB`, `40–134 ms`, `0` PCIe bytes); and (4) **FlashKV Phase 6B**, a three-tier (VRAM / pinned-RAM / `io_uring O_DIRECT` NVMe) KV system with quantized `Q8` page descriptors (`-48.4%` VRAM) and 64-SM multi-block Top-K page selection. Evaluated on a single 10 GB NVIDIA RTX 3080 (PCIe 4.0 x16) serving `Qwen4-35B-A3B` (`25.5 GiB` total model + Engram footprint) and `Gemma-4-26B-A4B`, ESE achieves matched-precision speedups over both stock `ik_llama.cpp` and mainline `llama.cpp`, sustains **1,007,088 tokens (1M context)** on a single 10 GB GPU where baselines OOM, and maintains **100% RULER and LongBench retrieval parity** against Dense `f16` KV baselines.
 
 ---
 
@@ -20,22 +20,22 @@ ESE solves all three problems within a unified CUDA Graph execution model.
 
 ```mermaid
 flowchart LR
-    NVMe["NVMe SSD (io_uring O_DIRECT)"] -->|Prefix Restore / Swap| RAM["Pinned Host RAM (UVA Mapped)"]
-    RAM -->|8-CTA UVA Miss Gather (aux_stream)| EC["GPU Expert Cache (LFU-SLRU, CUDA Graph)"]
-    RAM -->|Phase 6B Sparse Page Gather| FKV["FlashKV GPU Page Pool (4K tok/layer)"]
-    EC -->|D2D Mempool Expand (+0.4..2.3 GiB)| EC
-    FKV -->|Q8 Descriptors + 64-SM Top-K| FA["FlashAttention + Dense/Shared FFN (compute_stream)"]
+    NVMe["NVMe SSD (io_uring O_DIRECT)"] -->|"Prefix Restore / Swap"| RAM["Pinned Host RAM (UVA Mapped)"]
+    RAM -->|"8-CTA UVA Miss Gather (aux_stream)"| EC["GPU Expert Cache (LFU-SLRU, CUDA Graph)"]
+    RAM -->|"Phase 6B Sparse Page Gather"| FKV["FlashKV GPU Page Pool (4K tok/layer)"]
+    EC -->|"D2D Mempool Expand (+0.4..2.3 GiB)"| EC
+    FKV -->|"Q8 Descriptors + 64-SM Top-K"| FA["FlashAttention + Dense/Shared FFN (compute_stream)"]
     EC --> FA
 ```
 
 ### 2.1 Zero-Sync GPU Expert Streaming & LFU-SLRU Replacement
-- **Inline Warp-Parallel Resolution (`gpu_expert_resolve_kernel`):** Runs on `compute_stream` immediately after router `ARGSORT` (`route_ready_node`), consuming `selected_experts` before `ggml_gallocr` can alias its buffer. A single warp deduplicates routed IDs in $O(1)$ shared memory and selects victims using a packed 64-bit `LFU-SLRU` key `(tier << 48) | (min(15, freq) << 32) | last_used`.
+- **Inline Warp-Parallel Resolution (`gpu_expert_resolve_kernel`):** Runs on `compute_stream` immediately after router `ARGSORT` (`route_ready_node`), consuming `selected_experts` before `ggml_gallocr` can alias its buffer. A single warp deduplicates routed IDs in `O(1)` shared memory and selects victims using a packed 64-bit `LFU-SLRU` key `(tier << 48) | (min(15, freq) << 32) | last_used`.
 - **8-CTA Overlapped UVA Miss Gather:** Forks only `gpu_expert_gather_misses_uva_kernel` onto an auxiliary stream (`aux_stream`) with 8 CTAs (`~12%` of RTX 3080 SMs), saturating PCIe 4.0 x16 (`>21 GB/s`) while leaving `~88%` of GPU SMs free for concurrent Shared-FFN / Dense-FFN execution inside a single CUDA Graph.
-- **Opt-In Cross-Layer Lookahead Prefetch (`ESE_EXPERT_GPU_LOOKAHEAD=1`):** Predicts Top-$K$ experts pre-attention and prefetches misses exclusively into empty or unprotected Probation slots (never evicting Hot-tier experts).
+- **Opt-In Cross-Layer Lookahead Prefetch (`ESE_EXPERT_GPU_LOOKAHEAD=1`):** Predicts Top-K experts pre-attention and prefetches misses exclusively into empty or unprotected Probation slots (never evicting Hot-tier experts).
 
 ### 2.2 Double-Buffered GPU-Streamed MoE Prefill
 During multi-token prompt processing (`n_tokens > GGML_GPU_EXPERT_MAX_BATCH`), ESE reuses the already-allocated per-layer expert cache slab without extra VRAM:
-- Top-$R$ most frequent experts (identified from ubatch 0's histogram) remain pinned in VRAM.
+- Top-R most frequent experts (identified from ubatch 0's histogram) remain pinned in VRAM.
 - Remaining slots are split into two ping-pong streaming buffers (`B = 8` or `12`) fed by coalesced `cudaMemcpyAsync` transfers overlapped with sparse-indexed fused SiLU/GELU activation (`gpu_expert_fused_mul_unary_indexed_kernel`).
 - At the prefill→decode boundary, `ggml_cuda_gpu_expert_prepare_decode_handoff` adopts all `n_slots` resident experts into SLRU Hot/Probation tiers in `< 1 µs` with zero extra PCIe traffic.
 
@@ -47,7 +47,7 @@ After prefill finishes and single-token decode begins, `llama_gpu_expert_cache_r
 
 ### 2.4 FlashKV Phase 6B & Zero-Scratch Quantized FlashAttention
 - **Compact `Q8` Descriptors (`-48.4%` VRAM):** Stores per-64-dim `int8_t` midpoint/half-span + `half2` scale descriptors per 16-token page plus exact FP32 open-page accumulators (`660.7 MiB` vs `1,280 MiB` at 1M on `Qwen4-35B`).
-- **64-SM Multi-Block Top-$K$ Resolve:** Uses 128-bit `int4` `__ldcs` + `ggml_cuda_dp4a` scoring and a 5-kernel histogram Top-$K$ resolve above `2,048` pages.
+- **64-SM Multi-Block Top-K Resolve:** Uses 128-bit `int4` `__ldcs` + `ggml_cuda_dp4a` scoring and a 5-kernel histogram Top-K resolve above `2,048` pages.
 - **Native Zero-Scratch `Q4_0`/`Q8_0` FlashAttention Prefill & All-`-inf` Mask-Tile Skipping:** Eliminates `1,024–2,048 MiB` of FP16 dequantization scratch at 509K–1M and skips empty sparse-attention mask tiles via `BAR.SYNC.AND`.
 
 ---
