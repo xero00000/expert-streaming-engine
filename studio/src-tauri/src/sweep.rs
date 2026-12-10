@@ -297,11 +297,12 @@ impl SweepManager {
                             "Benchmarking {promoted} context · {kv_type} KV · batch {batch_size} · {slots} session(s)"
                         );
                     });
-                    let fkv_mode = if plan.flash_kv_modes.iter().any(|m| m == "sparse") && promoted >= 32768 {
-                        "sparse"
-                    } else {
-                        "auto"
-                    };
+                    let fkv_mode =
+                        if plan.flash_kv_modes.iter().any(|m| m == "sparse") && promoted >= 32768 {
+                            "sparse"
+                        } else {
+                            "auto"
+                        };
                     let spec_mode = if plan.speculative_modes.iter().any(|m| m == "ngram-mod") {
                         "ngram-mod"
                     } else {
