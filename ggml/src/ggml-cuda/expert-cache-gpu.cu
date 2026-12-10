@@ -87,6 +87,7 @@ static int32_t get_lookahead_k(int32_t n_expert, int32_t n_expert_used, bool pro
 }
 
 static int32_t get_lookahead_max_pf(uint64_t expert_total_bytes) {
+    GGML_UNUSED(expert_total_bytes);
     static const int32_t env_max = []() -> int32_t {
         const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_MAX");
         if (!e || !e[0]) return -1;
@@ -96,7 +97,10 @@ static int32_t get_lookahead_max_pf(uint64_t expert_total_bytes) {
     if (env_max >= 0) {
         return env_max;
     }
-    return (expert_total_bytes <= 2ULL * 1024ULL * 1024ULL) ? 2 : 2;
+    // Empirically optimal across both ~1.1 MiB (Qwen4-35B) and ~3.1 MiB (Gemma-4-26B) experts:
+    // capping speculative prefetch to 1 expert/layer keeps aux_stream DMA inside the attention
+    // compute window (+1.3% on Qwen4, +6.7% on Gemma-4 vs max_pf=2).
+    return 1;
 }
 
 static uint32_t get_gather_blocks() {

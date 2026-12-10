@@ -19,6 +19,10 @@
 
 #define FATTN_KQ_MAX_OFFSET 1.386294361f
 
+static inline bool fattn_is_implicit_causal_mask(const ggml_tensor * mask) {
+    return mask != nullptr && mask->type == GGML_TYPE_I32 && mask->ne[0] == 1;
+}
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,

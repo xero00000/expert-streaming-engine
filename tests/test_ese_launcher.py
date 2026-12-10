@@ -21,6 +21,7 @@ from tools.ese import (
     HardwareInfo,
     HostMemory,
     ModelInfo,
+    inspect_model,
     auto_tensor_split,
     detect_nvidia_gpus,
     build_launch_plan,
@@ -1584,6 +1585,63 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(
             "--flash-kv-stream" in plan_1m.arguments or "--flash-kv-vram-mib" in plan_1m.arguments
         )
+
+    def test_exact_non_expert_bytes_for_flash_kv_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            model_path = Path(temp) / "tiny.gguf"
+            write_tensor_gguf(model_path)
+            info = inspect_model(model_path)
+            # write_tensor_gguf writes 1024 B expert tensor + 1024 B output.weight
+            self.assertEqual(info.non_expert_bytes, 1024)
+
+        # Compare FlashKV VRAM budgeting with heuristic (total/4 = 4 GiB) vs exact non_expert_bytes (1.5 GiB).
+        hw = hardware(10, ram_available=64)
+        base_meta = {
+            "general.architecture": "qwen35",
+            "qwen35.block_count": 40,
+            "qwen35.expert_count": 256,
+            "qwen35.expert_used_count": 8,
+            "qwen35.full_attention_interval": 4,
+            "qwen35.attention.head_count": 16,
+            "qwen35.attention.head_count_kv": 4,
+            "qwen35.attention.key_length": 256,
+            "qwen35.attention.value_length": 256,
+        }
+        heuristic_model = ModelInfo(
+            requested_path=Path("/qwen4-heur.gguf"),
+            shards=(Path("/qwen4-heur.gguf"),),
+            total_bytes=16 * GIB,
+            metadata=base_meta,
+        )
+        exact_model = ModelInfo(
+            requested_path=Path("/qwen4-exact.gguf"),
+            shards=(Path("/qwen4-exact.gguf"),),
+            total_bytes=16 * GIB,
+            metadata=base_meta,
+            non_expert_bytes=int(1.5 * GIB),
+        )
+        plan_heur = build_launch_plan(
+            model=heuristic_model,
+            hardware=hw,
+            binary=Path("/server"),
+            policy="hybrid",
+            context=262_144,
+            kv_type="f16",
+            expert_vram_cache=2 * GIB,
+        )
+        plan_exact = build_launch_plan(
+            model=exact_model,
+            hardware=hw,
+            binary=Path("/server"),
+            policy="hybrid",
+            context=262_144,
+            kv_type="f16",
+            expert_vram_cache=2 * GIB,
+        )
+        self.assertEqual(plan_heur.flash_kv_stream_mode, "auto")
+        self.assertEqual(plan_exact.flash_kv_stream_mode, "auto")
+        # Exact 1.5 GiB non-expert size frees ~2.5 GiB more KV VRAM headroom than the 4 GiB total/4 heuristic.
+        self.assertGreater((plan_exact.flash_kv_vram_mib or 0), (plan_heur.flash_kv_vram_mib or 0) + 2000)
 
 
 if __name__ == "__main__":

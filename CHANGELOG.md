@@ -6,6 +6,45 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-10
+
+### Added
+
+- **Zero-Mask Implicit Causal FlashAttention** (`ggml/src/ggml-cuda/fattn-common.cuh`,
+  `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `ggml/src/ggml-cuda/fattn-new-mma.cu`,
+  `ggml/src/ggml-cuda/fattn.cu`, `ggml/src/ggml.c`, `src/llama-context.h`,
+  `src/llama-build-context.cpp`, `src/llama.cpp`):
+  - Encodes single-sequence causal masks as a compact `I32 [1, pad(n_tokens)]` per-query
+    `valid_end` vector populated in `O(n_tokens log n_kv)` with native MMA register masking,
+    on-demand non-MMA materialization, and CPU fallback (`ESE_DISABLE_IMPLICIT_CAUSAL_MASK=1`
+    opt-out). Cuts `Gemma-4-26B` `120K` `CUDA_Host` compute buffer **`135.01 -> 7.01 MiB`
+    (`-94.8%`)** with bit-identical output and **`837.25 -> 851.22 tok/s`** prefill.
+- **Zero-Dense-Mask & Query-Chunked Inplace QSA (`Qwen4-35B`)**
+  (`src/graphs/build_qwen4exp.cpp`, `src/llama-qwen4exp-ops.h`, `src/llama-qwen4exp-ops.cpp`,
+  `ggml/src/ggml-cuda/indexer_topk.cu`, `ggml/src/ggml-cuda/fattn-mma-kv.cuh`,
+  `ggml/src/ggml-cuda/fattn-new-mma.cu`, `ggml/src/ggml.c`, `src/llama.cpp`):
+  - Eliminates dense `causal_mask`, `mask_transposed`, and `sparse_mask` buffers, adds
+    `k_visible_topk_to_index` + native sparse `Q4_0`/`Q8_0` `D=256` `cp.async` gather, and
+    introduces `qwen4exp_build_qsa_top_blocks_compact` to cap compute VRAM at **`521.5 MiB`**
+    (250K–509K) and **`700.0 MiB`** at 1M with full `-ub 512`.
+  - Accelerates `Qwen4-35B` prefill on a single 10 GB RTX 3080 across the full ladder:
+    **`+6.7%`** at `60K` (`988.3 tok/s`), **`+12.7%`** at `120K` (`951.2 tok/s`),
+    **`+21.7%`** at `250K` (`864.9 tok/s`), **`1.79×`** at `509K` (`728.3 tok/s`, `11.6 min`),
+    and **`2.59×`** at `1M` (`473.7 tok/s`, `35.4 min` vs `91.8 min`, plus **`+11.9%`** decode
+    `26.16 -> 29.28 tok/s`), all with 100% NIAH recall.
+
+### Changed
+
+- **Expert Cache Lookahead, `io_uring` & Exact Launcher Sizing**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `src/llama-flash-kv-io.cpp`, `tools/ese.py`,
+  `tests/test_ese_launcher.py`):
+  - Tuned default lookahead cap `get_lookahead_max_pf` from `2` to `1` (`+1.3%` on `Qwen4-35B`
+    at `111.03 tok/s`, `+6.7%` on `Gemma-4-26B` at `109.12 tok/s` vs `max_pf=2`).
+  - Enabled `IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG` in FlashKV `io_uring`
+    with automatic fallback on kernels `< 5.19`.
+  - Replaced the `total_bytes // 4` non-expert weight heuristic in `tools/ese.py` with exact
+    GGUF non-expert tensor byte summation (`ModelInfo.non_expert_bytes`).
+
 ## [1.2.0] - 2026-12-10
 
 ### Added

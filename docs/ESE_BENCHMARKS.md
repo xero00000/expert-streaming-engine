@@ -4,9 +4,9 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ---
 
-## 1. Current Flagship Benchmarks (v1.2.0)
+## 1. Current Flagship Benchmarks (v1.3.0)
 
-> **New in `v1.2.0`:** Zero-copy `cuMemMap` CUDA VMM expert cache resizing (`5,187 -> 5,441` slots in **`26.8 ms`**, `96.8%` hit rate), batched Sparse FlashKV speculative verification (`92.80 tok/s`, `79.2%` token acceptance at `60K` `Qwen4-35B`), and `llama-server` `system_tokens` FlashKV prefix caching. See **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
+> **New in `v1.3.0`:** Zero-Mask Implicit Causal FlashAttention (`-94.8%` `CUDA_Host` compute RAM on `Gemma-4-26B` `120K`, bit-identical) and Zero-Dense-Mask Query-Chunked QSA (`2.59×` faster `1M` prefill on a single 10 GB RTX 3080 — **`473.67 tok/s` / `35.4 min` at full `-ub 512`** vs `182.88 tok/s` / `91.8 min`, plus **`29.28 tok/s`** `+11.9%` decode, `1.79×` faster `509K` at `728.25 tok/s`, and `O(1)` `521.5–700.0 MiB` compute VRAM). See **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
 
 ### Reference Test Rig
 - **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
@@ -26,8 +26,8 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 | **120K** (`118,648` / `-c 131072`) | `f16` | 37.09 tok/s | 89.89 / 867.20 (`136.8 s`) | **82.09** / **87.2** · **807.09 tok/s** (`147.0 s`) *(94.74 @ `-n 256`)* | 4,874 / 90.5% *(92.8%)* | 19,554× | **PASS** |
 | **250K** (`254,488` / `-c 262144`) | `f16` | OOM (`f16`) | — | **64.06** / **70.3** · **615.09 tok/s** (`6.9 min`) | 4,766 / 88.3% | 36,444× | **PASS** |
 | **250K** (`254,488` / `-c 262144`) | `q4_0` | — | 65.61 / 659.05 (`6.4 min`) | **66.72** / **70.7** · **682.22 tok/s** (`6.2 min`) | 4,860 / 89.7% | 30,648× | **PASS** |
-| **509K** (`508,888` / `-c 524288`) | `q4_0` | 27.75 tok/s | 56.00 / 422.20 (`20.1 min`) | **44.53** / **47.0** · **407.96 tok/s** (`20.8 min`) | 4,141 / 83.1% | 82,127× | **PASS** |
-| **1M** (`1,007,088` / `-c 1048576`, `-ub 256`) | `q4_0` | OOM (`q4_0`) | 32.34 / 180.53 (`93.0 min`) | **26.16** / **27.7** · **182.88 tok/s** (`91.8 min`) | 2,710 / 77.3% | **105,467×** | **PASS** |
+| **509K** (`508,888` / `-c 524288`) | `q4_0` | 27.75 tok/s | 56.00 / 422.20 (`20.1 min`) | **44.53** / **47.0** · **407.96 tok/s** (`20.8 min`) *(**v1.3.0: `728.25 tok/s` / `11.6 min`**)* | 4,141 / 83.1% *(v1.3: `87.0%`)* | 82,127× | **PASS** |
+| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | OOM (`q4_0`) | 32.34 / 180.53 (`93.0 min`, `-ub 256`) | **26.16** / **27.7** · **182.88 tok/s** (`91.8 min`) *(**v1.3.0 `-ub 512`: `29.28 TG` · `473.67 PP` / `35.4 min`**)* | 2,710 / 77.3% *(v1.3: `2,567 / 78.2%`)* | **105,467×** | **PASS** |
 
 ### 32K RULER Long-Context Quality Validation (`Qwen4-35B-A3B`, Single RTX 3080)
 
@@ -64,7 +64,7 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 
 *\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
+Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
 ---
 

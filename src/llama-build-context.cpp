@@ -632,6 +632,12 @@ ggml_tensor * llm_build_context::build_inp_out_ids() {
 
 ggml_tensor * llm_build_context::build_inp_KQ_mask(bool causal) {
     if (causal && flash_attn) {
+        if (lctx.implicit_causal_mask_eligible(kv_self, &batch, n_kv, causal, worst_case)) {
+            lctx.inp_KQ_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, GGML_PAD(n_tokens, GGML_KQ_MASK_PAD));
+            cb(lctx.inp_KQ_mask, "KQ_mask", -1);
+            ggml_set_input(lctx.inp_KQ_mask);
+            return lctx.inp_KQ_mask;
+        }
         lctx.inp_KQ_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, GGML_PAD(n_tokens, GGML_KQ_MASK_PAD));
         cb(lctx.inp_KQ_mask, "KQ_mask", -1);
         ggml_set_input(lctx.inp_KQ_mask);
@@ -3216,9 +3222,10 @@ static ggml_tensor * llm_build_kqv(
             auto * queries = ggml_view_3d(ctx, q_cur, q_cur->ne[0], q_cur->ne[1], input.query_count,
                     q_cur->nb[1], q_cur->nb[2], input.first_query * q_cur->nb[2]);
             ggml_tensor * seq_kv_node = nullptr;
+            ggml_tensor * seq_kv_idx = il < (int) input.layer_kv_idx.size() ? input.layer_kv_idx[il] : nullptr;
             auto * sequence_output = llm_build_kqv(ctx, lctx, kv, graph, nullptr, nullptr, queries,
                     input.layer_masks.at(il), input.query_count, input.key_count, kq_scale, cb, il,
-                    sinks, n_swa, kv_il, &ordered_k, &ordered_v, 0, nullptr, &seq_kv_node);
+                    sinks, n_swa, kv_il, &ordered_k, &ordered_v, 0, seq_kv_idx, &seq_kv_node);
             if (seq_kv_node) {
                 last_seq_kv_node = seq_kv_node;
             }

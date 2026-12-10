@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 static bool qwen4exp_explicit_f32_enabled() {
     const char * value = std::getenv("ESE_QWEN4EXP_EXPERT_F32");
@@ -562,15 +563,15 @@ qwen4exp_qsa_selection_result qwen4exp_build_qsa_top_blocks(
         // Compute [n_heads * n_queries, n_blocks] so heads occupy dim 0 and
         // ggml_sum_rows reduces directly without a [n_heads, n_blocks, n_queries] permute+cont copy.
         ggml_tensor * scores_t = ggml_mul_mat(ctx, query_2d, block_keys);
-        scores_t = ggml_relu(ctx, scores_t);
+        scores_t = ggml_relu_inplace(ctx, scores_t);
         scores_t = ggml_reshape_3d(ctx, scores_t, n_heads, n_queries, n_blocks);
         scores_t = ggml_sum_rows(ctx, scores_t);
-        scores_t = ggml_scale(ctx, scores_t, 1.0f / std::sqrt(float(head_dim)));
+        scores_t = ggml_scale_inplace(ctx, scores_t, 1.0f / std::sqrt(float(head_dim)));
         scores_t = ggml_reshape_2d(ctx, scores_t, n_queries, n_blocks);
         scores = ggml_cont(ctx, ggml_transpose(ctx, scores_t));
     } else {
         scores = ggml_mul_mat(ctx, block_keys, query_2d);
-        scores = ggml_relu(ctx, scores);
+        scores = ggml_relu_inplace(ctx, scores);
         scores = ggml_reshape_3d(ctx, scores, n_blocks, n_heads, n_queries);
         scores = ggml_cont(ctx, ggml_permute(ctx, scores, 1, 0, 2, 3));
         scores = ggml_sum_rows(ctx, scores);
@@ -580,6 +581,68 @@ qwen4exp_qsa_selection_result qwen4exp_build_qsa_top_blocks(
     scores = ggml_add(ctx, scores, block_mask);
     ggml_tensor * top_blocks = ggml_cont(ctx, ggml_top_k(ctx, scores, selected_blocks));
     return { scores, top_blocks };
+}
+
+ggml_tensor * qwen4exp_build_qsa_top_blocks_compact(
+        ggml_context * ctx,
+        ggml_cgraph  * gf,
+        ggml_tensor  * query,
+        ggml_tensor  * block_keys,
+        ggml_tensor  * n_visible_blocks,
+        int64_t        selected_blocks) {
+    GGML_ASSERT(ctx && gf && query && block_keys && n_visible_blocks);
+    GGML_ASSERT(n_visible_blocks->type == GGML_TYPE_I32 && n_visible_blocks->ne[0] == 1);
+    const int64_t head_dim  = query->ne[0];
+    const int64_t n_heads   = query->ne[1];
+    const int64_t n_queries = query->ne[2];
+    const int64_t n_blocks  = block_keys->ne[1];
+    GGML_ASSERT(n_visible_blocks->ne[1] >= n_queries);
+
+    // Cap peak F32 score tensor (n_heads * q_chunk * n_blocks * 4 bytes) to ~128 MiB
+    // so long-context prefill (256K-1M at -ub 512) stays within ~500 MiB compute VRAM.
+    constexpr int64_t k_max_score_elems = 32LL * 1024LL * 1024LL;
+    int64_t q_chunk = n_queries;
+    if (n_queries > 1 && n_heads * n_queries * n_blocks > k_max_score_elems) {
+        const int64_t raw = k_max_score_elems / std::max<int64_t>(1, n_heads * n_blocks);
+        q_chunk = std::max<int64_t>(16, (raw / 16) * 16);
+        q_chunk = std::min<int64_t>(q_chunk, n_queries);
+    }
+
+    if (q_chunk >= n_queries) {
+        ggml_tensor * blk_mask = ggml_visible_mask(ctx, n_visible_blocks, n_blocks, GGML_TYPE_F32);
+        const auto sel = qwen4exp_build_qsa_top_blocks(ctx, query, block_keys, blk_mask, selected_blocks);
+        return sel.top_blocks;
+    }
+
+    std::vector<ggml_tensor *> chunks;
+    chunks.reserve((size_t) ((n_queries + q_chunk - 1) / q_chunk));
+    for (int64_t q0 = 0; q0 < n_queries; q0 += q_chunk) {
+        const int64_t qc = std::min<int64_t>(q_chunk, n_queries - q0);
+        ggml_tensor * q_sub = ggml_view_3d(ctx, query, head_dim, n_heads, qc,
+                query->nb[1], query->nb[2], (size_t) q0 * query->nb[2]);
+        ggml_tensor * vis_sub = ggml_view_2d(ctx, n_visible_blocks, 1, qc,
+                n_visible_blocks->nb[1], (size_t) q0 * n_visible_blocks->nb[1]);
+        ggml_tensor * blk_mask_sub = ggml_visible_mask(ctx, vis_sub, n_blocks, GGML_TYPE_F32);
+        const auto sel = qwen4exp_build_qsa_top_blocks(ctx, q_sub, block_keys, blk_mask_sub, selected_blocks);
+        // Expand each chunk before building the next so ggml_gallocr immediately frees
+        // chunk score/mask buffers and retains only the tiny [selected_blocks, qc] top_blocks.
+        ggml_build_forward_expand(gf, sel.top_blocks);
+        chunks.push_back(sel.top_blocks);
+    }
+
+    while (chunks.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        next.reserve((chunks.size() + 1) / 2);
+        for (size_t i = 0; i < chunks.size(); i += 2) {
+            if (i + 1 < chunks.size()) {
+                next.push_back(ggml_concat(ctx, chunks[i], chunks[i + 1], 1));
+            } else {
+                next.push_back(chunks[i]);
+            }
+        }
+        chunks.swap(next);
+    }
+    return chunks[0];
 }
 
 ggml_tensor * qwen4exp_build_qsa_token_indices(

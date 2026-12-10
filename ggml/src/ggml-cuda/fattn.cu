@@ -22,6 +22,10 @@
 
 #define FATTN_KQ_STRIDE 256
 
+static inline bool fattn_is_implicit_causal_mask(const ggml_tensor * mask) {
+    return mask != nullptr && mask->type == GGML_TYPE_I32 && mask->ne[0] == 1;
+}
+
 static inline bool mma_better_than_turing(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) > CC_TURING;
 }
@@ -101,6 +105,24 @@ static __global__ void k_index_to_mask(const int * __restrict__ idx, half * __re
     }
 }
 
+static __global__ void k_implicit_causal_to_mask(
+        const int32_t * __restrict__ valid_end,
+        half * __restrict__ mask,
+        const int n_kv,
+        const int n_rows) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) {
+        return;
+    }
+    const int ve = valid_end[row];
+    half * dst_row = mask + int64_t(n_kv) * row;
+    const half h_zero = __float2half(0.0f);
+    const half h_inf  = __float2half(-INFINITY);
+    for (int k = threadIdx.x; k < n_kv; k += blockDim.x) {
+        dst_row[k] = (k < ve) ? h_zero : h_inf;
+    }
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV  = dst;
     const ggml_tensor * Q    = dst->src[0];
@@ -112,6 +134,33 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int32_t precision = KQV->op_params[3];
     const int32_t n_swa = KQV->op_params[4];
+
+    ggml_cuda_pool_alloc<half> dense_causal_mask(ctx.pool());
+    ggml_tensor dense_causal_dst, dense_causal_M;
+    auto materialize_implicit_causal_if_needed = [&]() {
+        if (!fattn_is_implicit_causal_mask(dst->src[3])) {
+            return;
+        }
+        const ggml_tensor * m = dst->src[3];
+        dense_causal_M = *m;
+        dense_causal_M.type  = GGML_TYPE_F16;
+        dense_causal_M.ne[0] = dst->src[1]->ne[1];
+        dense_causal_M.nb[0] = sizeof(half);
+        dense_causal_M.nb[1] = dense_causal_M.ne[0] * dense_causal_M.nb[0];
+        dense_causal_M.nb[2] = dense_causal_M.ne[1] * dense_causal_M.nb[1];
+        dense_causal_M.nb[3] = dense_causal_M.ne[2] * dense_causal_M.nb[2];
+        dense_causal_M.data  = dense_causal_mask.alloc(ggml_nelements(&dense_causal_M));
+        k_implicit_causal_to_mask<<<(int) dense_causal_M.ne[1], 256, 0, ctx.stream()>>>(
+                (const int32_t *) m->data,
+                (half *) dense_causal_M.data,
+                (int) dense_causal_M.ne[0],
+                (int) dense_causal_M.ne[1]);
+        CUDA_CHECK(cudaGetLastError());
+        dense_causal_dst = *dst;
+        dense_causal_dst.src[3] = &dense_causal_M;
+        dst  = &dense_causal_dst;
+        mask = &dense_causal_M;
+    };
 
     ggml_cuda_pool_alloc<half> idx_mask(ctx.pool());
     ggml_tensor idx_dst, Mi;
@@ -137,6 +186,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             dst  = &idx_dst;
             mask = &Mi;
         }
+        materialize_implicit_causal_if_needed();
         if (ggml_cuda_dsa_attn_ext(ctx, dst)) {
             return;
         }
@@ -144,6 +194,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     ggml_tensor local_dst, Kl, Vl, Ml;
     if (n_swa > 0) {
+        materialize_implicit_causal_if_needed();
         int ntokens = std::max(FATTN_KQ_STRIDE, int(Q->ne[1]));
         int nton = FATTN_KQ_STRIDE*((ntokens + n_swa + FATTN_KQ_STRIDE - 1)/FATTN_KQ_STRIDE);
         int first = K->ne[1] - nton;
@@ -164,6 +215,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     if (is_turbo_kv_type(dst->src[1]->type) || is_turbo_kv_type(dst->src[2]->type)) {
+        materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_turbo(ctx, dst);
         return;
     }
@@ -172,6 +224,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // paths round queries/accumulation to half, regardless of the output type.
     if (precision == GGML_PREC_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
         GGML_ASSERT(ggml_cuda_fattn_vec_f32_is_supported(ctx, dst));
+        materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         return;
     }
@@ -181,12 +234,14 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool f32_softcap = softcap != 0.f && Q->ne[0] == 64 && V->ne[0] == 64;
     if (f32_softcap && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
         ggml_cuda_fattn_vec_f32_is_supported(ctx, dst)) {
+        materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         return;
     }
 
     // On AMD the tile kernels perform poorly, use the vec kernel instead:
     if (cc >= CC_OFFSET_AMD) {
+        materialize_implicit_causal_if_needed();
         if (precision == GGML_PREC_DEFAULT && fast_fp16_available(cc)) {
             ggml_cuda_flash_attn_ext_vec_f16(ctx, dst);
         } else {
@@ -196,11 +251,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     if (is_pascal_hs512(cc, K, V)) {
+        materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_tile_new(ctx, dst);
         return;
     }
 
     if (!fast_fp16_available(cc)) {
+        materialize_implicit_causal_if_needed();
         if (Q->ne[1] <= 8) {
             ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         } else {
@@ -210,6 +267,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     if (!fp16_mma_available(cc)) {
+        materialize_implicit_causal_if_needed();
         if (is_pascal_mla_absorbed_decode(Q, K, V)) {
             ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
             return;
@@ -259,6 +317,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         K->ne[0] == V->ne[0] && ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
     if (qkv_vec_eligible && K->ne[0] == 512 &&
             (ggml_nrows(K) < 2048 || !cp_async_available(cc))) {
+        materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         return;
     }
@@ -289,6 +348,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && K->ne[0] == V->ne[0] && Q->ne[0] % (2*WARP_SIZE) == 0;
     if (Q->ne[1] == 1 && can_use_vector_kernel && !mma_faster_for_bs1 &&
             ((!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) || qkv_vec_eligible)) {
+        materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         return;
     }
@@ -316,6 +376,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // We also need it if the new MMA is not available
     //
     if (!new_mma_available(cc) || K->ne[0] != V->ne[0]) {
+        materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_wmma_f16(ctx, dst);
         return;
     }
@@ -343,6 +404,18 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
         }
         if (ggml_cuda_turbo_kv_fattn_is_supported(dst)) {
             return true;
+        }
+        if (fattn_is_implicit_causal_mask(mask)) {
+            ggml_tensor fake_mask = *mask;
+            fake_mask.type  = GGML_TYPE_F16;
+            fake_mask.ne[0] = K->ne[1];
+            fake_mask.nb[0] = sizeof(half);
+            fake_mask.nb[1] = fake_mask.ne[0] * fake_mask.nb[0];
+            ggml_tensor local_dst = *dst;
+            local_dst.src[3] = &fake_mask;
+            if (ggml_cuda_turbo_kv_fattn_is_supported(&local_dst)) {
+                return true;
+            }
         }
         ggml_tensor local_K = turbo_f16_staging_tensor(K, nullptr);
         ggml_tensor local_V = turbo_f16_staging_tensor(V, nullptr);

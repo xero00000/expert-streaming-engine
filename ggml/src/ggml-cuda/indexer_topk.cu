@@ -938,9 +938,94 @@ static void mask_topk_to_index_dense(ggml_backend_cuda_context & ctx, const ggml
             mask.get(), (int *)dst->data);
 }
 
+static __global__ void k_visible_topk_to_index(int ne0, int ntopk, int ntok, int P,
+        size_t nb01, size_t nb11, size_t nb1,
+        const char * __restrict__ n_visible, const char * __restrict__ topk, int * __restrict__ idx) {
+    extern __shared__ uint32_t keys[];
+    __shared__ int n_on;
+
+    const int row = blockIdx.x;
+    int * idx_r = (int *)((char *)idx + row*nb1);
+
+    if (row >= ntok) {
+        for (int j = threadIdx.x; j < ne0; j += blockDim.x) idx_r[j] = -1;
+        return;
+    }
+
+    if (threadIdx.x == 0) n_on = 0;
+    for (int i = threadIdx.x; i < P; i += blockDim.x) keys[i] = 0xffffffffu;
+    __syncthreads();
+
+    const int n = *(const int *)(n_visible + row*nb01);
+    const int * t = (const int *)(topk + row*nb11);
+    for (int j = threadIdx.x; j < ntopk; j += blockDim.x) {
+        const int c = t[j];
+        if (c >= 0 && c < n) {
+            const int s = atomicAdd(&n_on, 1);
+            if (s < P) keys[s] = uint32_t(c);
+        }
+    }
+
+    for (int size = 2; size <= P; size *= 2) {
+        for (int stride = size/2; stride > 0; stride /= 2) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < P/2; i += blockDim.x) {
+                const int lo = 2*i - (i & (stride - 1));
+                const int hi = lo + stride;
+                const uint32_t a = keys[lo], b = keys[hi];
+                if ((a > b) == ((lo & size) == 0)) { keys[lo] = b; keys[hi] = a; }
+            }
+        }
+    }
+    __syncthreads();
+
+    int local_dup = 0;
+    for (int i = threadIdx.x + 1; i < P; i += blockDim.x) {
+        const uint32_t v = keys[i];
+        if (v != 0xffffffffu && v == keys[i - 1]) {
+            local_dup = 1;
+            break;
+        }
+    }
+    if (__syncthreads_or(local_dup)) {
+        if (threadIdx.x == 0) {
+            int out = 0;
+            uint32_t prev = 0xffffffffu;
+            for (int i = 0; i < P; ++i) {
+                const uint32_t v = keys[i];
+                if (v == 0xffffffffu) break;
+                if (v != prev) {
+                    keys[out++] = v;
+                    prev = v;
+                }
+            }
+            for (int i = out; i < ne0; ++i) keys[i] = 0xffffffffu;
+        }
+        __syncthreads();
+    }
+
+    for (int j = threadIdx.x; j < ne0; j += blockDim.x) {
+        const uint32_t v = j < P ? keys[j] : 0xffffffffu;
+        idx_r[j] = v == 0xffffffffu ? -1 : int(v);
+    }
+}
+
 void ggml_cuda_op_mask_to_index(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto src = dst->src[0];
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    if (src->type == GGML_TYPE_I32 && src->ne[0] == 1) {
+        auto topk = dst->src[1];
+        GGML_ASSERT(topk != nullptr && topk->type == GGML_TYPE_I32);
+        int P = 1;
+        const int need = (int) std::max(dst->ne[0], topk->ne[0]);
+        while (P < need) P *= 2;
+        GGML_ASSERT(P <= 8192);
+        k_visible_topk_to_index<<<dst->ne[1], 256, P*sizeof(uint32_t), ctx.stream()>>>(
+                dst->ne[0], topk->ne[0], topk->ne[1], P,
+                src->nb[1], topk->nb[1], dst->nb[1],
+                (const char *)src->data, (const char *)topk->data, (int *)dst->data);
+        return;
+    }
     GGML_ASSERT(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
     if (auto topk = dst->src[1]) {
         auto vis = dst->src[2];

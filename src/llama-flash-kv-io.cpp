@@ -268,10 +268,12 @@ struct io_link::impl {
     size_t cq_ring_size = 0;
     size_t sqes_size = 0;
     bool single_ring_mapping = false;
+    bool coop_taskrun = false;
     unsigned ring_entries = 0;
     unsigned * sq_head = nullptr;
     unsigned * sq_tail = nullptr;
     unsigned * sq_mask = nullptr;
+    unsigned * sq_flags = nullptr;
     unsigned * sq_array = nullptr;
     unsigned * cq_head = nullptr;
     unsigned * cq_tail = nullptr;
@@ -481,7 +483,19 @@ struct io_link::impl {
 #if defined(__linux__)
         const uint32_t desired_entries = std::max<uint32_t>(128u, next_pow2_u32(cfg.queue_depth * 4u));
         io_uring_params params = {};
+        coop_taskrun = false;
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+        params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
         ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
+        if (ring_fd >= 0) {
+            coop_taskrun = true;
+        } else if (errno == EINVAL) {
+            params = {};
+            ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
+        }
+#else
+        ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
+#endif
         if (ring_fd < 0) {
             return false;
         }
@@ -522,6 +536,7 @@ struct io_link::impl {
         sq_head  = reinterpret_cast<unsigned *>(sq + params.sq_off.head);
         sq_tail  = reinterpret_cast<unsigned *>(sq + params.sq_off.tail);
         sq_mask  = reinterpret_cast<unsigned *>(sq + params.sq_off.ring_mask);
+        sq_flags = reinterpret_cast<unsigned *>(sq + params.sq_off.flags);
         sq_array = reinterpret_cast<unsigned *>(sq + params.sq_off.array);
         cq_head  = reinterpret_cast<unsigned *>(cq + params.cq_off.head);
         cq_tail  = reinterpret_cast<unsigned *>(cq + params.cq_off.tail);
@@ -844,6 +859,15 @@ struct io_link::impl {
             return reaped;
         };
 
+#if defined(IORING_SQ_TASKRUN)
+        if (coop_taskrun && sq_flags && (__atomic_load_n(sq_flags, __ATOMIC_RELAXED) & IORING_SQ_TASKRUN)) {
+            int flushed;
+            do {
+                flushed = int(::syscall(__NR_io_uring_enter, ring_fd, 0u, 0u,
+                        IORING_ENTER_GETEVENTS, nullptr, 0));
+            } while (flushed < 0 && errno == EINTR);
+        }
+#endif
         uint32_t reaped = drain();
         if (reaped == 0 && wait_at_least_one && total_ring_inflight > 0) {
             int waited;

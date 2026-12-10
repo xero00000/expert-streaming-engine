@@ -218,6 +218,17 @@ qwen4exp_qsa_selection_result qwen4exp_build_qsa_top_blocks(
         ggml_tensor  * block_mask,
         int64_t        selected_blocks);
 
+// Query-chunked compact QSA block selection using per-query n_visible_blocks (I32 [1, queries]).
+// Caps peak F32 score/mask scratch VRAM even at 1M context with large microbatches while
+// preserving exact mathematical equivalence with qwen4exp_build_qsa_top_blocks.
+ggml_tensor * qwen4exp_build_qsa_top_blocks_compact(
+        ggml_context * ctx,
+        ggml_cgraph  * gf,
+        ggml_tensor  * query,
+        ggml_tensor  * block_keys,
+        ggml_tensor  * n_visible_blocks,
+        int64_t        selected_blocks);
+
 // Expands each selected block through a static [compress_ratio, block_count]
 // token map and appends the per-query causal tail. Padding slots must repeat a
 // valid selected token: ggml_indexer_mask does not accept the reference's -1

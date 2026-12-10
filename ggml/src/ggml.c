@@ -11446,11 +11446,13 @@ struct ggml_tensor * ggml_indexer_mask_to_index(
             struct ggml_tensor  * mask,
             struct ggml_tensor  * topk,
             int                   max_row_size) {
-    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    const bool is_visible = (mask->type == GGML_TYPE_I32 && mask->ne[0] == 1);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32 || is_visible);
     GGML_ASSERT(topk->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_matrix(mask) && ggml_is_matrix(topk));
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, MIN(mask->ne[0], max_row_size), mask->ne[1]);
+    const int64_t out_ne0 = is_visible ? max_row_size : MIN(mask->ne[0], max_row_size);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, out_ne0, mask->ne[1]);
     result->src[0] = mask;
     result->src[1] = topk;
     result->op = GGML_OP_MASK_TO_IDX;
@@ -24950,10 +24952,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         scale /= softcap;
     }
 
+    const bool implicit_causal_mask = (mask != NULL && mask->type == GGML_TYPE_I32 && mask->ne[0] == 1);
+
 #if GGML_USE_IQK_MULMAT
     // For now we do not implement sinks in the iqk FA implementation
     // DSV4 marks its FA nodes with the shared generic-FA backend hint.
-    const bool use_iqk_fa = dst->op_params[4] != GGML_FLASH_ATTN_EXT_IQK_DISABLED;
+    const bool use_iqk_fa = !implicit_causal_mask && dst->op_params[4] != GGML_FLASH_ATTN_EXT_IQK_DISABLED;
     if (use_iqk_fa && iqk_flash_attn_noalibi(q->type, mask ? mask->type : GGML_TYPE_F16, max_bias,
                 q->ne[3], q->ne[2], q->nb[3], q->nb[2],
                 k->ne[3], k->ne[2], k->nb[3], k->nb[2],
@@ -25049,10 +25053,15 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             memset(VKQ32, 0, Dkv*sizeof(float));
         }
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1]) : NULL;
+        const int32_t valid_end = implicit_causal_mask
+                ? *(const int32_t *)((const char *) mask->data + iq1*mask->nb[1])
+                : (int32_t) nek1;
+        const ggml_fp16_t * mp = (mask && !implicit_causal_mask) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1]) : NULL;
         // without a mask, src[5] lists the K rows of this query
         const int32_t * kv_idx = !mask && dst->src[5] ? (const int32_t *)((char *) dst->src[5]->data + iq1*dst->src[5]->nb[1]) : NULL;
-        const int64_t n_kv = kv_idx ? dst->src[5]->ne[0] : nek1;
+        const int64_t n_kv = kv_idx
+                ? dst->src[5]->ne[0]
+                : (implicit_causal_mask ? MIN((int64_t) MAX(valid_end, 0), nek1) : nek1);
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -26943,15 +26952,24 @@ static void ggml_compute_forward_mask_topk_to_idx(const struct ggml_compute_para
             }
             const int32_t * t = (const int32_t *)((const char *)topk->data + i1*topk->nb[1]);
             int nc = 0;
-            if (src->type == GGML_TYPE_F16) {
+            if (src->type == GGML_TYPE_I32 && src->ne[0] == 1) {
+                const int32_t n = *(const int32_t *)((const char *)src->data + i1*src->nb[1]);
+                for (int j = 0; j < ntopk; ++j) if (t[j] >= 0 && t[j] < n) cols[nc++] = t[j];
+                qsort(cols, nc, sizeof(int32_t), ggml_compare_i32);
+                int out = 0;
+                for (int j = 0; j < nc && out < ne0; ++j) {
+                    if (j == 0 || cols[j] != cols[j - 1]) y[out++] = cols[j];
+                }
+                continue;
+            } else if (src->type == GGML_TYPE_F16) {
                 const uint16_t * x = (const uint16_t *)((const char *)src->data + i1*src->nb[1]);
-                for (int j = 0; j < ntopk; ++j) if (x[t[j]] == 0) cols[nc++] = t[j];
+                for (int j = 0; j < ntopk; ++j) if (t[j] >= 0 && x[t[j]] == 0) cols[nc++] = t[j];
             } else {
                 const float * x = (const float *)((const char *)src->data + i1*src->nb[1]);
-                for (int j = 0; j < ntopk; ++j) if (x[t[j]] == 0.0f) cols[nc++] = t[j];
+                for (int j = 0; j < ntopk; ++j) if (t[j] >= 0 && x[t[j]] == 0.0f) cols[nc++] = t[j];
             }
             qsort(cols, nc, sizeof(int32_t), ggml_compare_i32);
-            for (int j = 0; j < nc; ++j) y[j] = cols[j];
+            for (int j = 0; j < nc && j < ne0; ++j) y[j] = cols[j];
             continue;
         }
 

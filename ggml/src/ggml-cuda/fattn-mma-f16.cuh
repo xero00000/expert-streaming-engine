@@ -280,7 +280,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         float        * const __restrict__ KQ_max,
         float        * const __restrict__ KQ_rowsum,
         const int kb0,
-        const int kb0_next) {
+        const int kb0_next,
+        const bool implicit_causal,
+        const int implicit_min_valid) {
 #ifdef INT8_MMA_AVAILABLE
     constexpr int cols_per_warp   = ntiles * tile_B::I;
     constexpr int cols_per_thread = ntiles == 1 ? 2 : ntiles;
@@ -310,7 +312,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
 #else
     half2 * tile_V = tile_K;
-    if (ncols2 > 1 || mask_h2) {
+    if (!implicit_causal && (ncols2 > 1 || mask_h2)) {
         flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + k_VKQ_0/2, tile_mask, stride_mask);
     }
     flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(K_h2 + k_VKQ_0*stride_KV, tile_K, stride_KV);
@@ -360,7 +362,23 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     float KQ_rowsum_add[cols_per_thread] = {0.0f};
 
     if (ntiles == 1) {
-        if (ncols2 > 1 || mask_h2) {
+        if (implicit_causal) {
+            if (k_VKQ_0 + KQ_per_iter > implicit_min_valid) {
+                const int * valid_end_s = (const int *) tile_mask;
+#pragma unroll
+                for (int i00 = 0; i00 < KQ_per_iter; i00 += np*tile_C_KQ::I) {
+                    const int i0 = i00 + (threadIdx.y % np)*tile_C_KQ::I;
+#pragma unroll
+                    for (int l = 0; l < tile_C_KQ::ne; ++l) {
+                        const int i = i0 + tile_C_KQ::get_i(l);
+                        const int j = ((threadIdx.y / np)*tile_C_KQ::J + tile_C_KQ::get_j(l)) / ncols2;
+                        if (k_VKQ_0 + i >= valid_end_s[j]) {
+                            KQ_C[i00/(np*tile_C_KQ::I)].x[l] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        } else if (ncols2 > 1 || mask_h2) {
 #pragma unroll
             for (int i00 = 0; i00 < KQ_per_iter; i00 += np*tile_C_KQ::I) {
                 const int i0 = i00 + (threadIdx.y % np)*tile_C_KQ::I;
@@ -407,7 +425,27 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
     } else { // ntiles > 1
-        if (ncols2 > 1 || mask_h2) {
+        if (implicit_causal) {
+            if (k_VKQ_0 + KQ_per_iter > implicit_min_valid) {
+                const int * valid_end_s = (const int *) tile_mask;
+#pragma unroll
+                for (int i00 = 0; i00 < KQ_per_iter; i00 += np*tile_C_KQ_16::J) {
+                    const int i0 = i00 + (threadIdx.y % np)*tile_C_KQ_16::J;
+#pragma unroll
+                    for (int t = 0; t < ntiles/2; ++t) {
+#pragma unroll
+                        for (int l0 = 0; l0 < tile_C_KQ_16::ne; l0 += 2) {
+                            const int kv0 = k_VKQ_0 + i0 + tile_C_KQ_16::get_j(l0);
+                            const int j = ((threadIdx.y / np)*cols_per_warp + t*tile_C_KQ_16::I + tile_C_KQ_16::get_i(l0)) / ncols2;
+                            const int ve = valid_end_s[j];
+                            const int KQ_index = i00/(np*tile_C_KQ_16::J) * ntiles/2 + t;
+                            if (kv0 + 0 >= ve) KQ_C_16[KQ_index].x[l0 + 0] = -INFINITY;
+                            if (kv0 + 1 >= ve) KQ_C_16[KQ_index].x[l0 + 1] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        } else if (ncols2 > 1 || mask_h2) {
 #pragma unroll
             for (int i00 = 0; i00 < KQ_per_iter; i00 += np*tile_C_KQ_16::J) {
                 const int i0 = i00 + (threadIdx.y % np)*tile_C_KQ_16::J;
@@ -527,7 +565,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     __syncthreads();
     if (!last_iter) {
         const int k_VKQ_next = kb0_next * KQ_per_iter;
-        if (ncols2 > 1 || mask_h2) {
+        if (!implicit_causal && (ncols2 > 1 || mask_h2)) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + k_VKQ_next/2, tile_mask, stride_mask);
         }
         if constexpr (type_KV == GGML_TYPE_F16) {
@@ -581,6 +619,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     GGML_UNUSED(tile_K_end); GGML_UNUSED(tile_mask); GGML_UNUSED(Q_B);
     GGML_UNUSED(VKQ_C); GGML_UNUSED(KQ_max); GGML_UNUSED(KQ_rowsum);
     GGML_UNUSED(kb0); GGML_UNUSED(kb0_next);
+    GGML_UNUSED(implicit_causal); GGML_UNUSED(implicit_min_valid);
     NO_DEVICE_CODE;
 #endif // INT8_MMA_AVAILABLE
 }
@@ -711,15 +750,39 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     __syncthreads();
 
-    const bool can_skip_mask_tiles = (mask_h2 != nullptr && slope > 0.0f && (kb0_stop - kb0_start) > 1);
+    const bool implicit_causal = (mask_h2 != nullptr && stride_mask == 1);
+    int implicit_min_valid = INT32_MAX;
+    int kb0_stop_eff = kb0_stop;
+    if (implicit_causal) {
+        const int * valid_end_g = (const int *) mask_h2;
+        int * valid_end_s = (int *) tile_mask;
+        const int tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        for (int j = tid; j < ncols1; j += nwarps * WARP_SIZE) {
+            valid_end_s[j] = (jt * ncols1 + j < ne01) ? valid_end_g[j] : 0;
+        }
+        __syncthreads();
+        int max_valid = 0;
+#pragma unroll
+        for (int j = 0; j < ncols1; ++j) {
+            if (jt * ncols1 + j < ne01) {
+                const int ve = valid_end_s[j];
+                implicit_min_valid = min(implicit_min_valid, ve);
+                max_valid = max(max_valid, ve);
+            }
+        }
+        const int kb0_valid_stop = (max_valid + KQ_per_iter - 1) / KQ_per_iter;
+        kb0_stop_eff = min(kb0_stop_eff, kb0_valid_stop);
+    }
+
+    const bool can_skip_mask_tiles = (!implicit_causal && mask_h2 != nullptr && slope > 0.0f && (kb0_stop_eff - kb0_start) > 1);
     int kb0 = can_skip_mask_tiles
-        ? flash_attn_ext_f16_next_active_tile<ncols1, nwarps, KQ_per_iter>(mask_h2, stride_mask, jt, ne01, kb0_start, kb0_stop)
+        ? flash_attn_ext_f16_next_active_tile<ncols1, nwarps, KQ_per_iter>(mask_h2, stride_mask, jt, ne01, kb0_start, kb0_stop_eff)
         : kb0_start;
 
-    if (kb0 < kb0_stop) {
+    if (kb0 < kb0_stop_eff) {
         // Preload mask and K data for first active iteration when using cp_async:
 #ifdef CP_ASYNC_AVAILABLE
-        if (ncols2 > 1 || mask_h2) {
+        if (!implicit_causal && (ncols2 > 1 || mask_h2)) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + kb0*KQ_per_iter/2, tile_mask, stride_mask);
         }
         if constexpr (type_KV == GGML_TYPE_F16) {
@@ -733,19 +796,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         // Iterate over active ne11 tiles (skipping all-(-inf) sparse mask tiles):
         while (true) {
             const int kb0_next = can_skip_mask_tiles
-                ? flash_attn_ext_f16_next_active_tile<ncols1, nwarps, KQ_per_iter>(mask_h2, stride_mask, jt, ne01, kb0 + 1, kb0_stop)
+                ? flash_attn_ext_f16_next_active_tile<ncols1, nwarps, KQ_per_iter>(mask_h2, stride_mask, jt, ne01, kb0 + 1, kb0_stop_eff)
                 : (kb0 + 1);
-            if (kb0_next < kb0_stop) {
+            if (kb0_next < kb0_stop_eff) {
                 constexpr bool last_iter = false;
                 flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, needs_fixup, is_fixup, last_iter>
                                  (Q_f2, K_h2, V_h2, mask_h2, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
-                     ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0, kb0_next);
+                     ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0, kb0_next, implicit_causal, implicit_min_valid);
                 kb0 = kb0_next;
             } else {
                 constexpr bool last_iter = true;
                 flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, needs_fixup, is_fixup, last_iter>
                                  (Q_f2, K_h2, V_h2, mask_h2, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
-                     ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0, kb0_next);
+                     ne01, ne02, stride_KV, stride_V, stride_mask, jt, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0, kb0_next, implicit_causal, implicit_min_valid);
                 break;
             }
         }
@@ -1477,7 +1540,9 @@ void launch_fattn_mma(
     GGML_ASSERT(Q->type == GGML_TYPE_F32);
     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    const bool implicit_causal = fattn_is_implicit_causal_mask(mask);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || implicit_causal);
+    GGML_ASSERT(!mask || implicit_causal || mask->nb[1] >= FATTN_KQ_STRIDE * sizeof(half));
     GGML_ASSERT(!mask || mask->ne[1] >= GGML_PAD(Q->ne[1], 16) &&
                                 "the Flash-Attention CUDA kernel requires the mask to be padded to 16 and at least n_queries big");
 
@@ -1546,7 +1611,7 @@ void launch_fattn_mma(
                               n_swa == 0 && ggml_cuda_fattn_stable_batch_enabled();
     const int partition_tiles = stable_batch ? Q->ne[2] / ncols2 : ntiles_total;
 
-    if (mask && (Q->ne[1] >= 1024 || (n_swa > 0 && K->ne[1] >= FATTN_KQ_STRIDE + n_swa))) {
+    if (mask && !implicit_causal && (Q->ne[1] >= 1024 || (n_swa > 0 && K->ne[1] >= FATTN_KQ_STRIDE + n_swa))) {
         const int s31 = mask->nb[1] / sizeof(half2);
         const int s33 = mask->nb[3] / sizeof(half2);
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);

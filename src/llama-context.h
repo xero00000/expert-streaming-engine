@@ -969,9 +969,12 @@ struct llama_context {
         int32_t key_count = 0;
         bool identity_order = false;
         bool uses_identity_order = false;
+        bool use_compact_mask = false;
         std::vector<int32_t> physical_rows;
         ggml_tensor * rows = nullptr; // I32 [key_count, KV heads]
         ggml_tensor * causal_mask = nullptr;
+        ggml_tensor * n_visible = nullptr;        // I32 [1, pad(query_count)]
+        ggml_tensor * n_visible_blocks = nullptr; // I32 [1, query_count]
         ggml_tensor * block_mask = nullptr;
         ggml_tensor * block_pos = nullptr;
         ggml_tensor * block_end = nullptr;
@@ -979,6 +982,7 @@ struct llama_context {
         ggml_tensor * tail = nullptr;
         ggml_tensor * tail_enabled = nullptr;
         std::vector<ggml_tensor *> layer_masks;
+        std::vector<ggml_tensor *> layer_kv_idx;
     };
     std::vector<qwen4exp_attention_input> qwen4exp_attention_inputs;
 
@@ -1058,6 +1062,8 @@ struct llama_context {
 
     void reset_scheduler();
     bool can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash);
+    bool implicit_causal_mask_eligible(const llama_kv_cache & kv, const llama_batch * batch,
+            int64_t n_kv, bool causal, bool worst_case) const;
 
     struct CacheCopy {
         ggml_tensor * cpy = nullptr;

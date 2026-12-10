@@ -99,6 +99,7 @@ class ModelInfo:
     shards: tuple[Path, ...]
     total_bytes: int
     metadata: dict[str, Any]
+    non_expert_bytes: int | None = None
 
     @property
     def architecture(self) -> str:
@@ -1183,8 +1184,23 @@ def _calibrated_expert_cost_bounds(
 
 def inspect_model(path: Path) -> ModelInfo:
     shards = discover_model_shards(path)
+    non_expert_bytes: int | None = None
     try:
-        metadata = read_gguf_metadata(shards[0])
+        metadata, first_tensors = read_gguf_index(shards[0])
+        total_non_expert = sum(
+            int(t["span_bytes"])
+            for t in first_tensors
+            if not _EXPERT_TENSOR_RE.search(t["name"])
+        )
+        for shard in shards[1:]:
+            _, shard_tensors = read_gguf_index(shard)
+            total_non_expert += sum(
+                int(t["span_bytes"])
+                for t in shard_tensors
+                if not _EXPERT_TENSOR_RE.search(t["name"])
+            )
+        if first_tensors or len(shards) > 1:
+            non_expert_bytes = total_non_expert
     except ESEError as exc:
         metadata = {"_ese.metadata_warning": str(exc)}
     return ModelInfo(
@@ -1192,6 +1208,7 @@ def inspect_model(path: Path) -> ModelInfo:
         shards=shards,
         total_bytes=sum(item.stat().st_size for item in shards),
         metadata=metadata,
+        non_expert_bytes=non_expert_bytes,
     )
 
 
@@ -1857,9 +1874,13 @@ def build_launch_plan(
             weights_vram = model.total_bytes
             extra_vram = 0
         else:
-            # Hybrid/cache/stream keep non-expert weights on GPU (~25% conservative estimate) +
-            # a baseline expert VRAM floor (the runtime gives remaining post-KV VRAM to GPU experts).
-            weights_vram = min(model.total_bytes, max(model.total_bytes // 4, 256 * MIB))
+            # Hybrid/cache/stream keep non-expert weights on GPU + a baseline expert VRAM floor
+            # (the runtime gives remaining post-KV VRAM to GPU experts). Use exact GGUF non-expert
+            # tensor byte sum when available instead of a coarse 25% total_bytes heuristic.
+            if model.non_expert_bytes is not None and model.non_expert_bytes > 0:
+                weights_vram = min(model.total_bytes, model.non_expert_bytes)
+            else:
+                weights_vram = min(model.total_bytes, max(model.total_bytes // 4, 256 * MIB))
             extra_vram = (
                 (expert_vram_cache if expert_vram_cache is not None else _kv_headroom_expert_floor(hardware, reserve_vram))
                 * n_gpus
@@ -2990,7 +3011,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 1.2.0")
+    parser.add_argument("--version", action="version", version="ese 1.3.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

@@ -1490,6 +1490,103 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
     printf("    update_cache_copies() must have failed\n");
 }
 
+bool llama_context::implicit_causal_mask_eligible(const llama_kv_cache & kv, const llama_batch * batch,
+        int64_t n_kv, bool causal, bool worst_case) const {
+#ifndef GGML_USE_CUDA
+    GGML_UNUSED(kv); GGML_UNUSED(batch); GGML_UNUSED(n_kv); GGML_UNUSED(causal); GGML_UNUSED(worst_case);
+    return false;
+#else
+    static const bool disabled = []() {
+        const char * e = std::getenv("ESE_DISABLE_IMPLICIT_CAUSAL_MASK");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (disabled) return false;
+    if (!causal || !cparams.flash_attn || is_encoding) return false;
+    if (cparams.n_seq_max != 1) return false;
+    const auto & hparams = model.hparams;
+    if (hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f) return false;
+    if (model.dsa || cparams.dsa || hparams.indexer_n_head > 0 || hparams.indexer_top_k > 0) return false;
+    switch (model.arch) {
+        case LLM_ARCH_OPENPANGU:
+        case LLM_ARCH_MINIMAX_M3:
+        case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM5NEXT:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_GEMMA4_MTP:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+        case LLM_ARCH_T5:
+        case LLM_ARCH_T5ENCODER:
+        case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_RAON1:
+        case LLM_ARCH_RAON1_NANO:
+        case LLM_ARCH_XING4_0:
+        case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_KIMI_LINEAR:
+            return false;
+        default:
+            break;
+    }
+    bool has_cuda = false;
+    for (ggml_backend_t b : backends) {
+        if (ggml_backend_is_cuda(b)) {
+            has_cuda = true;
+            break;
+        }
+    }
+    if (!has_cuda) return false;
+    if (worst_case) {
+        return true;
+    }
+    if (kv.cells_disordered || batch == nullptr || batch->n_tokens <= 0 ||
+            batch->pos == nullptr || batch->seq_id == nullptr || n_kv <= 0) {
+        return false;
+    }
+    if (n_kv > (int64_t) kv.cells.size()) {
+        return false;
+    }
+    const llama_seq_id seq0 = batch->seq_id[0][0];
+    for (int32_t j = 1; j < batch->n_tokens; ++j) {
+        if (batch->seq_id[j][0] != seq0) {
+            return false;
+        }
+    }
+    int64_t i = 0;
+    llama_pos prev_pos = -1;
+    for (; i < n_kv; ++i) {
+        const auto & cell = kv.cells[i];
+        if (cell.pos < 0 || cell.seq_id.empty()) {
+            break;
+        }
+        if (cell.seq_id.size() == 1) {
+            if (*cell.seq_id.begin() != seq0) break;
+        } else if (!cell.has_seq_id(seq0)) {
+            break;
+        }
+        if (i > 0 && cell.pos < prev_pos) {
+            return false;
+        }
+        prev_pos = cell.pos;
+    }
+    if (i == 0) {
+        return false;
+    }
+    for (; i < n_kv; ++i) {
+        const auto & cell = kv.cells[i];
+        if (cell.pos >= 0 && !cell.seq_id.empty()) {
+            if (cell.seq_id.size() == 1) {
+                if (*cell.seq_id.begin() == seq0) return false;
+            } else if (cell.has_seq_id(seq0)) {
+                return false;
+            }
+        }
+    }
+    return true;
+#endif
+}
+
 bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
     if (kv_self.has_streamed_layers()) {
@@ -1557,6 +1654,11 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
     }
     auto & kv_self_used = (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) &&
                           mtp_target_ctx != nullptr ? mtp_target_ctx->kv_self : kv_self;
+    if (inp_KQ_mask != nullptr && inp_KQ_mask->type == GGML_TYPE_I32 && inp_KQ_mask->ne[0] == 1) {
+        if (!implicit_causal_mask_eligible(kv_self_used, &u_batch, kv_self_used.n, cparams.causal_attn, false)) {
+            return false;
+        }
+    }
     if (the_prev->save_per_step_ssm != kv_self_used.save_per_step_ssm ||
         the_prev->per_step_max_allocated != kv_self_used.ckpt.per_step_max_allocated ||
         the_prev->qwen4exp_prefix_offset != kv_self_used.ckpt.qwen4exp_prefix_offset(llama_qwen4exp_batch_seq(u_batch))) return false;
@@ -2171,6 +2273,30 @@ static int64_t llama_graph_max_nodes(const llama_model & model, const llama_cpar
     if (model.arch == LLM_ARCH_MINIMAX_M3 && !kv_self.kr_l.empty()) {
         // build_minimaxm3 scores each MINIMAXM3_MSA_SCORE_CHUNK query rows separately, 16 nodes per chunk and layer
         max_nodes += 16*model.hparams.n_layer*((n_tokens + MINIMAXM3_MSA_SCORE_CHUNK - 1)/MINIMAXM3_MSA_SCORE_CHUNK);
+    }
+    if (model.arch == LLM_ARCH_QWEN4EXP && n_tokens > 1 && n_kv > 0) {
+        const llama_hparams & hp = model.hparams;
+        int64_t n_qsa_layers = 0;
+        int64_t qsa_ratio = 0;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            if (!hp.is_recurrent(il)) {
+                ++n_qsa_layers;
+                if (qsa_ratio == 0 && il < hp.qwen4exp_compress_ratios.size()) {
+                    qsa_ratio = hp.qwen4exp_compress_ratios[il];
+                }
+            }
+        }
+        if (n_qsa_layers > 0 && qsa_ratio > 0) {
+            const int64_t n_blocks = n_kv / qsa_ratio;
+            const int64_t n_heads  = std::max<int64_t>(1, hp.indexer_n_head);
+            constexpr int64_t k_max_score_elems = 32LL * 1024LL * 1024LL;
+            if (n_blocks > 16384 && n_heads * int64_t(n_tokens) * n_blocks > k_max_score_elems) {
+                const int64_t raw = k_max_score_elems / std::max<int64_t>(1, n_heads * n_blocks);
+                const int64_t q_chunk = std::min<int64_t>(n_tokens, std::max<int64_t>(16, (raw / 16) * 16));
+                const int64_t n_chunks = (n_tokens + q_chunk - 1) / q_chunk;
+                max_nodes += 24 * n_qsa_layers * n_chunks;
+            }
+        }
     }
     if (model.arch == LLM_ARCH_DEEPSEEK41 && n_tokens > 0 && n_kv > 0) {
         const llama_hparams & hp = model.hparams;
@@ -5327,8 +5453,16 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                     group.query_count != input.query_count || group.key_count != input.key_count ||
                     (input.uses_identity_order && !group.identity_order) || group.physical_rows.empty())
                 throw std::runtime_error("Qwen attention input shape changed");
-            GGML_ASSERT(input.causal_mask && input.causal_mask->buffer &&
-                    ggml_backend_buffer_is_host(input.causal_mask->buffer));
+            if (input.use_compact_mask) {
+                GGML_ASSERT(input.n_visible && input.n_visible->buffer &&
+                        ggml_backend_buffer_is_host(input.n_visible->buffer));
+                if (input.n_visible_blocks && input.n_visible_blocks->buffer) {
+                    GGML_ASSERT(ggml_backend_buffer_is_host(input.n_visible_blocks->buffer));
+                }
+            } else {
+                GGML_ASSERT(input.causal_mask && input.causal_mask->buffer &&
+                        ggml_backend_buffer_is_host(input.causal_mask->buffer));
+            }
             for (auto * tensor : {input.block_pos, input.block_end, input.block_map,
                     input.tail, input.rows, input.tail_enabled}) {
                 if (tensor && tensor->buffer) {
@@ -5342,12 +5476,20 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                         rows[head * input.key_count + row] = row < int32_t(group.physical_rows.size())
                                 ? group.physical_rows[row] : group.physical_rows.front();
             }
-            const bool mask_f16 = input.causal_mask->type == GGML_TYPE_F16;
             const ggml_half h_inf = ggml_fp32_to_fp16(-INFINITY);
             const ggml_half h_zero = ggml_fp32_to_fp16(0.0f);
-            auto * mask_f32 = mask_f16 ? nullptr : static_cast<float *>(input.causal_mask->data);
-            auto * mask_h16 = mask_f16 ? static_cast<ggml_half *>(input.causal_mask->data) : nullptr;
-            if (mask_f16) {
+            const bool mask_f16 = !input.use_compact_mask && input.causal_mask->type == GGML_TYPE_F16;
+            auto * mask_f32 = (!input.use_compact_mask && !mask_f16) ? static_cast<float *>(input.causal_mask->data) : nullptr;
+            auto * mask_h16 = (!input.use_compact_mask && mask_f16) ? static_cast<ggml_half *>(input.causal_mask->data) : nullptr;
+            auto * n_vis_i32 = input.use_compact_mask ? static_cast<int32_t *>(input.n_visible->data) : nullptr;
+            auto * n_vis_blk_i32 = (input.use_compact_mask && input.n_visible_blocks && input.n_visible_blocks->buffer)
+                    ? static_cast<int32_t *>(input.n_visible_blocks->data) : nullptr;
+            if (input.use_compact_mask) {
+                std::fill_n(n_vis_i32, ggml_nelements(input.n_visible), 0);
+                if (n_vis_blk_i32) {
+                    std::fill_n(n_vis_blk_i32, ggml_nelements(input.n_visible_blocks), 0);
+                }
+            } else if (mask_f16) {
                 std::fill_n(mask_h16, ggml_nelements(input.causal_mask), h_inf);
             } else {
                 std::fill_n(mask_f32, ggml_nelements(input.causal_mask), -INFINITY);
@@ -5357,43 +5499,66 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
             auto * enabled = (input.tail_enabled && input.tail_enabled->buffer)
                     ? static_cast<float *>(input.tail_enabled->data) : nullptr;
             const int64_t ratio = input.block_map->ne[0];
+            // group.physical_rows is strictly sorted by order(row) in llama_qwen4exp_attention_layout,
+            // so visible count per query is an O(log n_kv) binary search instead of an O(n_kv) scan.
+            const size_t n_phys = group.physical_rows.size();
             for (int32_t query = 0; query < group.query_count; ++query) {
-                size_t visible = 0;
                 const int32_t query_index = group.first_query + query;
                 const auto position = batch.pos[query_index];
                 const size_t query_row = size_t(kv_self.head) + query_index;
                 const int64_t query_order = query_row < kv_self.cells.size() &&
                     kv_self.cells[query_row].pos == position && kv_self.cells[query_row].has_seq_id(group.sequence)
                     ? kv_self.cells[query_row].qwen4exp_order : -1;
-                for (size_t row = 0; row < group.physical_rows.size(); ++row) {
-                    const auto & cell = kv_self.cells[group.physical_rows[row]];
+                size_t lo = 0;
+                size_t hi = n_phys;
+                while (lo < hi) {
+                    const size_t mid = lo + (hi - lo) / 2;
+                    const auto & cell = kv_self.cells[group.physical_rows[mid]];
                     if (query_order >= 0 ? cell.qwen4exp_order <= query_order : cell.pos <= position) {
-                        if (mask_f16) {
-                            mask_h16[query * input.key_count + row] = h_zero;
-                        } else {
-                            mask_f32[query * input.key_count + row] = 0;
-                        }
-                        ++visible;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
                     }
+                }
+                const size_t visible = lo;
+                if (input.use_compact_mask) {
+                    n_vis_i32[query] = int32_t(visible);
+                    if (n_vis_blk_i32) {
+                        n_vis_blk_i32[query] = int32_t(visible / size_t(ratio));
+                    }
+                } else if (mask_f16) {
+                    std::fill_n(mask_h16 + int64_t(query) * input.key_count, visible, h_zero);
+                } else {
+                    std::fill_n(mask_f32 + int64_t(query) * input.key_count, visible, 0.0f);
                 }
                 const size_t tail_count = visible % ratio;
                 if (enabled) enabled[query] = tail_count ? 1 : 0;
                 if (tails) {
+                    const int32_t tail_pad = input.use_compact_mask
+                            ? -1
+                            : (tail_count ? int32_t(visible - tail_count) : -1);
                     for (int64_t tail = 0; tail < ratio - 1; ++tail)
                         tails[query * (ratio - 1) + tail] = size_t(tail) < tail_count
-                                ? int32_t(visible - tail_count + tail) : (tail_count ? int32_t(visible - tail_count) : -1);
+                                ? int32_t(visible - tail_count + tail) : tail_pad;
                 }
             }
-            if (input.block_pos && input.block_pos->buffer &&
-                input.block_end && input.block_end->buffer &&
-                input.block_map && input.block_map->buffer) {
+            const int64_t n_blocks = input.block_map ? input.block_map->ne[1] : 0;
+            if (input.block_pos && input.block_pos->buffer) {
                 auto * starts = static_cast<int32_t *>(input.block_pos->data);
-                auto * ends = static_cast<int32_t *>(input.block_end->data);
-                auto * map = static_cast<int32_t *>(input.block_map->data);
-                for (int64_t block = 0; block < input.block_map->ne[1]; ++block) {
+                for (int64_t block = 0; block < n_blocks; ++block) {
                     const size_t first = size_t(block * ratio);
                     starts[block] = first < group.physical_rows.size() ? kv_self.cells[group.physical_rows[first]].pos : 0;
+                }
+            }
+            if (input.block_end && input.block_end->buffer) {
+                auto * ends = static_cast<int32_t *>(input.block_end->data);
+                for (int64_t block = 0; block < n_blocks; ++block) {
                     ends[block] = int32_t((block + 1) * ratio - 1);
+                }
+            }
+            if (input.block_map && input.block_map->buffer) {
+                auto * map = static_cast<int32_t *>(input.block_map->data);
+                for (int64_t block = 0; block < n_blocks; ++block) {
                     for (int64_t offset = 0; offset < ratio; ++offset)
                         map[block * ratio + offset] = int32_t(block * ratio + offset);
                 }
@@ -9276,6 +9441,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             ggml_half * data_f16     = nullptr;
             ggml_half * data_swa_f16 = nullptr;
             ggml_half * data_swa_win_f16 = nullptr;
+            int32_t   * data_i32     = nullptr;
 
             if (lctx.inp_KQ_mask && lctx.inp_KQ_mask->buffer == nullptr) {
                 lctx.inp_KQ_mask = nullptr;
@@ -9285,7 +9451,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             }
             if (lctx.inp_KQ_mask) {
                 GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_KQ_mask->buffer));
-                if (cparams.flash_attn) {
+                if (lctx.inp_KQ_mask->type == GGML_TYPE_I32 && lctx.inp_KQ_mask->ne[0] == 1) {
+                    data_i32 = (int32_t *) lctx.inp_KQ_mask->data;
+                } else if (cparams.flash_attn) {
                     data_f16 = (ggml_half *)lctx.inp_KQ_mask->data;
                 } else {
                     data = (float *) lctx.inp_KQ_mask->data;
@@ -9381,6 +9549,42 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             }
 
+            if (data_i32) {
+                const int64_t n_tokens_padded = GGML_PAD(n_tokens, GGML_KQ_MASK_PAD);
+                const llama_seq_id seq0 = batch.seq_id[0][0];
+                int64_t n_active = 0;
+                while (n_active < n_kv) {
+                    const auto & cell = mask_kv_self.cells[n_active];
+                    if (cell.pos < 0 || cell.seq_id.empty()) {
+                        break;
+                    }
+                    if (cell.seq_id.size() == 1) {
+                        if (*cell.seq_id.begin() != seq0) break;
+                    } else if (!cell.has_seq_id(seq0)) {
+                        break;
+                    }
+                    ++n_active;
+                }
+                for (int64_t j = 0; j < n_tokens; ++j) {
+                    const llama_pos pos = batch.pos[j];
+                    int64_t lo = 0;
+                    int64_t hi = n_active;
+                    while (lo < hi) {
+                        const int64_t mid = lo + (hi - lo) / 2;
+                        if (mask_kv_self.cells[mid].pos <= pos) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    data_i32[j] = (int32_t) lo;
+                }
+                for (int64_t j = n_tokens; j < n_tokens_padded; ++j) {
+                    data_i32[j] = 0;
+                }
+            }
+
+            if (data || data_f16 || data_swa || data_swa_f16) {
             auto noalibi_f16 = [&mask_kv_self, &hparams, n_kv, n_swa_eff, data_f16, data_swa_f16] (int j, llama_pos pos, llama_seq_id seq_id, int first, int last) {
                 ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
                 ggml_half h_zero = ggml_fp32_to_fp16(0.f);
@@ -9471,7 +9675,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     fn(it);
                     for (auto& w : workers) w.join();
                 };
-                if (!hparams.use_alibi && cparams.flash_attn && data_f16 && !data_swa_f16) {
+                if (!hparams.use_alibi && cparams.flash_attn && (data_f16 || data_swa_f16)) {
                     std::vector<llama_seq_id> seqs;
                     std::vector<int32_t> tok_seq(n_tokens);
                     for (int j = 0; j < n_tokens; ++j) {
@@ -9503,9 +9707,26 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                         for (int j = ith*tpt; j < j1; ++j) {
                             const llama_pos pos = batch.pos[j];
                             const llama_pos * v = vis.data() + size_t(tok_seq[j])*n_kv;
-                            ggml_half * dst = data_f16 + int64_t(j)*n_kv;
-                            for (int64_t i = 0; i < n_kv; ++i) {
-                                dst[i] = v[i] > pos ? h_inf : h_zero;
+                            if (data_f16) {
+                                ggml_half * dst = data_f16 + int64_t(j)*n_kv;
+                                for (int64_t i = 0; i < n_kv; ++i) {
+                                    dst[i] = v[i] > pos ? h_inf : h_zero;
+                                }
+                            }
+                            if (data_swa_f16) {
+                                ggml_half * dst_swa = data_swa_f16 + int64_t(j)*n_kv;
+                                if (hparams.n_attn_chunk) {
+                                    const llama_pos pos_chunk_start = (pos / hparams.n_attn_chunk) * hparams.n_attn_chunk;
+                                    for (int64_t i = 0; i < n_kv; ++i) {
+                                        const llama_pos cp = v[i];
+                                        dst_swa[i] = (cp > pos || cp < pos_chunk_start || pos < pos_chunk_start) ? h_inf : h_zero;
+                                    }
+                                } else {
+                                    for (int64_t i = 0; i < n_kv; ++i) {
+                                        const llama_pos cp = v[i];
+                                        dst_swa[i] = (cp > pos || int64_t(pos) - int64_t(cp) >= int64_t(n_swa_eff)) ? h_inf : h_zero;
+                                    }
+                                }
                             }
                         }
                     };
@@ -9607,6 +9828,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             }
             }
+            } // end if (data || data_f16 || data_swa || data_swa_f16)
 #if IK_PRINT_TIMING == 2
             auto tim2 = ggml_time_us();
             printf("set_inputs(mask1): %d us\n", int(tim2-tim1));
