@@ -31,7 +31,7 @@ Unedited, **1× real-time** captures on a **single 10 GB NVIDIA RTX 3080** with 
 
 Matched 750-token greedy race comparing Stock `ik_llama.cpp` (`-cmoe`, `26.53 tok/s`, `28.7 s`) vs. ESE `v2.0.0` adding **one flag** (`--auto-vram`, **`128.49 tok/s`**, **`6.4 s`**, `96.0%` L1 hit, **`16 GB PC FIT`**) ([direct MP4](docs/media/ese_v2_stock_vs_ese_gemma4_4x_readme.mp4)):
 
-https://github.com/user-attachments/assets/ff072ec7-7868-45e9-b492-a9a4e093261f
+https://github.com/user-attachments/assets/583c019e-d31a-4eb2-8774-b027449a2877
 
 ### 2. 35B MoE @ 120K Context on 10 GB VRAM & `< 16 GB` RAM (`68.05 tok/s`, `520 MiB` KV, 100% NIAH)
 
@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/59adcf62-8aba-48e0-b163-fec8bb50d0d7
 
 Live 4-client simultaneous 8K shared-prefix burst on `Gemma-4-26B` monitored in ESE Studio 2.0 Mission Control (**`114.7 tok/s`** aggregate, **`1.35 GiB` KV saved**, `22,280` prefill tokens skipped, **`15.58 GiB` Peak RSS `16 GB PC FIT`**) ([direct MP4](docs/media/ese_v2_studio_mission_control_readme.mp4)):
 
-https://github.com/user-attachments/assets/583c019e-d31a-4eb2-8774-b027449a2877
+https://github.com/user-attachments/assets/ff072ec7-7868-45e9-b492-a9a4e093261f
 
 ---
 
