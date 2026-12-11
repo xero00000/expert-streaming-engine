@@ -10,7 +10,7 @@
 Expert Streaming Engine (ESE) is a local inference engine and desktop app built on `ik_llama.cpp` and `llama.cpp`. It puts your NVIDIA GPUs, system RAM, and NVMe SSD to work together through **GPU-Resident Zero-Sync MoE Expert Streaming & Double-Buffered GPU Prefill** (SLRU VRAM expert caching, zero-copy prefill→decode handoff, line-rate UVA miss gathering, and multi-token speculative decode inside CUDA Graphs), **ESE FlashKV Phase 6B** (compact Q8 sparse descriptors, 64-SM multi-block Top-K, live RAM/NVMe KV streaming, and 3-tier `io_uring` NVMe prefix caching), **universal speculative decoding**, and **ESE Studio**. CPU-only packages are available too.
 
 **[Start here →](docs/START_HERE.md)** ·
-[v1.0.0 Benchmarks](#measured-benchmarks-v100) ·
+[v1.4.0 Benchmarks](#measured-benchmarks-v140) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
 [Meet ESE Studio](#meet-ese-studio) ·
 [What can my PC run?](docs/WHAT_CAN_MY_PC_RUN.md) ·
@@ -28,31 +28,31 @@ Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM 
 
 | Capability | What it does | Headline result |
 | --- | --- | --- |
-| **GPU-Resident MoE Expert Streaming, LFU-SLRU & Post-Prefill VRAM Reclamation (v0.9.0–v1.0.0)** | Keeps dense layers + an adaptive GPU expert cache inside CUDA Graphs (`LFU-SLRU` + Shared-FFN overlap), reuses the slab for double-buffered GPU prefill, and reclaims idle prefill + FlashKV staging VRAM via `cudaMallocAsync` D2D resize (`+379–2,341 MiB`, 0 PCIe) + opt-in lookahead prefetch (`-cmoe --expert-vram-cache-mib N`). | **4.48× faster than Mainline `llama.cpp`** and **4.13× faster than Stock `ik_llama.cpp`** on `Gemma-4-26B` (`117.91` vs. `26.3` / `28.57` tok/s, matched `f16` KV); **2.59× faster than Mainline** on `Qwen4-35B-A3B` (`124.30` vs. `47.9` tok/s at `4K`; `104.44` tok/s at `120K`). |
+| **GPU-Resident MoE Expert Streaming, LFU-SLRU & Zero-Copy VMM Reclamation (v0.9.0–v1.4.0)** | Keeps dense layers + an adaptive GPU expert cache inside CUDA Graphs (`LFU-SLRU` + Shared-FFN overlap), reuses the slab for double-buffered GPU prefill, and reclaims idle prefill + FlashKV staging VRAM in-place via zero-copy `cuMemMap` CUDA VMM (`+379–2,341 MiB`, 0 PCIe) + tuned lookahead prefetch (`-cmoe --expert-vram-cache-mib N`). | **4.48× faster than Mainline `llama.cpp`** and **4.13× faster than Stock `ik_llama.cpp`** on `Gemma-4-26B` (`117.91` vs. `26.3` / `28.57` tok/s, matched `f16` KV); **2.59× faster than Mainline** on `Qwen4-35B-A3B` (`124.30` vs. `47.9` tok/s at `4K`; `104.44` tok/s at `120K`). |
 | **ESE FlashKV Phase 6B, Zero-Mask FlashAttention & Fused Tensor Core QSA (v0.8.0–v1.4.0)** | Compact Q8 sparse descriptors (`-48.4%` VRAM), 64-SM multi-block Top-K (`49.1×` faster resolve at 1M), native zero-mask implicit causal FlashAttention (`-94.8%` host compute RAM), incremental `kp_l` block-key cache (`-1.87 GiB` VRAM at 1M), fused Ampere Tensor Core `ggml_indexer_topk` + early-exit radix Top-K, and `O(1)` identity KV layout (`--flash-kv-stream --flash-kv-sparse`). | **1,007,088 tokens (1M, `-ub 512`) at 817.19–824.80 tok/s PP (`20.35–20.54 min`, `4.47×–4.51×` vs `v1.0`) and 48.18 tok/s TG** (and **509K at `1,016.47 tok/s` PP / `76.38 tok/s` TG**) on a single 10 GB RTX 3080 (`100%` NIAH), **100% 32K RULER** (`7/7`), **100% 32K LongBench** (`3/3`), **`<0.15%` PPL delta** (`1.9443` vs. `1.9415`), and up to **4.03× faster than All-VRAM KV**. |
 | **FlashKV Prefix Cache & NVMe Live Streaming** | 3-tier `io_uring O_DIRECT NOCOW` NVMe/RAM paged prefix cache (`--flash-kv-dir`) plus NVMe swap streaming (`--flash-kv-host-mib`) when KV exceeds system RAM, alongside `io_uring` Engram streaming (`--ngram-file`). | **8.7×–49.4× faster TTFT** (up to 1,680 MiB/s NVMe restore, 100% bit-exact); cuts KV VRAM **13.75×** and RAM **9.17×** with bit-exact parity. |
 | **Universal Optimizations & ESE Studio** | `--swa-compress` (7.5× smaller SWA KV), universal GPU greedy argmax, 2.3× model-universal speculative decoding, and a desktop app for Hugging Face discovery, local chat, and measured sweeps. | **+15% to +303%** over upstream `ik_llama.cpp` across Gemma-4, Qwen3.8, and Qwen4 architectures. |
 
 ---
 
-## Measured Benchmarks (v1.0.0)
+## Measured Benchmarks (v1.4.0)
 
-All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.8 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, 32K LongBench, and `120K` ablations are in the [Technical Paper](docs/paper/ese_paper.md) and [v1.0.0 release notes](docs/releases/v1.0.0.md). Historical release logs are in [v0.9.0](docs/releases/v0.9.0.md), [v0.8.0](docs/releases/v0.8.0.md), and [v0.7.0](docs/releases/v0.7.0.md).
+All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.8 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, 32K LongBench, and `120K` ablations are in the [Technical Paper](docs/paper/ese_paper.md) and [v1.0.0 release notes](docs/releases/v1.0.0.md); full `v1.4.0` long-context measurements are in [v1.4.0 release notes](docs/releases/v1.4.0.md).
 
 ### 1. Single 10 GB RTX 3080 — `Qwen4-35B-A3B` Complete 4K → 1M (1,007,088 Tokens)
 
-`CUDA_VISIBLE_DEVICES=2` only (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `14 GiB` weights + `11.5 GiB` streamed Engram table). Needle `EMERALD-9472-FALCON` buried at 50% prompt depth (up to **503,544 tokens deep** at 1M). All 60K–1M rows compare matched `-n 64` decode (`-n 128` at 4K; steady-state TG excludes the one-time `40–134 ms` post-prefill VRAM resize).
+`CUDA_VISIBLE_DEVICES=2` only (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `14 GiB` weights + `11.5 GiB` streamed Engram table). Needle `EMERALD-9472-FALCON` buried at 50% prompt depth (up to **503,544 tokens deep** at 1M). All 60K–1M rows compare matched `-n 64` decode (`-ub 512` in `v1.4.0`).
 
-| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v0.8.0 (TG / PP · TTFT) | **ESE v0.9.0 (TG / Steady · PP · TTFT)** | Expanded Slots / Hit | NIAH |
+| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v1.0.0 (TG · PP / TTFT) | **ESE v1.4.0 (TG · PP / TTFT)** | Expanded Slots / Hit | NIAH |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: |
-| **4K** (`-c 4096`, `-n 128`) | `f16` | *(OOM `-ngl 999`)* | 123.09 tok/s | **109.92** / **113.9 tok/s** | `5,197` (`92.5%` hit) | — |
-| **60K** (`59,368` / `-c 65536`) | `f16` | 40.39 tok/s | 98.38 / 992.48 (`59.8 s`) | **91.21** / **97.5** · **999.14 tok/s** (`59.4 s`) | `5,118` (`92.3%` hit) | **PASS** |
-| **120K** (`118,648` / `-c 131072`) | `f16` | 37.09 tok/s | 89.89 / 867.20 (`136.8 s`) | **82.09** / **87.2** · **807.09 tok/s** (`147.0 s`) *(94.74 @ `-n 256`)* | `4,874` (`90.5%` · `92.8%`) | **PASS** |
-| **250K** (`254,488` / `-c 262144`) | `f16` | **OOM** (`f16`) | — *(65.61 @ `q4_0`)* | **64.06** / **70.3** · **615.09 tok/s** (`6.9 min`) *(66.72 / 682.22 @ `q4_0`)* | `4,766` (`88.3%` · `36,444×` KV) | **PASS** |
-| **509K** (`508,888` / `-c 524288`) | `q4_0` | 27.75 tok/s | 56.00 / 422.20 (`20.1 min`) | **44.53** / **47.0** · **407.96 tok/s** (`20.8 min`) *(**v1.4.0: `76.38 TG` · `1,016.47 PP` / `8.34 min`**)* | `4,141` (`83.1%` · v1.4 `4,894 / 90.7%`) | **PASS** |
-| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | **OOM** (`q4_0`) | 32.34 / 180.53 (`93.0 min`) | **26.16** / **27.7** · **182.88 tok/s** (`91.8 min`) *(**v1.4.0 `-ub 512`: `48.18 TG` · `817.19 PP` / `20.54 min`**)* | `2,710` (`77.3%` · v1.4 `4,250 / 88.7%`) | **PASS** |
+| **4K** (`-c 4096`, `-n 128`) | `f16` | *(OOM `-ngl 999`)* | `109.92` / `113.9` steady (`v1.0`) | **`111.03 tok/s`** *(non-sparse `q4_0` stream: `73.47 TG` · `913.89 PP`)* | `5,197` (`92.5%` hit) | — |
+| **60K** (`59,368` / `-c 65536`) | `q4_0` | `40.39 tok/s` (`f16`) | `91.21 TG` · `999.14 PP` (`f16`) | **`95.75 tok/s TG` · `1,028.11 tok/s PP` (`57.7 s`)** | `3,627` (`85.4%` hit, `108 MiB` KV) | **PASS** |
+| **120K** (`118,648` / `-c 131072`) | `q4_0` | `37.09 tok/s` (`f16`) | `82.09 TG` · `807.09 PP` (`f16`) | **`89.49 tok/s TG` · `1,022.30 tok/s PP` (`116.1 s`)** | `3,627` (`84.9%` hit, `148 MiB` KV) | **PASS** |
+| **250K** (`254,488` / `-c 262144`) | `q4_0` | **OOM** (`f16`) | `66.72 TG` · `682.22 PP` (`6.2 min`) | **`84.78 tok/s TG` · `1,003.65 tok/s PP` (`253.6 s`)** | `3,627` (`85.8%` hit, `228 MiB` KV) | **PASS** |
+| **509K** (`508,888` / `-c 524288`) | `q4_0` | `27.75 tok/s` | `44.53 TG` · `407.96 PP` (`20.8 min`) | **`76.38 tok/s TG` · `1,016.47 tok/s PP` (`8.34 min`)** | **`4,894`** (`90.7%` hit, `388 MiB` KV) | **PASS** |
+| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | **OOM** (`q4_0`) | `26.16 TG` · `182.88 PP` (`91.8 min`) | **`48.18 tok/s TG` · `817.19–824.80 tok/s PP` (`20.35–20.54 min`)** | **`4,250`** (`88.7%` hit, `708 MiB` KV) | **PASS** |
 
-*On the same single 10 GB RTX 3080, 32K **RULER** (`MK-NIAH`, `MQ-NIAH`, `VT-4hop`, `AGG-Freq`) scores **100.0% (7/7)** on both Dense `f16` and ESE FlashKV Phase 6B Sparse `f16` (**90.1 tok/s** vs `63.6 tok/s`), and **`Gemma-4-26B-A4B IQ4_XS`** (`f16` KV) reaches **96.60 tok/s** (`100.2` steady) at 4K and **82.05 tok/s** (`-n 64`, `94.7%` zero-stall lookahead hit) / **88.24 tok/s** (`-n 256`, `92.1%` hit) at **120K** (**NIAH PASS**).*
+*On the same single 10 GB RTX 3080, 32K **RULER** (`MK-NIAH`, `MQ-NIAH`, `VT-4hop`, `AGG-Freq`) scores **100.0% (7/7)** on both Dense `f16` and ESE FlashKV Phase 6B Sparse `f16` (**90.1 tok/s** vs `63.6 tok/s`), and **`Gemma-4-26B-A4B IQ4_XS`** (`f16` KV) reaches **109.12 tok/s** at 4K and **84.45–88.24 tok/s TG / 861.02 tok/s PP** (`91.7–92.1%` hit, `7.01 MiB` `CUDA_Host`) at **120K** (**NIAH PASS**).*
 
 ### 2. Multi-GPU Head-to-Head — FlashKV Phase 6 Sparse vs All-VRAM vs Host-KV (`-nkvo`) vs Stock `ik_llama.cpp`
 

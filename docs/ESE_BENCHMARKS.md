@@ -4,7 +4,7 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ---
 
-## 1. Current Flagship Benchmarks (v1.3.0)
+## 1. Current Flagship Benchmarks (v1.4.0)
 
 > **New in `v1.4.0`:** Incremental `kp_l` + `kr_tail_l` block-key cache (`-1.87 GiB` VRAM at 1M, flat `521.5 MiB` compute VRAM), fused Ampere Tensor Core `ggml_indexer_topk` QSA + early-exit radix Top-K, and an `O(1)` incremental identity KV layout fast path — sustaining **flat `>1,000 tok/s` prefill from 60K through 509K** (`1,016.47 tok/s` / `8.34 min` PP and **`76.38 tok/s` TG** at 509K) and cutting **1M (`1,007,088` tok, `-ub 512`) prefill to `20.35–20.54 min` (`817.19–824.80 tok/s`, `4.47×–4.51×` vs `v1.0`)** while lifting **1M decode `+64.5%` to `48.18 tok/s`** (`4,250` slots / `88.7%` hit) on a single 10 GB RTX 3080. See **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
 
@@ -18,16 +18,15 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`-streamed Engram table; 40 layers, 256 experts, top-8 active). Needle `EMERALD-9472-FALCON` placed at 50% prompt depth (up to **503,544 tokens deep** at 1M). For comparison, 3-GPU 26 GB All-VRAM runs 4K at **119.58 tok/s**. All 60K–1M rows match `-n 64` decode (`-n 128` at 4K; steady-state TG excludes the one-time `40–134 ms` post-prefill VRAM resize).
 
-| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v0.8.0 (TG / PP · TTFT) | **ESE v0.9.0 (TG / Steady · PP · TTFT)** | Expanded Slots / Hit | FlashKV Red. | NIAH |
+| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v1.0.0 (TG · PP / TTFT) | **ESE v1.4.0 (TG · PP / TTFT)** | Expanded Slots / Hit | FlashKV Red. | NIAH |
 | --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **4K** (`-c 4096`, `-n 128`) | `f16` | OOM (`-ngl 999`) | 123.09 tok/s | **109.92** / **113.9 tok/s** | 5,197 / 92.5% | Resident | — |
-| **60K** (`59,368` / `-c 65536`) | `f16` | 40.39 tok/s | 98.38 / 992.48 (`59.8 s`) | **91.21** / **97.5** · **999.14 tok/s** (`59.4 s`) | 5,118 / 92.3% | 11,580× | **PASS** |
-| **60K** (`59,368` / `-c 65536`, `-ub 1024`) | `q4_0` | — | 104.42 / 1,426.17 (`41.6 s`) | **87.94** / **94.9** · **1,476.27 tok/s** (`40.2 s`) | 5,159 / 90.9% | 15,491× | **PASS** |
-| **120K** (`118,648` / `-c 131072`) | `f16` | 37.09 tok/s | 89.89 / 867.20 (`136.8 s`) | **82.09** / **87.2** · **807.09 tok/s** (`147.0 s`) *(94.74 @ `-n 256`)* | 4,874 / 90.5% *(92.8%)* | 19,554× | **PASS** |
-| **250K** (`254,488` / `-c 262144`) | `f16` | OOM (`f16`) | — | **64.06** / **70.3** · **615.09 tok/s** (`6.9 min`) | 4,766 / 88.3% | 36,444× | **PASS** |
-| **250K** (`254,488` / `-c 262144`) | `q4_0` | — | 65.61 / 659.05 (`6.4 min`) | **66.72** / **70.7** · **682.22 tok/s** (`6.2 min`) | 4,860 / 89.7% | 30,648× | **PASS** |
-| **509K** (`508,888` / `-c 524288`) | `q4_0` | 27.75 tok/s | 56.00 / 422.20 (`20.1 min`) | **44.53** / **47.0** · **407.96 tok/s** (`20.8 min`) *(**v1.4.0: `76.38 TG` · `1,016.47 PP` / `8.34 min`**)* | 4,141 / 83.1% *(v1.4: `4,894 / 90.7%`)* | 82,127× | **PASS** |
-| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | OOM (`q4_0`) | 32.34 / 180.53 (`93.0 min`, `-ub 256`) | **26.16** / **27.7** · **182.88 tok/s** (`91.8 min`) *(**v1.4.0 `-ub 512`: `48.18 TG` · `817.19 PP` / `20.54 min`**)* | 2,710 / 77.3% *(v1.4: `4,250 / 88.7%`)* | **105,467×** | **PASS** |
+| **4K** (`-c 4096`, `-n 128`) | `f16` | OOM (`-ngl 999`) | 109.92 / 113.9 steady | **111.03 tok/s** *(non-sparse `q4_0` stream: `73.47 TG` · `913.89 PP`)* | 5,197 / 92.5% | Resident | — |
+| **60K** (`59,368` / `-c 65536`) | `q4_0` | 40.39 tok/s (`f16`) | 91.21 TG · 999.14 PP (`f16`) | **95.75 TG · 1,028.11 tok/s PP** (`57.7 s`) | 3,627 / 85.4% (`108 MiB` KV) | 12,995× | **PASS** |
+| **60K** (`59,368` / `-c 65536`, `-ub 1024`) | `q4_0` | — | 87.94 TG · 1,476.27 PP (`40.2 s`) | *(v1.0 `-ub 1024` reference)* | 5,159 / 90.9% | 15,491× | **PASS** |
+| **120K** (`118,648` / `-c 131072`) | `q4_0` | 37.09 tok/s (`f16`) | 82.09 TG · 807.09 PP (`f16`) | **89.49 TG · 1,022.30 tok/s PP** (`116.1 s`) | 3,627 / 84.9% (`148 MiB` KV) | 52,509× | **PASS** |
+| **250K** (`254,488` / `-c 262144`) | `q4_0` | OOM (`f16`) | 66.72 TG · 682.22 PP (`6.2 min`) | **84.78 TG · 1,003.65 tok/s PP** (`253.6 s`) | 3,627 / 85.8% (`228 MiB` KV) | 29,390× | **PASS** |
+| **509K** (`508,888` / `-c 524288`, `-ub 512`) | `q4_0` | 27.75 tok/s | 44.53 TG · 407.96 PP (`20.8 min`) | **76.38 TG · 1,016.47 tok/s PP** (`8.34 min`) | **4,894 / 90.7%** (`388 MiB` KV) | 63,819× | **PASS** |
+| **1M** (`1,007,088` / `-c 1048576`, `-ub 512`) | `q4_0` | OOM (`q4_0`) | 26.16 TG · 182.88 PP (`91.8 min`) | **48.18 TG · 817.19–824.80 tok/s PP** (`20.35–20.54 min`) | **4,250 / 88.7%** (`708 MiB` KV) | **101,421×** | **PASS** |
 
 ### 32K RULER Long-Context Quality Validation (`Qwen4-35B-A3B`, Single RTX 3080)
 
@@ -38,13 +37,14 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 | **ESE FlashKV Phase 6B Sparse `f16`** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,065.1 tok/s | **90.1 tok/s** |
 | **ESE FlashKV Phase 6B Sparse `q4_0`** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,078.9 tok/s | **84.3 tok/s** |
 
-### Single 10 GB RTX 3080 — `Gemma-4-26B` & Speculative Decode (v0.9.0)
+### Single 10 GB RTX 3080 — `Gemma-4-26B` & Speculative Decode (v0.9.0–v1.4.0)
 
 | Workload | Config | Result | Notes |
 | --- | --- | ---: | --- |
 | `Gemma-4-26B-A4B IQ4_XS` (`4K`) | `f16` KV, `--expert-vram-cache-mib 9000` | **96.60 tok/s** (`100.2` steady) | `+1,090.7 MiB` reclaimed (`1,323 → 1,678` slots, `90.9%` hit) |
 | `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 64`) | `120,931` tok, `f16` KV, `--swa-compress --flash-kv-sparse` | **76.80 tok/s** (`82.9` steady) | `+1,416.3 MiB` reclaimed (`1,322 → 1,783` slots, `89.9%` hit, **NIAH PASS**) |
 | `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 64`, Lookahead) | Same + `ESE_EXPERT_GPU_LOOKAHEAD=1` (`K=8, MAX=1`) | **82.05 tok/s** (`779.51` PP) | **`94.7%` zero-stall hit** (`90.5%` raw, `1,854` slots, **NIAH PASS**) |
+| `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 64`, `v1.4.0`) | `120,923` tok, `f16` KV, `--swa-compress --flash-kv-sparse` | **84.45 tok/s TG / 861.02 tok/s PP** | `+1,268.0 MiB` VMM reclaim (`1,486 → 1,904` slots, `91.7%` hit, `7.01 MiB` host compute, **NIAH PASS**) |
 | `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 256`) | `120,931` tok, `f16` KV, `--swa-compress --flash-kv-sparse` | **88.24 tok/s TG / 787.77 PP** | `1,329 → 1,864` slots (`92.1%` hit), `99.9%` FlashKV hit, **NIAH PASS** |
 | `Qwen4-35B-A3B` Speculative (`4K`, v0.8.0) | `--spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4` | **225.15 tok/s** (`4.44 ms/tok`) | Multi-token GPU expert cache inside CUDA Graphs (`90.9%` hit) |
 | `Gemma-4-26B-A4B Q8_0` (`26.4 GiB`, v0.8.0) | Double-buffered GPU-streamed prefill | **646.94 tok/s PP** (`21.24 GB/s`) | `1.63×` CPU MoE prefill |
@@ -64,7 +64,7 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 
 *\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
+Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
 ---
 
