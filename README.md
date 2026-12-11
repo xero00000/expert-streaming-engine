@@ -27,11 +27,23 @@ Expert Streaming Engine (ESE) is a local inference engine and desktop app built 
 
 Unedited, **1× real-time** captures on a **single 10 GB NVIDIA RTX 3080** with live wall-clock stopwatches (`00:00.00`), GPU VRAM, and Peak Host RSS (`VmHWM`) telemetry:
 
-| Demo (1× Real-Time, `< 5 MB` H.264 MP4) | What It Shows | Measured Result |
-| --- | --- | --- |
-| **[Stock vs. ESE v2.0.0 — Gemma-4-26B on 10 GB VRAM](docs/media/ese_v2_stock_vs_ese_gemma4_4x_readme.mp4)** | Matched 750-token greedy race: Stock `ik_llama.cpp` (`-cmoe`) vs. ESE `v2.0.0` adding **one flag** (`--auto-vram`). | **`128.49` vs. `26.53 tok/s` (`4.84×` faster)** · `6.4 s` vs. `28.7 s` · `13.25 GiB` Peak RSS (**`16 GB PC FIT`**) |
-| **[35B MoE @ 120K Context on 10 GB VRAM & `< 16 GB` RAM](docs/media/ese_v2_120k_16gbpc_turbokv_readme.mp4)** | `Qwen4-35B-A3B` (`25.5 GiB` + Engram) at 120K `turbo3_tcq` (`520 MiB` KV), streaming 1,100 tokens live with NIAH needle verification. | **`68.05 tok/s`** (`1,100` tok in `16.8 s`) · `8.75 GiB` VRAM · **`15.07 GiB` Peak RSS** · **100% NIAH (`COBALT-8419-ORION`)** |
-| **[ESE Studio 2.0 Mission Control HUD (`-np 4` Radix CoW)](docs/media/ese_v2_studio_mission_control_readme.mp4)** | Live 4-client simultaneous 8K shared-prefix burst on `Gemma-4-26B` monitored in ESE Studio 2.0 Mission Control. | **`114.7 tok/s`** aggregate · **`1.35 GiB` KV saved zero-copy** (`22,280` prefill tok skipped) · **`15.58 GiB` Peak RSS (`16 GB PC FIT`)** |
+### 1. Stock vs. ESE v2.0.0 — `Gemma-4-26B` on 10 GB VRAM (**`4.84×` Faster**, `13.25 GiB` Peak RSS)
+
+Matched 750-token greedy race comparing Stock `ik_llama.cpp` (`-cmoe`, `26.53 tok/s`, `28.7 s`) vs. ESE `v2.0.0` adding **one flag** (`--auto-vram`, **`128.49 tok/s`**, **`6.4 s`**, `96.0%` L1 hit, **`16 GB PC FIT`**) ([direct MP4](docs/media/ese_v2_stock_vs_ese_gemma4_4x_readme.mp4)):
+
+https://github.com/user-attachments/assets/ff072ec7-7868-45e9-b492-a9a4e093261f
+
+### 2. 35B MoE @ 120K Context on 10 GB VRAM & `< 16 GB` RAM (`68.05 tok/s`, `520 MiB` KV, 100% NIAH)
+
+`Qwen4-35B-A3B` (`25.5 GiB` + Engram) at 120K `turbo3_tcq` (`520 MiB` KV), streaming **1,100 tokens in `16.8 s` (`68.05 tok/s`)** at `8.75 GiB` VRAM and **`15.07 GiB` Peak Host RSS** with exact needle recall (`COBALT-8419-ORION`) ([direct MP4](docs/media/ese_v2_120k_16gbpc_turbokv_readme.mp4)):
+
+https://github.com/user-attachments/assets/59adcf62-8aba-48e0-b163-fec8bb50d0d7
+
+### 3. ESE Studio 2.0 Mission Control HUD (`-np 4` Radix CoW `114.7 tok/s`, `1.35 GiB` Saved Zero-Copy)
+
+Live 4-client simultaneous 8K shared-prefix burst on `Gemma-4-26B` monitored in ESE Studio 2.0 Mission Control (**`114.7 tok/s`** aggregate, **`1.35 GiB` KV saved**, `22,280` prefill tokens skipped, **`15.58 GiB` Peak RSS `16 GB PC FIT`**) ([direct MP4](docs/media/ese_v2_studio_mission_control_readme.mp4)):
+
+https://github.com/user-attachments/assets/583c019e-d31a-4eb2-8774-b027449a2877
 
 ---
 
