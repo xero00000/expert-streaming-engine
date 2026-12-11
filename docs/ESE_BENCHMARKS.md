@@ -4,9 +4,9 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ---
 
-## 1. Current Flagship Benchmarks (v1.7.0)
+## 1. Current Flagship Benchmarks (v1.8.0)
 
-> **New in `v1.7.0`:** Linear-time Suffix Automaton (`SAM`) speculative decoding with batched FlashKV Sparse verification & surgical warm-tail rollback (**`282.62 tok/s`** at 4K, **`175.19 tok/s`** at 60K / **`4.34×`** vs stock `ik_llama`, **`108.08 tok/s`** at 120K, 100% NIAH PASS), concurrent async `io_uring SQPOLL` + NVMe Sparse Top-K (**`8.02×` faster 100%-SSD 60K decode on `Qwen4-35B` `5.44 -> 43.65 tok/s`**, beating stock RAM/VRAM `40.39` from NVMe; **`5.11×` on `Gemma-4-26B` `4.27 -> 21.80 tok/s`**), auto-adaptive confidence-gated expert lookahead (**`+7.6%`** on constrained `1500 MiB` `Gemma-4`, `86.1%` precision, `0 ns` overhead on high-coverage caches), and hybrid Tensor-Core `TurboKV` prefill (**`63.61 TFLOP/s`**, `1.22×–1.48×` faster via zero-WHT rotated-domain unpack + `134×` less scratch above 128 MiB via zero-scratch PTX `mma.sync`) alongside portable CUDA 12.4+/13.x Graph conditional miss-skip (`sm_90+` default, `ESE_GRAPH_CONDITIONAL=1` opt-in on `sm_8x`). See **[`v1.7.0` release notes](releases/v1.7.0.md)**, **[`v1.6.0` release notes](releases/v1.6.0.md)**, **[`v1.5.0` release notes](releases/v1.5.0.md)**, **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
+> **New in `v1.8.0`:** **Heterogeneous Multi-GPU PCIe Bandwidth-Aware Layer Split & Cross-GPU P2P Overflow Pool** (`Gemma-4-26B Q8_0` `27 GiB`: **`6.98×` PP / `3.51×` TG** on `1,2` `40.78 -> 284.73 PP` / `19.82 -> 69.53 TG`, **`3.45×` PP / `1.54×` TG** on `0,2` `142.55 -> 491.25 PP` / `45.56 -> 70.05 TG`, **`3.94×` PP / `+12.2%` TG** on `0,1,2` `69.14 -> 272.09 PP` / `63.76 -> 71.55 TG`, with `100%` slow-GPU residency; `1.77×–3.61×` PP on constrained-cap `Qwen4-35B`), **Batched `io_uring` DeepSeek-V4.1 Engram Sidecar** (`128`-entry `COOP_TASKRUN` + `FIXED_FILE`, **`1.78×–3.12×`** faster cold-NVMe reads up to `165.7K rows/s`), and **Non-Blocking Background Server Prefix-Cache Saves** (**`1.51×–3.19×`** lower main-thread stall on real NVMe `O_DIRECT` + `io_uring`, `0.038–0.174 ms` in-flight dedup) — bundled together with the Windows MSVC `sqpoll_active` fix and all `v1.7.0` subsystems (`SAM` speculative decoding **`282.62 tok/s`** at 4K / **`175.19 tok/s`** at 60K, **`8.02×`** NVMe Sparse Top-K `SQPOLL`, auto-adaptive confidence-gated lookahead, and **`63.61 TFLOP/s`** hybrid Tensor-Core `TurboKV` prefill). See **[`v1.8.0` release notes](releases/v1.8.0.md)**, **[`v1.7.0` release notes](releases/v1.7.0.md)**, **[`v1.6.0` release notes](releases/v1.6.0.md)**, **[`v1.5.0` release notes](releases/v1.5.0.md)**, **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
 
 ### Reference Test Rig
 - **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
@@ -67,6 +67,16 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 | `Qwen4-35B-A3B` Speculative (`4K`, v0.8.0) | `--spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4` | **225.15 tok/s** (`4.44 ms/tok`) | Multi-token GPU expert cache inside CUDA Graphs (`90.9%` hit) |
 | `Gemma-4-26B-A4B Q8_0` (`26.4 GiB`, v0.8.0) | Double-buffered GPU-streamed prefill | **646.94 tok/s PP** (`21.24 GB/s`) | `1.63×` CPU MoE prefill |
 
+### Heterogeneous Multi-GPU PCIe Bandwidth-Aware Expert Streaming (`v1.8.0`, `Gemma-4-26B Q8_0` `~27 GiB`)
+
+Uncapped full-VRAM `--expert-vram-cache-mib 9000` (`-c 8192 -n 64 -ngl 99 -cmoe -fa 1 -ctk q4_0 -ctv q4_0`):
+
+| Multi-GPU Configuration | Blind VRAM Split (`OFF`) | **ESE `v1.8.0` Heterogeneous Split (`ON`)** | PP Speedup | TG Speedup | Slow-GPU Residency |
+| --- | --- | --- | ---: | ---: | --- |
+| **3-GPU `0,1,2`** (`2.84 + 0.75 + 21.36 GB/s`) | `69.14 PP` · `63.76 TG` | **`272.09 PP` · `71.55 TG`** | **`3.94×`** | **`+12.2%`** | `6/6` + `6/6` (`0` slow misses) |
+| **2-GPU `0,2`** (`2.83 + 21.59 GB/s`) | `142.55 PP` · `45.56 TG` | **`491.25 PP` · `70.05 TG`** | **`3.45×`** | **`1.54×` (`+53.8%`)** | `6/6` + auto lookahead (`75.3%` prec) |
+| **2-GPU `1,2`** (`0.75 + 21.36 GB/s`) | `40.78 PP` · `19.82 TG` | **`284.73 PP` · `69.53 TG`** | **`6.98×`** | **`3.51×` (`+250.8%`)** | `6/6` + auto lookahead (`69.2%` prec) |
+
 ### Multi-GPU Head-to-Head — FlashKV Phase 6 Sparse vs All-VRAM vs Host-KV (`-nkvo`) vs Stock `ik_llama.cpp`
 
 | Model & Prompt Context | Stock `ik_llama` All-VRAM | Stock / ESE `-nkvo` | ESE All-VRAM | **ESE Phase 6 Sparse** | Speedup | NIAH |
@@ -82,7 +92,7 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 
 *\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.7.0](releases/v1.7.0.md), [v1.6.0](releases/v1.6.0.md), [v1.5.0](releases/v1.5.0.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
+Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.8.0](releases/v1.8.0.md), [v1.7.0](releases/v1.7.0.md), [v1.6.0](releases/v1.6.0.md), [v1.5.0](releases/v1.5.0.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
 ---
 

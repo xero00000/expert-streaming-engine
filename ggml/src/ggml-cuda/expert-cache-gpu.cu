@@ -70,37 +70,48 @@ static __device__ __forceinline__ void ese_set_graph_conditional(ese_cond_handle
 #endif
 }
 
-static bool ese_cuda_graph_conditional_enabled() {
+static bool ese_cuda_graph_conditional_enabled(int device) {
 #if ESE_CUDA_GRAPH_CONDITIONAL
-    static const bool enabled = []() {
-        const char * dis = std::getenv("ESE_DISABLE_GRAPH_CONDITIONAL");
-        if (dis != nullptr && std::strcmp(dis, "1") == 0) {
-            return false;
-        }
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    static std::atomic<int8_t> cached[GGML_CUDA_MAX_DEVICES];
+    const int8_t cur = cached[device].load(std::memory_order_relaxed);
+    if (cur != 0) {
+        return cur > 0;
+    }
+    bool en_dev = false;
+    const char * dis = std::getenv("ESE_DISABLE_GRAPH_CONDITIONAL");
+    if (dis == nullptr || std::strcmp(dis, "1") != 0) {
         int driver_ver = 0;
-        if (cudaDriverGetVersion(&driver_ver) != cudaSuccess || driver_ver < 12040) {
-            return false;
+        if (cudaDriverGetVersion(&driver_ver) == cudaSuccess && driver_ver >= 12040) {
+            const char * en = std::getenv("ESE_GRAPH_CONDITIONAL");
+            if (en != nullptr) {
+                en_dev = (std::strcmp(en, "1") == 0);
+            } else {
+                // On Ampere/Ada (sm_80..89), CUDA Graph conditional sub-graph launch adds ~6-8 us
+                // of GPU Front-End dispatch latency, which exceeds our ~1.2 us flat early-exit gather
+                // kernel on aux_stream. Default ON for Hopper/Blackwell (sm_90+) and opt-in on sm_8x.
+                const auto & info = ggml_cuda_info();
+                if (device < info.device_count) {
+                    const int cc = info.devices[device].cc;
+                    en_dev = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900;
+                }
+            }
         }
-        const char * en = std::getenv("ESE_GRAPH_CONDITIONAL");
-        if (en != nullptr) {
-            return std::strcmp(en, "1") == 0;
-        }
-        // On Ampere/Ada (sm_80..89), CUDA Graph conditional sub-graph launch adds ~6-8 us
-        // of GPU Front-End dispatch latency, which exceeds our ~1.2 us flat early-exit gather
-        // kernel on aux_stream. Default ON for Hopper/Blackwell (sm_90+) and opt-in on sm_8x.
-        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900;
-    }();
-    return enabled;
+    }
+    cached[device].store(en_dev ? int8_t(1) : int8_t(-1), std::memory_order_relaxed);
+    return en_dev;
 #else
+    (void) device;
     return false;
 #endif
 }
 
-static ese_cond_capture ese_try_create_stream_cond_handle(cudaStream_t stream) {
+static ese_cond_capture ese_try_create_stream_cond_handle(cudaStream_t stream, int device) {
     ese_cond_capture out;
 #if ESE_CUDA_GRAPH_CONDITIONAL
-    if (!ese_cuda_graph_conditional_enabled()) {
+    if (!ese_cuda_graph_conditional_enabled(device)) {
         return out;
     }
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -130,6 +141,7 @@ static ese_cond_capture ese_try_create_stream_cond_handle(cudaStream_t stream) {
     out.graph  = reinterpret_cast<void *>(cap_graph);
 #else
     (void) stream;
+    (void) device;
 #endif
     return out;
 }
@@ -228,7 +240,7 @@ namespace {
 constexpr uint32_t k_resolve_threads = WARP_SIZE; // 1 warp = 32 threads, zero __syncthreads()!
 constexpr uint32_t k_gather_blocks   = 64u;
 constexpr uint32_t k_gather_threads  = 256u;
-constexpr uint32_t k_stats_len       = 14u;
+constexpr uint32_t k_stats_len       = 16u;
 constexpr int32_t  k_max_pred_k      = 32;
 
 static bool is_lfu_slru_enabled() {
@@ -383,8 +395,16 @@ struct gpu_expert_layer_state {
     int32_t  * d_prefill_e2local = nullptr; // [n_expert] local slot within chunk
     int32_t  * d_prefill_slot_e  = nullptr; // [n_slots]  logical expert per VRAM slot for instant adopt
     // [0]=steps, [1]=hits, [2]=misses, [3]=evictions, [4]=miss_bytes, [5]=seeded_experts,
-    // [6]=pf_issued, [7]=pf_hits, [8]=pf_bytes, [9]=probe_misses, [10..13]=probe_hit_k{8,12,16,24}
+    // [6]=pf_issued, [7]=pf_hits, [8]=pf_bytes, [9]=probe_misses, [10..13]=probe_hit_k{8,12,16,24},
+    // [14]=p2p_hits, [15]=p2p_bytes
     unsigned long long * d_stats = nullptr; // [k_stats_len]
+
+    // Optional Cross-GPU P2P overflow pool (NVLink / PCIe-P2P VRAM-to-VRAM miss gather)
+    int32_t              peer_device = -1;
+    uint32_t             peer_n_slots = 0;
+    void               * peer_vram_data[GGML_GPU_EXPERT_MAX_COMPONENTS] = { nullptr, nullptr, nullptr };
+    int32_t            * d_peer_expert_to_slot = nullptr; // [n_expert] on st.desc.device, -1 = not on peer
+    std::vector<int32_t> h_peer_expert_to_slot;           // host mirror for prefill/bounce P2P copies
 };
 
 static size_t query_os_page_size() {
@@ -1985,6 +2005,7 @@ __global__ void gpu_expert_seed_from_freq_kernel(
 
 struct gather_component_args {
     const uint8_t * host_base;
+    const uint8_t * peer_base;
     uint8_t       * vram_base;
     size_t          slice_bytes;
 };
@@ -2036,6 +2057,9 @@ __global__ void gpu_expert_gather_misses_uva_kernel(
         const int32_t * __restrict__ d_n_misses,
         const int32_t * __restrict__ d_miss_expert,
         const int32_t * __restrict__ d_miss_slot,
+        const int32_t * __restrict__ d_peer_expert_to_slot,
+        unsigned long long * __restrict__ d_stats,
+        uint64_t expert_total_bytes,
         uint32_t n_components,
         gather_component_args comp0,
         gather_component_args comp1,
@@ -2051,11 +2075,19 @@ __global__ void gpu_expert_gather_misses_uva_kernel(
     const gather_component_args comps[GGML_GPU_EXPERT_MAX_COMPONENTS] = { comp0, comp1, comp2 };
 
     for (int32_t m = 0; m < n_misses; ++m) {
-        const size_t src_e = (size_t) d_miss_expert[m];
-        const size_t dst_s = (size_t) d_miss_slot[m];
+        const size_t  src_e    = (size_t) d_miss_expert[m];
+        const size_t  dst_s    = (size_t) d_miss_slot[m];
+        const int32_t peer_s   = (d_peer_expert_to_slot != nullptr) ? d_peer_expert_to_slot[src_e] : -1;
+        const bool    use_peer = (peer_s >= 0 && comps[0].peer_base != nullptr);
+        if (use_peer && gtid == 0 && d_stats != nullptr) {
+            d_stats[14] += 1ULL;
+            d_stats[15] += (unsigned long long) expert_total_bytes;
+        }
         for (uint32_t c = 0; c < n_components; ++c) {
             const size_t sb = comps[c].slice_bytes;
-            const uint8_t * src = comps[c].host_base + src_e * sb;
+            const uint8_t * src = use_peer
+                ? (comps[c].peer_base + (size_t) peer_s * sb)
+                : (comps[c].host_base + src_e * sb);
             uint8_t       * dst = comps[c].vram_base + dst_s * sb;
             copy_slice_cooperative(dst, src, sb, gtid, gstride);
         }
@@ -2136,6 +2168,13 @@ static void free_layer_device_state(gpu_expert_layer_state & st) {
     safe_free(st.d_prefill_e2local);
     safe_free(st.d_prefill_slot_e);
     safe_free(st.d_stats);
+    safe_free(st.d_peer_expert_to_slot);
+    st.peer_device  = -1;
+    st.peer_n_slots = 0;
+    for (uint32_t c = 0; c < GGML_GPU_EXPERT_MAX_COMPONENTS; ++c) {
+        st.peer_vram_data[c] = nullptr;
+    }
+    st.h_peer_expert_to_slot.clear();
 }
 
 struct bounce_copy_task {
@@ -2277,12 +2316,16 @@ struct ggml_cuda_gpu_expert_cache {
     uint32_t                            policy            = GGML_GPU_EXPERT_POLICY_LRU;
 
     // 3-tier Over-RAM Bounce-Buffer streaming state (used when model experts exceed host RAM).
+    // Events are tracked per CUDA device so multi-GPU Over-RAM streaming never records a cross-device event!
     bool                              uva_mode            = true;
     uint8_t                         * h_bounce_buf[2]     = { nullptr, nullptr };
     size_t                            bounce_half_bytes   = 0;
-    cudaEvent_t                       ev_bounce_h2d[2]    = { nullptr, nullptr };
-    bool                              bounce_in_flight[2] = { false, false };
+    cudaEvent_t                       ev_bounce_h2d[GGML_CUDA_MAX_DEVICES][2]    = {};
+    bool                              bounce_in_flight[GGML_CUDA_MAX_DEVICES][2] = {};
+    int                               bounce_owner_dev[2] = { -1, -1 };
     int                               bounce_cur          = 0;
+    uint64_t                          host_p2p_hits       = 0;
+    uint64_t                          host_p2p_bytes      = 0;
     int32_t                         * h_bounce_meta       = nullptr; // [1 + 2 * GGML_GPU_EXPERT_MAX_EXPERTS]
     int32_t                         * h_prefill_bounds    = nullptr; // [GGML_GPU_EXPERT_MAX_EXPERTS + 1]
     std::unique_ptr<bounce_copy_pool> bounce_pool;
@@ -2296,8 +2339,26 @@ bool ggml_cuda_gpu_expert_cache_is_graph_safe(
 
 namespace {
 
-// Execute miss gather either via zero-sync UVA kernel (when all host experts are pinned)
-// or via double-buffered pinned bounce staging (3-tier Over-RAM mode: VRAM <-> OS page cache / disk).
+static void ensure_bounce_half_idle(ggml_cuda_gpu_expert_cache * cache, int half, int cur_dev) {
+    const int prev_dev = cache->bounce_owner_dev[half];
+    if (prev_dev >= 0 && prev_dev < GGML_CUDA_MAX_DEVICES && cache->bounce_in_flight[prev_dev][half]) {
+        if (prev_dev != cur_dev) {
+            ggml_cuda_set_device(prev_dev);
+        }
+        CUDA_CHECK(cudaEventSynchronize(cache->ev_bounce_h2d[prev_dev][half]));
+        cache->bounce_in_flight[prev_dev][half] = false;
+        cache->bounce_owner_dev[half] = -1;
+        if (prev_dev != cur_dev) {
+            ggml_cuda_set_device(cur_dev);
+        }
+    }
+    if (cur_dev >= 0 && cur_dev < GGML_CUDA_MAX_DEVICES && cache->ev_bounce_h2d[cur_dev][half] == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cache->ev_bounce_h2d[cur_dev][half], cudaEventDisableTiming));
+    }
+}
+
+// Execute miss gather either via zero-sync UVA/P2P kernel (when all host experts are pinned)
+// or via double-buffered pinned bounce staging (3-tier Over-RAM mode: VRAM <-> P2P <-> OS page cache / disk).
 static void dispatch_gather_misses(
         ggml_cuda_gpu_expert_cache * cache,
         const gpu_expert_layer_state & st,
@@ -2306,11 +2367,16 @@ static void dispatch_gather_misses(
         const ese_cond_capture & cond_cap = {}) {
     if (cache->uva_mode) {
         gather_component_args cargs[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
+        const bool has_peer = (st.peer_device >= 0 && st.peer_n_slots > 0 && st.d_peer_expert_to_slot != nullptr);
         for (uint32_t c = 0; c < st.desc.n_components; ++c) {
             cargs[c].host_base   = reinterpret_cast<const uint8_t *>(st.dev_host_ptr[c]);
+            cargs[c].peer_base   = has_peer ? reinterpret_cast<const uint8_t *>(st.peer_vram_data[c]) : nullptr;
             cargs[c].vram_base   = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]);
             cargs[c].slice_bytes = st.desc.slice_bytes[c];
         }
+        const int32_t * p_peer_map = has_peer ? st.d_peer_expert_to_slot : nullptr;
+        unsigned long long * p_stats = st.d_stats;
+        uint64_t exp_bytes = st.expert_total_bytes;
         if (cond_cap.handle != 0ULL && cond_cap.graph != nullptr) {
             const int32_t * p_n_misses = st.d_n_misses;
             const int32_t * p_miss_e   = st.d_miss_expert;
@@ -2320,6 +2386,9 @@ static void dispatch_gather_misses(
                 (void *) &p_n_misses,
                 (void *) &p_miss_e,
                 (void *) &p_miss_s,
+                (void *) &p_peer_map,
+                (void *) &p_stats,
+                (void *) &exp_bytes,
                 (void *) &n_comp,
                 (void *) &cargs[0],
                 (void *) &cargs[1],
@@ -2337,6 +2406,9 @@ static void dispatch_gather_misses(
                 st.d_n_misses,
                 st.d_miss_expert,
                 st.d_miss_slot,
+                p_peer_map,
+                p_stats,
+                exp_bytes,
                 st.desc.n_components,
                 cargs[0],
                 cargs[1],
@@ -2345,8 +2417,8 @@ static void dispatch_gather_misses(
     }
 
     // Over-RAM Bounce-Buffer path: single-sync speculative D2H readback of n_misses +
-    // top-K miss lists, followed by multi-threaded striped memcpy into double-buffered
-    // pinned bounce RAM overlapped with Hardware Copy Engine H2D DMA.
+    // top-K miss lists, followed by direct P2P VRAM copy for peer-resident misses and
+    // multi-threaded striped memcpy into double-buffered pinned bounce RAM for host misses.
     int32_t * h_n_misses = cache->h_bounce_meta;
     int32_t * h_miss_e   = cache->h_bounce_meta + 1;
     int32_t * h_miss_s   = cache->h_bounce_meta + 1 + GGML_GPU_EXPERT_MAX_EXPERTS;
@@ -2370,26 +2442,53 @@ static void dispatch_gather_misses(
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
+    // Service peer-resident misses directly via P2P/D2D without touching host RAM!
+    int32_t host_miss_count = 0;
+    const bool has_peer = (st.peer_device >= 0 && st.peer_n_slots > 0 && !st.h_peer_expert_to_slot.empty());
+    for (int32_t m = 0; m < capped; ++m) {
+        const int32_t e  = h_miss_e[m];
+        const int32_t sl = h_miss_s[m];
+        if (e < 0 || e >= (int32_t) st.desc.n_expert || sl < 0 || sl >= (int32_t) st.desc.n_slots) {
+            continue;
+        }
+        const int32_t peer_s = has_peer ? st.h_peer_expert_to_slot[(size_t) e] : -1;
+        if (peer_s >= 0 && (uint32_t) peer_s < st.peer_n_slots) {
+            for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                const size_t sb = st.desc.slice_bytes[c];
+                uint8_t       * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
+                const uint8_t * psrc = reinterpret_cast<const uint8_t *>(st.peer_vram_data[c]) + (size_t) peer_s * sb;
+                if (st.peer_device == st.desc.device) {
+                    CUDA_CHECK(cudaMemcpyAsync(vdst, psrc, sb, cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyPeerAsync(vdst, st.desc.device, psrc, st.peer_device, sb, stream));
+                }
+            }
+            cache->host_p2p_hits++;
+            cache->host_p2p_bytes += st.expert_total_bytes;
+        } else {
+            h_miss_e[host_miss_count] = e;
+            h_miss_s[host_miss_count] = sl;
+            host_miss_count++;
+        }
+    }
+    if (host_miss_count <= 0) {
+        return;
+    }
+
     const int32_t batch_cap = (st.expert_total_bytes > 0)
         ? std::max<int32_t>(1, (int32_t) (cache->bounce_half_bytes / st.expert_total_bytes))
         : 1;
-    for (int32_t m0 = 0; m0 < capped; m0 += batch_cap) {
-        const int32_t cnt = std::min<int32_t>(batch_cap, capped - m0);
+    const int dev = st.desc.device;
+    for (int32_t m0 = 0; m0 < host_miss_count; m0 += batch_cap) {
+        const int32_t cnt = std::min<int32_t>(batch_cap, host_miss_count - m0);
         const int half = cache->bounce_cur;
         cache->bounce_cur ^= 1;
-        if (cache->bounce_in_flight[half]) {
-            CUDA_CHECK(cudaEventSynchronize(cache->ev_bounce_h2d[half]));
-            cache->bounce_in_flight[half] = false;
-        }
+        ensure_bounce_half_idle(cache, half, dev);
         uint8_t * dst_bounce = cache->h_bounce_buf[half];
         cache->bounce_tasks.clear();
         size_t off = 0;
         for (int32_t j = 0; j < cnt; ++j) {
             const int32_t e  = h_miss_e[m0 + j];
-            const int32_t sl = h_miss_s[m0 + j];
-            if (e < 0 || e >= (int32_t) st.desc.n_expert || sl < 0 || sl >= (int32_t) st.desc.n_slots) {
-                continue;
-            }
             for (uint32_t c = 0; c < st.desc.n_components; ++c) {
                 const size_t sb = st.desc.slice_bytes[c];
                 const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[c]) + (size_t) e * sb;
@@ -2400,11 +2499,7 @@ static void dispatch_gather_misses(
         cache->bounce_pool->run(cache->bounce_tasks);
         off = 0;
         for (int32_t j = 0; j < cnt; ++j) {
-            const int32_t e  = h_miss_e[m0 + j];
             const int32_t sl = h_miss_s[m0 + j];
-            if (e < 0 || e >= (int32_t) st.desc.n_expert || sl < 0 || sl >= (int32_t) st.desc.n_slots) {
-                continue;
-            }
             for (uint32_t c = 0; c < st.desc.n_components; ++c) {
                 const size_t sb = st.desc.slice_bytes[c];
                 uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
@@ -2412,8 +2507,9 @@ static void dispatch_gather_misses(
                 off += sb;
             }
         }
-        CUDA_CHECK(cudaEventRecord(cache->ev_bounce_h2d[half], stream));
-        cache->bounce_in_flight[half] = true;
+        CUDA_CHECK(cudaEventRecord(cache->ev_bounce_h2d[dev][half], stream));
+        cache->bounce_in_flight[dev][half] = true;
+        cache->bounce_owner_dev[half] = dev;
     }
 }
 
@@ -2571,7 +2667,7 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
 
     const bool will_gather = (!probe && max_pf > 0);
     const ese_cond_capture cond_cap = will_gather
-        ? ese_try_create_stream_cond_handle(compute_stream)
+        ? ese_try_create_stream_cond_handle(compute_stream, st.desc.device)
         : ese_cond_capture{};
 
     gpu_expert_prefetch_lookahead_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
@@ -2690,7 +2786,7 @@ void ggml_cuda_gpu_expert_prepare(
     const int32_t use_lfu    = is_lfu_slru_enabled() ? 1 : 0;
     const int32_t probe_mode = (get_lookahead_mode() == 2) ? 1 : 0;
     const ese_cond_capture cond_cap = cache->uva_mode
-        ? ese_try_create_stream_cond_handle(compute_stream)
+        ? ese_try_create_stream_cond_handle(compute_stream, st.desc.device)
         : ese_cond_capture{};
 
     gpu_expert_resolve_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
@@ -2764,7 +2860,7 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
     const int32_t use_lfu    = is_lfu_slru_enabled() ? 1 : 0;
     const int32_t probe_mode = (get_lookahead_mode() == 2) ? 1 : 0;
     const ese_cond_capture cond_cap = cache->uva_mode
-        ? ese_try_create_stream_cond_handle(compute_stream)
+        ? ese_try_create_stream_cond_handle(compute_stream, st.desc.device)
         : ese_cond_capture{};
 
     // 1) Resolve on compute_stream immediately while step.ids_tensor->data is live!
@@ -2956,7 +3052,8 @@ static void ensure_default_prefill_layout(gpu_expert_layer_state & st, cudaStrea
 }
 
 // Coalesce contiguous runs of expert IDs into minimal Hardware Copy Engine cudaMemcpyAsync DMA calls.
-// In over-RAM bounce mode (!uva_mode), stages each batch into double-buffered pinned host RAM so
+// Peer-resident experts (NVLink / PCIe P2P overflow pool) are copied directly peer-VRAM -> local-VRAM!
+// In over-RAM bounce mode (!uva_mode), stages non-peer experts into double-buffered pinned host RAM so
 // PCIe DMA runs at full hardware bandwidth from unpinned OS mmap pages without pinning the full model.
 static void enqueue_h2d_expert_list(
         ggml_cuda_gpu_expert_cache * cache,
@@ -2966,12 +3063,50 @@ static void enqueue_h2d_expert_list(
         uint32_t dst_slot_base,
         cudaStream_t copy_stream) {
     if (cnt == 0u) return;
+    const bool has_peer = (st.peer_device >= 0 && st.peer_n_slots > 0 && !st.h_peer_expert_to_slot.empty());
+
+    auto enqueue_peer_run = [&](uint32_t start_idx, uint32_t run, int32_t peer_slot0) {
+        for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+            const size_t sb = st.desc.slice_bytes[c];
+            const uint8_t * psrc = reinterpret_cast<const uint8_t *>(st.peer_vram_data[c]) + (size_t) peer_slot0 * sb;
+            uint8_t       * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) (dst_slot_base + start_idx) * sb;
+            if (st.peer_device == st.desc.device) {
+                CUDA_CHECK(cudaMemcpyAsync(vdst, psrc, (size_t) run * sb, cudaMemcpyDeviceToDevice, copy_stream));
+            } else {
+                CUDA_CHECK(cudaMemcpyPeerAsync(vdst, st.desc.device, psrc, st.peer_device, (size_t) run * sb, copy_stream));
+            }
+        }
+        cache->host_p2p_hits  += (uint64_t) run;
+        cache->host_p2p_bytes += (uint64_t) run * st.expert_total_bytes;
+    };
+
     if (cache->uva_mode) {
         uint32_t i = 0u;
         while (i < cnt) {
             const int32_t e0 = experts[i];
+            const int32_t ps0 = (has_peer && e0 >= 0 && (uint32_t) e0 < st.desc.n_expert)
+                ? st.h_peer_expert_to_slot[(size_t) e0] : -1;
+            if (ps0 >= 0 && (uint32_t) ps0 < st.peer_n_slots) {
+                uint32_t run = 1u;
+                while (i + run < cnt) {
+                    const int32_t ek = experts[i + run];
+                    const int32_t psk = (ek >= 0 && (uint32_t) ek < st.desc.n_expert)
+                        ? st.h_peer_expert_to_slot[(size_t) ek] : -1;
+                    if (psk != ps0 + (int32_t) run) break;
+                    run++;
+                }
+                enqueue_peer_run(i, run, ps0);
+                i += run;
+                continue;
+            }
             uint32_t run = 1u;
             while (i + run < cnt && experts[i + run] == e0 + (int32_t) run) {
+                if (has_peer) {
+                    const int32_t ek = experts[i + run];
+                    if (ek >= 0 && (uint32_t) ek < st.desc.n_expert && st.h_peer_expert_to_slot[(size_t) ek] >= 0) {
+                        break;
+                    }
+                }
                 run++;
             }
             for (uint32_t c = 0; c < st.desc.n_components; ++c) {
@@ -2986,15 +3121,40 @@ static void enqueue_h2d_expert_list(
         const uint32_t batch_cap = (st.expert_total_bytes > 0)
             ? std::max<uint32_t>(1u, (uint32_t) (cache->bounce_half_bytes / st.expert_total_bytes))
             : 1u;
+        const int dev = st.desc.device;
         uint32_t off = 0u;
         while (off < cnt) {
-            const uint32_t n = std::min<uint32_t>(batch_cap, cnt - off);
+            if (has_peer) {
+                const int32_t e0 = experts[off];
+                const int32_t ps0 = (e0 >= 0 && (uint32_t) e0 < st.desc.n_expert)
+                    ? st.h_peer_expert_to_slot[(size_t) e0] : -1;
+                if (ps0 >= 0 && (uint32_t) ps0 < st.peer_n_slots) {
+                    uint32_t run = 1u;
+                    while (off + run < cnt) {
+                        const int32_t ek = experts[off + run];
+                        const int32_t psk = (ek >= 0 && (uint32_t) ek < st.desc.n_expert)
+                            ? st.h_peer_expert_to_slot[(size_t) ek] : -1;
+                        if (psk != ps0 + (int32_t) run) break;
+                        run++;
+                    }
+                    enqueue_peer_run(off, run, ps0);
+                    off += run;
+                    continue;
+                }
+            }
+            uint32_t n = std::min<uint32_t>(batch_cap, cnt - off);
+            if (has_peer) {
+                for (uint32_t k = 0; k < n; ++k) {
+                    const int32_t ek = experts[off + k];
+                    if (ek >= 0 && (uint32_t) ek < st.desc.n_expert && st.h_peer_expert_to_slot[(size_t) ek] >= 0) {
+                        n = k;
+                        break;
+                    }
+                }
+            }
             const int half = cache->bounce_cur;
             cache->bounce_cur ^= 1;
-            if (cache->bounce_in_flight[half]) {
-                CUDA_CHECK(cudaEventSynchronize(cache->ev_bounce_h2d[half]));
-                cache->bounce_in_flight[half] = false;
-            }
+            ensure_bounce_half_idle(cache, half, dev);
             uint8_t * bounce_base = cache->h_bounce_buf[half];
             size_t comp_off = 0;
             // Copy and enqueue H2D one component tensor at a time: prevents cross-tensor
@@ -3019,8 +3179,9 @@ static void enqueue_h2d_expert_list(
                 CUDA_CHECK(cudaMemcpyAsync(vdst, comp_dst, (size_t) n * sb, cudaMemcpyHostToDevice, copy_stream));
                 comp_off += (size_t) n * sb;
             }
-            CUDA_CHECK(cudaEventRecord(cache->ev_bounce_h2d[half], copy_stream));
-            cache->bounce_in_flight[half] = true;
+            CUDA_CHECK(cudaEventRecord(cache->ev_bounce_h2d[dev][half], copy_stream));
+            cache->bounce_in_flight[dev][half] = true;
+            cache->bounce_owner_dev[half] = dev;
             off += n;
         }
     }
@@ -4021,9 +4182,12 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
                 (void) cudaGetLastError();
                 return false;
             }
-            if (cudaEventCreateWithFlags(&cache->ev_bounce_h2d[h], cudaEventDisableTiming) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
+            const int d0 = layers[0].device;
+            if (d0 >= 0 && d0 < GGML_CUDA_MAX_DEVICES && cache->ev_bounce_h2d[d0][h] == nullptr) {
+                if (cudaEventCreateWithFlags(&cache->ev_bounce_h2d[d0][h], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
             }
         }
         const size_t meta_elems = 1u + 2u * (size_t) GGML_GPU_EXPERT_MAX_EXPERTS;
@@ -4177,17 +4341,27 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_destroy(
         }
         free_layer_device_state(st);
     }
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        bool dev_set = false;
+        for (int h = 0; h < 2; ++h) {
+            if (cache->ev_bounce_h2d[d][h] != nullptr) {
+                if (!dev_set) {
+                    ggml_cuda_set_device(d);
+                    dev_set = true;
+                }
+                if (cache->bounce_in_flight[d][h]) {
+                    (void) cudaEventSynchronize(cache->ev_bounce_h2d[d][h]);
+                    cache->bounce_in_flight[d][h] = false;
+                }
+                (void) cudaEventDestroy(cache->ev_bounce_h2d[d][h]);
+                cache->ev_bounce_h2d[d][h] = nullptr;
+            }
+        }
+    }
     if (first_dev >= 0) {
         ggml_cuda_set_device(first_dev);
     }
     for (int h = 0; h < 2; ++h) {
-        if (cache->ev_bounce_h2d[h] != nullptr) {
-            if (cache->bounce_in_flight[h]) {
-                (void) cudaEventSynchronize(cache->ev_bounce_h2d[h]);
-            }
-            (void) cudaEventDestroy(cache->ev_bounce_h2d[h]);
-            cache->ev_bounce_h2d[h] = nullptr;
-        }
         if (cache->h_bounce_buf[h] != nullptr) {
             (void) cudaFreeHost(cache->h_bounce_buf[h]);
             cache->h_bounce_buf[h] = nullptr;
@@ -4214,9 +4388,118 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
     if (!cache) {
         return;
     }
+    cache->host_p2p_hits  = 0;
+    cache->host_p2p_bytes = 0;
     for (auto & st : cache->layers) {
         reset_layer_device_state(st);
     }
+}
+
+GGML_CALL bool ggml_backend_cuda_gpu_expert_can_peer(
+        int dst_device,
+        int src_device) {
+    const int n_dev = ggml_cuda_info().device_count;
+    if (dst_device < 0 || dst_device >= n_dev || src_device < 0 || src_device >= n_dev) {
+        return false;
+    }
+    if (dst_device == src_device) {
+        return true;
+    }
+    int can = 0;
+    if (cudaDeviceCanAccessPeer(&can, dst_device, src_device) != cudaSuccess || can == 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int prev_dev = -1;
+    (void) cudaGetDevice(&prev_dev);
+    ggml_cuda_set_device(dst_device);
+    cudaError_t err = cudaDeviceEnablePeerAccess(src_device, 0);
+    if (err == cudaErrorPeerAccessAlreadyEnabled) {
+        (void) cudaGetLastError();
+        err = cudaSuccess;
+    } else if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    if (prev_dev >= 0 && prev_dev != dst_device) {
+        ggml_cuda_set_device(prev_dev);
+    }
+    return err == cudaSuccess;
+}
+
+GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_set_peer_pool(
+        struct ggml_cuda_gpu_expert_cache * cache,
+        const struct ggml_gpu_expert_peer_desc * peer_desc) {
+    if (!cache || !peer_desc) {
+        return false;
+    }
+    if (peer_desc->layer_idx < 0 || (size_t) peer_desc->layer_idx >= cache->layer_to_entry.size()) {
+        return false;
+    }
+    const int32_t entry = cache->layer_to_entry[(size_t) peer_desc->layer_idx];
+    if (entry < 0 || (size_t) entry >= cache->layers.size()) {
+        return false;
+    }
+    gpu_expert_layer_state & st = cache->layers[(size_t) entry];
+    ggml_cuda_set_device(st.desc.device);
+
+    if (peer_desc->n_peer_slots == 0u) {
+        st.peer_device  = -1;
+        st.peer_n_slots = 0u;
+        for (uint32_t c = 0; c < GGML_GPU_EXPERT_MAX_COMPONENTS; ++c) {
+            st.peer_vram_data[c] = nullptr;
+        }
+        st.h_peer_expert_to_slot.clear();
+        if (st.d_peer_expert_to_slot != nullptr) {
+            CUDA_CHECK(cudaMemset(st.d_peer_expert_to_slot, 0xff, (size_t) st.desc.n_expert * sizeof(int32_t)));
+        }
+        return true;
+    }
+
+    if (peer_desc->n_components != st.desc.n_components || peer_desc->h_peer_expert_to_slot == nullptr) {
+        return false;
+    }
+    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+        if (peer_desc->peer_vram_data[c] == nullptr) {
+            return false;
+        }
+    }
+    if (!ggml_backend_cuda_gpu_expert_can_peer(st.desc.device, peer_desc->peer_device)) {
+        return false;
+    }
+
+    std::vector<int32_t> validated((size_t) st.desc.n_expert, -1);
+    for (uint32_t e = 0; e < st.desc.n_expert; ++e) {
+        const int32_t ps = peer_desc->h_peer_expert_to_slot[e];
+        if (ps >= 0) {
+            if ((uint32_t) ps >= peer_desc->n_peer_slots) {
+                return false;
+            }
+            validated[e] = ps;
+        }
+    }
+
+    ggml_cuda_set_device(st.desc.device);
+    if (st.d_peer_expert_to_slot == nullptr) {
+        const size_t map_bytes = (size_t) st.desc.n_expert * sizeof(int32_t);
+        if (cudaMalloc(&st.d_peer_expert_to_slot, map_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cache->vram_meta_bytes += (uint64_t) map_bytes;
+    }
+    CUDA_CHECK(cudaMemcpy(
+            st.d_peer_expert_to_slot,
+            validated.data(),
+            (size_t) st.desc.n_expert * sizeof(int32_t),
+            cudaMemcpyHostToDevice));
+
+    st.peer_device  = peer_desc->peer_device;
+    st.peer_n_slots = peer_desc->n_peer_slots;
+    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+        st.peer_vram_data[c] = peer_desc->peer_vram_data[c];
+    }
+    st.h_peer_expert_to_slot = std::move(validated);
+    return true;
 }
 
 __global__ static void gpu_expert_invalidate_dropped_slots_kernel(
@@ -4377,6 +4660,8 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_get_stats(
     out_stats->prefill_chunks               = cache->prefill_chunks;
     out_stats->prefill_stream_bytes         = cache->prefill_stream_bytes;
     out_stats->prefill_resident_saved_bytes = cache->prefill_resident_saved_bytes;
+    out_stats->p2p_hits                     = cache->host_p2p_hits;
+    out_stats->p2p_bytes                    = cache->host_p2p_bytes;
     out_stats->n_layers                     = (uint32_t) cache->layers.size();
     out_stats->policy                       = cache->policy;
 
@@ -4401,6 +4686,8 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_get_stats(
             out_stats->prefetch_issued += (uint64_t) h_stats[6];
             out_stats->prefetch_hits   += (uint64_t) h_stats[7];
             out_stats->prefetch_bytes  += (uint64_t) h_stats[8];
+            out_stats->p2p_hits        += (uint64_t) h_stats[14];
+            out_stats->p2p_bytes       += (uint64_t) h_stats[15];
             total_probe_m              += (uint64_t) h_stats[9];
             total_probe_k8             += (uint64_t) h_stats[10];
             total_probe_k12            += (uint64_t) h_stats[11];

@@ -7590,6 +7590,9 @@ static bool llm_load_tensors(
         }
     }
 
+    const bool user_tensor_split = tensor_split != nullptr &&
+        !std::all_of(tensor_split, tensor_split + model.devices.size(), [](float x) { return x == 0.0f; });
+
     if (split_mode == LLAMA_SPLIT_MODE_NONE && model.devices.size() > 1) {
         // Retain selected-list cardinality, but no split needs free memory on
         // other cards. These cumulative points select the main device without
@@ -7599,9 +7602,8 @@ static bool llm_load_tensors(
             model.splits[i] = int(i) >= main_gpu ? 1.0f : 0.0f;
         }
     } else if (int device_count = model.devices.size(); device_count > 1) {
-        bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + device_count, [](float x) { return x == 0.0f; });
         std::vector<float> splits(device_count);
-        if (all_zero) {
+        if (!user_tensor_split) {
             // default split, by free memory
             for (int i = 0; i < device_count; ++i) {
                 splits[i] = device_mem[i];
@@ -7685,8 +7687,11 @@ static bool llm_load_tensors(
         LLAMA_LOG_INFO("Memory available on %s - compute: %.f MiB\n",
                 split_mode == LLAMA_SPLIT_MODE_NONE ? "main device" : "all devices",
                 available_mem/(1024.*1024.));
-        // Do not adjust the splits if the use has provided their own
-        if (required_mem > available_mem && !tensor_split) {
+        // Save pre-compute free memory per device for heterogeneous PCIe-aware MoE planning.
+        const std::vector<size_t> device_mem_raw = device_mem;
+
+        // Do not adjust the splits if the user has provided their own
+        if (required_mem > available_mem && !user_tensor_split) {
             float sum = 0;
             for (int id = 0; id < device_count; ++id) {
                 device_mem[id] = device_mem[id] > max_compute ? device_mem[id] - max_compute : 0;
@@ -7702,33 +7707,270 @@ static bool llm_load_tensors(
         if (device_count > 1 && split_mode != LLAMA_SPLIT_MODE_NONE) {
             int n_last = n_layer;
             if (n_gpu_layers > n_layer) ++n_last;
-            double sum = max_compute * device_count;
-            for (int i = i_gpu_start; i < n_last; ++i) sum += layer_sizes[i];
-            int last = i_gpu_start;
-            float loaded_sum = 0;
-            for (int id = 0; id < device_count; ++id) {
-                loaded_sum += max_compute;
-                float split_size = model.splits[id]*sum;
-                int il = last;
-                for (; il < n_last; ++il) {
-                    if (loaded_sum + layer_sizes[il] <= split_size) {
-                        model.default_layer_device[il] = id;
-                        loaded_sum += layer_sizes[il];
-                        if (required_mem <= available_mem) {
-                            LLAMA_LOG_INFO("Setting default device in layer %2d to %d\n", il, id);
+
+            bool hetero_assigned = false;
+#ifdef GGML_USE_CUDA
+            // ESE v1.8.0: Heterogeneous PCIe Bandwidth-Aware Multi-GPU Layer Split.
+            // On rigs with mixed PCIe link speeds (e.g. x16 + x4 + x1, or eGPU + internal),
+            // naive VRAM-proportional splitting places streaming MoE layers onto slow-PCIe
+            // GPUs where each cache miss costs 8x-30x more than on the x16 GPU.
+            // Instead, size slow-PCIe GPUs so their assigned layers fit 100%-resident in
+            // VRAM (0 slow-PCIe misses & 0 prefill chunk streaming) and route streaming
+            // layers onto fast-PCIe GPUs while preserving contiguous layer ranges.
+            const char * dis_hetero_env = std::getenv("ESE_DISABLE_HETEROGENEOUS_SPLIT");
+            const bool hetero_disabled = dis_hetero_env != nullptr && std::strcmp(dis_hetero_env, "1") == 0;
+            if (!hetero_disabled &&
+                split_mode == LLAMA_SPLIT_MODE_LAYER &&
+                !user_tensor_split &&
+                has_experts &&
+                n_last > i_gpu_start) {
+                bool has_host_exp_override = false;
+                if (ml.tensor_buft_overrides != nullptr) {
+                    for (const auto * ov = ml.tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
+                        if (ov->buft != nullptr && ggml_backend_buft_is_host(ov->buft)) {
+                            if (std::strstr(ov->pattern, "exps") != nullptr ||
+                                std::strstr(ov->pattern, "ffn_") != nullptr) {
+                                has_host_exp_override = true;
+                                break;
+                            }
                         }
-                    } else {
-                        if (loaded_sum + layer_sizes[il] - split_size < split_size - loaded_sum) {
+                    }
+                }
+                const bool host_exps_active = (ml.ncmoe > 0) ||
+                    (fit && required_mem > available_mem) ||
+                    has_host_exp_override;
+                if (host_exps_active) {
+                    std::vector<float> bw((size_t) device_count, 0.0f);
+                    float max_bw = 0.0f;
+                    float min_bw = FLT_MAX;
+                    int fastest_dev = default_device;
+                    bool all_probed = true;
+                    for (int id = 0; id < device_count; ++id) {
+                        const float g = ggml_backend_cuda_probe_h2d_gbps(model.devices[id]);
+                        bw[(size_t) id] = g;
+                        if (g <= 0.0f) {
+                            all_probed = false;
+                            break;
+                        }
+                        if (g > max_bw) {
+                            max_bw = g;
+                            fastest_dev = id;
+                        }
+                        if (g < min_bw) {
+                            min_bw = g;
+                        }
+                    }
+                    if (all_probed && max_bw > 0.0f && min_bw > 0.0f && max_bw >= 1.5f * min_bw) {
+                        const int n_total = n_last - i_gpu_start;
+                        std::vector<double> full_b((size_t) n_last, 0.0);
+                        std::vector<double> min_b((size_t) n_last, 0.0);
+                        double total_full = 0.0;
+                        const double min_slot_frac = (hparams.n_expert > 0 && hparams.n_expert_used > 0)
+                            ? std::min(1.0, (double) hparams.n_expert_used / (double) hparams.n_expert)
+                            : 0.125;
+                        for (int il = i_gpu_start; il < n_last; ++il) {
+                            double eb = 0.0;
+                            if (il < n_layer) {
+                                if (experts[il].up)   eb += (double) ggml_nbytes(experts[il].up);
+                                if (experts[il].gate) eb += (double) ggml_nbytes(experts[il].gate);
+                                if (experts[il].down) eb += (double) ggml_nbytes(experts[il].down);
+                            }
+                            const bool is_he = (il < n_layer && eb > 0.0 &&
+                                (il < ml.ncmoe || (fit && required_mem > available_mem) || has_host_exp_override));
+                            const double base_b = is_he ? std::max(0.0, layer_sizes[il] - eb) : layer_sizes[il];
+                            const double vmm_pad = is_he ? (6.0 * 1024.0 * 1024.0) : 0.0;
+                            full_b[(size_t) il] = base_b + (is_he ? (eb + vmm_pad) : 0.0);
+                            min_b[(size_t) il]  = base_b + (is_he ? (eb * min_slot_frac + vmm_pad) : 0.0);
+                            total_full += full_b[(size_t) il];
+                        }
+
+                        std::vector<double> usable_d((size_t) device_count, 0.0);
+                        std::vector<bool>   is_slow((size_t) device_count, false);
+                        std::vector<double> slow_margin((size_t) device_count, 0.85);
+                        double total_usable = 0.0;
+                        double w_sum = 0.0;
+                        std::vector<double> weights((size_t) device_count, 0.0);
+                        for (int id = 0; id < device_count; ++id) {
+                            const double cres = (id == default_device)
+                                ? std::min<double>(max_compute, 640.0 * 1024.0 * 1024.0)
+                                : std::min<double>(max_compute, 256.0 * 1024.0 * 1024.0);
+                            usable_d[(size_t) id] = (double) device_mem_raw[(size_t) id] > cres
+                                ? ((double) device_mem_raw[(size_t) id] - cres) : 0.0;
+                            total_usable += usable_d[(size_t) id];
+                            is_slow[(size_t) id] = (bw[(size_t) id] < 0.50f * max_bw);
+                            slow_margin[(size_t) id] = (bw[(size_t) id] < 0.15f * max_bw) ? 0.80 : 0.85;
+                            weights[(size_t) id] = usable_d[(size_t) id] * std::sqrt((double) bw[(size_t) id] / (double) max_bw);
+                            w_sum += weights[(size_t) id];
+                        }
+
+                        const double avg_full = total_full / (double) std::max(1, n_total);
+                        const bool exceeds_vram = (total_full > total_usable * 0.88);
+                        std::vector<int> n_assign((size_t) device_count, 0);
+                        int slow_assigned = 0;
+                        for (int id = 0; id < device_count; ++id) {
+                            if (!is_slow[(size_t) id]) continue;
+                            const int max_res = (int) std::floor((usable_d[(size_t) id] * slow_margin[(size_t) id]) / std::max(1.0, avg_full));
+                            int want = max_res;
+                            if (!exceeds_vram && w_sum > 0.0) {
+                                const int bw_share = (int) std::round((total_full * (weights[(size_t) id] / w_sum)) / std::max(1.0, avg_full));
+                                want = std::min(max_res, bw_share);
+                            }
+                            want = std::max(0, std::min(want, n_total - slow_assigned));
+                            n_assign[(size_t) id] = want;
+                            slow_assigned += want;
+                        }
+
+                        int rem = n_total - slow_assigned;
+                        double fast_w_sum = 0.0;
+                        for (int id = 0; id < device_count; ++id) {
+                            if (!is_slow[(size_t) id]) {
+                                fast_w_sum += usable_d[(size_t) id] * (double) bw[(size_t) id];
+                            }
+                        }
+                        int fast_assigned = 0;
+                        for (int id = 0; id < device_count; ++id) {
+                            if (is_slow[(size_t) id]) continue;
+                            const int share = (fast_w_sum > 0.0)
+                                ? (int) std::round((double) rem * (usable_d[(size_t) id] * (double) bw[(size_t) id] / fast_w_sum))
+                                : 0;
+                            n_assign[(size_t) id] = std::max(0, share);
+                            fast_assigned += n_assign[(size_t) id];
+                        }
+                        n_assign[(size_t) fastest_dev] += (rem - fast_assigned);
+                        if (n_assign[(size_t) fastest_dev] < 0) {
+                            n_assign[(size_t) fastest_dev] = 0;
+                        }
+
+                        // Build order of devices sorted by descending PCIe bandwidth for overflow spilling.
+                        std::vector<int> bw_desc((size_t) device_count);
+                        for (int id = 0; id < device_count; ++id) bw_desc[(size_t) id] = id;
+                        std::sort(bw_desc.begin(), bw_desc.end(), [&](int a, int b) {
+                            return bw[(size_t) a] > bw[(size_t) b];
+                        });
+
+                        auto apply_contiguous = [&]() {
+                            int cur = i_gpu_start;
+                            for (int id = 0; id < device_count; ++id) {
+                                for (int k = 0; k < n_assign[(size_t) id] && cur < n_last; ++k) {
+                                    model.default_layer_device[cur++] = id;
+                                }
+                            }
+                            while (cur < n_last) {
+                                model.default_layer_device[cur++] = fastest_dev;
+                                n_assign[(size_t) fastest_dev]++;
+                            }
+                        };
+
+                        // Ensure fast GPUs never exceed their static dense + min-slot VRAM budget.
+                        for (int iter = 0; iter < n_total; ++iter) {
+                            apply_contiguous();
+                            bool moved = false;
+                            for (int id = 0; id < device_count; ++id) {
+                                if (is_slow[(size_t) id] || n_assign[(size_t) id] <= 1) continue;
+                                double need_min = 0.0;
+                                for (int il = i_gpu_start; il < n_last; ++il) {
+                                    if (model.default_layer_device[il] == id) need_min += min_b[(size_t) il];
+                                }
+                                if (need_min > usable_d[(size_t) id] * 0.85) {
+                                    // Spill 1 layer to the fastest other GPU that has min_b room.
+                                    for (int dst : bw_desc) {
+                                        if (dst == id) continue;
+                                        double dst_min = 0.0;
+                                        for (int il = i_gpu_start; il < n_last; ++il) {
+                                            if (model.default_layer_device[il] == dst) dst_min += min_b[(size_t) il];
+                                        }
+                                        if (dst_min + avg_full * min_slot_frac <= usable_d[(size_t) dst] * 0.85) {
+                                            n_assign[(size_t) id]--;
+                                            n_assign[(size_t) dst]++;
+                                            moved = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!moved) break;
+                        }
+
+                        // Exact per-layer refinement: verify every slow GPU's assigned contiguous slice
+                        // truly fits 100%-resident inside usable_d * slow_margin (shifting overflow to fastest_dev).
+                        for (int iter = 0; iter < n_total; ++iter) {
+                            apply_contiguous();
+                            bool trimmed = false;
+                            for (int id = 0; id < device_count; ++id) {
+                                if (!is_slow[(size_t) id] || n_assign[(size_t) id] <= 0) continue;
+                                double actual_full = 0.0;
+                                for (int il = i_gpu_start; il < n_last; ++il) {
+                                    if (model.default_layer_device[il] == id) actual_full += full_b[(size_t) il];
+                                }
+                                if (actual_full > usable_d[(size_t) id] * slow_margin[(size_t) id]) {
+                                    double fast_min = 0.0;
+                                    for (int il = i_gpu_start; il < n_last; ++il) {
+                                        if (model.default_layer_device[il] == fastest_dev) fast_min += min_b[(size_t) il];
+                                    }
+                                    if (fast_min + avg_full * min_slot_frac <= usable_d[(size_t) fastest_dev] * 0.85) {
+                                        n_assign[(size_t) id]--;
+                                        n_assign[(size_t) fastest_dev]++;
+                                        trimmed = true;
+                                    }
+                                }
+                            }
+                            if (!trimmed) break;
+                        }
+                        apply_contiguous();
+
+                        std::string summary;
+                        int cur = i_gpu_start;
+                        for (int id = 0; id < device_count; ++id) {
+                            if (id > 0) summary += ", ";
+                            char buf[128];
+                            if (n_assign[(size_t) id] > 0) {
+                                std::snprintf(buf, sizeof(buf), "CUDA%d (%.2f GB/s): %d layers [%d..%d]%s",
+                                        model.devices[id], bw[(size_t) id], n_assign[(size_t) id],
+                                        cur, cur + n_assign[(size_t) id] - 1,
+                                        is_slow[(size_t) id] ? " [100%-res target]" : " [stream]");
+                                cur += n_assign[(size_t) id];
+                            } else {
+                                std::snprintf(buf, sizeof(buf), "CUDA%d (%.2f GB/s): 0 layers [bypassed]",
+                                        model.devices[id], bw[(size_t) id]);
+                            }
+                            summary += buf;
+                        }
+                        LLAMA_LOG_INFO("%s: heterogeneous PCIe bandwidth-aware layer split active: %s\n",
+                                __func__, summary.c_str());
+                        hetero_assigned = true;
+                    }
+                }
+            }
+#endif
+            if (!hetero_assigned) {
+                double sum = max_compute * device_count;
+                for (int i = i_gpu_start; i < n_last; ++i) sum += layer_sizes[i];
+                int last = i_gpu_start;
+                float loaded_sum = 0;
+                for (int id = 0; id < device_count; ++id) {
+                    loaded_sum += max_compute;
+                    float split_size = model.splits[id]*sum;
+                    int il = last;
+                    for (; il < n_last; ++il) {
+                        if (loaded_sum + layer_sizes[il] <= split_size) {
+                            model.default_layer_device[il] = id;
+                            loaded_sum += layer_sizes[il];
                             if (required_mem <= available_mem) {
                                 LLAMA_LOG_INFO("Setting default device in layer %2d to %d\n", il, id);
                             }
-                            model.default_layer_device[il] = id;
-                            loaded_sum += layer_sizes[il++];
+                        } else {
+                            if (loaded_sum + layer_sizes[il] - split_size < split_size - loaded_sum) {
+                                if (required_mem <= available_mem) {
+                                    LLAMA_LOG_INFO("Setting default device in layer %2d to %d\n", il, id);
+                                }
+                                model.default_layer_device[il] = id;
+                                loaded_sum += layer_sizes[il++];
+                            }
+                            break;
                         }
-                        break;
                     }
+                    last = il;
                 }
-                last = il;
             }
         }
         if (fit && required_mem > available_mem) {
@@ -15687,6 +15929,166 @@ static struct llama_context * llama_init_from_model(
                                 }
                                 (void) llama_refresh_compute_budgets(*ctx);
 
+                                // ESE v1.8.0: Cross-GPU P2P Overflow Expert Pool.
+                                // On NVLink or PCIe-P2P multi-GPU rigs, if a donor GPU has spare VRAM
+                                // after its own MoE layers are 100% resident (or holds 0 MoE layers),
+                                // allocate overflow expert slabs on the donor GPU for P2P-accessible
+                                // constrained layers so misses gather VRAM->VRAM inside CUDA Graphs!
+                                const char * p2p_env = std::getenv("ESE_EXPERT_GPU_P2P");
+                                const bool p2p_disabled = p2p_env != nullptr &&
+                                        (std::strcmp(p2p_env, "0") == 0 || std::strcmp(p2p_env, "off") == 0);
+                                if (!p2p_disabled && n_cuda_dev > 1) {
+                                    std::map<int32_t, std::vector<int32_t>> constrained_by_dev;
+                                    std::vector<bool> dev_fully_resident((size_t) n_cuda_dev, true);
+                                    for (size_t il = 0; il < gec.layers.size(); ++il) {
+                                        const auto & lt = gec.layers[il];
+                                        if (lt.device >= 0 && lt.device < n_cuda_dev && lt.n_slots < lt.n_expert) {
+                                            dev_fully_resident[(size_t) lt.device] = false;
+                                            constrained_by_dev[lt.device].push_back((int32_t) il);
+                                        }
+                                    }
+                                    const size_t peer_reserve = std::max<size_t>(
+                                            (size_t) cparams.expert_vram_reserve_bytes,
+                                            512ULL * 1024ULL * 1024ULL) + 256ULL * 1024ULL * 1024ULL;
+                                    for (int donor = 0; donor < n_cuda_dev && !constrained_by_dev.empty(); ++donor) {
+                                        if (!dev_fully_resident[(size_t) donor] || dev_backends[(size_t) donor] == nullptr) {
+                                            continue;
+                                        }
+                                        size_t d_free = 0, d_total = 0;
+                                        ggml_backend_cuda_get_device_memory(donor, &d_free, &d_total);
+                                        if (d_free <= peer_reserve + 128ULL * 1024ULL * 1024ULL) {
+                                            continue;
+                                        }
+                                        size_t donor_budget = d_free - peer_reserve;
+                                        for (auto & kv_c : constrained_by_dev) {
+                                            const int dst_dev = kv_c.first;
+                                            if (dst_dev == donor || !ggml_backend_cuda_gpu_expert_can_peer(dst_dev, donor)) {
+                                                continue;
+                                            }
+                                            auto & clayers = kv_c.second;
+                                            std::vector<uint32_t> peer_slots(clayers.size(), 0u);
+                                            size_t planned = 0;
+                                            bool grew_p = true;
+                                            while (grew_p) {
+                                                grew_p = false;
+                                                for (size_t idx = 0; idx < clayers.size(); ++idx) {
+                                                    const auto & lt = gec.layers[(size_t) clayers[idx]];
+                                                    const uint32_t max_overflow = lt.n_expert > lt.n_slots ? (lt.n_expert - lt.n_slots) : 0u;
+                                                    if (peer_slots[idx] < max_overflow &&
+                                                        planned + lt.bytes_per_slot <= donor_budget) {
+                                                        peer_slots[idx]++;
+                                                        planned += lt.bytes_per_slot;
+                                                        grew_p = true;
+                                                    }
+                                                }
+                                            }
+                                            uint32_t total_peer_slots = 0;
+                                            uint32_t active_peer_layers = 0;
+                                            for (uint32_t ps : peer_slots) {
+                                                if (ps > 0u) {
+                                                    total_peer_slots += ps;
+                                                    active_peer_layers++;
+                                                }
+                                            }
+                                            if (total_peer_slots == 0u) {
+                                                continue;
+                                            }
+                                            const size_t n_pt = (size_t) active_peer_layers * 3u + 4u;
+                                            ggml_init_params pp = {
+                                                ggml_tensor_overhead() * n_pt + 4096u,
+                                                nullptr,
+                                                true,
+                                            };
+                                            ggml_context * pctx = ggml_init(pp);
+                                            if (!pctx) continue;
+
+                                            struct peer_layer_tensors {
+                                                int32_t       il = -1;
+                                                uint32_t      n_ps = 0;
+                                                bool          fused_ug = false;
+                                                ggml_tensor * t[3] = { nullptr, nullptr, nullptr };
+                                            };
+                                            std::vector<peer_layer_tensors> plts;
+                                            plts.reserve(active_peer_layers);
+                                            for (size_t idx = 0; idx < clayers.size(); ++idx) {
+                                                if (peer_slots[idx] == 0u) continue;
+                                                const int32_t il = clayers[idx];
+                                                const auto & lt = gec.layers[(size_t) il];
+                                                peer_layer_tensors plt;
+                                                plt.il = il;
+                                                plt.n_ps = peer_slots[idx];
+                                                plt.fused_ug = (lt.orig_up_gate != nullptr);
+                                                if (plt.fused_ug) {
+                                                    plt.t[0] = ggml_new_tensor_3d(pctx, lt.orig_up_gate->type,
+                                                            lt.orig_up_gate->ne[0], lt.orig_up_gate->ne[1], (int64_t) plt.n_ps);
+                                                    plt.t[1] = ggml_new_tensor_3d(pctx, lt.orig_down->type,
+                                                            lt.orig_down->ne[0], lt.orig_down->ne[1], (int64_t) plt.n_ps);
+                                                } else {
+                                                    plt.t[0] = ggml_new_tensor_3d(pctx, lt.orig_up->type,
+                                                            lt.orig_up->ne[0], lt.orig_up->ne[1], (int64_t) plt.n_ps);
+                                                    plt.t[1] = ggml_new_tensor_3d(pctx, lt.orig_gate->type,
+                                                            lt.orig_gate->ne[0], lt.orig_gate->ne[1], (int64_t) plt.n_ps);
+                                                    plt.t[2] = ggml_new_tensor_3d(pctx, lt.orig_down->type,
+                                                            lt.orig_down->ne[0], lt.orig_down->ne[1], (int64_t) plt.n_ps);
+                                                }
+                                                plts.push_back(plt);
+                                            }
+                                            ggml_backend_buffer_t pbuf = ggml_backend_alloc_ctx_tensors_from_buft(
+                                                    pctx, ggml_backend_cuda_buffer_type(donor));
+                                            if (!pbuf) {
+                                                ggml_free(pctx);
+                                                continue;
+                                            }
+                                            ggml_backend_buffer_set_usage(pbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                                            gec.ctxs.push_back(pctx);
+                                            gec.bufs.push_back(pbuf);
+                                            const size_t pbuf_bytes = ggml_backend_buffer_get_size(pbuf);
+                                            gec.vram_weight_bytes += (uint64_t) pbuf_bytes;
+                                            donor_budget = donor_budget > pbuf_bytes ? (donor_budget - pbuf_bytes) : 0u;
+
+                                            uint32_t attached_layers = 0;
+                                            for (const auto & plt : plts) {
+                                                const auto & lt = gec.layers[(size_t) plt.il];
+                                                const uint32_t e_start = lt.n_slots;
+                                                const uint32_t n_comp  = plt.fused_ug ? 2u : 3u;
+                                                const ggml_tensor * orig_t[3] = {
+                                                    plt.fused_ug ? lt.orig_up_gate : lt.orig_up,
+                                                    plt.fused_ug ? lt.orig_down    : lt.orig_gate,
+                                                    plt.fused_ug ? nullptr         : lt.orig_down,
+                                                };
+                                                std::vector<int32_t> h_map((size_t) lt.n_expert, -1);
+                                                for (uint32_t ps = 0; ps < plt.n_ps && (e_start + ps) < lt.n_expert; ++ps) {
+                                                    h_map[(size_t) (e_start + ps)] = (int32_t) ps;
+                                                }
+                                                for (uint32_t c = 0; c < n_comp; ++c) {
+                                                    const size_t sb = (size_t) orig_t[c]->nb[2];
+                                                    const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(orig_t[c]->data)
+                                                            + (size_t) e_start * sb;
+                                                    ggml_backend_tensor_set(plt.t[c], hsrc, 0, (size_t) plt.n_ps * sb);
+                                                }
+                                                ggml_gpu_expert_peer_desc pd = {};
+                                                pd.layer_idx             = plt.il;
+                                                pd.peer_device           = donor;
+                                                pd.n_peer_slots          = plt.n_ps;
+                                                pd.n_components          = n_comp;
+                                                for (uint32_t c = 0; c < n_comp; ++c) {
+                                                    pd.peer_vram_data[c] = plt.t[c]->data;
+                                                }
+                                                pd.h_peer_expert_to_slot = h_map.data();
+                                                if (ggml_backend_cuda_gpu_expert_cache_set_peer_pool(ge_handle, &pd)) {
+                                                    attached_layers++;
+                                                }
+                                            }
+                                            if (attached_layers > 0) {
+                                                LLAMA_LOG_INFO(
+                                                        "%s: Cross-GPU P2P overflow expert pool active: CUDA%d -> CUDA%d (%u layers, %u peer slots, %.1f MiB peer VRAM)\n",
+                                                        __func__, donor, dst_dev, attached_layers, total_peer_slots,
+                                                        pbuf_bytes / (1024.0 * 1024.0));
+                                            }
+                                        }
+                                    }
+                                }
+
                                 ggml_gpu_expert_stats st = {};
                                 ggml_backend_cuda_gpu_expert_cache_get_stats(ge_handle, &st);
                                 LLAMA_LOG_INFO(
@@ -15699,6 +16101,22 @@ static struct llama_context * llama_init_from_model(
                                         st.vram_meta_bytes / (1024.0 * 1024.0),
                                         st.pinned_host_bytes / (1024.0 * 1024.0),
                                         (int) cparams.fused_mmad);
+                                if (sel_by_dev.size() > 1) {
+                                    for (const auto & kv_d : sel_by_dev) {
+                                        const int d = kv_d.first;
+                                        const auto & dlist = kv_d.second;
+                                        uint32_t d_min = UINT32_MAX, d_max = 0, d_full = 0;
+                                        for (const auto & c : dlist) {
+                                            d_min = std::min(d_min, c.n_slots);
+                                            d_max = std::max(d_max, c.n_slots);
+                                            if (c.n_slots >= c.n_expert) d_full++;
+                                        }
+                                        const float d_bw = ggml_backend_cuda_probe_h2d_gbps(d);
+                                        LLAMA_LOG_INFO(
+                                                "%s:   CUDA%d (%.2f GB/s H2D): %zu MoE layers, slots=[%u-%u], 100%%-resident=%u/%zu\n",
+                                                __func__, d, d_bw, dlist.size(), d_min, d_max, d_full, dlist.size());
+                                    }
+                                }
                             } else {
                                 // Clean rollback -> host-driven sched active expert cache stays active.
                                 for (auto & lt : gec.layers) {
@@ -15874,6 +16292,11 @@ void llama_free(struct llama_context * ctx) {
             const bool lfu_on = !(no_lfu_env != nullptr && std::strcmp(no_lfu_env, "1") == 0);
             const char * policy_name = est.policy == GGML_GPU_EXPERT_POLICY_SLRU
                 ? (lfu_on ? "lfu-slru" : "slru") : "lru";
+            char p2p_buf[96] = "";
+            if (est.p2p_hits > 0) {
+                std::snprintf(p2p_buf, sizeof(p2p_buf), ", p2p_hits=%" PRIu64 " [%.1f MiB]",
+                        est.p2p_hits, est.p2p_bytes / (1024.0 * 1024.0));
+            }
             if (est.prefetch_issued > 0) {
                 const uint64_t raw_hits = est.hits >= est.prefetch_hits ? (est.hits - est.prefetch_hits) : 0;
                 const double raw_hit_pct = total_lookups > 0 ? (100.0 * (double) raw_hits / (double) total_lookups) : 0.0;
@@ -15882,24 +16305,26 @@ void llama_free(struct llama_context * ctx) {
                 LLAMA_LOG_INFO("%s: GPU-resident expert cache stats (%s): steps=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64
                         " (zero_stall_hit=%.1f%%, raw_hit=%.1f%%, pf_hits=%" PRIu64 "/%" PRIu64 " [%.1f%% prec], evictions=%" PRIu64 ", seeded=%" PRIu64
                         ", miss_dma=%.1f MiB [%.1f MiB/tok] + pf_dma=%.1f MiB; "
-                        "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB)\n",
+                        "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB%s)\n",
                         __func__, policy_name,
                         est.steps, est.hits, est.misses, hit_pct, raw_hit_pct,
                         est.prefetch_hits, est.prefetch_issued, pf_prec,
                         est.evictions, est.seeded_experts, miss_mib, miss_mib_per_tok, pf_mib,
                         est.prefill_chunks,
                         est.prefill_stream_bytes / (1024.0 * 1024.0),
-                        est.prefill_resident_saved_bytes / (1024.0 * 1024.0));
+                        est.prefill_resident_saved_bytes / (1024.0 * 1024.0),
+                        p2p_buf);
             } else {
                 LLAMA_LOG_INFO("%s: GPU-resident expert cache stats (%s): steps=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64
                         " (hit_rate=%.1f%%, evictions=%" PRIu64 ", seeded=%" PRIu64 ", miss_dma=%.1f MiB total, %.1f MiB/tok; "
-                        "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB)\n",
+                        "prefill_chunks=%" PRIu64 ", prefill_dma=%.1f MiB, resident_saved=%.1f MiB%s)\n",
                         __func__, policy_name,
                         est.steps, est.hits, est.misses, hit_pct, est.evictions,
                         est.seeded_experts, miss_mib, miss_mib_per_tok,
                         est.prefill_chunks,
                         est.prefill_stream_bytes / (1024.0 * 1024.0),
-                        est.prefill_resident_saved_bytes / (1024.0 * 1024.0));
+                        est.prefill_resident_saved_bytes / (1024.0 * 1024.0),
+                        p2p_buf);
             }
         }
     }
@@ -19331,12 +19756,40 @@ size_t llama_flash_kv_save_seq(
 
     std::vector<uint32_t> cell_indices(n_tokens, UINT32_MAX);
     llama_pos max_pos_in_seq = -1;
-    for (uint32_t c = 0; c < kv.size; ++c) {
-        const auto & cell = kv.cells[c];
-        if (!cell.has_seq_id(seq_id) || cell.pos < 0) continue;
-        if (cell.pos > max_pos_in_seq) max_pos_in_seq = cell.pos;
-        if (size_t(cell.pos) < n_tokens) {
-            cell_indices[size_t(cell.pos)] = c;
+    // O(n_tokens) identity KV layout fast path: avoids scanning 1M cells on every server prefix save.
+    bool identity_ok = (!kv.cells_disordered && !kv.has_shift && n_tokens <= kv.size);
+    if (identity_ok) {
+        for (size_t pos = 0; pos < n_tokens; ++pos) {
+            const auto & cell = kv.cells[pos];
+            if (cell.pos != llama_pos(pos) || !cell.has_seq_id(seq_id)) {
+                identity_ok = false;
+                break;
+            }
+            cell_indices[pos] = uint32_t(pos);
+        }
+        if (identity_ok) {
+            max_pos_in_seq = llama_pos(n_tokens - 1);
+            // Verify no higher position exists for this sequence (needed for recurrent snapshot guard).
+            if (lay.has_recurrent() && n_tokens < kv.used) {
+                for (uint32_t c = uint32_t(n_tokens); c < kv.size; ++c) {
+                    const auto & cell = kv.cells[c];
+                    if (cell.has_seq_id(seq_id) && cell.pos > max_pos_in_seq) {
+                        max_pos_in_seq = cell.pos;
+                    }
+                }
+            }
+        }
+    }
+    if (!identity_ok) {
+        std::fill(cell_indices.begin(), cell_indices.end(), UINT32_MAX);
+        max_pos_in_seq = -1;
+        for (uint32_t c = 0; c < kv.size; ++c) {
+            const auto & cell = kv.cells[c];
+            if (!cell.has_seq_id(seq_id) || cell.pos < 0) continue;
+            if (cell.pos > max_pos_in_seq) max_pos_in_seq = cell.pos;
+            if (size_t(cell.pos) < n_tokens) {
+                cell_indices[size_t(cell.pos)] = c;
+            }
         }
     }
 

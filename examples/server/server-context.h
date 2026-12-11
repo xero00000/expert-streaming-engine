@@ -118,6 +118,7 @@ struct server_slot {
     size_t allow_idx = 0;
 
     server_prompt server_cached_prompt;
+    size_t flash_kv_saved_pages = 0;
 
     void prompt_save(server_prompt_cache& prompt_cache) const;
 

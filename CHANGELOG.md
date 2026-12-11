@@ -6,7 +6,62 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
-## [1.7.0] - 2026-12-11
+## [1.8.0] - 2026-12-11
+
+*(Supersedes `v1.7.0`, whose Windows CI build failed on an `#ifdef __linux__` member guard and did not publish a GitHub release; `v1.8.0` includes all `v1.7.0` subsystems plus the Windows fix and the features below.)*
+
+### Added
+
+- **Heterogeneous Multi-GPU PCIe Bandwidth-Aware Layer Split & Cross-GPU P2P Overflow Expert Pool**
+  (`ggml/include/ggml-gpu-expert-cache.h`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`,
+  `src/llama.cpp`, `tests/test-gpu-expert-cache.cpp`):
+  - Probes per-GPU H2D PCIe bandwidth (`ggml_backend_cuda_probe_h2d_gbps`) during `llm_load_tensors`
+    when host MoE offloading (`-cmoe`, `-ncmoe`, `--fit`, `-ot exps=CPU`) runs on heterogeneous
+    multi-GPU rigs (`max_bw >= 1.5 * min_bw`), caps slow-PCIe GPUs (`bw < 0.50 * max_bw`) to
+    contiguous 100%-resident layer slices (`0` slow-PCIe misses and `0` slow-PCIe prefill chunk
+    streaming), and routes streaming layers onto fast-PCIe GPUs (`ESE_DISABLE_HETEROGENEOUS_SPLIT=1`
+    opt-out). Also fixes zero-filled default CLI `tensor_split` arrays being misclassified as
+    explicit user splits.
+  - Adds zero-sync Cross-GPU P2P overflow expert pooling inside `gpu_expert_gather_misses_uva_kernel`
+    (CUDA Graphs), Bounce-Buffer (`cudaMemcpyPeerAsync`), and prefill paths (`ESE_EXPERT_GPU_P2P=0`
+    opt-out; `p2p_hits`/`p2p_bytes` stats), fixes per-device CUDA Graph conditional caching
+    (`ese_cuda_graph_conditional_enabled(int device)`), and moves Over-RAM Bounce-Buffer events to
+    per-device arrays (`ev_bounce_h2d[GGML_CUDA_MAX_DEVICES][2]`).
+  - On `Gemma-4-26B-A4B Q8_0` (`~27 GiB`, uncapped `--expert-vram-cache-mib 9000`): lifts 2-GPU
+    `1,2` (`0.75 + 21.36 GB/s`) **`6.98×` PP (`40.78 -> 284.73 tok/s`) and `3.51×` TG (`19.82 ->
+    69.53 tok/s`, `+250.8%`)**, 2-GPU `0,2` (`2.83 + 21.59 GB/s`) **`3.45×` PP (`142.55 -> 491.25
+    tok/s`) and `1.54×` TG (`45.56 -> 70.05 tok/s`, `+53.8%`)**, and 3-GPU `0,1,2` **`3.94×` PP
+    (`69.14 -> 272.09 tok/s`) and `+12.2%` TG (`63.76 -> 71.55 tok/s`)**; lifts constrained-cap
+    `Qwen4-35B` prefill **`1.77×–3.61×`**.
+- **Batched `io_uring` DeepSeek-V4.1 Engram Sidecar**
+  (`src/llama-expert-cache.cpp`, `src/llama-deepseek-v41-runtime.{h,cpp}`,
+  `tests/test-deepseek-v41-runtime.cpp`):
+  - Upgrades `llama_expert_cache::file_source` on Linux to a `128`-entry `io_uring` ring with
+    `IORING_SETUP_COOP_TASKRUN` (plus opt-in `ESE_EXPERT_IO_URING_SQPOLL=1`),
+    `IORING_REGISTER_FILES` (`IOSQE_FIXED_FILE`), and `128`-SQE batch submission.
+  - Defaults DeepSeek-V4.1 Engram sidecar reads to `io_uring` on Linux with automatic `pread`
+    fallback (`ESE_DEEPSEEK_V41_ENGRAM_BACKEND` override), raises `row_store` source batch width
+    from `24 -> 64`, and overlaps both Engram layers across multi-token batches — delivering
+    **`1.78×–3.12×` faster cold-NVMe reads** (`66.6K–165.7K rows/s`; `3.12×` at batch 8).
+- **Non-Blocking Background Server Prefix-Cache Saves**
+  (`src/llama-flash-kv.cpp`, `src/llama.cpp`, `examples/server/server-context.{h,cpp}`,
+  `tests/test-flash-kv.cpp`):
+  - Moves FlashKV CPU strip-repacking, CRC32C checksums, RAM admission, and RAM-full/RAM-0 async
+    NVMe spill writes (`64`-page batches, zero blocking `write_sync`) onto a dedicated pooled
+    background `ingest_thread` with upfront `pending_ingest_keys` dedup and transparent
+    read-after-write draining, plus an `O(n_tokens)` identity-KV fast path in
+    `llama_flash_kv_save_seq` and per-slot `flash_kv_saved_pages` cursor in `llama-server`.
+  - Cuts real-NVMe (`O_DIRECT` + `io_uring`) main-thread prefix-save stall latency
+    **`1.51×–3.19×`** (`90 MiB` RAM-0 spill `64.97 -> 20.40 ms`; `360 MiB` `235.07 -> 106.79 ms`)
+    with `0.038–0.174 ms` in-flight duplicate dedup.
+
+### Fixed
+
+- **Windows MSVC `sqpoll_active` Build Fix** (`src/llama-flash-kv-io.cpp`):
+  - Moved `bool sqpoll_active = false;` outside `#if defined(__linux__)` in
+    `llama_flash_kv::io_link::impl` so `io_link::stats()` compiles cleanly on Windows MSVC.
+
+## [1.7.0] - 2026-12-11 (superseded by v1.8.0)
 
 ### Added
 

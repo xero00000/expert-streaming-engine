@@ -56,6 +56,7 @@ private:
     std::array<engram_row_format, 2> formats_;
     std::array<std::unique_ptr<qwen4exp_ple_storage::row_store>, 2> stores_;
     std::map<uint32_t, std::vector<float>> decoded_;
+    size_t max_batch_tokens_ = 1;
     int32_t sequence_ = 0;
     uint32_t begin_position_ = 0;
     uint64_t owner_ = 0;

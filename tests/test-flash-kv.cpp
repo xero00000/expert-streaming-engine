@@ -351,6 +351,79 @@ void test_hybrid_recurrent_sidecars(const std::string & dir, bool use_cuda) {
     }
 }
 
+// Item #10B test: Non-blocking background ingest + RAM-0 spill + immediate
+// zero-flush read-after-write consistency & back-to-back dedup while saves are in flight!
+void test_nonblocking_background_saves(const std::string & dir, bool use_cuda) {
+    constexpr uint32_t k_layers = 6;
+    constexpr uint32_t k_cells  = 1024;
+    constexpr uint32_t k_elems  = 512;
+    constexpr uint32_t k_pt     = 16;
+    constexpr size_t   n_tok    = 1024; // 64 pages = 12 MiB
+
+    mock_kv_env env(k_layers, k_cells, k_elems, false, use_cuda);
+    auto lay = env.make_layout(0xABCDEF0123456789ULL, k_pt);
+
+    std::vector<int32_t> tokens(n_tok);
+    std::vector<uint32_t> cells(n_tok);
+    for (size_t i = 0; i < n_tok; ++i) {
+        tokens[i] = int32_t(7000 + i);
+        cells[i]  = uint32_t(i);
+    }
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_F16, k_elems);
+    std::vector<std::vector<uint8_t>> ref_k(k_layers), ref_v(k_layers);
+    for (uint32_t il = 0; il < k_layers; ++il) {
+        ref_k[il].resize(n_tok * row_bytes);
+        ref_v[il].resize(n_tok * row_bytes);
+        fill_bytes(ref_k[il].data(), ref_k[il].size(), 50000 + il);
+        fill_bytes(ref_v[il].data(), ref_v[il].size(), 60000 + il);
+        ggml_backend_tensor_set(env.k_tensors[il], ref_k[il].data(), 0, ref_k[il].size());
+        ggml_backend_tensor_set(env.v_tensors[il], ref_v[il].data(), 0, ref_v[il].size());
+    }
+
+    // Zero RAM budget (forces 100% standalone async spill path!) to prove zero sync NVMe writes
+    // and immediate match_prefix() + restore_to_tensors() consistency WITHOUT manual flush()!
+    kv_store_config cfg;
+    cfg.dir = dir;
+    cfg.page_tokens = k_pt;
+    cfg.ram_budget_bytes = 0;
+    cfg.disk_budget_bytes = lay.page_stride_bytes * 128;
+    cfg.staging_mib = 16;
+    cfg.persist_index = false;
+    cfg.use_direct_io = true;
+
+    kv_page_store store(cfg, lay);
+    const size_t saved1 = store.save_from_tensors(tokens.data(), tokens.size(), cells.data(), 0);
+    CHECK(saved1 == 64);
+
+    // Immediate duplicate save BEFORE flush() must deduplicate 100% via pending_ingest_keys!
+    const size_t saved2 = store.save_from_tensors(tokens.data(), tokens.size(), cells.data(), 0);
+    CHECK(saved2 == 0);
+
+    // Overwrite live KV tensors IMMEDIATELY after save_from_tensors returns (simulating instant
+    // server slot reuse!) to prove D2H snapshot completed before return while ingest runs async!
+    std::vector<uint8_t> poison(n_tok * row_bytes, 0xEE);
+    for (uint32_t il = 0; il < k_layers; ++il) {
+        ggml_backend_tensor_set(env.k_tensors[il], poison.data(), 0, poison.size());
+        ggml_backend_tensor_set(env.v_tensors[il], poison.data(), 0, poison.size());
+    }
+
+    // Call match_prefix() directly WITHOUT flush() -> must transparently drain & match all 64 pages!
+    auto m = store.match_prefix(tokens.data(), tokens.size(), 0);
+    CHECK(m.matched_pages == 64);
+    CHECK(store.restore_to_tensors(m, 0, 0));
+
+    std::vector<uint8_t> got(n_tok * row_bytes);
+    for (uint32_t il = 0; il < k_layers; ++il) {
+        ggml_backend_tensor_get(env.k_tensors[il], got.data(), 0, got.size());
+        CHECK(std::memcmp(got.data(), ref_k[il].data(), got.size()) == 0);
+        ggml_backend_tensor_get(env.v_tensors[il], got.data(), 0, got.size());
+        CHECK(std::memcmp(got.data(), ref_v[il].data(), got.size()) == 0);
+    }
+    CHECK(store.stats().crc_errors == 0);
+    std::printf("PASS [non-blocking background save cuda=%d + RAM-0 async spill + instant slot reuse]: 64/64 pages bit-exact\n",
+                use_cuda ? 1 : 0);
+}
+
 } // namespace
 
 int main() {
@@ -362,10 +435,12 @@ int main() {
     // Run on CPU tensors first, then CUDA multi-GPU tensors if CUDA is enabled!
     test_standard_3tier_and_persistence((base / "cpu_std").string(), false);
     test_hybrid_recurrent_sidecars((base / "cpu_hyb").string(), false);
+    test_nonblocking_background_saves((base / "cpu_async").string(), false);
 #ifdef GGML_USE_CUDA
     if (ggml_backend_cuda_get_device_count() > 0) {
         test_standard_3tier_and_persistence((base / "cuda_std").string(), true);
         test_hybrid_recurrent_sidecars((base / "cuda_hyb").string(), true);
+        test_nonblocking_background_saves((base / "cuda_async").string(), true);
     }
 #endif
 

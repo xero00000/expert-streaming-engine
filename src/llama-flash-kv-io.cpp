@@ -252,6 +252,7 @@ struct io_link::impl {
     bool nocow_enabled = false;
     bool fixed_file_reg = false;
     bool fixed_bufs_reg = false;
+    bool sqpoll_active = false;
 
 #if defined(_WIN32)
     HANDLE file_handle = INVALID_HANDLE_VALUE;
@@ -269,7 +270,6 @@ struct io_link::impl {
     size_t sqes_size = 0;
     bool single_ring_mapping = false;
     bool coop_taskrun = false;
-    bool sqpoll_active = false;
     unsigned ring_entries = 0;
     unsigned * sq_head = nullptr;
     unsigned * sq_tail = nullptr;

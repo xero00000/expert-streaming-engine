@@ -1231,6 +1231,358 @@ static int test_live_resize_grow_and_shrink(ggml_backend_t cuda_backend, int dev
     return 0;
 }
 
+// Test 8 (v1.8.0 Item #9): Cross-GPU P2P overflow expert pool parity inside CUDA Graphs,
+// mixed peer-VRAM + host-RAM fallback, prefill P2P DMA, and clean detach.
+static int test_peer_overflow_pool_and_cuda_graph(ggml_backend_t cuda_backend, int dev) {
+    constexpr int64_t n_embd     = 256;
+    constexpr int64_t n_ff       = 512;
+    constexpr int64_t n_expert   = 32;
+    constexpr int64_t k_used     = 4;
+    constexpr int64_t n_slots    = 6;
+    constexpr int64_t n_peer     = 12; // experts [8..19] cached in peer overflow VRAM!
+
+    int peer_dev = dev;
+    const int n_dev = ggml_backend_cuda_get_device_count();
+    for (int d = 0; d < n_dev; ++d) {
+        if (d != dev && ggml_backend_cuda_gpu_expert_can_peer(dev, d)) {
+            peer_dev = d;
+            break;
+        }
+    }
+    CHECK(ggml_backend_cuda_gpu_expert_can_peer(dev, peer_dev), "can_peer failed for dev=%d peer=%d", dev, peer_dev);
+
+    ggml_init_params hp = { ggml_tensor_overhead() * 16 + 4096, nullptr, true };
+    ggml_context * hctx = ggml_init(hp);
+    ggml_tensor * h_up   = ggml_new_tensor_3d(hctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * h_gate = ggml_new_tensor_3d(hctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * h_down = ggml_new_tensor_3d(hctx, GGML_TYPE_Q4_0, n_ff,   n_embd, n_expert);
+    ggml_backend_buffer_t hbuf = ggml_backend_alloc_ctx_tensors_from_buft(hctx, ggml_backend_cpu_buffer_type());
+    CHECK(hbuf != nullptr, "peer test cpu alloc failed");
+    fill_tensor_quant_or_f16(h_up,   9101u);
+    fill_tensor_quant_or_f16(h_gate, 9202u);
+    fill_tensor_quant_or_f16(h_down, 9303u);
+
+    ggml_init_params vp = { ggml_tensor_overhead() * 32 + 4096, nullptr, true };
+    ggml_context * vctx = ggml_init(vp);
+    ggml_tensor * ref_up   = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * ref_gate = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * ref_down = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_ff,   n_embd, n_expert);
+    ggml_tensor * c_up     = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_slots);
+    ggml_tensor * c_gate   = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_slots);
+    ggml_tensor * c_down   = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_ff,   n_embd, n_slots);
+    ggml_tensor * c_remap  = ggml_new_tensor_2d(vctx, GGML_TYPE_I32, k_used, 1);
+    ggml_tensor * d_act    = ggml_new_tensor_3d(vctx, GGML_TYPE_F32, n_embd, 1, 1);
+    ggml_tensor * d_ids    = ggml_new_tensor_2d(vctx, GGML_TYPE_I32, k_used, 1);
+    ggml_backend_buffer_t vbuf = ggml_backend_alloc_ctx_tensors_from_buft(vctx, ggml_backend_cuda_buffer_type(dev));
+    CHECK(vbuf != nullptr, "peer test cuda alloc failed");
+    ggml_backend_tensor_set(ref_up,   h_up->data,   0, ggml_nbytes(h_up));
+    ggml_backend_tensor_set(ref_gate, h_gate->data, 0, ggml_nbytes(h_gate));
+    ggml_backend_tensor_set(ref_down, h_down->data, 0, ggml_nbytes(h_down));
+
+    // Allocate peer overflow VRAM slab on `peer_dev` holding experts [8..19].
+    ggml_init_params pp = { ggml_tensor_overhead() * 8 + 4096, nullptr, true };
+    ggml_context * pctx = ggml_init(pp);
+    ggml_tensor * p_up   = ggml_new_tensor_3d(pctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_peer);
+    ggml_tensor * p_gate = ggml_new_tensor_3d(pctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_peer);
+    ggml_tensor * p_down = ggml_new_tensor_3d(pctx, GGML_TYPE_Q4_0, n_ff,   n_embd, n_peer);
+    ggml_backend_buffer_t pbuf = ggml_backend_alloc_ctx_tensors_from_buft(pctx, ggml_backend_cuda_buffer_type(peer_dev));
+    CHECK(pbuf != nullptr, "peer test peer cuda alloc failed");
+    ggml_backend_tensor_set(p_up,   (const char *) h_up->data   + 8 * h_up->nb[2],   0, (size_t) n_peer * h_up->nb[2]);
+    ggml_backend_tensor_set(p_gate, (const char *) h_gate->data + 8 * h_gate->nb[2], 0, (size_t) n_peer * h_gate->nb[2]);
+    ggml_backend_tensor_set(p_down, (const char *) h_down->data + 8 * h_down->nb[2], 0, (size_t) n_peer * h_down->nb[2]);
+
+    ggml_gpu_expert_layer_desc desc = {};
+    desc.layer_idx      = 0;
+    desc.device         = dev;
+    desc.n_expert       = (uint32_t) n_expert;
+    desc.n_expert_used  = (uint32_t) k_used;
+    desc.n_slots        = (uint32_t) n_slots;
+    desc.n_components   = 3u;
+    desc.host_data[0]   = h_up->data;
+    desc.vram_data[0]   = c_up->data;
+    desc.slice_bytes[0] = h_up->nb[2];
+    desc.host_data[1]   = h_gate->data;
+    desc.vram_data[1]   = c_gate->data;
+    desc.slice_bytes[1] = h_gate->nb[2];
+    desc.host_data[2]   = h_down->data;
+    desc.vram_data[2]   = c_down->data;
+    desc.slice_bytes[2] = h_down->nb[2];
+    desc.d_remap_ids    = reinterpret_cast<int32_t *>(c_remap->data);
+
+    ggml_cuda_gpu_expert_cache * cache =
+            ggml_backend_cuda_gpu_expert_cache_create(&desc, 1, GGML_GPU_EXPERT_POLICY_SLRU, 2u);
+    CHECK(cache != nullptr, "peer test cache create failed");
+
+    std::vector<int32_t> h_peer_map((size_t) n_expert, -1);
+    for (int32_t i = 0; i < n_peer; ++i) {
+        h_peer_map[(size_t) (8 + i)] = i;
+    }
+    ggml_gpu_expert_peer_desc pdesc = {};
+    pdesc.layer_idx             = 0;
+    pdesc.peer_device           = peer_dev;
+    pdesc.n_peer_slots          = (uint32_t) n_peer;
+    pdesc.n_components          = 3u;
+    pdesc.peer_vram_data[0]     = p_up->data;
+    pdesc.peer_vram_data[1]     = p_gate->data;
+    pdesc.peer_vram_data[2]     = p_down->data;
+    pdesc.h_peer_expert_to_slot = h_peer_map.data();
+    CHECK(ggml_backend_cuda_gpu_expert_cache_set_peer_pool(cache, &pdesc), "set_peer_pool failed");
+
+    std::vector<uint8_t> gmeta_ref(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+    ggml_context * gctx_ref = ggml_init({ gmeta_ref.size(), gmeta_ref.data(), true });
+    ggml_cgraph * gf_ref = ggml_new_graph(gctx_ref);
+    ggml_tensor * ref_par = ggml_moe_up_gate(gctx_ref, ref_up, ref_gate, d_act, d_ids, GGML_UNARY_OP_SILU);
+    ggml_tensor * ref_out = ggml_mul_mat_id(gctx_ref, ref_down, ref_par, d_ids);
+    ggml_build_forward_expand(gf_ref, ref_out);
+    ggml_gallocr_t alloc_ref = ggml_gallocr_new(ggml_backend_cuda_buffer_type(dev));
+    CHECK(ggml_gallocr_alloc_graph(alloc_ref, gf_ref), "peer ref alloc failed");
+
+    std::vector<uint8_t> gmeta_c(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+    ggml_context * gctx_c = ggml_init({ gmeta_c.size(), gmeta_c.data(), true });
+    ggml_cgraph * gf_c = ggml_new_graph(gctx_c);
+    ggml_tensor * c_par = ggml_moe_up_gate(gctx_c, c_up, c_gate, d_act, c_remap, GGML_UNARY_OP_SILU);
+    ggml_tensor * c_out = ggml_mul_mat_id(gctx_c, c_down, c_par, c_remap);
+    ggml_build_forward_expand(gf_c, c_out);
+    ggml_gallocr_t alloc_c = ggml_gallocr_new(ggml_backend_cuda_buffer_type(dev));
+    CHECK(ggml_gallocr_alloc_graph(alloc_c, gf_c), "peer cached alloc failed");
+
+    ggml_gpu_expert_step step = {};
+    step.cache            = cache;
+    step.layer_idx        = 0;
+    step.device           = dev;
+    step.n_expert_used    = (uint32_t) k_used;
+    step.n_tokens         = 1u;
+    step.mode             = GGML_GPU_EXPERT_STEP_DECODE;
+    step.first_moe_node   = c_par;
+    step.ids_tensor       = d_ids;
+    step.remap_ids_tensor = c_remap;
+
+    const int32_t routes[][k_used] = {
+        {  8,  9, 10, 11 }, // 4 peer-VRAM misses
+        {  0,  8, 12, 25 }, // 1 local hit + 1 peer miss (12) + 2 host misses (0,25)
+        { 13, 14, 15, 16 }, // 4 peer-VRAM misses (evicts earlier slots)
+        { 17, 18, 19, 31 }, // 3 peer-VRAM misses + 1 host miss
+        { 17, 18, 19, 16 }, // 4 local hits
+        {  8,  9, 20, 21 }, // 2 peer-VRAM misses + 2 host misses
+    };
+    const int n_steps = (int) (sizeof(routes) / sizeof(routes[0]));
+    std::vector<float> out_ref((size_t) n_embd * k_used);
+    std::vector<float> out_c((size_t) n_embd * k_used);
+
+    for (int s = 0; s < n_steps; ++s) {
+        auto act = make_pattern_f32((size_t) n_embd, 4000u + (uint32_t) s * 13u);
+        ggml_backend_tensor_set(d_act, act.data(), 0, act.size() * sizeof(float));
+        ggml_backend_tensor_set(d_ids, routes[s], 0, sizeof(routes[s]));
+
+        CHECK(ggml_backend_graph_compute(cuda_backend, gf_ref) == GGML_STATUS_SUCCESS, "peer ref failed");
+        ggml_backend_tensor_get(ref_out, out_ref.data(), 0, out_ref.size() * sizeof(float));
+
+        ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, &step, 1);
+        const ggml_status st = ggml_backend_graph_compute(cuda_backend, gf_c);
+        ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, nullptr, 0);
+        CHECK(st == GGML_STATUS_SUCCESS, "peer cached failed at step %d", s);
+        ggml_backend_tensor_get(c_out, out_c.data(), 0, out_c.size() * sizeof(float));
+
+        float md = 0.0f;
+        for (size_t i = 0; i < out_ref.size(); ++i) md = std::max(md, std::fabs(out_ref[i] - out_c[i]));
+        CHECK(md == 0.0f, "peer overflow parity mismatch at step %d: max_abs_diff=%g", s, md);
+    }
+
+    ggml_gpu_expert_stats stats = {};
+    ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &stats);
+    const uint64_t exp_bytes = (uint64_t) (h_up->nb[2] + h_gate->nb[2] + h_down->nb[2]);
+    CHECK(stats.p2p_hits >= 12u, "expected >= 12 P2P overflow hits, got %llu", (unsigned long long) stats.p2p_hits);
+    CHECK(stats.p2p_bytes == stats.p2p_hits * exp_bytes, "p2p_bytes mismatch: %llu vs %llu",
+          (unsigned long long) stats.p2p_bytes, (unsigned long long) (stats.p2p_hits * exp_bytes));
+
+    // Verify clean detach (n_peer_slots == 0) falls back to host RAM bit-exact!
+    ggml_gpu_expert_peer_desc clear_desc = {};
+    clear_desc.layer_idx    = 0;
+    clear_desc.n_peer_slots = 0u;
+    CHECK(ggml_backend_cuda_gpu_expert_cache_set_peer_pool(cache, &clear_desc), "clear peer pool failed");
+
+    const uint64_t p2p_before_clear = stats.p2p_hits;
+    const int32_t post_clear_route[k_used] = { 10, 11, 12, 13 };
+    ggml_backend_tensor_set(d_ids, post_clear_route, 0, sizeof(post_clear_route));
+    CHECK(ggml_backend_graph_compute(cuda_backend, gf_ref) == GGML_STATUS_SUCCESS, "post-clear ref failed");
+    ggml_backend_tensor_get(ref_out, out_ref.data(), 0, out_ref.size() * sizeof(float));
+    ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, &step, 1);
+    CHECK(ggml_backend_graph_compute(cuda_backend, gf_c) == GGML_STATUS_SUCCESS, "post-clear cached failed");
+    ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, nullptr, 0);
+    ggml_backend_tensor_get(c_out, out_c.data(), 0, out_c.size() * sizeof(float));
+    float md_clear = 0.0f;
+    for (size_t i = 0; i < out_ref.size(); ++i) md_clear = std::max(md_clear, std::fabs(out_ref[i] - out_c[i]));
+    CHECK(md_clear == 0.0f, "post-clear host fallback mismatch: max_abs_diff=%g", md_clear);
+
+    ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &stats);
+    CHECK(stats.p2p_hits == p2p_before_clear, "expected 0 new p2p_hits after clear, got %llu vs %llu",
+          (unsigned long long) stats.p2p_hits, (unsigned long long) p2p_before_clear);
+
+    fprintf(stderr, "PASS peer_overflow_pool+graph (dev=%d peer=%d): p2p_hits=%llu p2p_bytes=%llu max_abs_diff=0.0\n",
+            dev, peer_dev, (unsigned long long) stats.p2p_hits, (unsigned long long) stats.p2p_bytes);
+
+    ggml_gallocr_free(alloc_c);
+    ggml_gallocr_free(alloc_ref);
+    ggml_free(gctx_c);
+    ggml_free(gctx_ref);
+    ggml_backend_cuda_gpu_expert_cache_destroy(cache);
+    ggml_backend_buffer_free(pbuf);
+    ggml_free(pctx);
+    ggml_backend_buffer_free(vbuf);
+    ggml_free(vctx);
+    ggml_backend_buffer_free(hbuf);
+    ggml_free(hctx);
+    return 0;
+}
+
+// Test 9 (v1.8.0 Item #9): Real multi-device unified expert cache spanning GPU 0 & GPU 1
+// (verifies per-device CUDA Graph conditionals, per-device Bounce events, and bit-exact parity).
+static int test_multi_device_cache(ggml_backend_t b0, int dev0, int dev1) {
+    constexpr int64_t n_embd   = 128;
+    constexpr int64_t n_ff     = 256;
+    constexpr int64_t n_expert = 16;
+    constexpr int64_t k_used   = 4;
+    constexpr int64_t n_slots  = 6;
+
+    ggml_backend_t b1 = ggml_backend_cuda_init(dev1, nullptr, nullptr);
+    CHECK(b0 != nullptr && b1 != nullptr, "multi-device backend init failed");
+
+    ggml_init_params hp = { ggml_tensor_overhead() * 16 + 4096, nullptr, true };
+    ggml_context * hctx = ggml_init(hp);
+    ggml_tensor * h_ug0 = ggml_new_tensor_3d(hctx, GGML_TYPE_F16, n_embd, n_ff * 2, n_expert);
+    ggml_tensor * h_dn0 = ggml_new_tensor_3d(hctx, GGML_TYPE_F16, n_ff,   n_embd,   n_expert);
+    ggml_tensor * h_ug1 = ggml_new_tensor_3d(hctx, GGML_TYPE_F16, n_embd, n_ff * 2, n_expert);
+    ggml_tensor * h_dn1 = ggml_new_tensor_3d(hctx, GGML_TYPE_F16, n_ff,   n_embd,   n_expert);
+    // Use CUDA_Host pinned buffer (matching production -cmoe) so multi-GPU UVA registration
+    // never shares partial 4 KiB heap pages across unrelated allocations.
+    ggml_backend_buffer_t hbuf = ggml_backend_alloc_ctx_tensors_from_buft(hctx, ggml_backend_cuda_host_buffer_type());
+    CHECK(hbuf != nullptr, "multi-dev host alloc failed");
+    fill_tensor_quant_or_f16(h_ug0, 7101u); fill_tensor_quant_or_f16(h_dn0, 7102u);
+    fill_tensor_quant_or_f16(h_ug1, 7201u); fill_tensor_quant_or_f16(h_dn1, 7202u);
+
+    struct dev_fixture {
+        int dev;
+        ggml_backend_t backend;
+        ggml_context * vctx;
+        ggml_backend_buffer_t vbuf;
+        ggml_tensor * ref_ug, * ref_dn, * c_ug, * c_dn, * c_remap, * d_act, * d_ids;
+        ggml_context * gctx_ref, * gctx_c;
+        ggml_cgraph * gf_ref, * gf_c;
+        ggml_tensor * ref_out, * c_par, * c_out;
+        ggml_gallocr_t alloc_ref, alloc_c;
+        std::vector<uint8_t> gm_ref, gm_c;
+    };
+
+    auto make_fix = [&](int dev, ggml_backend_t bk, ggml_tensor * h_ug, ggml_tensor * h_dn, dev_fixture & f) -> int {
+        f.dev = dev; f.backend = bk;
+        ggml_init_params vp = { ggml_tensor_overhead() * 16 + 4096, nullptr, true };
+        f.vctx    = ggml_init(vp);
+        f.ref_ug  = ggml_new_tensor_3d(f.vctx, GGML_TYPE_F16, n_embd, n_ff * 2, n_expert);
+        f.ref_dn  = ggml_new_tensor_3d(f.vctx, GGML_TYPE_F16, n_ff,   n_embd,   n_expert);
+        f.c_ug    = ggml_new_tensor_3d(f.vctx, GGML_TYPE_F16, n_embd, n_ff * 2, n_slots);
+        f.c_dn    = ggml_new_tensor_3d(f.vctx, GGML_TYPE_F16, n_ff,   n_embd,   n_slots);
+        f.c_remap = ggml_new_tensor_2d(f.vctx, GGML_TYPE_I32, k_used, 1);
+        f.d_act   = ggml_new_tensor_3d(f.vctx, GGML_TYPE_F32, n_embd, 1, 1);
+        f.d_ids   = ggml_new_tensor_2d(f.vctx, GGML_TYPE_I32, k_used, 1);
+        f.vbuf    = ggml_backend_alloc_ctx_tensors_from_buft(f.vctx, ggml_backend_cuda_buffer_type(dev));
+        CHECK(f.vbuf != nullptr, "multi-dev vbuf alloc failed dev=%d", dev);
+        ggml_backend_tensor_set(f.ref_ug, h_ug->data, 0, ggml_nbytes(h_ug));
+        ggml_backend_tensor_set(f.ref_dn, h_dn->data, 0, ggml_nbytes(h_dn));
+
+        f.gm_ref.resize(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+        f.gctx_ref = ggml_init({ f.gm_ref.size(), f.gm_ref.data(), true });
+        f.gf_ref   = ggml_new_graph(f.gctx_ref);
+        ggml_tensor * rp = ggml_moe_up_gate(f.gctx_ref, f.ref_ug, nullptr, f.d_act, f.d_ids, GGML_UNARY_OP_SILU);
+        f.ref_out  = ggml_mul_mat_id(f.gctx_ref, f.ref_dn, rp, f.d_ids);
+        ggml_build_forward_expand(f.gf_ref, f.ref_out);
+        f.alloc_ref = ggml_gallocr_new(ggml_backend_cuda_buffer_type(dev));
+        CHECK(ggml_gallocr_alloc_graph(f.alloc_ref, f.gf_ref), "multi-dev ref alloc failed");
+
+        f.gm_c.resize(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+        f.gctx_c = ggml_init({ f.gm_c.size(), f.gm_c.data(), true });
+        f.gf_c   = ggml_new_graph(f.gctx_c);
+        f.c_par  = ggml_moe_up_gate(f.gctx_c, f.c_ug, nullptr, f.d_act, f.c_remap, GGML_UNARY_OP_SILU);
+        f.c_out  = ggml_mul_mat_id(f.gctx_c, f.c_dn, f.c_par, f.c_remap);
+        ggml_build_forward_expand(f.gf_c, f.c_out);
+        f.alloc_c = ggml_gallocr_new(ggml_backend_cuda_buffer_type(dev));
+        CHECK(ggml_gallocr_alloc_graph(f.alloc_c, f.gf_c), "multi-dev cached alloc failed");
+        return 0;
+    };
+
+    dev_fixture f0 = {}, f1 = {};
+    CHECK(make_fix(dev0, b0, h_ug0, h_dn0, f0) == 0, "make_fix 0 failed");
+    CHECK(make_fix(dev1, b1, h_ug1, h_dn1, f1) == 0, "make_fix 1 failed");
+
+    ggml_gpu_expert_layer_desc descs[2] = {};
+    descs[0].layer_idx = 0; descs[0].device = dev0; descs[0].n_expert = n_expert; descs[0].n_expert_used = k_used;
+    descs[0].n_slots = n_slots; descs[0].n_components = 2u;
+    descs[0].host_data[0] = h_ug0->data; descs[0].vram_data[0] = f0.c_ug->data; descs[0].slice_bytes[0] = h_ug0->nb[2];
+    descs[0].host_data[1] = h_dn0->data; descs[0].vram_data[1] = f0.c_dn->data; descs[0].slice_bytes[1] = h_dn0->nb[2];
+    descs[0].d_remap_ids = reinterpret_cast<int32_t *>(f0.c_remap->data);
+
+    descs[1].layer_idx = 1; descs[1].device = dev1; descs[1].n_expert = n_expert; descs[1].n_expert_used = k_used;
+    descs[1].n_slots = n_slots; descs[1].n_components = 2u;
+    descs[1].host_data[0] = h_ug1->data; descs[1].vram_data[0] = f1.c_ug->data; descs[1].slice_bytes[0] = h_ug1->nb[2];
+    descs[1].host_data[1] = h_dn1->data; descs[1].vram_data[1] = f1.c_dn->data; descs[1].slice_bytes[1] = h_dn1->nb[2];
+    descs[1].d_remap_ids = reinterpret_cast<int32_t *>(f1.c_remap->data);
+
+    ggml_cuda_gpu_expert_cache * cache =
+            ggml_backend_cuda_gpu_expert_cache_create(descs, 2, GGML_GPU_EXPERT_POLICY_SLRU, 2u);
+    CHECK(cache != nullptr, "multi-device cache create failed");
+
+    const int32_t routes[][k_used] = {
+        { 0, 1, 2, 3 }, { 4, 5, 6, 7 }, { 8, 9, 10, 11 }, { 12, 13, 14, 15 }, { 12, 13, 0, 1 }
+    };
+    std::vector<float> o_ref((size_t) n_embd * k_used), o_c((size_t) n_embd * k_used);
+
+    auto run_dev = [&](dev_fixture & f, int layer_idx, int s) -> int {
+        auto act = make_pattern_f32((size_t) n_embd, 6000u + (uint32_t) layer_idx * 100u + (uint32_t) s);
+        ggml_backend_tensor_set(f.d_act, act.data(), 0, act.size() * sizeof(float));
+        ggml_backend_tensor_set(f.d_ids, routes[s], 0, sizeof(routes[s]));
+        CHECK(ggml_backend_graph_compute(f.backend, f.gf_ref) == GGML_STATUS_SUCCESS, "md ref failed");
+        ggml_backend_tensor_get(f.ref_out, o_ref.data(), 0, o_ref.size() * sizeof(float));
+        ggml_gpu_expert_step stp = {};
+        stp.cache = cache; stp.layer_idx = layer_idx; stp.device = f.dev;
+        stp.n_expert_used = (uint32_t) k_used; stp.n_tokens = 1u;
+        stp.mode = GGML_GPU_EXPERT_STEP_DECODE;
+        stp.first_moe_node = f.c_par; stp.ids_tensor = f.d_ids; stp.remap_ids_tensor = f.c_remap;
+        ggml_backend_cuda_set_gpu_expert_plan(f.backend, &stp, 1);
+        const ggml_status gs = ggml_backend_graph_compute(f.backend, f.gf_c);
+        ggml_backend_cuda_set_gpu_expert_plan(f.backend, nullptr, 0);
+        CHECK(gs == GGML_STATUS_SUCCESS, "md cached failed dev=%d step=%d", f.dev, s);
+        ggml_backend_tensor_get(f.c_out, o_c.data(), 0, o_c.size() * sizeof(float));
+        float md = 0.0f;
+        for (size_t i = 0; i < o_ref.size(); ++i) md = std::max(md, std::fabs(o_ref[i] - o_c[i]));
+        CHECK(md == 0.0f, "md parity mismatch dev=%d step=%d max_abs_diff=%g", f.dev, s, md);
+        return 0;
+    };
+
+    for (int s = 0; s < 5; ++s) {
+        CHECK(run_dev(f0, 0, s) == 0, "run dev0 failed");
+        CHECK(run_dev(f1, 1, s) == 0, "run dev1 failed");
+    }
+
+    ggml_gpu_expert_stats stats = {};
+    ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &stats);
+    CHECK(stats.steps == 10u && stats.n_layers == 2u, "expected 10 steps across 2 layers on 2 GPUs");
+    fprintf(stderr, "PASS multi_device_cache (CUDA%d + CUDA%d): steps=%llu hits=%llu misses=%llu max_abs_diff=0.0\n",
+            dev0, dev1, (unsigned long long) stats.steps,
+            (unsigned long long) stats.hits, (unsigned long long) stats.misses);
+
+    auto free_fix = [](dev_fixture & f, bool free_backend) {
+        ggml_gallocr_free(f.alloc_c); ggml_gallocr_free(f.alloc_ref);
+        ggml_free(f.gctx_c); ggml_free(f.gctx_ref);
+        ggml_backend_buffer_free(f.vbuf); ggml_free(f.vctx);
+        if (free_backend) ggml_backend_free(f.backend);
+    };
+    ggml_backend_cuda_gpu_expert_cache_destroy(cache);
+    free_fix(f0, false);
+    free_fix(f1, true);
+    ggml_backend_buffer_free(hbuf);
+    ggml_free(hctx);
+    return 0;
+}
+
 #endif // GGML_USE_CUDA
 
 int main() {
@@ -1266,6 +1618,10 @@ int main() {
         if (test_lookahead_prefetch_and_hot_protection(cuda_backend, dev) != 0) return 1;
     }
     if (test_live_resize_grow_and_shrink(cuda_backend, dev) != 0) return 1;
+    if (test_peer_overflow_pool_and_cuda_graph(cuda_backend, dev) != 0) return 1;
+    if (n_dev >= 2) {
+        if (test_multi_device_cache(cuda_backend, 0, 1) != 0) return 1;
+    }
 
     ggml_backend_free(cuda_backend);
     fprintf(stderr, "ALL test-gpu-expert-cache TESTS PASSED!\n");

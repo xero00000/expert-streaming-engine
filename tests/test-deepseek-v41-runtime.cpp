@@ -83,10 +83,50 @@ int main(int argc, char ** argv) {
         }
         auto loaded = load_runtime_assets(config, metadata.dump(), directory.path.string());
         {
+#if defined(__linux__)
+            check(loaded.rows[0].source->backend() == llama_expert_cache::read_backend::io_uring ||
+                  loaded.rows[0].source->backend() == llama_expert_cache::read_backend::pread,
+                  "unexpected V4.1 Engram file backend");
+#endif
             runtime_state files(config, config.context, loaded.hash, loaded.rows);
             files.begin(7, 0, 3);
             check(files.decoded_rows().at(config.engram_layers[0]).size() == 6144, "file-backed row decode failed");
             files.abort();
+
+            // Multi-token coalesced io_uring batch parity vs pread override.
+            const std::vector<uint32_t> batch8 = {3, 4, 5, 6, 7, 8, 9, 10};
+            files.begin_batch(7, 0, batch8);
+            const auto uring_l0 = files.decoded_rows().at(config.engram_layers[0]);
+            const auto uring_l1 = files.decoded_rows().at(config.engram_layers[1]);
+            check(uring_l0.size() == batch8.size() * 6144 && uring_l1.size() == batch8.size() * 6144,
+                  "batched Engram decode size mismatch");
+            const auto st0 = files.row_stats(0);
+            check(st0.reads.submitted_batches <= 2, "expected single coalesced multi-token Engram batch");
+            files.abort();
+
+#ifdef _WIN32
+            _putenv_s("ESE_DEEPSEEK_V41_ENGRAM_BACKEND", "pread");
+#else
+            setenv("ESE_DEEPSEEK_V41_ENGRAM_BACKEND", "pread", 1);
+#endif
+            auto loaded_pread = load_runtime_assets(config, metadata.dump(), directory.path.string());
+            check(loaded_pread.rows[0].source->backend() == llama_expert_cache::read_backend::pread,
+                  "ESE_DEEPSEEK_V41_ENGRAM_BACKEND=pread override ignored");
+#ifdef _WIN32
+            _putenv_s("ESE_DEEPSEEK_V41_ENGRAM_BACKEND", "");
+#else
+            unsetenv("ESE_DEEPSEEK_V41_ENGRAM_BACKEND");
+#endif
+            runtime_state files_pread(config, config.context, loaded_pread.hash, loaded_pread.rows);
+            files_pread.begin_batch(7, 0, batch8);
+            check(files_pread.decoded_rows().at(config.engram_layers[0]) == uring_l0 &&
+                  files_pread.decoded_rows().at(config.engram_layers[1]) == uring_l1,
+                  "batched io_uring Engram decode diverged from pread");
+            files_pread.abort();
+            std::fprintf(stderr, "V4.1 Engram batched sidecar (%s vs pread): 8-token 192-row coalesced parity PASS (submitted_batches=%llu, peak_width=%llu)\n",
+                    loaded.rows[0].source->backend() == llama_expert_cache::read_backend::io_uring ? "io_uring" : "pread",
+                    (unsigned long long) st0.reads.submitted_batches,
+                    (unsigned long long) st0.reads.peak_source_batch_width);
         }
         auto bad = metadata; bad["rows"][0]["file_bytes"] = file_data.size() + 1;
         rejects([&] { load_runtime_assets(config, bad.dump(), directory.path.string()); });

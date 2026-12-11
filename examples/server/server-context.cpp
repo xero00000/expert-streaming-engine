@@ -1179,6 +1179,7 @@ void server_slot::reset() {
     n_past_prompt = 0;
     n_discarded_prompt = 0;
     n_kept_prompt = 0;
+    flash_kv_saved_pages = 0;
     prompt_batch_i0 = -1;
     prompt_batch_i1 = -1;
     n_sent_text = 0;
@@ -1832,7 +1833,11 @@ server_slot* server_context::get_available_slot(const server_task& task) {
                 const size_t n_saved = llama_flash_kv_save_seq(
                         ctx, ret->id, full_slot_toks.data(), full_slot_toks.size());
                 if (n_saved > 0) {
-                    LLAMA_LOG_INFO("FlashKV saved %zu pages from slot %d in %.2f ms (async NVMe write-behind)\n",
+                    const uint32_t pt_sv = llama_flash_kv_page_tokens(ctx);
+                    if (pt_sv > 0) {
+                        ret->flash_kv_saved_pages = full_slot_toks.size() / pt_sv;
+                    }
+                    LLAMA_LOG_INFO("FlashKV queued %zu pages from slot %d in %.2f ms (non-blocking background ingest + NVMe write-behind)\n",
                             n_saved, ret->id, (ggml_time_us() - t_sv) / 1000.0);
                 }
             }
@@ -1863,6 +1868,10 @@ server_slot* server_context::get_available_slot(const server_task& task) {
                 ret->cache_tokens = server_tokens(restored_vec, false);
                 ret->n_discarded_prompt = 0;
                 ret->n_kept_prompt = 0;
+                {
+                    const uint32_t pt_ld = llama_flash_kv_page_tokens(ctx);
+                    ret->flash_kv_saved_pages = pt_ld > 0 ? (restored_tokens / pt_ld) : 0;
+                }
                 clear_checkpoints_and_spill(ret->server_cached_prompt.checkpoints);
                 LLAMA_LOG_INFO("FlashKV restored %zu prefix tokens (delta +%zu) into slot %d in %.2f ms\n",
                         restored_tokens, restored_tokens - full_vram_lcp, ret->id,
@@ -6981,27 +6990,35 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
         }
     }
 
-    // Persist newly prefilled full KV pages to FlashKV (zero-cost dedup skip + async NVMe write-behind).
+    // Persist newly prefilled full KV pages to FlashKV via non-blocking background ingest
+    // + NVMe write-behind, skipping redundant syncs/scans when no new full page completed.
     if (llama_flash_kv_is_enabled(ctx)) {
+        const uint32_t pt = llama_flash_kv_page_tokens(ctx);
         for (auto & slot : slots) {
-            if (slot.prompt_batch_i1 <= slot.prompt_batch_i0 || slot.embedding ||
+            if (pt == 0 || slot.prompt_batch_i1 <= slot.prompt_batch_i0 || slot.embedding ||
                     slot.cache_tokens.has_mtmd || slot.n_discarded_prompt != 0 || slot.ga_n != 1) {
                 continue;
             }
             const auto & cached_toks = slot.cache_tokens.get_text_tokens();
+            const size_t total_len = system_tokens.size() + cached_toks.size();
+            const size_t total_pages = total_len / pt;
+            if (total_pages <= slot.flash_kv_saved_pages) {
+                continue;
+            }
             llama_tokens full_cached_toks;
             const llama_token * save_ptr = cached_toks.data();
             size_t save_len = cached_toks.size();
             if (!system_tokens.empty()) {
-                full_cached_toks.reserve(system_tokens.size() + cached_toks.size());
+                full_cached_toks.reserve(total_len);
                 full_cached_toks.insert(full_cached_toks.end(), system_tokens.begin(), system_tokens.end());
                 full_cached_toks.insert(full_cached_toks.end(), cached_toks.begin(), cached_toks.end());
                 save_ptr = full_cached_toks.data();
                 save_len = full_cached_toks.size();
             }
             const size_t n_saved = llama_flash_kv_save_seq(ctx, slot.id, save_ptr, save_len);
+            slot.flash_kv_saved_pages = total_pages;
             if (n_saved > 0) {
-                LLAMA_LOG_DEBUG("FlashKV saved %zu newly prefilled pages for slot %d (%zu tokens)\n",
+                LLAMA_LOG_DEBUG("FlashKV queued %zu newly prefilled pages for slot %d (%zu tokens, non-blocking)\n",
                         n_saved, slot.id, save_len);
             }
         }

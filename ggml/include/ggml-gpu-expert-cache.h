@@ -83,8 +83,24 @@ struct ggml_gpu_expert_stats {
     uint64_t prefill_resident_saved_bytes;
     uint64_t pinned_host_bytes;
     uint64_t vram_meta_bytes;
+    uint64_t p2p_hits;
+    uint64_t p2p_bytes;
     uint32_t n_layers;
     uint32_t policy;
+};
+
+// Optional Cross-GPU P2P overflow pool binding for a cached MoE layer.
+// When `peer_device` is P2P-accessible from the layer's owning GPU (NVLink or
+// PCIe P2P, or equal to the owning GPU for hierarchical/unit-test verification),
+// misses for experts mapped in `h_peer_expert_to_slot` [n_expert] (slot >= 0)
+// are gathered directly from `peer_vram_data[c]` inside CUDA Graphs with zero sync.
+struct ggml_gpu_expert_peer_desc {
+    int32_t         layer_idx;
+    int32_t         peer_device;
+    uint32_t        n_peer_slots;
+    uint32_t        n_components;
+    void *          peer_vram_data[GGML_GPU_EXPERT_MAX_COMPONENTS];
+    const int32_t * h_peer_expert_to_slot; // [n_expert], -1 = not resident on peer
 };
 
 #ifdef GGML_USE_CUDA
@@ -117,6 +133,18 @@ GGML_API GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_get_layer_pressure(
         int layer_idx,
         uint64_t * out_misses,
         uint64_t * out_tail_weight);
+
+// Returns true when `dst_device` can directly access `src_device` VRAM via P2P
+// (enabling CUDA peer access if needed). Always returns true when dst_device == src_device.
+GGML_API GGML_CALL bool ggml_backend_cuda_gpu_expert_can_peer(
+        int dst_device,
+        int src_device);
+
+// Attach, replace, or clear (when n_peer_slots == 0) a Cross-GPU P2P overflow expert pool
+// for a cached MoE layer.
+GGML_API GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_set_peer_pool(
+        struct ggml_cuda_gpu_expert_cache * cache,
+        const struct ggml_gpu_expert_peer_desc * peer_desc);
 
 GGML_API GGML_CALL void ggml_backend_cuda_set_gpu_expert_plan(
         ggml_backend_t backend,

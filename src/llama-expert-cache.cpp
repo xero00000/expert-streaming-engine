@@ -155,6 +155,7 @@ struct file_source::impl {
     size_t cq_ring_size = 0;
     size_t sqes_size = 0;
     bool single_ring_mapping = false;
+    bool fixed_file_reg = false;
     unsigned ring_entries = 0;
 
     unsigned * sq_head = nullptr;
@@ -208,7 +209,28 @@ struct file_source::impl {
             mapping = static_cast<const uint8_t *>(result);
         } else if (source_backend == read_backend::io_uring) {
             io_uring_params params = {};
-            ring_fd = int(::syscall(__NR_io_uring_setup, 64u, &params));
+            const char * sqpoll_env = std::getenv("ESE_EXPERT_IO_URING_SQPOLL");
+            const bool want_sqpoll = sqpoll_env != nullptr && std::strcmp(sqpoll_env, "1") == 0;
+#ifdef IORING_SETUP_SQPOLL
+            if (want_sqpoll) {
+                params.flags = IORING_SETUP_SQPOLL;
+                params.sq_thread_idle = 2000;
+                ring_fd = int(::syscall(__NR_io_uring_setup, 128u, &params));
+            }
+#else
+            (void) want_sqpoll;
+#endif
+#ifdef IORING_SETUP_COOP_TASKRUN
+            if (ring_fd < 0) {
+                params = {};
+                params.flags = IORING_SETUP_COOP_TASKRUN;
+                ring_fd = int(::syscall(__NR_io_uring_setup, 128u, &params));
+            }
+#endif
+            if (ring_fd < 0) {
+                params = {};
+                ring_fd = int(::syscall(__NR_io_uring_setup, 128u, &params));
+            }
             if (ring_fd < 0) throw std::runtime_error("io_uring is unavailable for expert source: " + std::string(std::strerror(errno)));
 
             sq_ring_size = params.sq_off.array + params.sq_entries*sizeof(unsigned);
@@ -244,6 +266,13 @@ struct file_source::impl {
             cq_tail = reinterpret_cast<unsigned *>(cq + params.cq_off.tail);
             cq_mask = reinterpret_cast<unsigned *>(cq + params.cq_off.ring_mask);
             cqes = reinterpret_cast<io_uring_cqe *>(cq + params.cq_off.cqes);
+
+#if defined(__NR_io_uring_register) && defined(IORING_REGISTER_FILES) && defined(IOSQE_FIXED_FILE)
+            int reg_fd = fd;
+            if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, &reg_fd, 1u) == 0) {
+                fixed_file_reg = true;
+            }
+#endif
         } else if (source_backend != read_backend::pread) {
             throw std::invalid_argument("unknown expert file read backend");
         }
@@ -305,7 +334,15 @@ struct file_source::impl {
             io_uring_sqe & sqe = sqes[index];
             std::memset(&sqe, 0, sizeof(sqe));
             sqe.opcode = IORING_OP_READ;
-            sqe.fd = fd;
+#ifdef IOSQE_FIXED_FILE
+            if (fixed_file_reg) {
+                sqe.flags = IOSQE_FIXED_FILE;
+                sqe.fd = 0;
+            } else
+#endif
+            {
+                sqe.fd = fd;
+            }
             sqe.off = offset + completed;
             sqe.addr = reinterpret_cast<uint64_t>(static_cast<uint8_t *>(destination) + completed);
             sqe.len = chunk;
@@ -402,7 +439,7 @@ struct file_source::impl {
         }
 
         std::lock_guard<std::mutex> lock(ring_mutex);
-        const unsigned batch_limit = std::min<unsigned>(ring_entries, 64u);
+        const unsigned batch_limit = std::min<unsigned>(ring_entries, 128u);
         size_t first = 0;
         while (first < total) {
             const unsigned count = unsigned(std::min<size_t>(batch_limit, total - first));
@@ -413,7 +450,15 @@ struct file_source::impl {
                 io_uring_sqe & sqe = sqes[ring_index];
                 std::memset(&sqe, 0, sizeof(sqe));
                 sqe.opcode = IORING_OP_READ;
-                sqe.fd = fd;
+#ifdef IOSQE_FIXED_FILE
+                if (fixed_file_reg) {
+                    sqe.flags = IOSQE_FIXED_FILE;
+                    sqe.fd = 0;
+                } else
+#endif
+                {
+                    sqe.fd = fd;
+                }
                 sqe.off = request.offset;
                 sqe.addr = reinterpret_cast<uint64_t>(request.destination);
                 sqe.len = unsigned(request.length);
@@ -454,19 +499,22 @@ struct file_source::impl {
             }
             // All requests are finished. Retire their CQ entries before
             // validating results, including an error or short read.
-            std::array<io_uring_cqe, 64> results;
+            std::array<io_uring_cqe, 128> results;
             for (unsigned completion = 0; completion < count; ++completion)
                 results[completion] = cqes[(head + completion) & *cq_mask];
             __atomic_store_n(cq_head, head + count, __ATOMIC_RELEASE);
-            uint64_t completed = 0;
+            uint64_t completed[2] = {0, 0};
             for (unsigned completion = 0; completion < count; ++completion) {
                 const io_uring_cqe & cqe = results[completion];
-                if (cqe.user_data == 0 || cqe.user_data > count ||
-                        (completed & (uint64_t(1) << (cqe.user_data - 1)))) {
+                if (cqe.user_data == 0 || cqe.user_data > count) {
                     throw std::runtime_error("io_uring batch returned invalid completion identity");
                 }
                 const unsigned request_index = unsigned(cqe.user_data - 1);
-                completed |= uint64_t(1) << request_index;
+                const uint64_t bit = uint64_t(1) << (request_index & 63u);
+                if (completed[request_index >> 6] & bit) {
+                    throw std::runtime_error("io_uring batch returned invalid completion identity");
+                }
+                completed[request_index >> 6] |= bit;
                 if (cqe.res < 0) {
                     throw std::runtime_error("io_uring batch read failed for expert source: " +
                         std::string(std::strerror(-cqe.res)));

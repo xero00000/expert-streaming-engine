@@ -1,11 +1,44 @@
 #include "llama-deepseek-v41-runtime.h"
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <filesystem>
 #include "../vendor/nlohmann/json.hpp"
 
 namespace deepseek_v41 {
 static void check(bool ok, const char * message) { if (!ok) throw std::invalid_argument(message); }
+
+static std::shared_ptr<llama_expert_cache::file_source> open_engram_file_source(
+        uint32_t source_id,
+        const llama_expert_cache::source_identity & identity,
+        const std::string & path) {
+    const char * env = std::getenv("ESE_DEEPSEEK_V41_ENGRAM_BACKEND");
+    if (env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "pread") == 0) {
+            return std::make_shared<llama_expert_cache::file_source>(
+                    source_id, identity, path, llama_expert_cache::read_backend::pread);
+        }
+        if (std::strcmp(env, "mmap") == 0) {
+            return std::make_shared<llama_expert_cache::file_source>(
+                    source_id, identity, path, llama_expert_cache::read_backend::mmap);
+        }
+        if (std::strcmp(env, "io_uring") == 0) {
+            return std::make_shared<llama_expert_cache::file_source>(
+                    source_id, identity, path, llama_expert_cache::read_backend::io_uring);
+        }
+    }
+#if defined(__linux__)
+    try {
+        return std::make_shared<llama_expert_cache::file_source>(
+                source_id, identity, path, llama_expert_cache::read_backend::io_uring);
+    } catch (const std::exception &) {
+        // Gracefully fall back to pread in containers/kernels with io_uring disabled.
+    }
+#endif
+    return std::make_shared<llama_expert_cache::file_source>(
+            source_id, identity, path, llama_expert_cache::read_backend::pread);
+}
 
 runtime_assets load_runtime_assets(const model_config & model, const std::string & metadata,
                                   const std::string & model_directory) {
@@ -39,7 +72,7 @@ runtime_assets load_runtime_assets(const model_config & model, const std::string
         for (const auto & part : relative) check(part != "..", "V4.1 asset path escapes model directory");
         const auto path = (std::filesystem::path(model_directory) / relative).string();
         auto identity = llama_expert_cache::identify_file_source(path, uint32_t(i));
-        asset.source = std::make_shared<llama_expert_cache::file_source>(uint32_t(i), identity, path, llama_expert_cache::read_backend::pread);
+        asset.source = open_engram_file_source(uint32_t(i), identity, path);
         const auto bytes = asset.source->size();
         check(bytes == row.at("file_bytes").get<uint64_t>() && asset.layout.data_offset <= bytes &&
                 spec.rows <= (bytes - asset.layout.data_offset) / asset.layout.row_bytes,
@@ -56,6 +89,7 @@ runtime_state::runtime_state(model_config model, uint32_t capacity, engram_hash_
             model.engram_layers.size() == 2 && model.engram_head_dim == 256 &&
             model.engram_heads == 8 && model.engram_max_ngram == 4,
             "V4.1 runtime/hash model geometry mismatch");
+    size_t max_row_bytes = 0;
     for (size_t i = 0; i < 2; ++i) {
         check(hash.layers[i].layer_id == model.engram_layers[i] && assets[i].layout.row_count == hash.layers[i].rows,
                 "V4.1 Engram table/hash geometry mismatch");
@@ -63,10 +97,14 @@ runtime_state::runtime_state(model_config model, uint32_t capacity, engram_hash_
         check((assets[i].format == engram_row_format::fp8 || assets[i].format == engram_row_format::affine2) &&
                 assets[i].layout.row_bytes == bytes && row_cache_bytes >= bytes * 24,
                 "V4.1 Engram row format/cache geometry mismatch");
+        max_row_bytes = std::max(max_row_bytes, bytes);
         layers_[i] = hash.layers[i].layer_id; formats_[i] = assets[i].format;
-        stores_[i] = std::make_unique<qwen4exp_ple_storage::row_store>(assets[i].source, assets[i].layout, 2, row_cache_bytes, 24);
+        // Batch up to 64 rows per source io_uring_enter call (overlapping multi-token
+        // prefill/speculative verification batches across both Engram sidecar layers).
+        stores_[i] = std::make_unique<qwen4exp_ple_storage::row_store>(assets[i].source, assets[i].layout, 2, row_cache_bytes, 64);
         decoded_[layers_[i]].reserve(24 * 256);
     }
+    max_batch_tokens_ = std::max<size_t>(1, row_cache_bytes / (std::max<size_t>(1, max_row_bytes) * 24));
 }
 
 uint32_t runtime_state::position() const { return active_ ? begin_position_ : forward_.cache().window_end(0); }
@@ -92,18 +130,34 @@ void runtime_state::begin_batch(int32_t sequence, uint32_t pos, const std::vecto
     try {
         ++owner_;
         for (auto & item : decoded_) item.second.resize(tokens.size() * 24 * 256);
-        for (size_t token = 0; token < tokens.size(); ++token) {
-            const auto rows = hash_.accept(sequence, pos + token, tokens[token]);
+        const size_t chunk_cap = std::max<size_t>(1, std::min<size_t>(tokens.size(), max_batch_tokens_));
+        std::array<std::vector<uint64_t>, 2> batched_rows;
+        batched_rows[0].reserve(chunk_cap * 24);
+        batched_rows[1].reserve(chunk_cap * 24);
+
+        for (size_t t0 = 0; t0 < tokens.size(); t0 += chunk_cap) {
+            const size_t t_cnt = std::min<size_t>(chunk_cap, tokens.size() - t0);
+            batched_rows[0].clear();
+            batched_rows[1].clear();
+            for (size_t dt = 0; dt < t_cnt; ++dt) {
+                const auto rows = hash_.accept(sequence, pos + t0 + dt, tokens[t0 + dt]);
+                batched_rows[0].insert(batched_rows[0].end(), rows[0].begin(), rows[0].end());
+                batched_rows[1].insert(batched_rows[1].end(), rows[1].begin(), rows[1].end());
+            }
+            // Submit BOTH Engram layers concurrently so their io_uring rings overlap in flight.
             std::array<qwen4exp_ple_storage::row_store::ticket, 2> tickets;
-            for (size_t i = 0; i < 2; ++i) tickets[i] = stores_[i]->submit(owner_, {rows[i].begin(), rows[i].end()});
+            for (size_t i = 0; i < 2; ++i) {
+                tickets[i] = stores_[i]->submit(owner_, batched_rows[i]);
+            }
+            const size_t expected_rows = t_cnt * 24;
             for (size_t i = 0; i < 2; ++i) {
                 auto batch = tickets[i].get();
-                check(batch.size() == 24, "V4.1 Engram row fetch count mismatch");
+                check(batch.size() == expected_rows, "V4.1 Engram row fetch count mismatch");
                 auto & output = decoded_.at(layers_[i]);
-                for (size_t row = 0; row < 24; ++row) {
-                    const auto & bytes = batch.row(row);
-                    auto decode = formats_[i] == engram_row_format::fp8 ? engram_decode_fp8 : engram_decode_affine2;
-                    decode(bytes.data(), bytes.size(), output.data() + (token * 24 + row) * 256, 256);
+                auto decode = formats_[i] == engram_row_format::fp8 ? engram_decode_fp8 : engram_decode_affine2;
+                for (size_t r = 0; r < expected_rows; ++r) {
+                    const auto & bytes = batch.row(r);
+                    decode(bytes.data(), bytes.size(), output.data() + (t0 * 24 + r) * 256, 256);
                 }
             }
         }

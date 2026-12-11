@@ -499,10 +499,20 @@ struct kv_page_store::impl {
     struct write_job {
         bool     is_sidecar = false;
         page_key key;
-        uint32_t ram_slot = 0;
+        uint32_t ram_slot = UINT32_MAX; // UINT32_MAX => standalone_buf spill (non-blocking RAM-full write!)
         uint32_t disk_slot = 0;
-        // For sidecars (small, rare), carry a pinned 4 KiB-aligned staging copy.
-        std::shared_ptr<pinned_buffer> sidecar_buf;
+        // Carries sidecar_buf (when is_sidecar) OR standalone 4 KiB-aligned page buffer (when ram_slot == UINT32_MAX).
+        std::shared_ptr<pinned_buffer> buf;
+    };
+
+    struct ingest_job {
+        bool                           is_sidecar  = false;
+        std::shared_ptr<pinned_buffer> raw_buf;
+        std::vector<page_key>          keys;
+        uint32_t                       n_run_pages = 0;
+        bool                           pre_packed  = false;
+        bool                           from_pool   = false;
+        page_key                       sidecar_key;
     };
 
     kv_store_config cfg;
@@ -551,11 +561,31 @@ struct kv_page_store::impl {
     // Background async NVMe write-behind thread
     mutable std::mutex          index_mutex;
     std::condition_variable     writer_cv;
-    std::condition_variable     flush_cv;
+    mutable std::condition_variable flush_cv;
+    std::condition_variable     standalone_cv;
     std::deque<write_job>       write_queue;
     size_t                      inflight_writes = 0;
+    size_t                      inflight_standalone_bytes = 0;
+    size_t                      max_standalone_bytes = 64ULL << 20;
     bool                        stop_writer = false;
     std::thread                 writer_thread;
+
+    // Non-blocking background ingest worker: offloads CPU strip-repacking, CRC32C,
+    // and RAM/NVMe admission off the server's main inference thread!
+    static constexpr size_t                        k_max_ingest_bufs = 4;
+    size_t                                         ingest_stage_bytes = 0;
+    mutable std::mutex                             ingest_mutex;
+    std::condition_variable                        ingest_cv;
+    mutable std::condition_variable                ingest_done_cv;
+    std::condition_variable                        ingest_pool_cv;
+    std::deque<ingest_job>                         ingest_queue;
+    std::vector<std::shared_ptr<pinned_buffer>>    ingest_buf_pool;
+    size_t                                         ingest_bufs_created = 0;
+    size_t                                         inflight_ingest = 0;
+    bool                                           stop_ingest = false;
+    std::thread                                    ingest_thread;
+    std::unordered_set<page_key, page_key_hash>    pending_ingest_keys;
+    std::unordered_set<page_key, page_key_hash>    pending_sidecar_keys;
 
     // Telemetry
     std::atomic<uint64_t> stat_ram_hits{0};
@@ -590,6 +620,8 @@ struct kv_page_store::impl {
         const uint64_t per_buf = align_up_4k(std::max<uint64_t>(total_stage / 4ULL, lay.page_stride_bytes));
         chunk_max_pages = uint32_t(std::clamp<uint64_t>(per_buf / lay.page_stride_bytes, 1ULL, 32ULL));
         const size_t stage_bytes = size_t(chunk_max_pages) * size_t(lay.page_stride_bytes);
+        ingest_stage_bytes = stage_bytes;
+        max_standalone_bytes = std::max<size_t>(64ULL << 20, size_t(cfg.staging_mib) << 21);
         for (int b = 0; b < 2; ++b) {
             nvme_stage[b] = pinned_buffer(stage_bytes, true);
             dma_stage[b]  = pinned_buffer(stage_bytes, true);
@@ -677,9 +709,23 @@ struct kv_page_store::impl {
                 writer_thread = std::thread([this]() { writer_loop(); });
             }
         }
+
+        // 4. Start non-blocking background save-ingest worker (repacks D2H strips, computes
+        //    CRC32C, and admits pages into RAM + async NVMe write queue off the main thread).
+        stop_ingest = false;
+        ingest_thread = std::thread([this]() { ingest_loop(); });
     }
 
     ~impl() {
+        if (ingest_thread.joinable()) {
+            drain_ingest();
+            {
+                std::lock_guard<std::mutex> lock(ingest_mutex);
+                stop_ingest = true;
+            }
+            ingest_cv.notify_all();
+            ingest_thread.join();
+        }
         if (writer_thread.joinable()) {
             flush();
             {
@@ -842,9 +888,9 @@ struct kv_page_store::impl {
 
     void writer_loop() {
         std::vector<write_job> batch;
-        batch.reserve(32);
+        batch.reserve(64);
         std::vector<io_request> reqs;
-        reqs.reserve(32);
+        reqs.reserve(64);
 
         while (true) {
             batch.clear();
@@ -854,7 +900,7 @@ struct kv_page_store::impl {
                 if (stop_writer && write_queue.empty()) {
                     return;
                 }
-                while (!write_queue.empty() && batch.size() < 32) {
+                while (!write_queue.empty() && batch.size() < 64) {
                     batch.push_back(std::move(write_queue.front()));
                     write_queue.pop_front();
                 }
@@ -866,8 +912,14 @@ struct kv_page_store::impl {
                 if (j.is_sidecar) {
                     append_chunked_io(reqs,
                             disk_sidecar_offset(j.disk_slot),
-                            j.sidecar_buf->data(),
+                            j.buf->data(),
                             lay.sidecar_stride_bytes);
+                } else if (j.ram_slot == UINT32_MAX) {
+                    reqs.push_back({
+                        disk_page_offset(j.disk_slot),
+                        j.buf->data(),
+                        uint32_t(lay.page_stride_bytes),
+                    });
                 } else {
                     reqs.push_back({
                         disk_page_offset(j.disk_slot),
@@ -887,6 +939,7 @@ struct kv_page_store::impl {
 
             {
                 std::lock_guard<std::mutex> lock(index_mutex);
+                bool freed_standalone = false;
                 for (const auto & j : batch) {
                     if (j.is_sidecar) {
                         auto & dm = disk_sidecar_meta[j.disk_slot];
@@ -899,8 +952,17 @@ struct kv_page_store::impl {
                             disk_sidecar_free.push_back(j.disk_slot);
                         }
                     } else {
-                        auto & rm = ram_meta[j.ram_slot];
-                        if (rm.pin_count > 0) --rm.pin_count;
+                        if (j.ram_slot == UINT32_MAX) {
+                            if (inflight_standalone_bytes >= lay.page_stride_bytes) {
+                                inflight_standalone_bytes -= lay.page_stride_bytes;
+                            } else {
+                                inflight_standalone_bytes = 0;
+                            }
+                            freed_standalone = true;
+                        } else {
+                            auto & rm = ram_meta[j.ram_slot];
+                            if (rm.pin_count > 0) --rm.pin_count;
+                        }
                         auto & dm = disk_page_meta[j.disk_slot];
                         if (ok && dm.occupied && dm.key == j.key) {
                             dm.committed = true;
@@ -913,6 +975,9 @@ struct kv_page_store::impl {
                     }
                 }
                 inflight_writes -= batch.size();
+                if (freed_standalone) {
+                    standalone_cv.notify_all();
+                }
                 if (write_queue.empty() && inflight_writes == 0) {
                     flush_cv.notify_all();
                 }
@@ -920,7 +985,95 @@ struct kv_page_store::impl {
         }
     }
 
+    std::shared_ptr<pinned_buffer> acquire_ingest_buf() {
+        std::unique_lock<std::mutex> lock(ingest_mutex);
+        if (!ingest_buf_pool.empty()) {
+            auto buf = std::move(ingest_buf_pool.back());
+            ingest_buf_pool.pop_back();
+            return buf;
+        }
+        if (ingest_bufs_created < k_max_ingest_bufs) {
+            ++ingest_bufs_created;
+            lock.unlock();
+            return std::make_shared<pinned_buffer>(ingest_stage_bytes, true);
+        }
+        ingest_pool_cv.wait(lock, [this]() { return !ingest_buf_pool.empty(); });
+        auto buf = std::move(ingest_buf_pool.back());
+        ingest_buf_pool.pop_back();
+        return buf;
+    }
+
+    void ingest_loop() {
+        while (true) {
+            ingest_job job;
+            {
+                std::unique_lock<std::mutex> lock(ingest_mutex);
+                ingest_cv.wait(lock, [this]() { return stop_ingest || !ingest_queue.empty(); });
+                if (stop_ingest && ingest_queue.empty()) {
+                    return;
+                }
+                job = std::move(ingest_queue.front());
+                ingest_queue.pop_front();
+                ++inflight_ingest;
+            }
+
+            if (job.is_sidecar) {
+                if (job.raw_buf) {
+                    admit_sidecar(job.sidecar_key, std::move(job.raw_buf));
+                }
+                std::lock_guard<std::mutex> lock(index_mutex);
+                pending_sidecar_keys.erase(job.sidecar_key);
+            } else {
+                const uint8_t * strip_base = job.raw_buf ? job.raw_buf->data() : nullptr;
+                if (strip_base != nullptr) {
+                    if (job.pre_packed) {
+                        if (!job.keys.empty()) {
+                            (void) admit_prepared_page(job.keys[0], strip_base, size_t(lay.kv_payload_bytes));
+                        }
+                    } else {
+                        const uint32_t n_run_pages = job.n_run_pages;
+                        const uint32_t n_run_rows  = n_run_pages * lay.page_tokens;
+                        for (uint32_t rp = 0; rp < n_run_pages && rp < job.keys.size(); ++rp) {
+                            (void) admit_page_in_place(job.keys[rp], [&](uint8_t * dst_page, size_t) {
+                                size_t s_off = 0;
+                                for (const auto & b : lay.kv_bindings) {
+                                    const size_t page_slice = size_t(b.row_bytes) * lay.page_tokens;
+                                    std::memcpy(dst_page + size_t(b.page_offset),
+                                            strip_base + s_off + size_t(rp) * page_slice,
+                                            page_slice);
+                                    s_off += size_t(b.row_bytes) * n_run_rows;
+                                }
+                            });
+                        }
+                    }
+                }
+                std::lock_guard<std::mutex> lock(index_mutex);
+                for (const auto & k : job.keys) {
+                    pending_ingest_keys.erase(k);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(ingest_mutex);
+                if (job.from_pool && job.raw_buf) {
+                    ingest_buf_pool.push_back(std::move(job.raw_buf));
+                    ingest_pool_cv.notify_one();
+                }
+                if (inflight_ingest > 0) --inflight_ingest;
+                if (ingest_queue.empty() && inflight_ingest == 0) {
+                    ingest_done_cv.notify_all();
+                }
+            }
+        }
+    }
+
+    void drain_ingest() const {
+        std::unique_lock<std::mutex> lock(ingest_mutex);
+        ingest_done_cv.wait(lock, [this]() { return ingest_queue.empty() && inflight_ingest == 0; });
+    }
+
     void flush() {
+        drain_ingest();
         std::unique_lock<std::mutex> lock(index_mutex);
         flush_cv.wait(lock, [this]() { return write_queue.empty() && inflight_writes == 0; });
     }
@@ -950,21 +1103,32 @@ struct kv_page_store::impl {
 
         if (rs == UINT32_MAX) {
             if (!nvme) return false;
-            pinned_buffer tmp(size_t(lay.page_stride_bytes), false);
-            writer_fn(tmp.data(), size_t(lay.kv_payload_bytes));
-            stamp_footer(tmp.data(), lay.page_stride_bytes, lay.kv_payload_bytes, key, 0u);
-            std::lock_guard<std::mutex> lock(index_mutex);
-            if (disk_page_index.find(key) != disk_page_index.end()) {
+            {
+                std::unique_lock<std::mutex> lock(index_mutex);
+                standalone_cv.wait(lock, [this]() {
+                    return stop_writer || inflight_standalone_bytes < max_standalone_bytes;
+                });
+            }
+            auto tmp = std::make_shared<pinned_buffer>(size_t(lay.page_stride_bytes), false);
+            writer_fn(tmp->data(), size_t(lay.kv_payload_bytes));
+            stamp_footer(tmp->data(), lay.page_stride_bytes, lay.kv_payload_bytes, key, 0u);
+            std::unique_lock<std::mutex> lock(index_mutex);
+            if (ram_index.find(key) != ram_index.end() || disk_page_index.find(key) != disk_page_index.end()) {
                 stat_pages_dedup.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
-            const uint32_t ds = alloc_disk_page_slot_locked();
+            uint32_t ds = alloc_disk_page_slot_locked();
+            if (ds == UINT32_MAX && (!write_queue.empty() || inflight_writes > 0)) {
+                // Wait briefly for in-flight disk writes to commit so LRU can evict cleanly.
+                flush_cv.wait(lock, [this]() { return write_queue.empty() && inflight_writes == 0; });
+                ds = alloc_disk_page_slot_locked();
+            }
             if (ds == UINT32_MAX) return false;
-            io_request req = { disk_page_offset(ds), tmp.data(), uint32_t(lay.page_stride_bytes) };
-            nvme->write_sync(&req, 1);
-            disk_page_meta[ds] = { true, true, key };
+            disk_page_meta[ds] = { true, false, key };
             disk_page_index[key] = ds;
-            disk_page_lru.touch_mru(ds);
+            inflight_standalone_bytes += lay.page_stride_bytes;
+            write_queue.push_back({ false, key, UINT32_MAX, ds, std::move(tmp) });
+            writer_cv.notify_one();
             stat_pages_saved.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -1047,6 +1211,9 @@ struct kv_page_store::impl {
             return res;
         }
 
+        // Ensure any in-flight background prefix saves are published before matching.
+        drain_ingest();
+
         // Compute Merkle chain keys [0 .. total_pages).
         std::vector<page_key> all_keys;
         all_keys.reserve(total_pages);
@@ -1056,31 +1223,53 @@ struct kv_page_store::impl {
             all_keys.push_back(cur);
         }
 
-        std::lock_guard<std::mutex> lock(index_mutex);
-        uint32_t p = start_page;
-        uint32_t ram_hits = 0;
-        uint32_t disk_hits = 0;
-        uint32_t best_hybrid_end = 0;
-        uint32_t best_hybrid_ram = 0;
-        uint32_t best_hybrid_disk = 0;
-
-        for (; p < total_pages; ++p) {
-            const page_key k = all_keys[p];
-            if (ram_index.find(k) != ram_index.end()) {
-                ++ram_hits;
-            } else {
-                auto it = disk_page_index.find(k);
-                if (it != disk_page_index.end() && disk_page_meta[it->second].committed) {
-                    ++disk_hits;
+        std::unique_lock<std::mutex> lock(index_mutex);
+        auto scan_prefix = [&](uint32_t & out_p, uint32_t & out_ram, uint32_t & out_disk,
+                               uint32_t & out_hyb_end, uint32_t & out_hyb_ram, uint32_t & out_hyb_disk,
+                               bool & saw_uncommitted) {
+            out_p = start_page;
+            out_ram = 0; out_disk = 0;
+            out_hyb_end = 0; out_hyb_ram = 0; out_hyb_disk = 0;
+            saw_uncommitted = false;
+            for (; out_p < total_pages; ++out_p) {
+                const page_key k = all_keys[out_p];
+                if (ram_index.find(k) != ram_index.end()) {
+                    ++out_ram;
                 } else {
-                    break;
+                    auto it = disk_page_index.find(k);
+                    if (it != disk_page_index.end()) {
+                        if (disk_page_meta[it->second].committed) {
+                            ++out_disk;
+                        } else {
+                            saw_uncommitted = true;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if (lay.has_recurrent()) {
+                    if (has_sidecar_locked(k)) {
+                        out_hyb_end  = out_p + 1;
+                        out_hyb_ram  = out_ram;
+                        out_hyb_disk = out_disk;
+                    } else {
+                        auto sit = disk_sidecar_index.find(k);
+                        if (sit != disk_sidecar_index.end() && !disk_sidecar_meta[sit->second].committed) {
+                            saw_uncommitted = true;
+                        }
+                    }
                 }
             }
-            if (lay.has_recurrent() && has_sidecar_locked(k)) {
-                best_hybrid_end  = p + 1;
-                best_hybrid_ram  = ram_hits;
-                best_hybrid_disk = disk_hits;
-            }
+        };
+
+        uint32_t p = start_page, ram_hits = 0, disk_hits = 0;
+        uint32_t best_hybrid_end = 0, best_hybrid_ram = 0, best_hybrid_disk = 0;
+        bool saw_uncommitted = false;
+        scan_prefix(p, ram_hits, disk_hits, best_hybrid_end, best_hybrid_ram, best_hybrid_disk, saw_uncommitted);
+        if (saw_uncommitted && (!write_queue.empty() || inflight_writes > 0)) {
+            flush_cv.wait(lock, [this]() { return write_queue.empty() && inflight_writes == 0; });
+            scan_prefix(p, ram_hits, disk_hits, best_hybrid_end, best_hybrid_ram, best_hybrid_disk, saw_uncommitted);
         }
 
         if (lay.has_recurrent()) {
@@ -1123,18 +1312,35 @@ struct kv_page_store::impl {
             keys.push_back(cur);
         }
 
-        // Identify which pages in [start_page .. total_pages) are NOT yet cached.
+        // Identify which pages in [start_page .. total_pages) are NOT yet cached or pending ingest.
+        // Reserve them in pending_ingest_keys upfront so back-to-back saves deduplicate 100%.
         std::vector<uint32_t> pages_to_save;
+        bool need_sidecar = false;
+        const page_key end_key = keys[total_pages - 1];
         {
             std::lock_guard<std::mutex> lock(index_mutex);
             for (uint32_t p = start_page; p < total_pages; ++p) {
                 const page_key k = keys[p];
-                if (ram_index.find(k) != ram_index.end() || disk_page_index.find(k) != disk_page_index.end()) {
+                if (ram_index.find(k) != ram_index.end() ||
+                    disk_page_index.find(k) != disk_page_index.end() ||
+                    pending_ingest_keys.find(k) != pending_ingest_keys.end()) {
                     stat_pages_dedup.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
+                pending_ingest_keys.insert(k);
                 pages_to_save.push_back(p);
             }
+            if (lay.has_recurrent() && recurrent_seq_slot >= 0 && sidecar_dma_stage) {
+                if (!has_sidecar_locked(end_key) &&
+                    pending_sidecar_keys.find(end_key) == pending_sidecar_keys.end()) {
+                    pending_sidecar_keys.insert(end_key);
+                    need_sidecar = true;
+                }
+            }
+        }
+        if (pages_to_save.empty() && !need_sidecar) {
+            stat_save_d2h_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+            return 0;
         }
 
         std::lock_guard<std::mutex> xfer_lock(transfer_mutex);
@@ -1142,9 +1348,10 @@ struct kv_page_store::impl {
         std::vector<ggml_backend_t> touched;
         size_t newly_saved = 0;
 
-        // Group pages_to_save into contiguous cell runs up to `chunk_max_pages`
-        // so we fire bulk concurrent multi-GPU async D2H into CUDA-pinned dma_stage[0]
-        // and scatter directly into RAM slab slots (zero intermediate page_tmp copy + CRC32C outside lock!).
+        // Non-blocking save pipeline:
+        // Main thread performs ONLY bulk async D2H into a pooled CUDA-pinned strip buffer
+        // and immediately hands off strip-repacking, CRC32C, RAM admission, and io_uring
+        // NVMe writes to the dedicated background ingest_thread + writer_thread!
         size_t idx = 0;
         while (idx < pages_to_save.size()) {
             const uint32_t p0 = pages_to_save[idx];
@@ -1174,8 +1381,9 @@ struct kv_page_store::impl {
                 const uint32_t n_run_rows  = n_run_pages * lay.page_tokens;
                 const uint32_t cell_start  = cell_indices[tok0];
 
+                auto raw_strip = acquire_ingest_buf();
                 touched.clear();
-                uint8_t * strip_base = dma_stage[0].data();
+                uint8_t * strip_base = raw_strip->data();
                 size_t strip_off = 0;
                 for (const auto & b : lay.kv_bindings) {
                     const size_t strip_bytes = size_t(b.row_bytes) * n_run_rows;
@@ -1187,25 +1395,28 @@ struct kv_page_store::impl {
                     ggml_backend_synchronize(bk);
                 }
 
+                ingest_job job;
+                job.is_sidecar  = false;
+                job.raw_buf     = std::move(raw_strip);
+                job.n_run_pages = n_run_pages;
+                job.pre_packed  = false;
+                job.from_pool   = true;
+                job.keys.reserve(n_run_pages);
                 for (uint32_t rp = 0; rp < n_run_pages; ++rp) {
-                    const uint32_t p = pages_to_save[idx + rp];
-                    const bool ok = admit_page_in_place(keys[p], [&](uint8_t * dst_page, size_t) {
-                        size_t s_off = 0;
-                        for (const auto & b : lay.kv_bindings) {
-                            const size_t page_slice = size_t(b.row_bytes) * lay.page_tokens;
-                            std::memcpy(dst_page + size_t(b.page_offset),
-                                    strip_base + s_off + size_t(rp) * page_slice,
-                                    page_slice);
-                            s_off += size_t(b.row_bytes) * n_run_rows;
-                        }
-                    });
-                    if (ok) ++newly_saved;
+                    job.keys.push_back(keys[pages_to_save[idx + rp]]);
                 }
+                {
+                    std::lock_guard<std::mutex> lk(ingest_mutex);
+                    ingest_queue.push_back(std::move(job));
+                }
+                ingest_cv.notify_one();
+                newly_saved += n_run_pages;
                 idx = run_end;
             } else {
-                // Disordered cells inside a single page: gather token-by-token cleanly.
+                // Disordered cells inside a single page: gather token-by-token into pooled buffer.
+                auto raw_strip = acquire_ingest_buf();
                 touched.clear();
-                uint8_t * stage = dma_stage[0].data();
+                uint8_t * stage = raw_strip->data();
                 for (const auto & b : lay.kv_bindings) {
                     for (uint32_t t = 0; t < lay.page_tokens; ++t) {
                         const uint32_t c = cell_indices[tok0 + t];
@@ -1217,40 +1428,51 @@ struct kv_page_store::impl {
                 for (auto * bk : touched) {
                     ggml_backend_synchronize(bk);
                 }
-                if (admit_prepared_page(keys[p0], stage, size_t(lay.kv_payload_bytes))) {
-                    ++newly_saved;
+
+                ingest_job job;
+                job.is_sidecar  = false;
+                job.raw_buf     = std::move(raw_strip);
+                job.n_run_pages = 1;
+                job.pre_packed  = true;
+                job.from_pool   = true;
+                job.keys.push_back(keys[p0]);
+                {
+                    std::lock_guard<std::mutex> lk(ingest_mutex);
+                    ingest_queue.push_back(std::move(job));
                 }
+                ingest_cv.notify_one();
+                ++newly_saved;
                 ++idx;
             }
         }
 
         // Save recurrent sidecar snapshot at the final full page boundary for hybrid models.
-        if (lay.has_recurrent() && recurrent_seq_slot >= 0 && sidecar_dma_stage) {
-            const page_key end_key = keys[total_pages - 1];
-            bool need_sidecar = false;
-            {
-                std::lock_guard<std::mutex> lock(index_mutex);
-                need_sidecar = !has_sidecar_locked(end_key);
+        if (need_sidecar) {
+            touched.clear();
+            for (const auto & rb : lay.recurrent_bindings) {
+                recurrent_get_async(rb, recurrent_seq_slot,
+                        sidecar_dma_stage.data() + size_t(rb.sidecar_offset),
+                        split_scratch, touched);
             }
-            if (need_sidecar) {
-                // D2H into pre-allocated CUDA-pinned sidecar_dma_stage (zero cudaHostAlloc on hot path!),
-                // then copy into a cheap 4 KiB-aligned host buffer for RAM cache & async NVMe write-behind.
-                touched.clear();
-                for (const auto & rb : lay.recurrent_bindings) {
-                    recurrent_get_async(rb, recurrent_seq_slot,
-                            sidecar_dma_stage.data() + size_t(rb.sidecar_offset),
-                            split_scratch, touched);
-                }
-                for (auto * bk : touched) {
-                    ggml_backend_synchronize(bk);
-                }
-                auto sc_buf = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), false);
+            for (auto * bk : touched) {
+                ggml_backend_synchronize(bk);
+            }
+            auto sc_buf = std::make_shared<pinned_buffer>(size_t(lay.sidecar_stride_bytes), false);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-                ::madvise(sc_buf->data(), sc_buf->size(), MADV_HUGEPAGE);
+            ::madvise(sc_buf->data(), sc_buf->size(), MADV_HUGEPAGE);
 #endif
-                std::memcpy(sc_buf->data(), sidecar_dma_stage.data(), size_t(lay.recurrent_payload_bytes));
-                admit_sidecar(end_key, std::move(sc_buf));
+            std::memcpy(sc_buf->data(), sidecar_dma_stage.data(), size_t(lay.recurrent_payload_bytes));
+
+            ingest_job job;
+            job.is_sidecar  = true;
+            job.raw_buf     = std::move(sc_buf);
+            job.from_pool   = false;
+            job.sidecar_key = end_key;
+            {
+                std::lock_guard<std::mutex> lk(ingest_mutex);
+                ingest_queue.push_back(std::move(job));
             }
+            ingest_cv.notify_one();
         }
 
         stat_save_d2h_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
@@ -1583,6 +1805,7 @@ struct kv_page_store::impl {
 
     bool get_raw_page(page_key key, uint8_t * dst_payload, size_t payload_len) {
         if (payload_len != lay.kv_payload_bytes || !dst_payload) return false;
+        drain_ingest();
         uint32_t disk_slot = UINT32_MAX;
         {
             std::lock_guard<std::mutex> lock(index_mutex);
@@ -1832,6 +2055,7 @@ bool kv_page_store::get_raw_page(page_key key, uint8_t * dst_payload, size_t pay
 }
 
 bool kv_page_store::has_page(page_key key) const {
+    impl_->drain_ingest();
     std::lock_guard<std::mutex> lock(impl_->index_mutex);
     if (impl_->ram_index.find(key) != impl_->ram_index.end()) return true;
     auto it = impl_->disk_page_index.find(key);
@@ -1863,11 +2087,15 @@ kv_store_stats kv_page_store::stats() const {
     s.disk_capacity_pages    = impl_->n_disk_page_slots;
     s.disk_capacity_sidecars = impl_->n_disk_sidecar_slots;
     {
+        std::lock_guard<std::mutex> lock(impl_->ingest_mutex);
+        s.pending_writes = impl_->ingest_queue.size() + impl_->inflight_ingest;
+    }
+    {
         std::lock_guard<std::mutex> lock(impl_->index_mutex);
         s.ram_resident_pages     = impl_->ram_index.size();
         s.disk_resident_pages    = impl_->disk_page_index.size();
         s.disk_resident_sidecars = impl_->disk_sidecar_index.size();
-        s.pending_writes         = impl_->write_queue.size() + impl_->inflight_writes;
+        s.pending_writes        += impl_->write_queue.size() + impl_->inflight_writes;
     }
     s.ram_hits            = impl_->stat_ram_hits.load(std::memory_order_relaxed);
     s.disk_hits           = impl_->stat_disk_hits.load(std::memory_order_relaxed);
