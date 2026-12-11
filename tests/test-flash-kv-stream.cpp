@@ -1396,15 +1396,18 @@ static void run_gpu_sparse_cuda_case(int dev_idx, const gpu_sparse_case_cfg & cf
                 cfg.name, dev_idx, hit_rate, (unsigned long long) st.cache_hits, (unsigned long long) st.cache_misses);
 }
 
-static void run_gpu_sparse_multiblock_case(int dev_idx) {
-    // Phase 6B multi-block (64-SM) histogram Top-K + Q8 descriptor exactness & needle recall test
-    // across 4,096 pages (64K tokens > 2,048-page multi-block threshold), including topic-switch!
+static void run_gpu_sparse_multiblock_case(
+        int dev_idx,
+        uint32_t total_pages = 4096u,
+        int n_head_q = 8,
+        uint32_t select_k = 64u,
+        uint32_t pool_k = 128u,
+        const char * label = "Phase6B-GPUSparse-MultiBlock-64K",
+        int bench_iters = 0) {
+    // Phase 6B/6C multi-block & 2-level super-page Q8 descriptor exactness + needle recall test
+    // across 64K..1M tokens, including topic-switch inside a single cached CUDA Graph!
     const uint32_t page_tokens = 16;
-    const uint32_t total_pages = 4096;
     const uint32_t n_pages     = total_pages + 4;
-    const uint32_t select_k    = 64;
-    const uint32_t pool_k      = 128;
-    const int n_head_q         = 8;
     const int n_head_kv        = 2;
     const int head_dim         = 256;
     const ggml_type kv_type    = GGML_TYPE_F16;
@@ -1437,9 +1440,9 @@ static void run_gpu_sparse_multiblock_case(int dev_idx) {
     std::memset(host_k->data, 0, ggml_nbytes(host_k));
     std::memset(host_v->data, 0, ggml_nbytes(host_v));
 
-    // Plant two distinct needles in host KV & descriptors at page 1000 and page 3000.
-    const uint32_t needle1_page = 1000u;
-    const uint32_t needle2_page = 3000u;
+    // Plant two distinct needles in host KV & descriptors at ~25% and ~75% of context.
+    const uint32_t needle1_page = total_pages / 4u + 13u;
+    const uint32_t needle2_page = (total_pages * 3u) / 4u + 7u;
     const size_t desc_elems = (size_t) total_pages * n_head_kv * head_dim;
     std::vector<ggml_fp16_t> kmin(desc_elems), kmax(desc_elems);
     std::vector<uint8_t> valid(total_pages, 1u);
@@ -1497,7 +1500,7 @@ static void run_gpu_sparse_multiblock_case(int dev_idx) {
     ggml_cuda_flash_kv_sparse_stats st0 = {};
     ggml_backend_cuda_flash_kv_sparse_get_stats(cache, &st0);
     const uint64_t fp16_desc_bytes = 2ULL * n_pages * n_head_kv * head_dim * sizeof(uint16_t);
-    CHECK(st0.descriptor_vram_bytes * 10ULL < fp16_desc_bytes * 6ULL);
+    CHECK(st0.descriptor_vram_bytes * 10ULL < fp16_desc_bytes * 65ULL / 10ULL);
 
     ggml_backend_cuda_flash_kv_sparse_upload_descriptors(cache, 0, kmin.data(), kmax.data(), valid.data(), total_pages);
 
@@ -1589,16 +1592,42 @@ static void run_gpu_sparse_multiblock_case(int dev_idx) {
     CHECK(out1b > 3.9f && out1b < 4.1f);
     CHECK(out2  < -3.9f && out2  > -4.1f);
 
+    double avg_us = 0.0;
+    if (bench_iters > 0) {
+        ggml_backend_tensor_set(q_in, q2.data(), 0, q2.size() * sizeof(float));
+        ggml_backend_cuda_set_flash_kv_plan(cuda_bk, &st, 1);
+        for (int w = 0; w < 5; ++w) {
+            CHECK(ggml_backend_sched_graph_compute_async(sched, gf) == GGML_STATUS_SUCCESS);
+        }
+        ggml_backend_sched_synchronize(sched);
+        const int64_t t0 = ggml_time_us();
+        for (int it = 0; it < bench_iters; ++it) {
+            CHECK(ggml_backend_sched_graph_compute_async(sched, gf) == GGML_STATUS_SUCCESS);
+        }
+        ggml_backend_sched_synchronize(sched);
+        const int64_t t1 = ggml_time_us();
+        avg_us = (double) (t1 - t0) / (double) bench_iters;
+    }
+
     ggml_cuda_flash_kv_sparse_stats st1 = {};
     ggml_backend_cuda_flash_kv_sparse_get_stats(cache, &st1);
-    CHECK(st1.steps == 3ULL);
+    CHECK(st1.steps >= 3ULL);
     CHECK(st1.cache_hits >= 120ULL); // warm repeat + topic switch keep >99% resident hits
 
-    std::printf("PASS Phase6B-GPUSparse-MultiBlock-64K (CUDA%d): out1=%.3f out2=%.3f desc=%.2f MiB hits=%llu misses=%llu\n",
-                dev_idx, out1a, out2,
-                (double) st1.descriptor_vram_bytes / (1024.0 * 1024.0),
-                (unsigned long long) st1.cache_hits,
-                (unsigned long long) st1.cache_misses);
+    if (bench_iters > 0) {
+        std::printf("PASS %s (CUDA%d): out1=%.3f out2=%.3f desc=%.2f MiB hits=%llu misses=%llu avg_step=%.1f us\n",
+                    label, dev_idx, out1a, out2,
+                    (double) st1.descriptor_vram_bytes / (1024.0 * 1024.0),
+                    (unsigned long long) st1.cache_hits,
+                    (unsigned long long) st1.cache_misses,
+                    avg_us);
+    } else {
+        std::printf("PASS %s (CUDA%d): out1=%.3f out2=%.3f desc=%.2f MiB hits=%llu misses=%llu\n",
+                    label, dev_idx, out1a, out2,
+                    (double) st1.descriptor_vram_bytes / (1024.0 * 1024.0),
+                    (unsigned long long) st1.cache_hits,
+                    (unsigned long long) st1.cache_misses);
+    }
 
     ggml_backend_cuda_set_flash_kv_plan(cuda_bk, nullptr, 0);
     ggml_free(gctx);
@@ -1677,6 +1706,12 @@ int main() {
         run_gpu_sparse_cuda_case(d, { GGML_TYPE_F16, 2, 128, 2, 8, alt_name });
     }
     run_gpu_sparse_multiblock_case(best_dev);
+    run_gpu_sparse_multiblock_case(best_dev, 10240u, 16, 128u, 256u, "Phase6C-GPUSparse-SuperPage-160K", 50);
+    if (const char * e1m = std::getenv("ESE_TEST_FLASH_KV_1M"); e1m && std::strcmp(e1m, "1") == 0) {
+        run_gpu_sparse_multiblock_case(best_dev, 16384u, 16, 128u, 256u, "Phase6C-GPUSparse-SuperPage-256K", 100);
+        run_gpu_sparse_multiblock_case(best_dev, 32768u, 16, 128u, 256u, "Phase6C-GPUSparse-SuperPage-512K", 100);
+        run_gpu_sparse_multiblock_case(best_dev, 65536u, 16, 128u, 256u, "Phase6C-GPUSparse-SuperPage-1M",   100);
+    }
 
     std::printf("ALL test-flash-kv-stream checks PASSED!\n");
     return 0;

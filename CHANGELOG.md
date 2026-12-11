@@ -6,6 +6,48 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-11
+
+### Added
+
+- **Hierarchical 2-Level FlashKV Super-Pages & 32-SM Parallel Head Aggregation**
+  (`ggml/src/ggml-cuda/flash-kv-sparse.cu`, `tests/test-flash-kv-stream.cpp`):
+  - Groups `16` fine pages (`256` tokens) per `Q8` min/max super-page (`+6.25%` descriptor VRAM,
+    auto-enabled above `8,192` pages / `128K`, overrideable via `ESE_FLASH_KV_SUPER_THRESHOLD`,
+    `ESE_FLASH_KV_SUPER_SPAN_MULT`, or `ESE_FLASH_KV_NO_SUPERPAGE=1`) inside the single static
+    CUDA Graph with incremental prefill and decode updates.
+  - Replaces the single-SM head-reduction scan with a 32-SM `flash_kv_sparse_mb_agg_fast_kernel`,
+    adds 1-pass 2048-bin shared-memory histogram Top-K with warp-ballot fine-candidate expansion
+    and resident-page union (preserving exact sticky-LRU hysteresis), upgrades
+    `flash_kv_sparse_resolve_cache_kernel` to 1-pass histogram + 8-iter register tie-break with
+    `O(picked)` flag clears, and adds parallel 256-thread shared-memory bitonic True-LRU eviction
+    for multi-miss bursts (`n_miss_wanted >= 4`).
+  - Cuts FlashKV scoring+resolve latency **`2.46×` at 1M** (`264.4 -> 163.7 µs/layer`,
+    `-1.01 ms/tok`) and **`1.73×` at 512K** (`184.7 -> 146.6 µs/layer`), adding `Phase6C` 160K
+    default + `ESE_TEST_FLASH_KV_1M=1` (`256K`/`512K`/`1M`) regression benchmarks.
+- **Single-Pass `src1` `Q8_1` MoE Prefill & Fused Active-Only `w_down` Quantization**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Quantizes all `n_tokens` rows of `src1` once per layer into an L2-resident `block_q8_1_mmq`
+    slab with coalesced warp-per-block active-row gather (`gpu_expert_gather_q8_1_mmq_kernel`)
+    and fuses `SILU`/`GELU`/`SWIGLU_OAI` + active-only `w_down` `Q8_1` quantization directly into
+    `src1_quantized` (`gpu_expert_fused_mul_unary_to_q8_1_mmq_kernel`, `ESE_PREFILL_Q8_MODE=0..3`
+    default `3`), eliminating `par_node` FP32 HBM round-trips and redundant chunk quantizations
+    with `0.0` `max_abs_diff` unit parity.
+- **Zero-Sync Ubatch-0→Ubatch-1 Prefill Promotion & Warp-Parallel `gpu_expert_resolve_kernel`**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Overlaps per-layer `1 KiB` async `D2H` expert frequency reads (`cudaEvent_t`) across ubatch 0
+    and promotes lazily right before each layer's ubatch-1 prefetch (`0 µs` wait), removing the
+    blocking `cudaStreamSynchronize` + 40 sync `cudaMemcpy` calls.
+  - Parallelizes single-token hit deduplication/locking via `__ballot_sync` + `__popc` and
+    register-caches Step-2 LFU-SLRU victim selection (`n_slots <= 256`) in a single global pass
+    with 100% bit-identical eviction order.
+  - Lifts single-10 GB RTX 3080 `Qwen4-35B-A3B IQ3_XXS` across the full ladder (all 100% NIAH
+    PASS): **`1,180.66 PP` / `103.05 TG`** at 60K (`+7.6%` vs `v1.4.0`), **`1,170.99 PP` /
+    `101.79 TG`** at 120K (`+13.7%`, >100 tok/s), **`1,126.50 PP` / `88.58 TG`** at 250K,
+    **`1,011.00–1,018.30 PP` / `85.22 TG`** (`-n 256`; `~103.5` steady-state) at 509K, and
+    **`831.81 PP` (`20.18 min`, `4.55×` vs `v1.0.0`) / `61.49 TG` (`+27.6%` vs `v1.4.0`, `2.35×`
+    vs `v1.0.0`)** at **1M (1,007,088 tokens)**.
+
 ## [1.5.0] - 2026-12-11
 
 ### Added

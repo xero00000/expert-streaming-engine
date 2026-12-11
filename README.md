@@ -10,7 +10,7 @@
 Expert Streaming Engine (ESE) is a local inference engine and desktop app built on `ik_llama.cpp` and `llama.cpp`. It puts your NVIDIA GPUs, system RAM, and NVMe SSD to work together through **GPU-Resident Zero-Sync MoE Expert Streaming & Double-Buffered GPU Prefill** (SLRU VRAM expert caching, zero-copy prefill→decode handoff, line-rate UVA miss gathering, and multi-token speculative decode inside CUDA Graphs), **ESE FlashKV Phase 6B** (compact Q8 sparse descriptors, 64-SM multi-block Top-K, live RAM/NVMe KV streaming, and 3-tier `io_uring` NVMe prefix caching), **universal speculative decoding**, and **ESE Studio**. CPU-only packages are available too.
 
 **[Start here →](docs/START_HERE.md)** ·
-[v1.5.0 Benchmarks](#measured-benchmarks-v150) ·
+[v1.6.0 Benchmarks](#measured-benchmarks-v160) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
 [Meet ESE Studio](#meet-ese-studio) ·
 [What can my PC run?](docs/WHAT_CAN_MY_PC_RUN.md) ·
@@ -28,31 +28,32 @@ Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM 
 
 | Capability | What it does | Headline result |
 | --- | --- | --- |
-| **GPU-Resident MoE Expert Streaming, Native `BF16`/`Q8_0`, 3-Tier Over-RAM Bounce & VMM Packing (v0.9.0–v1.5.0)** | Keeps dense layers + an adaptive GPU expert cache inside CUDA Graphs (`LFU-SLRU` + Shared-FFN overlap) across quantized (`IQ3`/`IQ4`/`Q4`/`Q8_0`) and native `F16`/`BF16` weights, filters inactive experts on short prompts, reclaims idle prefill + FlashKV staging VRAM in-place via VMM-slack-packed `cuMemMap`, and automatically switches to an OOM-safe `51–96 MiB` 3-tier Bounce-Buffer when models exceed safe pinned RAM (`-cmoe --expert-vram-cache-mib N`). | **`116.72 tok/s`** (`97.6%` of 3-GPU All-VRAM) at 4K and **`1,192.00 PP` / `99.63 TG`** at 60K on `Qwen4-35B IQ3_XXS`; **`542.34 PP` / `47.35 TG`** (`2.26×` CPU MoE) on `56 GiB Q8_0` (and **`352.25 PP` / `22.94 TG`** using only `51 MiB` pinned RAM); runs full **`106 GiB` unquantized `BF16`** end-to-end on a single 10 GB RTX 3080. |
-| **ESE FlashKV Phase 6B, Zero-Mask FlashAttention & Fused Tensor Core QSA (v0.8.0–v1.4.0)** | Compact Q8 sparse descriptors (`-48.4%` VRAM), 64-SM multi-block Top-K (`49.1×` faster resolve at 1M), native zero-mask implicit causal FlashAttention (`-94.8%` host compute RAM), incremental `kp_l` block-key cache (`-1.87 GiB` VRAM at 1M), fused Ampere Tensor Core `ggml_indexer_topk` + early-exit radix Top-K, and `O(1)` identity KV layout (`--flash-kv-stream --flash-kv-sparse`). | **1,007,088 tokens (1M, `-ub 512`) at 817.19–824.80 tok/s PP (`20.35–20.54 min`, `4.47×–4.51×` vs `v1.0`) and 48.18 tok/s TG** (and **509K at `1,016.47 tok/s` PP / `76.38 tok/s` TG**) on a single 10 GB RTX 3080 (`100%` NIAH), **100% 32K RULER** (`7/7`), **100% 32K LongBench** (`3/3`), **`<0.15%` PPL delta** (`1.9443` vs. `1.9415`), and up to **4.03× faster than All-VRAM KV**. |
+| **GPU-Resident MoE Expert Streaming, Single-Pass `Q8_1` Prefill, Native `BF16`/`Q8_0` & 3-Tier Over-RAM Bounce (v0.9.0–v1.6.0)** | Keeps dense layers + an adaptive GPU expert cache inside CUDA Graphs (`LFU-SLRU` + warp-parallel resolve + Shared-FFN overlap) across quantized (`IQ3`/`IQ4`/`Q4`/`Q8_0`) and native `F16`/`BF16` weights, quantizes prefill inputs once per layer with fused active-only `w_down` quantization and zero-sync ubatch-0→1 promotion, reclaims idle prefill + FlashKV staging VRAM in-place via VMM-slack-packed `cuMemMap`, and automatically switches to an OOM-safe `51–96 MiB` 3-tier Bounce-Buffer when models exceed safe pinned RAM (`-cmoe --expert-vram-cache-mib N`). | **`116.72 tok/s`** (`97.6%` of 3-GPU All-VRAM, `v1.5.0`) at 4K, **`1,180.66 PP` / `103.05 TG`** at 60K, and **`1,170.99 PP` / `101.79 TG`** at 120K on `Qwen4-35B IQ3_XXS`; **`542.34 PP` / `47.35 TG`** (`2.26×` CPU MoE) on `56 GiB Q8_0` (`352.25 PP` / `22.94 TG` using only `51 MiB` pinned RAM); runs full **`106 GiB` unquantized `BF16`** end-to-end on a single 10 GB RTX 3080. |
+| **ESE FlashKV Phase 6B/6C Super-Pages, Zero-Mask FlashAttention & Fused Tensor Core QSA (v0.8.0–v1.6.0)** | Compact Q8 sparse descriptors (`-48.4%` VRAM), hierarchical 2-level super-page pruning (`>128K`) with 32-SM parallel head aggregation, 1-pass histogram Top-K (`2.46×` faster at 1M) & parallel bitonic LRU eviction, native zero-mask implicit causal FlashAttention (`-94.8%` host compute RAM), incremental `kp_l` block-key cache (`-1.87 GiB` VRAM at 1M), fused Ampere Tensor Core `ggml_indexer_topk`, and `O(1)` identity KV layout (`--flash-kv-stream --flash-kv-sparse`). | **1,007,088 tokens (1M, `-ub 512`) at `831.81 tok/s` PP (`20.18 min`, `4.55×` vs `v1.0`) and `61.49 tok/s` TG (`+27.6%` vs `v1.4.0`, `2.35×` vs `v1.0`)** (and **509K at `1,011.00–1,018.30 tok/s` PP / `85.22 tok/s` TG `-n 256`**) on a single 10 GB RTX 3080 (`100%` NIAH), **100% 32K RULER** (`7/7`), **100% 32K LongBench** (`3/3`), **`<0.15%` PPL delta** (`1.9443` vs. `1.9415`), and up to **4.03× faster than All-VRAM KV**. |
 | **FlashKV Prefix Cache & NVMe Live Streaming** | 3-tier `io_uring O_DIRECT NOCOW` NVMe/RAM paged prefix cache (`--flash-kv-dir`) plus NVMe swap streaming (`--flash-kv-host-mib`) when KV exceeds system RAM, alongside `io_uring` Engram streaming (`--ngram-file`). | **8.7×–49.4× faster TTFT** (up to 1,680 MiB/s NVMe restore, 100% bit-exact); cuts KV VRAM **13.75×** and RAM **9.17×** with bit-exact parity. |
 | **Universal Optimizations & ESE Studio** | `--swa-compress` (7.5× smaller SWA KV), universal GPU greedy argmax, 2.3× model-universal speculative decoding, and a desktop app for Hugging Face discovery, local chat, and measured sweeps. | **+15% to +303%** over upstream `ik_llama.cpp` across Gemma-4, Qwen3.8, and Qwen4 architectures. |
 
 ---
 
-## Measured Benchmarks (v1.5.0)
+## Measured Benchmarks (v1.6.0)
 
-All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.8 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, 32K LongBench, and `120K` ablations are in the [Technical Paper](docs/paper/ese_paper.md) and [v1.0.0 release notes](docs/releases/v1.0.0.md); full high-precision `Q8_0`/`BF16` and `v1.5.0` results are in [v1.5.0 release notes](docs/releases/v1.5.0.md) and [v1.4.0 release notes](docs/releases/v1.4.0.md).
+All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.8 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, 32K LongBench, and `120K` ablations are in the [Technical Paper](docs/paper/ese_paper.md) and [v1.0.0 release notes](docs/releases/v1.0.0.md); full `v1.6.0` super-page benchmarks and `v1.5.0` `Q8_0`/`BF16` results are in [v1.6.0 release notes](docs/releases/v1.6.0.md) and [v1.5.0 release notes](docs/releases/v1.5.0.md).
 
 ### 1. Single 10 GB RTX 3080 — `Qwen4-35B-A3B` Complete 4K → 1M (1,007,088 Tokens)
 
-`CUDA_VISIBLE_DEVICES=2` only (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `14 GiB` weights + `11.5 GiB` streamed Engram table). Needle `EMERALD-9472-FALCON` buried at 50% prompt depth (up to **503,544 tokens deep** at 1M). All 60K–1M rows compare matched `-n 64` decode (`-ub 512`).
+`CUDA_VISIBLE_DEVICES=2` only (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, `14 GiB` weights + `11.5 GiB` streamed Engram table). Needle `EMERALD-9472-FALCON` buried at 50% prompt depth (up to **503,544 tokens deep** at 1M). Rows 60K, 120K, 250K, and 1M compare matched `-n 64` decode (`-ub 512`, `--expert-vram-cache-mib 8192`); 509K reports `-n 256` (`v1.6.0`, noted below).
 
-| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v1.0.0 (TG · PP / TTFT) | **ESE v1.4.0–v1.5.0 (TG · PP / TTFT)** | Expanded Slots / Hit | NIAH |
+| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v1.0.0 (TG · PP / TTFT) | **ESE v1.6.0 (TG · PP / TTFT)** | Expanded Slots / Hit | NIAH |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: |
-| **4K** (`-c 4096`, `-n 128`) | `f16` | *(OOM `-ngl 999`)* | `109.92` / `113.9` steady (`v1.0`) | **`116.72 tok/s`** *(v1.5.0; `605 ms` TTFT)* | **`5,705`** (`92.9%` hit) | — |
-| **60K** (`59,368` / `-c 65536`) | `q4_0` | `40.39 tok/s` (`f16`) | `91.21 TG` · `999.14 PP` (`f16`) | **`99.63 tok/s TG` · `1,192.00 tok/s PP` (`49.8 s`)** *(v1.5.0 `8 GiB` cap; `4 GiB` cap: `1,038.39 PP`)* | **`5,699`** (`92.7%` hit, `108 MiB` KV) | **PASS** |
-| **120K** (`118,648` / `-c 131072`) | `q4_0` | `37.09 tok/s` (`f16`) | `82.09 TG` · `807.09 PP` (`f16`) | **`89.49 tok/s TG` · `1,022.30 tok/s PP` (`116.1 s`)** *(v1.4.0)* | `3,627` (`84.9%` hit, `148 MiB` KV) | **PASS** |
-| **250K** (`254,488` / `-c 262144`) | `q4_0` | **OOM** (`f16`) | `66.72 TG` · `682.22 PP` (`6.2 min`) | **`84.78 tok/s TG` · `1,003.65 tok/s PP` (`253.6 s`)** *(v1.4.0)* | `3,627` (`85.8%` hit, `228 MiB` KV) | **PASS** |
-| **509K** (`508,888` / `-c 524288`) | `q4_0` | `27.75 tok/s` | `44.53 TG` · `407.96 PP` (`20.8 min`) | **`76.38 tok/s TG` · `1,016.47 tok/s PP` (`8.34 min`)** *(v1.4.0)* | **`4,894`** (`90.7%` hit, `388 MiB` KV) | **PASS** |
-| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | **OOM** (`q4_0`) | `26.16 TG` · `182.88 PP` (`91.8 min`) | **`48.18 tok/s TG` · `817.19–824.80 tok/s PP` (`20.35–20.54 min`)** *(v1.4.0)* | **`4,250`** (`88.7%` hit, `708 MiB` KV) | **PASS** |
+| **4K** (`-c 4096`, `-n 128`) | `f16` | *(OOM `-ngl 999`)* | `109.92` / `113.9` steady (`v1.0`) | **`113.71 TG` · `988.47 PP`** *(`1,946.72 PP` at `-ub 2048`; `v1.5.0` short-prompt peak `116.72 TG`)* | **`5,703`** (`97.7%` hit) | — |
+| **60K** (`59,368` / `-c 65536`) | `q4_0` | `40.39 tok/s` (`f16`) | `91.21 TG` · `999.14 PP` (`f16`) | **`103.05 tok/s TG` · `1,180.66 tok/s PP` (`50.3 s`)** | **`5,690`** (`93.1%` hit, `99.8%` KV) | **PASS** |
+| **120K** (`118,648` / `-c 131072`) | `q4_0` | `37.09 tok/s` (`f16`) | `82.09 TG` · `807.09 PP` (`f16`) | **`101.79 tok/s TG` · `1,170.99 tok/s PP` (`101.3 s`)** | **`5,600`** (`92.5%` hit, `99.7%` KV) | **PASS** |
+| **250K** (`254,488` / `-c 262144`) | `q4_0` | **OOM** (`f16`) | `66.72 TG` · `682.22 PP` (`6.2 min`) | **`88.58 tok/s TG` · `1,126.50 tok/s PP` (`3.77 min`)** | **`5,450`** (`91.7%` hit, `99.6%` KV) | **PASS** |
+| **509K** (`508,888` / `-c 524288`) | `q4_0` | `27.75 tok/s` | `44.53 TG` · `407.96 PP` (`20.8 min`) | **`85.22 tok/s TG` (`-n 256`)\* · `1,011.00–1,018.30 tok/s PP` (`8.33–8.39 min`)** | **`5,165`** (`92.9%` hit, `99.8%` KV) | **PASS** |
+| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | **OOM** (`q4_0`) | `26.16 TG` · `182.88 PP` (`91.8 min`) | **`61.49 tok/s TG` · `831.81 tok/s PP` (`20.18 min`)** | **`4,579`** (`88.6%` hit, `99.4%` KV) | **PASS** |
 
-*High-precision & over-RAM streaming on the same single 10 GB RTX 3080 (`v1.5.0`): **`Qwen4-35B-A3B Q8_0` (`56 GiB`)** runs at **`542.34 tok/s` PP / `47.35 tok/s` TG** (`2.26×` CPU MoE) at 4K (`-ub 1024`, UVA-pinned), **`388.80 tok/s` PP / `40.51 tok/s` TG** at **60K** (`100%` NIAH PASS), and **`352.25 tok/s` PP / `22.94 tok/s` TG** (`1.09×` CPU MoE, warm RAM) in zero-flag Auto-Safe 3-Tier Bounce-Buffer mode using only **`51 MiB` pinned RAM**; full unquantized **`106 GiB` `BF16`** runs end-to-end with zero OOM or swap growth (HDD-backed proof-of-capability: `53.3%` VRAM hit with `13–16` slots/layer). On the same single 3080, 32K **RULER** scores **100.0% (7/7)** and **`Gemma-4-26B-A4B IQ4_XS`** (`f16` KV) reaches **109.12 tok/s** at 4K and **84.45–88.24 tok/s TG / 861.02 tok/s PP** at **120K** (**NIAH PASS**).*
+*\*509K `v1.6.0` TG (`85.22 tok/s`, `~103.5 tok/s` steady-state on tokens 65–256) was measured at `-n 256` (short `-n 64` recorded `1,018.30 PP` / `55.67 TG` due to a one-time cold-miss + graph-capture ramp in the 64-token window; see [v1.6.0 release notes](docs/releases/v1.6.0.md)).*
+*High-precision & over-RAM streaming on the same single 10 GB RTX 3080 (`v1.5.0`): **`Qwen4-35B-A3B Q8_0` (`56 GiB`)** runs at **`542.34 tok/s` PP / `47.35 tok/s` TG** (`2.26×` CPU MoE) at 4K (`-ub 1024`, UVA-pinned), **`388.80 tok/s` PP / `40.51 tok/s` TG** at **60K** (`100%` NIAH PASS), and **`352.25 tok/s` PP / `22.94 tok/s` TG** (`1.09×` CPU MoE, warm RAM) in zero-flag Auto-Safe 3-Tier Bounce-Buffer mode using only **`51 MiB` pinned RAM**; full unquantized **`106 GiB` `BF16`** runs end-to-end with zero OOM or swap growth (HDD-backed proof-of-capability: `53.3%` VRAM hit with `13–16` slots/layer). On the same single 3080, 32K **RULER** scores **100.0% (7/7)** and **`Gemma-4-26B-A4B IQ4_XS`** (`f16` KV) reaches **109.12 tok/s** at 4K and **83.86–88.24 tok/s TG / 853.83–861.02 tok/s PP** at **120K** (**NIAH PASS**).*
 
 ### 2. Multi-GPU Head-to-Head — FlashKV Phase 6 Sparse vs All-VRAM vs Host-KV (`-nkvo`) vs Stock `ik_llama.cpp`
 
@@ -102,16 +103,16 @@ These are actual interface captures. The empty chat screen shows the starting st
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v1.5.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v1.5.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v1.6.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v1.6.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v1.5.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v1.5.0). Always verify checksums for the exact version you download.
+**Release:** the v1.6.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v1.6.0). Always verify checksums for the exact version you download.
 
-| Your system | v1.5.0 package |
+| Your system | v1.6.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_1.5.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_1.5.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_1.6.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_1.6.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -149,13 +150,14 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan` and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v1.5.0 release notes](docs/releases/v1.5.0.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan` and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v1.6.0 release notes](docs/releases/v1.6.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
 ## Go Deeper
 
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v1.6.0 Release Notes](docs/releases/v1.6.0.md) ·
 [v1.5.0 Release Notes](docs/releases/v1.5.0.md) ·
 [v1.4.0 Release Notes](docs/releases/v1.4.0.md) ·
 [v1.3.0 Release Notes](docs/releases/v1.3.0.md) ·
