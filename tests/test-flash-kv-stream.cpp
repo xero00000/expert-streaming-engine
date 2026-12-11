@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <cinttypes>
 #include <random>
 #include <string>
 #include <vector>
@@ -230,6 +231,212 @@ void run_nvme_streamer_unit_test() {
     }
     // Swap file must be automatically deleted on destructor.
     CHECK(!std::filesystem::exists(swap_file));
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void run_nvme_sparse_unit_test() {
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "ese_test_nvme_sparse";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    // Use non-4KiB-multiple page bytes (16 rows x 1024 B = 16 KiB K, 16 rows x 544 B = 8704 B V = 2.125 sectors!)
+    // so every sub-4KiB miss-fetch unpack and tail-sector RMW writeback path is exercised.
+    constexpr uint32_t page_tokens = 16;
+    constexpr uint32_t n_rows      = 544; // 34 pages
+    constexpr uint32_t top_k_pages = 8;
+    constexpr uint32_t n_head_kv   = 2;
+    constexpr uint32_t n_head_q    = 4;
+    constexpr uint32_t head_dim    = 128; // F16 -> 256 B/head -> 512 B/row K
+    const size_t k_row_bytes       = (size_t) n_head_kv * head_dim * sizeof(ggml_fp16_t); // 512 B (8 KiB/page)
+    const size_t v_row_bytes       = 544u; // non-power-of-two V row (8704 B/page = 2.125 x 4 KiB)
+    const int32_t layer_ids[4]     = { 0, 1, 2, 3 };
+
+    llama_flash_kv::nvme_live_stream_config ncfg;
+    ncfg.swap_dir      = tmp_dir.string();
+    ncfg.n_host_slots  = 3;
+    ncfg.queue_depth   = 64;
+    ncfg.use_direct_io = true;
+    ncfg.use_sqpoll    = true; // exercises SQPOLL or clean fallback
+    for (int i = 0; i < 4; ++i) {
+        ncfg.layers.push_back({ layer_ids[i], (uint64_t) n_rows * k_row_bytes, (uint64_t) n_rows * v_row_bytes });
+    }
+
+    std::vector<llama_flash_kv::sparse_layer_config> slayers;
+    std::vector<llama_flash_kv::nvme_sparse_layer_config> nslayers;
+    for (int i = 0; i < 4; ++i) {
+        llama_flash_kv::sparse_layer_config sc;
+        sc.layer_idx        = layer_ids[i];
+        sc.k_type           = GGML_TYPE_F16;
+        sc.n_head_q         = n_head_q;
+        sc.n_head_kv        = n_head_kv;
+        sc.head_dim_k       = head_dim;
+        sc.head_dim_k_alloc = head_dim;
+        sc.k_row_bytes      = k_row_bytes;
+        sc.v_row_bytes      = v_row_bytes;
+        sc.n_rows           = n_rows;
+        slayers.push_back(sc);
+        nslayers.push_back({ layer_ids[i], k_row_bytes, v_row_bytes, n_rows });
+    }
+
+    llama_flash_kv::sparse_page_index sparse_idx(page_tokens, top_k_pages, slayers);
+    llama_flash_kv::nvme_live_streamer streamer(ncfg);
+    streamer.attach_sparse_index(&sparse_idx, page_tokens, top_k_pages, nslayers);
+
+    std::vector<std::vector<uint8_t>> ref_k(4, std::vector<uint8_t>((size_t) n_rows * k_row_bytes, 0));
+    std::vector<std::vector<uint8_t>> ref_v(4, std::vector<uint8_t>((size_t) n_rows * v_row_bytes, 0));
+
+    // Populate 510 prefill rows with neutral K=0.05 and a strong needle on page 18 (row 18*16 + 7 = 295).
+    constexpr uint32_t prefill_rows = 510;
+    constexpr uint32_t needle_page  = 18;
+    constexpr uint32_t needle_row   = needle_page * page_tokens + 7;
+    const ggml_fp16_t h_bg = ggml_fp32_to_fp16(0.05f);
+    const ggml_fp16_t h_nd = ggml_fp32_to_fp16(4.0f);
+    for (int li = 0; li < 4; ++li) {
+        for (uint32_t r = 0; r < prefill_rows; ++r) {
+            auto * kr = reinterpret_cast<ggml_fp16_t *>(ref_k[li].data() + (size_t) r * k_row_bytes);
+            for (uint32_t e = 0; e < n_head_kv * head_dim; ++e) {
+                kr[e] = (r == needle_row) ? h_nd : h_bg;
+            }
+            for (size_t b = 0; b < v_row_bytes; ++b) {
+                ref_v[li][(size_t) r * v_row_bytes + b] = (uint8_t) ((li * 31u + r * 17u + b) & 0xFFu);
+            }
+        }
+    }
+
+    // 1. Dense NVMe prefill pass (4 layers overlapped in async io_uring) -> auto-indexes sparse_idx!
+    {
+        std::vector<llama_flash_kv::nvme_stream_step_plan> plans;
+        for (int li = 0; li < 4; ++li) {
+            llama_flash_kv::nvme_stream_step_plan p;
+            p.layer_idx     = layer_ids[li];
+            p.write_k_off   = 0;
+            p.write_k_bytes = (size_t) prefill_rows * k_row_bytes;
+            p.write_v_off   = 0;
+            p.write_v_bytes = (size_t) prefill_rows * v_row_bytes;
+            p.write_row     = 0;
+            p.write_n_rows  = prefill_rows;
+            plans.push_back(p);
+        }
+        streamer.begin_pass(plans);
+        for (int li = 0; li < 4; ++li) {
+            void * hk = nullptr;
+            void * hv = nullptr;
+            CHECK(streamer.prepare_h2d(li, /*nonblocking=*/false, &hk, &hv));
+            std::memcpy(hk, ref_k[li].data(), (size_t) prefill_rows * k_row_bytes);
+            std::memcpy(hv, ref_v[li].data(), (size_t) prefill_rows * v_row_bytes);
+            streamer.on_d2h_done(li);
+        }
+        streamer.wait_pending_io();
+    }
+
+    // 2. Run 20 NVMe Sparse Top-K decode steps (rows 510..529, crossing page boundaries 31->32->33
+    //    and multiple 4 KiB sector boundaries on both K and V!).
+    std::vector<float> q_vec((size_t) n_head_q * head_dim, 1.0f);
+    uint32_t sink_p = 0, recent_p = 0;
+    llama_flash_kv::sparse_page_index::compute_page_partition(top_k_pages, sink_p, recent_p);
+
+    for (uint32_t step = 0; step < 20; ++step) {
+        const uint32_t write_row = prefill_rows + step;
+        const uint32_t tpages    = (write_row / page_tokens) + 1u;
+        std::vector<llama_flash_kv::nvme_stream_step_plan> plans;
+        for (int li = 0; li < 4; ++li) {
+            llama_flash_kv::nvme_stream_step_plan p;
+            p.layer_idx           = layer_ids[li];
+            p.write_k_off         = (size_t) write_row * k_row_bytes;
+            p.write_k_bytes       = k_row_bytes;
+            p.write_v_off         = (size_t) write_row * v_row_bytes;
+            p.write_v_bytes       = v_row_bytes;
+            p.use_sparse_decode   = true;
+            p.write_row           = write_row;
+            p.write_n_rows        = 1u;
+            p.sparse_total_pages  = tpages;
+            p.sparse_top_k_pages  = top_k_pages;
+            p.sparse_sink_pages   = sink_p;
+            p.sparse_recent_pages = recent_p;
+            plans.push_back(p);
+        }
+        streamer.begin_pass(plans);
+
+        for (int li = 0; li < 4; ++li) {
+            void * hk = nullptr;
+            void * hv = nullptr;
+            ggml_flash_kv_copy_span k_spans[64];
+            ggml_flash_kv_copy_span v_spans[64];
+            int32_t nk = 0, nv = 0;
+            llama_flash_kv::nvme_live_streamer::c_select_sparse(
+                    &streamer, li, q_vec.data(), q_vec.size() * sizeof(float),
+                    &hk, &hv, k_spans, &nk, v_spans, &nv, 64);
+            CHECK(hk != nullptr && hv != nullptr);
+            // Must carry SIZE_MAX sentinel as last span on both K and V.
+            CHECK(nk >= 2 && k_spans[nk - 1].dst_off == SIZE_MAX && k_spans[nk - 1].nbytes == 0);
+            CHECK(nv >= 2 && v_spans[nv - 1].dst_off == SIZE_MAX && v_spans[nv - 1].nbytes == 0);
+            const size_t d2h_k_off = k_spans[--nk].src_off;
+            const size_t d2h_v_off = v_spans[--nv].src_off;
+
+            // Verify selected compact rows: needle row must appear verbatim in K, and V bytes must match ref_v!
+            const size_t expected_prior_rows = (size_t) (top_k_pages - 1u) * page_tokens + (write_row % page_tokens);
+            size_t total_k_rows = 0;
+            bool found_needle_row = false;
+            for (int32_t s = 0; s < nk; ++s) {
+                CHECK(k_spans[s].nbytes % k_row_bytes == 0);
+                const size_t nrows = k_spans[s].nbytes / k_row_bytes;
+                total_k_rows += nrows;
+                for (size_t r = 0; r < nrows; ++r) {
+                    const auto * row_k = reinterpret_cast<const ggml_fp16_t *>(
+                            static_cast<const uint8_t *>(hk) + k_spans[s].src_off + r * k_row_bytes);
+                    if (row_k[0] == h_nd) {
+                        found_needle_row = true;
+                    }
+                }
+            }
+            CHECK(total_k_rows == expected_prior_rows);
+            CHECK(found_needle_row);
+
+            // Simulate GPU D2H landing directly into c_open inside the compact pinned Host Page Cache.
+            auto * ref_kr = reinterpret_cast<ggml_fp16_t *>(ref_k[li].data() + (size_t) write_row * k_row_bytes);
+            for (uint32_t e = 0; e < n_head_kv * head_dim; ++e) {
+                ref_kr[e] = ggml_fp32_to_fp16(0.05f + 0.001f * float((step + e) & 15u));
+            }
+            for (size_t b = 0; b < v_row_bytes; ++b) {
+                ref_v[li][(size_t) write_row * v_row_bytes + b] = (uint8_t) ((step * 73u + li * 29u + b + 3u) & 0xFFu);
+            }
+            std::memcpy(static_cast<uint8_t *>(hk) + d2h_k_off, ref_kr, k_row_bytes);
+            std::memcpy(static_cast<uint8_t *>(hv) + d2h_v_off,
+                        ref_v[li].data() + (size_t) write_row * v_row_bytes, v_row_bytes);
+
+            llama_flash_kv::nvme_live_streamer::c_on_d2h_done(&streamer, li);
+        }
+        streamer.wait_pending_io();
+    }
+
+    // 3. Bit-exact NVMe persistence check across ALL 530 rows (prefill + all 20 sparse decode tokens).
+    const uint32_t total_written = prefill_rows + 20;
+    std::vector<uint8_t> got_k((size_t) total_written * k_row_bytes);
+    std::vector<uint8_t> got_v((size_t) total_written * v_row_bytes);
+    for (int li = 0; li < 4; ++li) {
+        streamer.read_layer_bytes(layer_ids[li], false, 0, got_k.data(), got_k.size());
+        streamer.read_layer_bytes(layer_ids[li], true,  0, got_v.data(), got_v.size());
+        CHECK(std::memcmp(got_k.data(), ref_k[li].data(), got_k.size()) == 0);
+        CHECK(std::memcmp(got_v.data(), ref_v[li].data(), got_v.size()) == 0);
+    }
+
+    // 4. Verify rebuild_sparse_rows restores needle recall after clear_all().
+    sparse_idx.clear_all();
+    streamer.rebuild_sparse_rows(0, 0, total_written);
+    std::vector<uint32_t> sel_after_rebuild;
+    sparse_idx.select_pages_for_query(
+            0, q_vec.data(), q_vec.size() * sizeof(float),
+            (total_written / page_tokens) + 1u, top_k_pages, sink_p, recent_p, sel_after_rebuild);
+    CHECK(std::find(sel_after_rebuild.begin(), sel_after_rebuild.end(), needle_page) != sel_after_rebuild.end());
+
+    const auto st = streamer.stats();
+    const uint64_t lookups = st.sparse_hits + st.sparse_misses;
+    const double hit_rate = lookups > 0 ? 100.0 * (double) st.sparse_hits / (double) lookups : 0.0;
+    CHECK(st.sparse_steps == 80u);
+    CHECK(hit_rate > 90.0); // 4 layers x 20 steps: 8 cold misses on step 0, ~1 miss per page boundary
+    std::printf("PASS [nvme-sparse-unit]: backend=%s SQPOLL=%d steps=%" PRIu64 " hit_rate=%.1f%% (%" PRIu64 "/%" PRIu64 ") cache=%.2f MiB\n",
+            llama_flash_kv::io_backend_name(st.io.active_backend), int(st.io.sqpoll_active),
+            st.sparse_steps, hit_rate, st.sparse_hits, lookups, st.sparse_cache_bytes / (1024.0 * 1024.0));
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
@@ -1649,6 +1856,7 @@ int main() {
     // 0. Portable Phase 5A & 5B unit tests (run on both CPU-only and CUDA builds).
     run_nvme_streamer_unit_test();
     run_sparse_index_unit_test();
+    run_nvme_sparse_unit_test();
 
 #ifdef GGML_USE_CUDA
     const int n_dev = ggml_backend_cuda_get_device_count();

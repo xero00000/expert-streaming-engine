@@ -7,7 +7,9 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace llama_flash_kv {
@@ -84,6 +86,35 @@ public:
     // Synchronously rebuild descriptors for [row_start .. row_start + n_rows) (e.g. after Phase 3 restore or defrag).
     void rebuild_rows(int32_t layer_idx, const void * host_k, uint32_t row_start, uint32_t n_rows);
 
+    // Mark page descriptors [first_page .. last_page] invalid before an incremental external rebuild.
+    void invalidate_pages(int32_t layer_idx, uint32_t first_page, uint32_t last_page);
+
+    // Update descriptors incrementally from an external buffer whose byte 0 corresponds to `base_row_offset`
+    // (used by NVMe live streaming during dense prefill writeback with base_row_offset=0, and during
+    // sparse NVMe decode writeback with base_row_offset=write_row).
+    void update_rows_external(
+            int32_t layer_idx,
+            const void * k_ptr,
+            uint32_t row_start,
+            uint32_t n_rows,
+            uint32_t base_row_offset = 0);
+
+    // Run Quest + Round-Robin Per-Head Top-R page selection for a single layer and return
+    // the sorted list of selected logical page indices [0 .. total_pages).
+    void select_pages_for_query(
+            int32_t layer_idx,
+            const void * q_host,
+            size_t q_nbytes,
+            uint32_t total_pages,
+            uint32_t top_k_pages,
+            uint32_t sink_pages,
+            uint32_t recent_pages,
+            std::vector<uint32_t> & out_selected_pages);
+
+    void record_spans_emitted(uint64_t n_spans) {
+        stat_spans_emitted_.fetch_add(n_spans, std::memory_order_relaxed);
+    }
+
     // Read-only view of CPU-side descriptors for uploading to Phase 6 GPU-resident cache after rebuild.
     bool get_layer_descriptors(
             int32_t layer_idx,
@@ -127,7 +158,12 @@ private:
     };
 
     int32_t find_entry(int32_t layer_idx) const;
-    void    update_layer_rows(layer_index & li, const void * host_k, uint32_t row_start, uint32_t n_rows);
+    void    update_layer_rows(
+            layer_index & li,
+            const void * host_k,
+            uint32_t row_start,
+            uint32_t n_rows,
+            uint32_t base_row_offset = 0);
     void    on_d2h_done(int32_t step_idx);
     void    select_sparse(
             int32_t step_idx,
@@ -165,6 +201,13 @@ private:
 
     // Reusable scratch for on_d2h_done (runs serially on CUDA host callback thread).
     std::vector<float>    scratch_dequant_;
+
+    // Lightweight persistent worker pool for parallel AVX2 Quest scoring & per-head top-R selection
+    // (spun up lazily only when select_pages_for_query runs on large contexts n_mid >= 256).
+    struct score_pool;
+    score_pool * pool_ = nullptr;
+    void ensure_score_pool();
+    void parallel_for(uint32_t n_items, const std::function<void(uint32_t, uint32_t)> & fn);
 
     std::atomic<uint64_t> stat_sparse_steps_{0};
     std::atomic<uint64_t> stat_pages_possible_{0};

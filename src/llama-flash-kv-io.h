@@ -82,6 +82,8 @@ struct io_link_config {
     uint32_t    queue_depth        = 64;
     uint32_t    max_coalesce_bytes = 1048576; // 1 MiB NVMe coalesce ceiling
     bool        use_direct_io      = true;
+    bool        use_sqpoll         = false;   // Optional Linux IORING_SETUP_SQPOLL (graceful fallback)
+    uint32_t    sq_thread_idle_ms  = 500;
     bool        create_or_truncate = false;
     io_backend  backend            = io_backend::auto_select;
     uint32_t    fallback_threads   = 4;
@@ -93,6 +95,7 @@ struct io_link_stats {
     bool       nocow_enabled    = false;
     bool       fixed_file_reg   = false;
     bool       fixed_bufs_reg   = false;
+    bool       sqpoll_active    = false;
     uint64_t   capacity_bytes   = 0;
     uint32_t   queue_depth      = 0;
 
@@ -142,6 +145,10 @@ public:
 
     // Non-blocking completion check.
     bool poll(const io_batch_handle & handle);
+
+    // Block until at least one physical completion arrives across any in-flight batch
+    // (or return immediately if none are in flight). Returns true if completions were observed.
+    bool wait_any_completion();
 
     // Wait for completion, validate exact byte counts, and release batch slot.
     // Throws std::runtime_error on any I/O error.

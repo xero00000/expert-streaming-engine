@@ -39,6 +39,18 @@ void ggml_cuda_turbo_kv_dequantize_f16(
         const ggml_tensor * src,
         void * dst);
 
+void ggml_cuda_turbo_kv_unpack_rotated_f16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        void * dst);
+
+void ggml_cuda_turbo_kv_rotate_f32(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        float * dst,
+        ggml_type kv_type,
+        bool inverse);
+
 bool ggml_cuda_turbo_kv_fattn_is_supported(const ggml_tensor * dst);
 
 void ggml_cuda_turbo_kv_flash_attn(

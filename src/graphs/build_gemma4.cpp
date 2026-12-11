@@ -1073,25 +1073,41 @@ ggml_cgraph * llm_build_context::build_gemma4() {
             model.layers[il].ffn_gate_inp_s != nullptr &&
             model.layers[il].ffn_gate_inp_s->buffer != nullptr &&
             !ggml_backend_buffer_is_host(model.layers[il].ffn_gate_inp_s->buffer)) {
-            static const bool lookahead_enabled = []() {
+            // -1 = auto (activate confidence-gated lookahead on constrained caches < 35% coverage),
+            //  0 = off, 1 = all layers, 2 = probe, 3 = full-attention layers only
+            static const int lookahead_mode = []() -> int {
                 const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD");
-                return e != nullptr && e[0] != '\0' && e[0] != '0';
+                if (!e || !e[0] || std::strcmp(e, "auto") == 0) return -1;
+                if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
+                if (std::strcmp(e, "probe") == 0 || std::strcmp(e, "2") == 0) return 2;
+                if (std::strcmp(e, "full") == 0 || std::strcmp(e, "adaptive") == 0 || std::strcmp(e, "3") == 0) return 3;
+                return 1;
             }();
-            if (lookahead_enabled) {
+            const bool is_full_attn = !is_sliding;
+            const uint32_t layer_slots = lctx.gpu_expert_cache.layers[(size_t) il].n_slots;
+            const bool auto_profitable = (layer_slots * 100u < (uint32_t) n_expert * 35u);
+            const bool layer_want_la = (lookahead_mode == 1 || lookahead_mode == 2) ||
+                                       (lookahead_mode == 3 && is_full_attn) ||
+                                       (lookahead_mode == -1 && auto_profitable);
+            if (layer_want_la) {
                 ggml_tensor * pred_tmp = ggml_fused_rms_norm(
                         ctx0, inpL, model.layers[il].ffn_gate_inp_s, hparams.f_norm_rms_eps);
                 ggml_tensor * pred_logits = llm_build_lora_mm(
                         lctx, ctx0, model.layers[il].ffn_gate_inp, pred_tmp);
                 ggml_build_forward_expand(gf, pred_logits);
+                // Adaptive max_pf hint: Gemma-4 experts are ~3.1 MiB (~140 us DMA), so allow 2 on
+                // Full-Attention layers (200-350 us compute window) and 1 on fast SWA layers.
+                const uint32_t adaptive_pf = is_full_attn ? 2u : 1u;
                 ggml_gpu_expert_step pf_step = {};
-                pf_step.cache            = lctx.gpu_expert_cache.handle;
-                pf_step.layer_idx        = il;
-                pf_step.device           = lctx.gpu_expert_cache.layers[(size_t) il].device;
-                pf_step.n_expert_used    = (uint32_t) n_expert_used;
-                pf_step.n_tokens         = 1u;
-                pf_step.mode             = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
-                pf_step.ids_tensor       = pred_logits;
-                pf_step.route_ready_node = pred_logits;
+                pf_step.cache                = lctx.gpu_expert_cache.handle;
+                pf_step.layer_idx            = il;
+                pf_step.device               = lctx.gpu_expert_cache.layers[(size_t) il].device;
+                pf_step.n_expert_used        = (uint32_t) n_expert_used;
+                pf_step.n_tokens             = 1u;
+                pf_step.ids_row_stride_elems = adaptive_pf;
+                pf_step.mode                 = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
+                pf_step.ids_tensor           = pred_logits;
+                pf_step.route_ready_node     = pred_logits;
                 lctx.gpu_expert_steps.push_back(pf_step);
             }
         }

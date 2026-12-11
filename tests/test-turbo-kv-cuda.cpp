@@ -58,10 +58,10 @@ void check_flash_attention(
         const char * name,
         int64_t logical_width,
         int64_t key_rows = 256,
-        int64_t query_heads = 2) {
+        int64_t query_heads = 2,
+        int64_t query_rows = 2) {
     const int64_t storage_width = GGML_PAD(logical_width, GGML_TURBO_KV_BLOCK_ELEMENTS);
-    constexpr int64_t query_rows = 2;
-    constexpr int64_t mask_rows = GGML_PAD(query_rows, GGML_KQ_MASK_PAD);
+    const int64_t mask_rows = GGML_PAD(query_rows, GGML_KQ_MASK_PAD);
     require(logical_width > 0 && storage_width <= 4 * GGML_TURBO_KV_BLOCK_ELEMENTS, std::string(name) + ": logical head width");
     const float scale = 1.0f / std::sqrt(float(logical_width));
     const float softcap = 4.0f;
@@ -194,9 +194,11 @@ void check_flash_attention(
         require(std::isfinite(actual[i]), std::string(name) + ": finite attention output");
         max_error = std::max(max_error, std::fabs(actual[i] - expected[i]));
     }
-    require(max_error <= 1.0e-3f, std::string(name) + ": attention matches decoded CPU reference");
+    const float max_tol = query_rows > 16 ? 2.5e-3f : 1.0e-3f;
+    require(max_error <= max_tol, std::string(name) + ": attention matches decoded CPU reference");
     std::cout << name << " attention device=" << device
-              << " head_width=" << logical_width << " max_error=" << max_error << "\n";
+              << " head_width=" << logical_width << " q=" << query_rows
+              << " kv=" << key_rows << " max_error=" << max_error << "\n";
 
     ggml_backend_buffer_free(buffer);
     ggml_backend_free(backend);
@@ -402,6 +404,51 @@ int main() {
                 GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
                 GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
                 "turbo3_tcq-d512-splitk", 512, 1024, 4);
+        // Native zero-scratch Tensor-Core WMMA prefill cases (q > 16, causal mask + softcap, D=128 & D=256)
+        check_flash_attention(device,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo4_0-d128-mma-prefill", 128, 512, 4, 80);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-d128-mma-prefill", 128, 512, 4, 80);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo4_0-d256-mma-prefill", 256, 512, 4, 64);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-d256-mma-prefill", 256, 512, 4, 48);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo3_tcq-K/turbo4_0-V-d256-mma-prefill", 256, 512, 2, 48);
+        // Rotated-domain zero-WHT unpack + Tensor-Core fattn-mma-f16 fast prefill cases
+#ifdef _WIN32
+        _putenv_s("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN", "");
+#else
+        unsetenv("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN");
+#endif
+        check_flash_attention(device,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo4_0-d128-rot-fast-prefill", 128, 512, 4, 80);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-d256-rot-fast-prefill", 256, 512, 4, 64);
+        check_flash_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo3_tcq-K/turbo4_0-V-d256-rot-fast-prefill", 256, 512, 2, 48);
+#ifdef _WIN32
+        _putenv_s("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN", "1");
+#else
+        require(setenv("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN", "1", 1) == 0,
+                "re-enable native Turbo Flash Attention path");
+#endif
     }
     std::cout << "PASS: native CUDA fixed/TCQ Turbo row codecs and direct Flash Attention reads\n";
     return 0;

@@ -243,8 +243,8 @@ struct llama_kv_cache {
         struct ggml_cuda_flash_kv_sparse_cache * gpu_sparse = nullptr;
         void (*gpu_sparse_destroy)(struct ggml_cuda_flash_kv_sparse_cache *) = nullptr;
         uint64_t gpu_sparse_vram_bytes = 0;
-        std::unique_ptr<llama_flash_kv::nvme_live_streamer> nvme;
         std::unique_ptr<llama_flash_kv::sparse_page_index> sparse;
+        std::unique_ptr<llama_flash_kv::nvme_live_streamer> nvme;
         uint32_t n_streamed_layers  = 0;
         uint32_t n_nvme_layers      = 0;
         uint64_t staging_vram_bytes = 0;
@@ -942,6 +942,8 @@ struct llama_context {
     struct ggml_tensor * inp_KQ_mask_swa_win = nullptr; // F32 [SWA W_view, n_batch]
     struct ggml_tensor * inp_KQ_mask_flash_kv_sparse = nullptr; // F16/F32 [sparse_n_kv, pad(1)]
     int32_t flash_kv_sparse_valid_end = 0;
+    struct ggml_tensor * inp_KQ_mask_flash_kv_sparse_host = nullptr; // F16/F32 [host_sparse_n_kv, pad(1)] (hybrid RAM+NVMe)
+    int32_t flash_kv_sparse_host_valid_end = 0;
     int32_t flash_kv_sparse_prefix_checked = -1; // -1 unchecked, 0 invalid, 1 contiguous single-seq
     bool flash_kv_sparse_mask_initialized = false;
     int64_t flash_kv_sparse_mask_last_valid_end = -1;

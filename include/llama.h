@@ -1152,6 +1152,12 @@ extern "C" {
     // Discard all saved checkpoints and reset internal mode state.
     LLAMA_API void llama_spec_ckpt_discard(struct llama_context * ctx);
 
+    // Returns the remaining token room inside the active FlashKV GPU-sparse page
+    // (1..page_tokens) when GPU-resident sparse KV decode is active, or 0 otherwise.
+    // Speculative drafters use this to keep verification batches page-aligned without
+    // triggering dense KV streaming or prefill VRAM layout restores.
+    LLAMA_API int32_t llama_flash_kv_sparse_page_room(const struct llama_context * ctx);
+
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
     // seq_id < 0 : match any sequence

@@ -1,6 +1,8 @@
 #include "common.h"
 #include "ngram-cache.h"
+#include "suffix-tree.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -126,10 +128,76 @@ bool test_legacy_roundtrip() {
     return check(ok && !ec, "remove test-owned files");
 }
 
+bool test_suffix_automaton() {
+    common_suffix_tree sam(64);
+    // 1. Unique historical match + tail non-self-match:
+    // History ends with {10, 11, 12, 13, 14}; earlier occurrence is followed by {15, 16, 17, 18}.
+    const llama_tokens prompt = {
+        1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        50, 51, 52, 53,
+        10, 11, 12, 13, 14
+    };
+    sam.extend(prompt.data(), (int) prompt.size());
+    const llama_tokens ctx = {10, 11, 12, 13, 14};
+    const auto d1 = sam.speculate(ctx.data(), (int) ctx.size(), 4, 0.1f, 1, 3);
+    if (!check(d1 == llama_tokens{15, 16, 17, 18},
+               "SAM matches earlier occurrence without self-matching live tail")) return false;
+
+    // 2. Multi-occurrence frequency + recency tie-breaking:
+    // Pattern {20, 21, 22, 23, 24} followed twice by {90, 91} and once earlier by {80, 81}.
+    sam.clear();
+    const llama_tokens freq_hist = {
+        20, 21, 22, 23, 24, 80, 81, 99,
+        20, 21, 22, 23, 24, 90, 91, 98,
+        20, 21, 22, 23, 24, 90, 91, 97,
+        20, 21, 22, 23, 24
+    };
+    sam.extend(freq_hist.data(), (int) freq_hist.size());
+    const llama_tokens ctx2 = {20, 21, 22, 23, 24};
+    const auto d2 = sam.speculate(ctx2.data(), (int) ctx2.size(), 2, 0.1f, 1, 5);
+    if (!check(d2 == llama_tokens{90, 91},
+               "SAM selects higher-frequency continuation across multiple occurrences")) return false;
+
+    // 3. Long match (> 64 tokens, unlimited SAM depth) + 256K-token linear build & query timing:
+    sam.clear();
+    const int N = 262144;
+    llama_tokens big((size_t) N);
+    for (int i = 0; i < N; ++i) {
+        big[(size_t) i] = (llama_token) ((i * 2654435761u) % 32000u);
+    }
+    // Plant a unique 96-token pattern at position 10000 with known continuation [77700..77707]
+    for (int j = 0; j < 96; ++j) {
+        big[(size_t) (10000 + j)] = 50000 + j;
+    }
+    for (int j = 0; j < 8; ++j) {
+        big[(size_t) (10096 + j)] = 77700 + j;
+    }
+    // Append the same 96-token prefix at the very end of the 256K stream
+    for (int j = 0; j < 96; ++j) {
+        big.push_back(50000 + j);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    sam.extend(big.data(), (int) big.size());
+    const double build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto d3 = sam.speculate(big.data() + big.size() - 96, 96, 8, 0.1f, 1, 5);
+    const double query_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+
+    const llama_tokens expected3 = {77700, 77701, 77702, 77703, 77704, 77705, 77706, 77707};
+    if (!check(d3 == expected3, "SAM retrieves 96-token deep match at 256K context")) return false;
+    if (!check(sam.state_count() <= 2u * big.size(), "SAM state count satisfies |V| <= 2N")) return false;
+    std::cout << "SAM 256K benchmark: build=" << build_ms << " ms, query=" << query_us
+              << " us, states=" << sam.state_count() << '\n';
+    return true;
+}
+
 } // namespace
 
 int main() {
-    const bool ok = test_updates_and_merge() && test_history_budget_and_threshold() && test_legacy_roundtrip();
-    if (ok) std::cout << "PASS: ngram update, draft boundary/budget, and legacy IO\n";
+    const bool ok = test_updates_and_merge() && test_history_budget_and_threshold() &&
+                    test_legacy_roundtrip() && test_suffix_automaton();
+    if (ok) std::cout << "PASS: ngram update, draft boundary/budget, legacy IO, and Suffix Automaton (SAM)\n";
     return ok ? 0 : 1;
 }

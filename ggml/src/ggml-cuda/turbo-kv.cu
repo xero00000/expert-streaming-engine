@@ -14,13 +14,22 @@
  */
 
 #include "turbo-kv.cuh"
+#include "mma_new.cuh"
 
 #include "ggml-turbo-kv.h"
 #include "../ggml-turbo-kv-internal.h"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define ESE_TURBO_KV_HAS_WMMA 1
+#else
+#define ESE_TURBO_KV_HAS_WMMA 0
+#endif
+
 #include <algorithm>
 #include <cfloat>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -216,6 +225,7 @@ static __device__ __forceinline__ void turbo_load_codebook_rt(int format, float 
 template<int format>
 static __device__ __forceinline__ size_t turbo_block_bytes();
 
+template<> __device__ __forceinline__ size_t turbo_block_bytes<0>()  { return 0; }
 template<> __device__ __forceinline__ size_t turbo_block_bytes<2>()  { return GGML_TURBO2_BLOCK_BYTES; }
 template<> __device__ __forceinline__ size_t turbo_block_bytes<3>()  { return GGML_TURBO3_BLOCK_BYTES; }
 template<> __device__ __forceinline__ size_t turbo_block_bytes<4>()  { return GGML_TURBO4_BLOCK_BYTES; }
@@ -280,6 +290,52 @@ static __device__ __forceinline__ void turbo_unpack_4_rt_cb(int format, const vo
         case 11: turbo_unpack_4_cb<11>(block, lane, s_cb, out); break;
         case 12: turbo_unpack_4_cb<12>(block, lane, s_cb, out); break;
         default: turbo_unpack_4_cb<13>(block, lane, s_cb, out); break;
+    }
+}
+
+template<int format>
+static __device__ __forceinline__ void turbo_unpack_4_h2(
+        const void * block, int lane, half cb_reg, const float * __restrict__ s_cb, half2 out_h2[2]) {
+    if constexpr (format == 4) {
+        const auto * b = static_cast<const ggml_turbo4_block *>(block);
+        const half2 h_sc2 = __float2half2_rn(turbo_scale<4>(block));
+        const uint8_t p0 = b->qs[lane * 2 + 0];
+        const uint8_t p1 = b->qs[lane * 2 + 1];
+        const half c0 = __shfl_sync(0xffffffffu, cb_reg, p0 & 0x0f);
+        const half c1 = __shfl_sync(0xffffffffu, cb_reg, p0 >> 4);
+        const half c2 = __shfl_sync(0xffffffffu, cb_reg, p1 & 0x0f);
+        const half c3 = __shfl_sync(0xffffffffu, cb_reg, p1 >> 4);
+        out_h2[0] = __hmul2(__halves2half2(c0, c1), h_sc2);
+        out_h2[1] = __hmul2(__halves2half2(c2, c3), h_sc2);
+    } else if constexpr (format == 2) {
+        const auto * b = static_cast<const ggml_turbo2_block *>(block);
+        const half2 h_sc2 = __float2half2_rn(turbo_scale<2>(block));
+        const auto & sub = b->subblocks[lane >> 3];
+        const uint8_t p = sub.qs[lane & 7];
+        const half c0 = __shfl_sync(0xffffffffu, cb_reg, (p >> 0) & 3);
+        const half c1 = __shfl_sync(0xffffffffu, cb_reg, (p >> 2) & 3);
+        const half c2 = __shfl_sync(0xffffffffu, cb_reg, (p >> 4) & 3);
+        const half c3 = __shfl_sync(0xffffffffu, cb_reg, (p >> 6) & 3);
+        out_h2[0] = __hmul2(__halves2half2(c0, c1), h_sc2);
+        out_h2[1] = __hmul2(__halves2half2(c2, c3), h_sc2);
+    } else if constexpr (format == 3) {
+        const auto * b = static_cast<const ggml_turbo3_block *>(block);
+        const half2 h_sc2 = __float2half2_rn(turbo_scale<3>(block));
+        const auto & sub = b->subblocks[lane >> 3];
+        const int local4 = lane & 7;
+        const uint8_t lo = sub.qs[local4];
+        const uint8_t hi = (sub.high[local4 >> 1] >> ((local4 & 1) * 4)) & 0x0f;
+        const half c0 = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 0) & 3) | (((hi >> 0) & 1) << 2));
+        const half c1 = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 2) & 3) | (((hi >> 1) & 1) << 2));
+        const half c2 = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 4) & 3) | (((hi >> 2) & 1) << 2));
+        const half c3 = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 6) & 3) | (((hi >> 3) & 1) << 2));
+        out_h2[0] = __hmul2(__halves2half2(c0, c1), h_sc2);
+        out_h2[1] = __hmul2(__halves2half2(c2, c3), h_sc2);
+    } else {
+        float tmp[4];
+        turbo_unpack_4_cb<format>(block, lane, s_cb, tmp);
+        out_h2[0] = __floats2half2_rn(tmp[0], tmp[1]);
+        out_h2[1] = __floats2half2_rn(tmp[2], tmp[3]);
     }
 }
 
@@ -983,6 +1039,193 @@ void ggml_cuda_turbo_kv_dequantize_f16(
     }
 }
 
+// Fast zero-rotation FP16 unpack: unpacks TurboKV blocks directly in rotated space
+// (no Gaussian GEMV or FWHT!), saturating GDDR6X bandwidth at 5-10x faster than dequantize_f16.
+template<int format>
+static __global__ void __launch_bounds__(128)
+k_turbo_unpack_rotated_f16(
+        const void * __restrict__ src,
+        half2 * __restrict__ dst_h2,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+        size_t nb1, size_t nb2, size_t nb3) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    constexpr int sz = turbo_codebook_size<format>();
+    const int tid     = threadIdx.x; // 0..127
+    const int warp_id = tid >> 5;    // 0..3
+    const int lane    = tid & 31;    // 0..31
+    const int64_t blocks_per_row = ne0 / qk;
+    const int64_t total_blocks   = blocks_per_row * ne1 * ne2 * ne3;
+    const int64_t bi             = int64_t(blockIdx.x) * 4 + warp_id;
+
+    __shared__ float s_cb[sz];
+    half cb_reg = __float2half(0.0f);
+    if constexpr (format == 2 || format == 3 || format == 4) {
+        cb_reg = __float2half_rn(turbo_centroid<format>(lane & (sz - 1)));
+    } else {
+        turbo_load_codebook<format>(s_cb, tid, 128);
+        __syncthreads();
+    }
+
+    if (bi >= total_blocks) return;
+
+    const int64_t b0 = bi % blocks_per_row;
+    const int64_t r  = bi / blocks_per_row;
+    const int64_t i1 = r % ne1;
+    const int64_t i2 = (r / ne1) % ne2;
+    const int64_t i3 = r / (ne1 * ne2);
+    const char * row   = static_cast<const char *>(src) + i1 * nb1 + i2 * nb2 + i3 * nb3;
+    const void * block = row + b0 * turbo_block_bytes<format>();
+
+    half2 out_h2[2];
+    turbo_unpack_4_h2<format>(block, lane, cb_reg, s_cb, out_h2);
+    dst_h2[bi * 64 + lane * 2 + 0] = out_h2[0];
+    dst_h2[bi * 64 + lane * 2 + 1] = out_h2[1];
+}
+
+template<int format>
+static void launch_unpack_rotated_f16(const ggml_tensor * src, void * dst, cudaStream_t stream) {
+    const int64_t total_blocks = (src->ne[0] / GGML_TURBO_KV_BLOCK_ELEMENTS) * src->ne[1] * src->ne[2] * src->ne[3];
+    const int64_t n_ctas = (total_blocks + 3) / 4;
+    if (n_ctas <= 0) return;
+    k_turbo_unpack_rotated_f16<format><<<int(n_ctas), 128, 0, stream>>>(
+        src->data,
+        static_cast<half2 *>(dst),
+        src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+        src->nb[1], src->nb[2], src->nb[3]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_turbo_kv_unpack_rotated_f16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        void * dst) {
+    ggml_cuda_turbo_kv_ensure_tables();
+    const int format = turbo_format_for_type(src->type);
+    switch (format) {
+        case 2:  launch_unpack_rotated_f16<2>(src, dst, ctx.stream());  break;
+        case 3:  launch_unpack_rotated_f16<3>(src, dst, ctx.stream());  break;
+        case 4:  launch_unpack_rotated_f16<4>(src, dst, ctx.stream());  break;
+        case 8:  launch_unpack_rotated_f16<8>(src, dst, ctx.stream());  break;
+        case 11: launch_unpack_rotated_f16<11>(src, dst, ctx.stream()); break;
+        case 12: launch_unpack_rotated_f16<12>(src, dst, ctx.stream()); break;
+        case 13: launch_unpack_rotated_f16<13>(src, dst, ctx.stream()); break;
+        default: GGML_ABORT("unsupported turbo type");
+    }
+}
+
+template<bool is_tcq, bool is_inverse>
+static __global__ void __launch_bounds__(128)
+k_turbo_rotate_f32(
+        const void * __restrict__ src,
+        float * __restrict__ dst,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+        size_t nb1, size_t nb2, size_t nb3) {
+    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    const int tid = threadIdx.x;
+    const int64_t blocks_per_row = ne0 / qk;
+    const int64_t total_blocks   = blocks_per_row * ne1 * ne2 * ne3;
+
+    if constexpr (!is_tcq) {
+        constexpr int B_TILE = 4;
+        const int64_t blk0 = int64_t(blockIdx.x) * B_TILE;
+        if (blk0 >= total_blocks) return;
+        const int n_b = min(B_TILE, int(total_blocks - blk0));
+
+        __shared__ float s_in[B_TILE][qk];
+#pragma unroll
+        for (int b = 0; b < B_TILE; ++b) {
+            if (b < n_b) {
+                const int64_t bi = blk0 + b;
+                const int64_t b0 = bi % blocks_per_row;
+                const int64_t r  = bi / blocks_per_row;
+                const int64_t i1 = r % ne1;
+                const int64_t i2 = (r / ne1) % ne2;
+                const int64_t i3 = r / (ne1 * ne2);
+                const float * rp = reinterpret_cast<const float *>(
+                    static_cast<const char *>(src) + i1 * nb1 + i2 * nb2 + i3 * nb3);
+                s_in[b][tid] = rp[b0 * qk + tid];
+            }
+        }
+        __syncthreads();
+
+        float acc[B_TILE] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const float * mat_T = is_inverse ? d_turbo_rotation_inverse_T : d_turbo_rotation_forward_T;
+#pragma unroll 8
+        for (int col = 0; col < qk; ++col) {
+            const float w = mat_T[col * qk + tid];
+#pragma unroll
+            for (int b = 0; b < B_TILE; ++b) {
+                acc[b] = fmaf(w, s_in[b][col], acc[b]);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < B_TILE; ++b) {
+            if (b < n_b) {
+                dst[(blk0 + b) * qk + tid] = acc[b];
+            }
+        }
+    } else {
+        const int64_t bi = blockIdx.x;
+        if (bi >= total_blocks) return;
+        const int64_t b0 = bi % blocks_per_row;
+        const int64_t r  = bi / blocks_per_row;
+        const int64_t i1 = r % ne1;
+        const int64_t i2 = (r / ne1) % ne2;
+        const int64_t i3 = r / (ne1 * ne2);
+        const float * rp = reinterpret_cast<const float *>(
+            static_cast<const char *>(src) + i1 * nb1 + i2 * nb2 + i3 * nb3);
+
+        __shared__ float s_buf[qk];
+        __shared__ float s_out[qk];
+        s_buf[tid] = rp[b0 * qk + tid];
+        __syncthreads();
+
+        if constexpr (is_inverse) {
+            dst[bi * qk + tid] = turbo_rotate_inverse_128<true>(s_buf, tid);
+        } else {
+            turbo_rotate_forward_128<true>(s_buf, s_out, tid);
+            dst[bi * qk + tid] = s_out[tid];
+        }
+    }
+}
+
+void ggml_cuda_turbo_kv_rotate_f32(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        float * dst,
+        ggml_type kv_type,
+        bool inverse) {
+    ggml_cuda_turbo_kv_ensure_tables();
+    const int format = turbo_format_for_type(kv_type);
+    const bool is_tcq = (format > 8);
+    const int64_t total_blocks = (src->ne[0] / GGML_TURBO_KV_BLOCK_ELEMENTS) * src->ne[1] * src->ne[2] * src->ne[3];
+    if (total_blocks <= 0) return;
+
+    if (is_tcq) {
+        if (inverse) {
+            k_turbo_rotate_f32<true, true><<<int(total_blocks), 128, 0, ctx.stream()>>>(
+                src->data, dst, src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+                src->nb[1], src->nb[2], src->nb[3]);
+        } else {
+            k_turbo_rotate_f32<true, false><<<int(total_blocks), 128, 0, ctx.stream()>>>(
+                src->data, dst, src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+                src->nb[1], src->nb[2], src->nb[3]);
+        }
+    } else {
+        const int64_t n_ctas = (total_blocks + 3) / 4;
+        if (inverse) {
+            k_turbo_rotate_f32<false, true><<<int(n_ctas), 128, 0, ctx.stream()>>>(
+                src->data, dst, src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+                src->nb[1], src->nb[2], src->nb[3]);
+        } else {
+            k_turbo_rotate_f32<false, false><<<int(n_ctas), 128, 0, ctx.stream()>>>(
+                src->data, dst, src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+                src->nb[1], src->nb[2], src->nb[3]);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // ============================================================================
 // Direct Rotated-Domain TurboKV Flash Attention (Zero-Barrier Warp-Parallel +
 // GQA Head Sharing + FlashDecoding Split-K, D = 128, 256, 384, 512)
@@ -1505,23 +1748,544 @@ k_turbo_flash_attn_reduce(
     dst[qh_idx * D + blk * qk + tid] = turbo_rotate_inverse_128<is_tcq_v>(s_buf, tid);
 }
 
+#if ESE_TURBO_KV_HAS_WMMA
+// Native zero-scratch PTX mma.sync Tensor-Core FlashAttention prefill kernel for D = 128 and D = 256.
+// Operates 100% natively in rotated space with ZERO full-context F16 VRAM scratch, ZERO K/V inverse
+// rotations, GQA KV-head sharing (up to 4x fewer K/V unpacks & global loads), and zero-spill in-register
+// softmax + FP16 m16n8k16 accumulation (matching ggml's fattn-mma-f16 Tensor Core pipeline).
+template<int format_k_t, int format_v_t, int D>
+static __global__ void __launch_bounds__(128, 2)
+k_turbo_flash_attn_mma_prefill(
+        const char * __restrict__ q_data,
+        const char * __restrict__ k_data,
+        const char * __restrict__ v_data,
+        const char * __restrict__ mask_data,
+        const float * __restrict__ sinks,
+        float * __restrict__ dst,
+        float scale,
+        float max_bias,
+        float m0,
+        float m1,
+        uint32_t n_head_log2,
+        float logit_softcap,
+        int32_t format_k_rt,
+        int32_t format_v_rt,
+        int32_t ne01,
+        int32_t ne02,
+        int32_t ne03,
+        size_t nb01,
+        size_t nb02,
+        size_t nb03,
+        int32_t ne11,
+        int32_t ne12,
+        size_t nb11,
+        size_t nb12,
+        size_t nb13,
+        size_t nb21,
+        size_t nb22,
+        size_t nb23,
+        int32_t ne33,
+        size_t nb31,
+        size_t nb33,
+        int32_t G_heads) {
+#if defined(INT8_MMA_AVAILABLE)
+    using namespace ggml_cuda_mma;
+    constexpr int qk     = GGML_TURBO_KV_BLOCK_ELEMENTS; // 128
+    constexpr int N_BLK  = D / qk;                       // 1 (D=128) or 2 (D=256)
+    constexpr int D2     = D / 2;                        // 64 or 128 (in half2)
+    constexpr int D2_PAD = D2 + 4;                       // 68 or 132 (16B-aligned, bank-conflict free)
+    constexpr int BN     = 32;                           // 32 keys per tile (2 x 16)
+
+    const int lane    = threadIdx.x;           // 0..31 (required by ggml_cuda_mma!)
+    const int warp_id = threadIdx.y;           // 0..3
+    const int tid     = warp_id * 32 + lane;   // 0..127
+
+    const int q_warps    = 4 / G_heads;        // 1 (G=4), 2 (G=2), 4 (G=1)
+    const int BM         = 16 * q_warps;       // 16, 32, or 64 queries per CTA
+    const int n_h_groups = ne02 / G_heads;
+
+    const int q0       = blockIdx.x * BM;
+    const int sequence = blockIdx.y / n_h_groups;
+    const int h_group  = blockIdx.y % n_h_groups;
+    const int h_base   = h_group * G_heads;
+    const int gqa      = ne02 / ne12;
+    const int kv_head  = h_base / gqa;
+
+    if (q0 >= ne01 || sequence >= ne03) return;
+    const int n_q_tile = min(BM, ne01 - q0);
+
+    const int qw   = warp_id / G_heads;
+    const int hw   = warp_id % G_heads;
+    const int q_w0 = q0 + qw * 16;
+    const int head = h_base + hw;
+
+    extern __shared__ char smem_raw[];
+    constexpr int CB_K_SZ = (format_k_t != 0) ? turbo_codebook_size<format_k_t>() : 512;
+    constexpr int CB_V_SZ = (format_v_t != 0) ? turbo_codebook_size<format_v_t>() : 512;
+    half2 * s_q       = reinterpret_cast<half2 *>(smem_raw);
+    half2 * s_kv      = s_q + 64 * D2_PAD;
+    float * s_cb_k    = reinterpret_cast<float *>(s_kv + BN * D2_PAD);
+    float * s_cb_v    = s_cb_k + CB_K_SZ;
+    float * s_rot_in  = s_cb_v + CB_V_SZ;
+    float * s_rot_out = s_rot_in + qk;
+
+    if constexpr (format_k_t != 0) turbo_load_codebook<format_k_t>(s_cb_k, tid, 128);
+    else                           turbo_load_codebook_rt(format_k_rt, s_cb_k, tid, 128);
+    if constexpr (format_v_t != 0) turbo_load_codebook<format_v_t>(s_cb_v, tid, 128);
+    else                           turbo_load_codebook_rt(format_v_rt, s_cb_v, tid, 128);
+    __syncthreads();
+
+    const half cb_k_reg = (format_k_t == 2 || format_k_t == 3 || format_k_t == 4)
+        ? __float2half_rn(s_cb_k[lane & (CB_K_SZ - 1)]) : __float2half(0.0f);
+    const half cb_v_reg = (format_v_t == 2 || format_v_t == 3 || format_v_t == 4)
+        ? __float2half_rn(s_cb_v[lane & (CB_V_SZ - 1)]) : __float2half(0.0f);
+
+    const bool is_tcq_k = (format_k_t != 0) ? (format_k_t > 8) : (format_k_rt > 8);
+    const bool is_tcq_v = (format_v_t != 0) ? (format_v_t > 8) : (format_v_rt > 8);
+
+    // Step 1: Pre-rotate all 64 (warp_id, row) Q vectors ONCE into FP16 half2 s_q.
+    for (int row = 0; row < 64; ++row) {
+        const int rw    = row >> 4;
+        const int rr    = row & 15;
+        const int r_q   = q0 + (rw / G_heads) * 16 + rr;
+        const int r_h   = h_base + (rw % G_heads);
+        half2 * dst_row = s_q + row * D2_PAD;
+        if (r_q < ne01) {
+            const char * q_ptr = q_data + sequence * nb03 + r_h * nb02 + r_q * nb01;
+#pragma unroll
+            for (int blk = 0; blk < N_BLK; ++blk) {
+                s_rot_in[tid] = reinterpret_cast<const float *>(q_ptr)[blk * qk + tid];
+                __syncthreads();
+                if (is_tcq_k) turbo_rotate_forward_128<true>(s_rot_in, s_rot_out, tid);
+                else          turbo_rotate_forward_128<false>(s_rot_in, s_rot_out, tid);
+                __syncthreads();
+                if (tid < 64) {
+                    dst_row[blk * 64 + tid] = __floats2half2_rn(s_rot_out[2 * tid], s_rot_out[2 * tid + 1]);
+                }
+                __syncthreads();
+            }
+        } else {
+            if (tid < D2) {
+                dst_row[tid] = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+    __syncthreads();
+
+    const char * k_head   = k_data + sequence * nb13 + kv_head * nb12;
+    const char * v_head   = v_data + sequence * nb23 + kv_head * nb22;
+    const char * mask_seq = mask_data ? (mask_data + (sequence % ne33) * nb33) : nullptr;
+    const float  slope    = turbo_alibi_slope(static_cast<uint32_t>(head), max_bias, m0, m1, n_head_log2);
+
+    const size_t k_blk_bytes = (format_k_t != 0) ? turbo_block_bytes<format_k_t>() : turbo_block_bytes_rt(format_k_rt);
+    const size_t v_blk_bytes = (format_v_t != 0) ? turbo_block_bytes<format_v_t>() : turbo_block_bytes_rt(format_v_rt);
+
+    float m_row[2] = { -FLT_MAX * 0.5f, -FLT_MAX * 0.5f };
+    float l_row[2] = { 0.0f, 0.0f };
+    tile<16, 8, half2> o_acc[D / 16]; // 32 regs (D=128) or 64 regs (D=256) — ZERO spill!
+
+    const half2 * q_warp = s_q + (warp_id * 16) * D2_PAD;
+    const int r_local[2] = { lane >> 2, 8 + (lane >> 2) };
+    const int q_abs_r[2] = { q_w0 + r_local[0], q_w0 + r_local[1] };
+
+    // Step 2: Stream KV in BN = 32 key tiles (shared across all G_heads Q-heads!).
+    for (int k0 = 0; k0 < ne11; k0 += BN) {
+        const int n_k_tile = min(BN, ne11 - k0);
+        bool tile_has_mask = false;
+
+        if (mask_seq != nullptr) {
+            int any_valid   = 0;
+            int any_nonzero = 0;
+            const int total_pairs = n_q_tile * n_k_tile;
+            for (int idx = tid; idx < total_pairs; idx += 128) {
+                const int ql = idx / n_k_tile;
+                const int kl = idx % n_k_tile;
+                const half mv = reinterpret_cast<const half *>(mask_seq + (q0 + ql) * nb31)[k0 + kl];
+                const float mf = __half2float(mv);
+                if (mf != 0.0f) {
+                    any_nonzero = 1;
+                }
+                if (!(isinf(mf) && mf < 0.0f)) {
+                    any_valid = 1;
+                }
+            }
+            if (!__syncthreads_or(any_valid)) {
+                continue;
+            }
+            tile_has_mask = (__syncthreads_or(any_nonzero) != 0);
+        }
+
+        // 2A: Cooperatively unpack 32 K rows (8 keys per warp) directly to half2 s_kv.
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kl = warp_id * 8 + j;
+            half2 * dst_k = s_kv + kl * D2_PAD;
+            if (kl < n_k_tile) {
+                const char * kptr = k_head + (k0 + kl) * nb11;
+#pragma unroll
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    if constexpr (format_k_t != 0) {
+                        half2 kh[2];
+                        turbo_unpack_4_h2<format_k_t>(kptr + blk * k_blk_bytes, lane, cb_k_reg, s_cb_k, kh);
+                        dst_k[blk * 64 + lane * 2 + 0] = kh[0];
+                        dst_k[blk * 64 + lane * 2 + 1] = kh[1];
+                    } else {
+                        float kv[4];
+                        turbo_unpack_4_rt_cb(format_k_rt, kptr + blk * k_blk_bytes, lane, s_cb_k, kv);
+                        dst_k[blk * 64 + lane * 2 + 0] = __floats2half2_rn(kv[0], kv[1]);
+                        dst_k[blk * 64 + lane * 2 + 1] = __floats2half2_rn(kv[2], kv[3]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    dst_k[blk * 64 + lane * 2 + 0] = make_half2(0.0f, 0.0f);
+                    dst_k[blk * 64 + lane * 2 + 1] = make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2B: PTX Tensor-Core S = Q_rot @ K_rot^T ([16 x D] x [D x 32] -> 2 x tile<16, 16, float> in registers!).
+        tile<16, 16, float> s_c[2];
+#pragma unroll
+        for (int d2 = 0; d2 < D2; d2 += 8) {
+            tile<16, 8, half2> q_a;
+            load_ldmatrix(q_a, q_warp + d2, D2_PAD);
+            tile<16, 8, half2> k_b0, k_b1;
+            load_ldmatrix(k_b0, s_kv +  0 * D2_PAD + d2, D2_PAD);
+            mma(s_c[0], q_a, k_b0);
+            load_ldmatrix(k_b1, s_kv + 16 * D2_PAD + d2, D2_PAD);
+            mma(s_c[1], q_a, k_b1);
+        }
+
+        // 2C: Zero-smem in-register online softmax (4-thread quad shuffle reduce!).
+        float tile_max[2] = { -FLT_MAX * 0.5f, -FLT_MAX * 0.5f };
+        const bool fast_unmasked = (!tile_has_mask) && (q_w0 + 15 < ne01) && (k0 + BN <= ne11);
+        if (fast_unmasked) {
+#pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int ri = (l >> 1) & 1;
+                    float sc = s_c[kt].x[l] * scale;
+                    if (logit_softcap != 0.0f) sc = logit_softcap * tanhf(sc / logit_softcap);
+                    tile_max[ri] = fmaxf(tile_max[ri], sc);
+                    s_c[kt].x[l] = sc;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int ri    = (l >> 1) & 1;
+                    const int q_abs = q_abs_r[ri];
+                    const int k_abs = k0 + kt * 16 + ((l >> 2) << 3) + ((lane & 3) << 1) + (l & 1);
+                    bool valid = (q_abs < ne01) && (k_abs < ne11);
+                    float m_raw = 0.0f;
+                    if (valid && tile_has_mask) {
+                        const half mv = reinterpret_cast<const half *>(mask_seq + q_abs * nb31)[k_abs];
+                        m_raw = __half2float(mv);
+                        if (isinf(m_raw) && m_raw < 0.0f) valid = false;
+                    }
+                    float sc = -FLT_MAX * 0.5f;
+                    if (valid) {
+                        sc = s_c[kt].x[l] * scale;
+                        if (logit_softcap != 0.0f) sc = logit_softcap * tanhf(sc / logit_softcap);
+                        if (tile_has_mask) sc += slope * m_raw;
+                        tile_max[ri] = fmaxf(tile_max[ri], sc);
+                    }
+                    s_c[kt].x[l] = sc;
+                }
+            }
+        }
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            tile_max[ri] = fmaxf(tile_max[ri], __shfl_xor_sync(0xffffffffu, tile_max[ri], 1));
+            tile_max[ri] = fmaxf(tile_max[ri], __shfl_xor_sync(0xffffffffu, tile_max[ri], 2));
+        }
+
+        float rescale[2] = { 1.0f, 1.0f };
+        float p_sum[2]   = { 0.0f, 0.0f };
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            if (tile_max[ri] > -FLT_MAX * 0.25f) {
+                const float new_max = fmaxf(m_row[ri], tile_max[ri]);
+                rescale[ri] = (l_row[ri] > 0.0f) ? expf(m_row[ri] - new_max) : 0.0f;
+                m_row[ri]   = new_max;
+            }
+        }
+
+        tile<16, 8, half2> p_a[2];
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int ri = (l >> 1) & 1;
+                float pv = 0.0f;
+                if (tile_max[ri] > -FLT_MAX * 0.25f && s_c[kt].x[l] > -FLT_MAX * 0.25f) {
+                    pv = expf(s_c[kt].x[l] - m_row[ri]);
+                    p_sum[ri] += pv;
+                }
+                s_c[kt].x[l] = pv;
+            }
+            p_a[kt] = get_half2(s_c[kt]);
+        }
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            // Unconditional warp shuffles (rows within a warp may differ in tile_max validity!)
+            p_sum[ri] += __shfl_xor_sync(0xffffffffu, p_sum[ri], 1);
+            p_sum[ri] += __shfl_xor_sync(0xffffffffu, p_sum[ri], 2);
+            if (tile_max[ri] > -FLT_MAX * 0.25f) {
+                l_row[ri] = fmaf(l_row[ri], rescale[ri], p_sum[ri]);
+            }
+        }
+
+        // Rescale o_acc directly in registers (ZERO smem, ZERO syncs!).
+        const half2 sc0 = __float2half2_rn(rescale[0]);
+        const half2 sc1 = __float2half2_rn(rescale[1]);
+#pragma unroll
+        for (int db = 0; db < D / 16; ++db) {
+            o_acc[db].x[0] = __hmul2(o_acc[db].x[0], sc0);
+            o_acc[db].x[1] = __hmul2(o_acc[db].x[1], sc1);
+            o_acc[db].x[2] = __hmul2(o_acc[db].x[2], sc0);
+            o_acc[db].x[3] = __hmul2(o_acc[db].x[3], sc1);
+        }
+
+        __syncthreads();
+
+        // 2D: Cooperatively unpack 32 V rows (8 keys per warp) directly to half2 s_kv.
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kl = warp_id * 8 + j;
+            half2 * dst_v = s_kv + kl * D2_PAD;
+            if (kl < n_k_tile) {
+                const char * vptr = v_head + (k0 + kl) * nb21;
+#pragma unroll
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    if constexpr (format_v_t != 0) {
+                        half2 vh[2];
+                        turbo_unpack_4_h2<format_v_t>(vptr + blk * v_blk_bytes, lane, cb_v_reg, s_cb_v, vh);
+                        dst_v[blk * 64 + lane * 2 + 0] = vh[0];
+                        dst_v[blk * 64 + lane * 2 + 1] = vh[1];
+                    } else {
+                        float vv[4];
+                        turbo_unpack_4_rt_cb(format_v_rt, vptr + blk * v_blk_bytes, lane, s_cb_v, vv);
+                        dst_v[blk * 64 + lane * 2 + 0] = __floats2half2_rn(vv[0], vv[1]);
+                        dst_v[blk * 64 + lane * 2 + 1] = __floats2half2_rn(vv[2], vv[3]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    dst_v[blk * 64 + lane * 2 + 0] = make_half2(0.0f, 0.0f);
+                    dst_v[blk * 64 + lane * 2 + 1] = make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2E: PTX Tensor-Core O_rot += P @ V_rot directly into FP16 register accumulators!
+#pragma unroll
+        for (int db = 0; db < D / 16; ++db) {
+            tile<16, 8, half2> v_b0, v_b1;
+            load_ldmatrix_trans(v_b0, s_kv +  0 * D2_PAD + db * 8, D2_PAD);
+            mma(o_acc[db], p_a[0], v_b0);
+            load_ldmatrix_trans(v_b1, s_kv + 16 * D2_PAD + db * 8, D2_PAD);
+            mma(o_acc[db], p_a[1], v_b1);
+        }
+        __syncthreads();
+    }
+
+    // Step 3: Normalize O_rot (applying optional attention sinks), stage into reused s_q,
+    // then cooperatively inverse-rotate O ONCE and write dst.
+    const float sink_v = sinks ? sinks[head] : 0.0f;
+    float inv_l[2];
+#pragma unroll
+    for (int ri = 0; ri < 2; ++ri) {
+        float l_fin   = l_row[ri];
+        float o_scale = 1.0f;
+        if (sinks != nullptr) {
+            const float new_max = (l_fin > 0.0f) ? fmaxf(m_row[ri], sink_v) : sink_v;
+            const float rescale = (l_fin > 0.0f) ? expf(m_row[ri] - new_max) : 0.0f;
+            l_fin   = fmaf(l_fin, rescale, expf(sink_v - new_max));
+            o_scale = rescale;
+        }
+        inv_l[ri] = (l_fin > 0.0f) ? (o_scale / l_fin) : 0.0f;
+    }
+
+    half2 * s_o_w = s_q + (warp_id * 16) * D2_PAD;
+    const int c4  = lane & 3;
+#pragma unroll
+    for (int db = 0; db < D / 16; ++db) {
+        const float2 f0 = __half22float2(o_acc[db].x[0]);
+        const float2 f1 = __half22float2(o_acc[db].x[1]);
+        const float2 f2 = __half22float2(o_acc[db].x[2]);
+        const float2 f3 = __half22float2(o_acc[db].x[3]);
+        s_o_w[r_local[0] * D2_PAD + db * 8 + 0 + c4] = __floats2half2_rn(f0.x * inv_l[0], f0.y * inv_l[0]);
+        s_o_w[r_local[1] * D2_PAD + db * 8 + 0 + c4] = __floats2half2_rn(f1.x * inv_l[1], f1.y * inv_l[1]);
+        s_o_w[r_local[0] * D2_PAD + db * 8 + 4 + c4] = __floats2half2_rn(f2.x * inv_l[0], f2.y * inv_l[0]);
+        s_o_w[r_local[1] * D2_PAD + db * 8 + 4 + c4] = __floats2half2_rn(f3.x * inv_l[1], f3.y * inv_l[1]);
+    }
+    __syncthreads();
+
+    for (int row = 0; row < 64; ++row) {
+        const int rw    = row >> 4;
+        const int rr    = row & 15;
+        const int r_q   = q0 + (rw / G_heads) * 16 + rr;
+        const int r_h   = h_base + (rw % G_heads);
+        if (r_q >= ne01) continue;
+        const half2 * src_row = s_q + row * D2_PAD;
+        const int64_t qh_idx  = (int64_t(sequence) * ne01 + r_q) * ne02 + r_h;
+#pragma unroll
+        for (int blk = 0; blk < N_BLK; ++blk) {
+            const half2 h = src_row[blk * 64 + (tid >> 1)];
+            s_rot_in[tid] = (tid & 1) ? __high2float(h) : __low2float(h);
+            __syncthreads();
+            const float out_val = is_tcq_v
+                ? turbo_rotate_inverse_128<true>(s_rot_in, tid)
+                : turbo_rotate_inverse_128<false>(s_rot_in, tid);
+            dst[qh_idx * D + blk * qk + tid] = out_val;
+            __syncthreads();
+        }
+    }
+#else
+    (void) q_data; (void) k_data; (void) v_data; (void) mask_data; (void) sinks; (void) dst;
+    (void) scale; (void) max_bias; (void) m0; (void) m1; (void) n_head_log2; (void) logit_softcap;
+    (void) format_k_rt; (void) format_v_rt; (void) ne01; (void) ne02; (void) ne03;
+    (void) nb01; (void) nb02; (void) nb03; (void) ne11; (void) ne12;
+    (void) nb11; (void) nb12; (void) nb13; (void) nb21; (void) nb22; (void) nb23;
+    (void) ne33; (void) nb31; (void) nb33; (void) G_heads;
+#endif
+}
+
+template<int format_k_t, int format_v_t>
+static void launch_turbo_flash_attn_mma_prefill(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        int format_k_rt,
+        int format_v_rt,
+        float scale,
+        float max_bias,
+        float m0,
+        float m1,
+        uint32_t n_head_log2,
+        float logit_softcap) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    const int32_t gqa     = int32_t(q->ne[2] / k->ne[2]);
+    const int32_t G_heads = (gqa % 4 == 0) ? 4 : ((gqa % 2 == 0) ? 2 : 1);
+    const int32_t BM      = 16 * (4 / G_heads);
+    const int32_t n_hg    = int32_t(q->ne[2]) / G_heads;
+    const dim3 blocks(int((q->ne[1] + BM - 1) / BM), int(n_hg * q->ne[3]), 1);
+    const dim3 threads(32, 4, 1);
+
+    constexpr size_t cb_k_sz = (format_k_t != 0) ? (size_t) turbo_codebook_size<format_k_t>() : 512u;
+    constexpr size_t cb_v_sz = (format_v_t != 0) ? (size_t) turbo_codebook_size<format_v_t>() : 512u;
+    constexpr size_t extra_f = (cb_k_sz + cb_v_sz + 256u) * sizeof(float);
+
+    if (q->ne[0] == 128) {
+        constexpr size_t smem_bytes = (64 + 32) * (64 + 4) * sizeof(half2) + extra_f;
+        k_turbo_flash_attn_mma_prefill<format_k_t, format_v_t, 128><<<blocks, threads, smem_bytes, ctx.stream()>>>(
+            static_cast<const char *>(q->data),
+            static_cast<const char *>(k->data),
+            static_cast<const char *>(v->data),
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            static_cast<float *>(dst->data),
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            format_k_rt, format_v_rt,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
+            int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
+            v->nb[1], v->nb[2], v->nb[3],
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            G_heads);
+    } else {
+        constexpr size_t smem_bytes = (64 + 32) * (128 + 4) * sizeof(half2) + extra_f;
+        CUDA_CHECK(cudaFuncSetAttribute(
+            k_turbo_flash_attn_mma_prefill<format_k_t, format_v_t, 256>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            int(smem_bytes)));
+        k_turbo_flash_attn_mma_prefill<format_k_t, format_v_t, 256><<<blocks, threads, smem_bytes, ctx.stream()>>>(
+            static_cast<const char *>(q->data),
+            static_cast<const char *>(k->data),
+            static_cast<const char *>(v->data),
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            static_cast<float *>(dst->data),
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            format_k_rt, format_v_rt,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
+            int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
+            v->nb[1], v->nb[2], v->nb[3],
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            G_heads);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
+static bool turbo_mma_prefill_supported(const ggml_tensor * dst) {
+#if ESE_TURBO_KV_HAS_WMMA
+    static const bool disable_mma = []() {
+        const char * e = std::getenv("ESE_TURBO_KV_NO_MMA");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    if (disable_mma) return false;
+    const int32_t precision = dst->op_params[3];
+    if (precision == GGML_PREC_F32) return false;
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < CC_TURING) return false;
+    const ggml_tensor * q = dst->src[0];
+    if ((q->ne[0] != 128 && q->ne[0] != 256) || q->ne[1] <= 16) return false;
+
+    // If native zero-scratch FA is explicitly required (e.g. unit tests) OR if full-context F16
+    // scratch would exceed our VRAM cap (default 128 MiB -> 64K-1M+ long context), dispatch the
+    // zero-scratch PTX mma.sync kernel. Otherwise let fattn.cu run the faster rotated-domain
+    // zero-WHT unpack + fattn-mma-f16 path!
+    if (std::getenv("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN") != nullptr) {
+        return true;
+    }
+    static const size_t scratch_limit_bytes = []() -> size_t {
+        const char * e = std::getenv("ESE_TURBO_KV_SCRATCH_LIMIT_MIB");
+        if (e != nullptr) {
+            const long mib = std::atol(e);
+            if (mib >= 0) return (size_t) mib * 1024ULL * 1024ULL;
+        }
+        return 128ULL * 1024ULL * 1024ULL;
+    }();
+    const size_t f16_scratch_bytes =
+        ((size_t) ggml_nelements(dst->src[1]) + (size_t) ggml_nelements(dst->src[2])) * sizeof(half);
+    return f16_scratch_bytes > scratch_limit_bytes;
+#else
+    (void) dst;
+    return false;
+#endif
+}
+
 bool ggml_cuda_turbo_kv_fattn_is_supported(const ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+    const bool batch_ok = (q->ne[1] <= 16) || turbo_mma_prefill_supported(dst);
     return q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         q->ne[0] >= GGML_TURBO_KV_BLOCK_ELEMENTS &&
         q->ne[0] <= 4 * GGML_TURBO_KV_BLOCK_ELEMENTS &&
         q->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS == 0 &&
-        q->ne[1] <= 16 &&
+        batch_ok &&
         k->ne[0] == q->ne[0] &&
         v->ne[0] == q->ne[0] &&
         turbo_format_for_type(k->type) != 0 && turbo_format_for_type(v->type) != 0 &&
         k->ne[1] == v->ne[1] && k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3] &&
         q->ne[2] % k->ne[2] == 0 &&
         (!mask || (mask->type == GGML_TYPE_F16 &&
-            mask->ne[0] >= k->ne[1] && mask->ne[1] >= GGML_PAD(q->ne[1], 16)));
+            mask->ne[0] >= k->ne[1] && mask->ne[1] >= q->ne[1]));
 }
 
 static int turbo_choose_splits(int n_base_ctas, int ne11) {
@@ -1723,6 +2487,23 @@ void ggml_cuda_turbo_kv_flash_attn(
 
     const int format_k = turbo_format_for_type(dst->src[1]->type);
     const int format_v = turbo_format_for_type(dst->src[2]->type);
+
+#if ESE_TURBO_KV_HAS_WMMA
+    if (turbo_mma_prefill_supported(dst)) {
+        if (format_k == format_v) {
+            if (format_k == 2)       launch_turbo_flash_attn_mma_prefill<2, 2>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+            else if (format_k == 3)  launch_turbo_flash_attn_mma_prefill<3, 3>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+            else if (format_k == 4)  launch_turbo_flash_attn_mma_prefill<4, 4>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+            else if (format_k == 8)  launch_turbo_flash_attn_mma_prefill<8, 8>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+            else if (format_k == 11) launch_turbo_flash_attn_mma_prefill<11, 11>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+            else if (format_k == 12) launch_turbo_flash_attn_mma_prefill<12, 12>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+            else                     launch_turbo_flash_attn_mma_prefill<13, 13>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        } else {
+            launch_turbo_flash_attn_mma_prefill<0, 0>(ctx, dst, format_k, format_v, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
+        }
+        return;
+    }
+#endif
 
     if (dst->src[0]->ne[0] == GGML_TURBO_KV_BLOCK_ELEMENTS) {
         if (format_k == 2) launch_turbo_flash_attn_d128_for_v<2>(format_v, ctx, dst, scale, max_bias, m0, m1, n_head_log2, logit_softcap);

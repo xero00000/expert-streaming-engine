@@ -1014,7 +1014,35 @@ static int test_lookahead_prefetch_and_hot_protection(ggml_backend_t cuda_backen
     CHECK(after_hot.misses == before_hot.misses, "Hot tier evicted by speculative prefetch! misses +%llu",
           (unsigned long long) (after_hot.misses - before_hot.misses));
 
-    fprintf(stderr, "PASS lookahead_prefetch+hot_protection: pf_hits=%llu/%llu misses=%llu max_abs_diff=0.0\n",
+    // 4) Low-confidence gating: when unseen predicted experts sit barely above cutoff (rel_margin < 0.25),
+    //    confidence gating must skip speculative DMA (0 new prefetch_issued) while preserving bit-exact parity.
+    {
+        auto act = make_pattern_f32((size_t) n_embd, 8u);
+        std::vector<float> low_conf_logits(n_expert, 0.0f);
+        low_conf_logits[0]  = 10.0f; // already Hot (sets spread = 10.0)
+        low_conf_logits[14] = 0.20f; // unseen, rel_margin = 0.02 < 0.25 -> must be skipped!
+        low_conf_logits[15] = 0.15f;
+        low_conf_logits[16] = 0.10f;
+        ggml_backend_tensor_set(d_act,  act.data(),             0, act.size() * sizeof(float));
+        ggml_backend_tensor_set(d_plog, low_conf_logits.data(), 0, low_conf_logits.size() * sizeof(float));
+        ggml_backend_tensor_set(d_ids,  hot,                    0, sizeof(int32_t) * k_used);
+
+        ggml_gpu_expert_stats before_low = {};
+        ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &before_low);
+
+        ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, steps, 2);
+        ggml_status st = ggml_backend_graph_compute(cuda_backend, gf_c);
+        ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, nullptr, 0);
+        CHECK(st == GGML_STATUS_SUCCESS, "low-conf lookahead compute failed");
+
+        ggml_gpu_expert_stats after_low = {};
+        ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &after_low);
+        CHECK(after_low.prefetch_issued == before_low.prefetch_issued,
+              "confidence gate failed to skip low-margin misses: +%llu issued",
+              (unsigned long long) (after_low.prefetch_issued - before_low.prefetch_issued));
+    }
+
+    fprintf(stderr, "PASS lookahead_prefetch+hot_protection+conf_gate: pf_hits=%llu/%llu misses=%llu max_abs_diff=0.0\n",
             (unsigned long long) after_hot.prefetch_hits,
             (unsigned long long) after_hot.prefetch_issued,
             (unsigned long long) after_hot.misses);

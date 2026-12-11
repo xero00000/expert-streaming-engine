@@ -4,9 +4,9 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ---
 
-## 1. Current Flagship Benchmarks (v1.6.0)
+## 1. Current Flagship Benchmarks (v1.7.0)
 
-> **New in `v1.6.0`:** Hierarchical 2-level FlashKV super-pages (`>128K`) with 32-SM parallel head aggregation & 1-pass histogram Top-K (**`2.46×` faster FlashKV at 1M**, `163.7 µs` vs `264.4 µs/layer`), single-pass `src1` `Q8_1` MoE prefill + fused active-only `w_down` quantization, zero-sync ubatch-0→1 prefill promotion, warp-parallel `gpu_expert_resolve_kernel`, and parallel 256-thread bitonic LRU eviction — lifting single-10 GB RTX 3080 `Qwen4-35B IQ3_XXS` past **100 tok/s at 120K** (`103.05 TG` at 60K, `101.79 TG` at 120K, `88.58 TG` at 250K, `85.22 TG` `-n 256` at 509K) and to **`61.49 tok/s` TG (`+27.6%` vs `v1.4.0`, `2.35×` vs `v1.0.0`) / `831.81 tok/s` PP (`20.18 min`, `4.55×` vs `v1.0.0`) at 1M (1,007,088 tokens)** with 100% NIAH recall. See **[`v1.6.0` release notes](releases/v1.6.0.md)**, **[`v1.5.0` release notes](releases/v1.5.0.md)**, **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
+> **New in `v1.7.0`:** Linear-time Suffix Automaton (`SAM`) speculative decoding with batched FlashKV Sparse verification & surgical warm-tail rollback (**`282.62 tok/s`** at 4K, **`175.19 tok/s`** at 60K / **`4.34×`** vs stock `ik_llama`, **`108.08 tok/s`** at 120K, 100% NIAH PASS), concurrent async `io_uring SQPOLL` + NVMe Sparse Top-K (**`8.02×` faster 100%-SSD 60K decode on `Qwen4-35B` `5.44 -> 43.65 tok/s`**, beating stock RAM/VRAM `40.39` from NVMe; **`5.11×` on `Gemma-4-26B` `4.27 -> 21.80 tok/s`**), auto-adaptive confidence-gated expert lookahead (**`+7.6%`** on constrained `1500 MiB` `Gemma-4`, `86.1%` precision, `0 ns` overhead on high-coverage caches), and hybrid Tensor-Core `TurboKV` prefill (**`63.61 TFLOP/s`**, `1.22×–1.48×` faster via zero-WHT rotated-domain unpack + `134×` less scratch above 128 MiB via zero-scratch PTX `mma.sync`) alongside portable CUDA 12.4+/13.x Graph conditional miss-skip (`sm_90+` default, `ESE_GRAPH_CONDITIONAL=1` opt-in on `sm_8x`). See **[`v1.7.0` release notes](releases/v1.7.0.md)**, **[`v1.6.0` release notes](releases/v1.6.0.md)**, **[`v1.5.0` release notes](releases/v1.5.0.md)**, **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
 
 ### Reference Test Rig
 - **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
@@ -49,10 +49,16 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 | **ESE FlashKV Phase 6B Sparse `f16`** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,065.1 tok/s | **90.1 tok/s** |
 | **ESE FlashKV Phase 6B Sparse `q4_0`** | PASS (`1/1`) | PASS (`4/4`) | PASS (`1/1`) | PASS (`1/1`) | **100.0% (`7/7`)** | 1,078.9 tok/s | **84.3 tok/s** |
 
-### Single 10 GB RTX 3080 — `Gemma-4-26B` & Speculative Decode (v0.9.0–v1.6.0)
+### Single 10 GB RTX 3080 — `Gemma-4-26B`, `SAM` Speculative, NVMe Sparse & Lookahead (v0.9.0–v1.7.0)
 
 | Workload | Config | Result | Notes |
 | --- | --- | ---: | --- |
+| `Qwen4-35B-A3B IQ3_XXS` `SAM` Spec (`4K`, `v1.7.0`) | `--spec-type sam:n_max=6,n_min=2 --spec-ckpt-mode per-step` | **282.62 tok/s** | `2.49×` non-spec (`+25.5%` vs `ngram-mod`), `85%` accept, `0.63 ms` SAM, bit-exact |
+| `Qwen4-35B-A3B IQ3_XXS` `SAM` + FlashKV (`60K`, `v1.7.0`) | `--flash-kv-sparse` + `--spec-type sam` + `per-step` | **175.19 tok/s** | `1.70×` vs `v1.6.0` · **`4.34×`** vs stock `ik_llama`, `87%` accept, `99.5%` KV, `0` restores, **NIAH PASS** |
+| `Qwen4-35B-A3B IQ3_XXS` `SAM` + FlashKV (`120K`, `v1.7.0`) | Same (low-repetition prose) | **108.08 tok/s TG / 1,177.92 PP** | `+16.5%` vs matched non-spec · **`3.04×`** vs stock, `99.7%` KV (`21,617×` red.), **NIAH PASS** |
+| `Qwen4-35B-A3B IQ3_XXS` **100% NVMe Sparse** (`60K`, `v1.7.0`) | `--flash-kv-dir ... --flash-kv-host-mib 1 --flash-kv-sparse` (`SQPOLL=1`) | **43.65 tok/s TG / 1,173.93 PP** | **`8.02×`** vs dense NVMe (`5.44`); beats stock RAM/VRAM (`40.39`) from SSD, `26.7 MiB` page cache (`95.3%` hit), **NIAH PASS** |
+| `Gemma-4-26B-A4B IQ4_XS` **100% NVMe Sparse** (`60K`, `v1.7.0`) | 25 SWA + 5 sparse full-attn all on SSD (`SQPOLL=1`) | **21.80 tok/s TG / 1,051.24 PP** | **`5.11×`** vs dense NVMe (`4.27`), `92.7%` page hit, `13.75×` KV VRAM red., **NIAH PASS** |
+| `Gemma-4-26B-A4B IQ4_XS` Auto Lookahead (`1500 MiB`, `v1.7.0`) | Constrained `~11%` coverage, zero-env `auto` (`conf=0.25`) | **63.91 tok/s** (`+7.6%` vs `59.41`) | `86.1%` prec, `-29%` spec DMA, `zero_stall 68.1% -> 76.5%`; auto-OFF at `8000 MiB` (`117.18 tok/s`) |
 | `Gemma-4-26B-A4B IQ4_XS` (`4K`) | `f16` KV, `--expert-vram-cache-mib 9000` | **96.60 tok/s** (`100.2` steady) | `+1,090.7 MiB` reclaimed (`1,323 → 1,678` slots, `90.9%` hit) |
 | `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 64`) | `120,931` tok, `f16` KV, `--swa-compress --flash-kv-sparse` | **76.80 tok/s** (`82.9` steady) | `+1,416.3 MiB` reclaimed (`1,322 → 1,783` slots, `89.9%` hit, **NIAH PASS**) |
 | `Gemma-4-26B-A4B IQ4_XS` (`120K`, `-n 64`, Lookahead) | Same + `ESE_EXPERT_GPU_LOOKAHEAD=1` (`K=8, MAX=1`) | **82.05 tok/s** (`779.51` PP) | **`94.7%` zero-stall hit** (`90.5%` raw, `1,854` slots, **NIAH PASS**) |
@@ -76,7 +82,7 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 
 *\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.6.0](releases/v1.6.0.md), [v1.5.0](releases/v1.5.0.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
+Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.7.0](releases/v1.7.0.md), [v1.6.0](releases/v1.6.0.md), [v1.5.0](releases/v1.5.0.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
 ---
 

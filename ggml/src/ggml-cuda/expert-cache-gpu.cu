@@ -43,6 +43,181 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+#define ESE_CUDA_GRAPH_CONDITIONAL 1
+using ese_cond_handle_t = cudaGraphConditionalHandle;
+#else
+#define ESE_CUDA_GRAPH_CONDITIONAL 0
+using ese_cond_handle_t = unsigned long long;
+#endif
+
+namespace {
+
+struct ese_cond_capture {
+    ese_cond_handle_t handle = 0ULL;
+    void *            graph  = nullptr;
+};
+
+static __device__ __forceinline__ void ese_set_graph_conditional(ese_cond_handle_t handle, unsigned int val) {
+#if ESE_CUDA_GRAPH_CONDITIONAL
+    if (handle != (cudaGraphConditionalHandle) 0) {
+        cudaGraphSetConditional(handle, val);
+    }
+#else
+    (void) handle;
+    (void) val;
+#endif
+}
+
+static bool ese_cuda_graph_conditional_enabled() {
+#if ESE_CUDA_GRAPH_CONDITIONAL
+    static const bool enabled = []() {
+        const char * dis = std::getenv("ESE_DISABLE_GRAPH_CONDITIONAL");
+        if (dis != nullptr && std::strcmp(dis, "1") == 0) {
+            return false;
+        }
+        int driver_ver = 0;
+        if (cudaDriverGetVersion(&driver_ver) != cudaSuccess || driver_ver < 12040) {
+            return false;
+        }
+        const char * en = std::getenv("ESE_GRAPH_CONDITIONAL");
+        if (en != nullptr) {
+            return std::strcmp(en, "1") == 0;
+        }
+        // On Ampere/Ada (sm_80..89), CUDA Graph conditional sub-graph launch adds ~6-8 us
+        // of GPU Front-End dispatch latency, which exceeds our ~1.2 us flat early-exit gather
+        // kernel on aux_stream. Default ON for Hopper/Blackwell (sm_90+) and opt-in on sm_8x.
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+static ese_cond_capture ese_try_create_stream_cond_handle(cudaStream_t stream) {
+    ese_cond_capture out;
+#if ESE_CUDA_GRAPH_CONDITIONAL
+    if (!ese_cuda_graph_conditional_enabled()) {
+        return out;
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t cap_graph = nullptr;
+    const cudaGraphNode_t * deps = nullptr;
+    size_t n_deps = 0;
+#if CUDART_VERSION >= 13000
+    if (cudaStreamGetCaptureInfo(stream, &status, nullptr, &cap_graph, &deps, nullptr, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return out;
+    }
+#else
+    if (cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, &cap_graph, &deps, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return out;
+    }
+#endif
+    if (status != cudaStreamCaptureStatusActive || cap_graph == nullptr) {
+        return out;
+    }
+    cudaGraphConditionalHandle handle = 0ULL;
+    if (cudaGraphConditionalHandleCreate(&handle, cap_graph, 0u, cudaGraphCondAssignDefault) != cudaSuccess || handle == 0ULL) {
+        (void) cudaGetLastError();
+        return out;
+    }
+    out.handle = handle;
+    out.graph  = reinterpret_cast<void *>(cap_graph);
+#else
+    (void) stream;
+#endif
+    return out;
+}
+
+static bool ese_try_add_conditional_kernel_node(
+        cudaStream_t stream,
+        const ese_cond_capture & cap,
+        dim3 grid_dim,
+        dim3 block_dim,
+        size_t shared_mem_bytes,
+        void * kernel_fn,
+        void ** kernel_params) {
+#if ESE_CUDA_GRAPH_CONDITIONAL
+    if (cap.handle == 0ULL || cap.graph == nullptr) {
+        return false;
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t cap_graph = nullptr;
+    const cudaGraphNode_t * deps = nullptr;
+    size_t n_deps = 0;
+#if CUDART_VERSION >= 13000
+    if (cudaStreamGetCaptureInfo(stream, &status, nullptr, &cap_graph, &deps, nullptr, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#else
+    if (cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, &cap_graph, &deps, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#endif
+    if (status != cudaStreamCaptureStatusActive || cap_graph == nullptr ||
+        cap_graph != reinterpret_cast<cudaGraph_t>(cap.graph)) {
+        return false;
+    }
+
+    cudaGraphNodeParams np = {};
+    np.type               = cudaGraphNodeTypeConditional;
+    np.conditional.handle = cap.handle;
+    np.conditional.type   = cudaGraphCondTypeIf;
+    np.conditional.size   = 1;
+
+    cudaGraphNode_t cond_node = nullptr;
+#if CUDART_VERSION >= 13000
+    cudaError_t err = cudaGraphAddNode(&cond_node, cap_graph, deps, nullptr, n_deps, &np);
+#else
+    cudaError_t err = cudaGraphAddNode(&cond_node, cap_graph, deps, n_deps, &np);
+#endif
+    if (err != cudaSuccess || cond_node == nullptr ||
+        np.conditional.phGraph_out == nullptr || np.conditional.phGraph_out[0] == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    cudaGraph_t body_graph = np.conditional.phGraph_out[0];
+    cudaKernelNodeParams kp = {};
+    kp.func           = kernel_fn;
+    kp.gridDim        = grid_dim;
+    kp.blockDim       = block_dim;
+    kp.sharedMemBytes = (unsigned int) shared_mem_bytes;
+    kp.kernelParams   = kernel_params;
+    kp.extra          = nullptr;
+
+    cudaGraphNode_t k_node = nullptr;
+    err = cudaGraphAddKernelNode(&k_node, body_graph, nullptr, 0, &kp);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+#if CUDART_VERSION >= 13000
+    err = cudaStreamUpdateCaptureDependencies(stream, &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies);
+#else
+    err = cudaStreamUpdateCaptureDependencies(stream, &cond_node, 1, cudaStreamSetCaptureDependencies);
+#endif
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) stream; (void) cap; (void) grid_dim; (void) block_dim;
+    (void) shared_mem_bytes; (void) kernel_fn; (void) kernel_params;
+    return false;
+#endif
+}
+
+} // namespace
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -67,15 +242,34 @@ static bool is_lfu_slru_enabled() {
 static int get_lookahead_mode() {
     static const int mode = []() -> int {
         const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD");
-        if (!e || !e[0] || std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) {
-            return 0;
+        if (e && e[0]) {
+            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) {
+                return 0;
+            }
+            if (std::strcmp(e, "probe") == 0 || std::strcmp(e, "2") == 0) {
+                return 2;
+            }
+            return 1;
         }
-        if (std::strcmp(e, "probe") == 0) {
-            return 2;
-        }
+        // Unset = auto mode: graph builders emit PREFETCH_LOOKAHEAD steps only on
+        // constrained-cache layers where confidence-gated prefetch is empirically profitable.
         return 1;
     }();
     return mode;
+}
+
+static float get_lookahead_conf_thresh() {
+    static const float thresh = []() -> float {
+        const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_CONF");
+        if (!e || !e[0]) {
+            return 0.25f;
+        }
+        const float v = std::strtof(e, nullptr);
+        if (v <= 0.0f) return 0.0f;
+        if (v >= 0.99f) return 0.99f;
+        return v;
+    }();
+    return thresh;
 }
 
 static int32_t get_lookahead_k(int32_t n_expert, int32_t n_expert_used, bool probe_mode) {
@@ -93,7 +287,7 @@ static int32_t get_lookahead_k(int32_t n_expert, int32_t n_expert_used, bool pro
     return std::min<int32_t>(std::min<int32_t>(eff_k, k_max_pred_k), n_expert);
 }
 
-static int32_t get_lookahead_max_pf(uint64_t expert_total_bytes) {
+static int32_t get_lookahead_max_pf(uint64_t expert_total_bytes, uint32_t step_hint) {
     GGML_UNUSED(expert_total_bytes);
     static const int32_t env_max = []() -> int32_t {
         const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_MAX");
@@ -104,9 +298,9 @@ static int32_t get_lookahead_max_pf(uint64_t expert_total_bytes) {
     if (env_max >= 0) {
         return env_max;
     }
-    // Empirically optimal across both ~1.1 MiB (Qwen4-35B) and ~3.1 MiB (Gemma-4-26B) experts:
-    // capping speculative prefetch to 1 expert/layer keeps aux_stream DMA inside the attention
-    // compute window (+1.3% on Qwen4, +6.7% on Gemma-4 vs max_pf=2).
+    if (step_hint > 0u) {
+        return std::min<int32_t>(6, (int32_t) step_hint);
+    }
     return 1;
 }
 
@@ -402,7 +596,8 @@ __global__ void gpu_expert_resolve_kernel(
         uint32_t min_hot_hits,
         uint64_t expert_total_bytes,
         int32_t  use_lfu,
-        int32_t  probe_mode) {
+        int32_t  probe_mode,
+        ese_cond_handle_t cond_handle) {
     __shared__ int32_t  s_ids[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_slot[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_dup_of[GGML_GPU_EXPERT_MAX_TOPK];
@@ -835,6 +1030,7 @@ __global__ void gpu_expert_resolve_kernel(
     }
     if (lane == 0) {
         *d_n_misses = n_misses;
+        ese_set_graph_conditional(cond_handle, n_misses > 0 ? 1u : 0u);
         d_stats[0] += 1ULL;
         d_stats[1] += (unsigned long long) s_hits;
         d_stats[2] += (unsigned long long) n_misses;
@@ -874,12 +1070,16 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
         int32_t  n_slots,
         int32_t  pred_k,
         int32_t  max_pf,
+        float    conf_thresh,
         uint32_t min_hot_hits,
         uint64_t expert_total_bytes,
         int32_t  use_lfu,
-        int32_t  probe_only) {
+        int32_t  probe_only,
+        ese_cond_handle_t cond_handle) {
     __shared__ float    s_logits[GGML_GPU_EXPERT_MAX_EXPERTS];
     __shared__ int32_t  s_pred[k_max_pred_k];
+    __shared__ float    s_pred_val[k_max_pred_k];
+    __shared__ float    s_cutoff_val;
     __shared__ int32_t  s_pf_exp[k_max_pred_k];
     __shared__ uint32_t s_protect[GGML_GPU_EXPERT_MAX_EXPERTS / 32];
     __shared__ int32_t  s_n_pf;
@@ -888,14 +1088,18 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
     const int32_t lane   = (int32_t) threadIdx.x;
     const int32_t eff_ne = n_expert <= GGML_GPU_EXPERT_MAX_EXPERTS ? n_expert : GGML_GPU_EXPERT_MAX_EXPERTS;
     const int32_t eff_k  = pred_k <= k_max_pred_k ? (pred_k <= eff_ne ? pred_k : eff_ne) : k_max_pred_k;
+    const int32_t scan_k = (eff_k < eff_ne) ? (eff_k + 1) : eff_k;
 
     for (int32_t e = lane; e < eff_ne; e += WARP_SIZE) {
         s_logits[e] = d_pred_logits[e];
     }
     s_protect[lane] = 0u;
+    if (lane == 0) {
+        s_cutoff_val = -INFINITY;
+    }
     __syncwarp();
 
-    for (int32_t k = 0; k < eff_k; ++k) {
+    for (int32_t k = 0; k < scan_k; ++k) {
         float   best_v = -INFINITY;
         int32_t best_e = -1;
         for (int32_t e = lane; e < eff_ne; e += WARP_SIZE) {
@@ -918,8 +1122,13 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
             if (best_e >= 0) {
                 s_logits[best_e] = -INFINITY;
             }
-            s_pred[k]     = best_e;
-            d_pred_ids[k] = best_e;
+            if (k < eff_k) {
+                s_pred[k]     = best_e;
+                s_pred_val[k] = best_v;
+                d_pred_ids[k] = best_e;
+            } else {
+                s_cutoff_val = best_v;
+            }
         }
         __syncwarp();
     }
@@ -927,12 +1136,16 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
     if (probe_only != 0 || max_pf <= 0) {
         if (lane == 0) {
             *d_n_misses = 0;
+            ese_set_graph_conditional(cond_handle, 0u);
         }
         return;
     }
 
     if (lane == 0) {
         s_cur_step = *d_step_counter;
+        const float cutoff = isfinite(s_cutoff_val) ? s_cutoff_val : (eff_k > 0 ? s_pred_val[eff_k - 1] : 0.0f);
+        const float top0   = eff_k > 0 ? s_pred_val[0] : cutoff;
+        const float spread = fmaxf(top0 - cutoff, 1e-6f);
         int32_t n_pf = 0;
         for (int32_t k = 0; k < eff_k; ++k) {
             const int32_t e = s_pred[k];
@@ -941,7 +1154,10 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
             if (sl >= 0 && sl < n_slots) {
                 s_protect[sl >> 5] |= (1u << (sl & 31));
             } else if (n_pf < max_pf) {
-                s_pf_exp[n_pf++] = e;
+                const float rel_margin = (s_pred_val[k] - cutoff) / spread;
+                if (conf_thresh <= 0.0f || rel_margin >= conf_thresh) {
+                    s_pf_exp[n_pf++] = e;
+                }
             }
         }
         s_n_pf = n_pf;
@@ -1014,6 +1230,7 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
 
     if (lane == 0) {
         *d_n_misses = n_actual;
+        ese_set_graph_conditional(cond_handle, n_actual > 0 ? 1u : 0u);
         if (n_actual > 0) {
             d_stats[6] += (unsigned long long) n_actual;
             d_stats[8] += (unsigned long long) n_actual * (unsigned long long) expert_total_bytes;
@@ -2085,13 +2302,36 @@ static void dispatch_gather_misses(
         ggml_cuda_gpu_expert_cache * cache,
         const gpu_expert_layer_state & st,
         cudaStream_t stream,
-        uint32_t gather_blocks) {
+        uint32_t gather_blocks,
+        const ese_cond_capture & cond_cap = {}) {
     if (cache->uva_mode) {
         gather_component_args cargs[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
         for (uint32_t c = 0; c < st.desc.n_components; ++c) {
             cargs[c].host_base   = reinterpret_cast<const uint8_t *>(st.dev_host_ptr[c]);
             cargs[c].vram_base   = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]);
             cargs[c].slice_bytes = st.desc.slice_bytes[c];
+        }
+        if (cond_cap.handle != 0ULL && cond_cap.graph != nullptr) {
+            const int32_t * p_n_misses = st.d_n_misses;
+            const int32_t * p_miss_e   = st.d_miss_expert;
+            const int32_t * p_miss_s   = st.d_miss_slot;
+            uint32_t        n_comp     = st.desc.n_components;
+            void * kargs[] = {
+                (void *) &p_n_misses,
+                (void *) &p_miss_e,
+                (void *) &p_miss_s,
+                (void *) &n_comp,
+                (void *) &cargs[0],
+                (void *) &cargs[1],
+                (void *) &cargs[2],
+            };
+            if (ese_try_add_conditional_kernel_node(
+                    stream, cond_cap,
+                    dim3(gather_blocks), dim3(k_gather_threads), 0,
+                    reinterpret_cast<void *>(&gpu_expert_gather_misses_uva_kernel),
+                    kargs)) {
+                return;
+            }
         }
         gpu_expert_gather_misses_uva_kernel<<<gather_blocks, k_gather_threads, 0, stream>>>(
                 st.d_n_misses,
@@ -2325,8 +2565,14 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
             (int32_t) st.desc.n_expert,
             (int32_t) (step.n_expert_used > 0 ? step.n_expert_used : st.desc.n_expert_used),
             probe);
-    const int32_t max_pf = probe ? 0 : get_lookahead_max_pf(st.expert_total_bytes);
+    const int32_t max_pf = probe ? 0 : get_lookahead_max_pf(st.expert_total_bytes, step.ids_row_stride_elems);
+    const float conf_thresh = get_lookahead_conf_thresh();
     const int32_t use_lfu = is_lfu_slru_enabled() ? 1 : 0;
+
+    const bool will_gather = (!probe && max_pf > 0);
+    const ese_cond_capture cond_cap = will_gather
+        ? ese_try_create_stream_cond_handle(compute_stream)
+        : ese_cond_capture{};
 
     gpu_expert_prefetch_lookahead_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
             reinterpret_cast<const float *>(step.ids_tensor->data),
@@ -2346,46 +2592,27 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
             (int32_t) st.desc.n_slots,
             pred_k,
             max_pf,
+            conf_thresh,
             st.min_hot_obs > 1u ? (st.min_hot_obs - 1u) : 1u,
             st.expert_total_bytes,
             use_lfu,
-            probe ? 1 : 0);
+            probe ? 1 : 0,
+            cond_cap.handle);
 
-    if (probe || max_pf <= 0) {
+    if (!will_gather) {
         return false;
-    }
-
-    gather_component_args cargs[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
-    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
-        cargs[c].host_base   = reinterpret_cast<const uint8_t *>(st.dev_host_ptr[c]);
-        cargs[c].vram_base   = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]);
-        cargs[c].slice_bytes = st.desc.slice_bytes[c];
     }
 
     if (aux_stream != nullptr && aux_stream != compute_stream &&
         ready_event != nullptr && done_event != nullptr) {
         CUDA_CHECK(cudaEventRecord(ready_event, compute_stream));
         CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ready_event, 0));
-        gpu_expert_gather_misses_uva_kernel<<<get_overlap_gather_blocks(), k_gather_threads, 0, aux_stream>>>(
-                st.d_n_misses,
-                st.d_miss_expert,
-                st.d_miss_slot,
-                st.desc.n_components,
-                cargs[0],
-                cargs[1],
-                cargs[2]);
+        dispatch_gather_misses(cache, st, aux_stream, get_overlap_gather_blocks(), cond_cap);
         CUDA_CHECK(cudaEventRecord(done_event, aux_stream));
         return true;
     }
 
-    gpu_expert_gather_misses_uva_kernel<<<get_gather_blocks(), k_gather_threads, 0, compute_stream>>>(
-            st.d_n_misses,
-            st.d_miss_expert,
-            st.d_miss_slot,
-            st.desc.n_components,
-            cargs[0],
-            cargs[1],
-            cargs[2]);
+    dispatch_gather_misses(cache, st, compute_stream, get_gather_blocks(), cond_cap);
     return false;
 }
 
@@ -2462,6 +2689,9 @@ void ggml_cuda_gpu_expert_prepare(
 
     const int32_t use_lfu    = is_lfu_slru_enabled() ? 1 : 0;
     const int32_t probe_mode = (get_lookahead_mode() == 2) ? 1 : 0;
+    const ese_cond_capture cond_cap = cache->uva_mode
+        ? ese_try_create_stream_cond_handle(compute_stream)
+        : ese_cond_capture{};
 
     gpu_expert_resolve_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
             d_ids,
@@ -2488,9 +2718,10 @@ void ggml_cuda_gpu_expert_prepare(
             st.min_hot_obs > 1u ? (st.min_hot_obs - 1u) : 1u,
             st.expert_total_bytes,
             use_lfu,
-            probe_mode);
+            probe_mode,
+            cond_cap.handle);
 
-    dispatch_gather_misses(cache, st, compute_stream, get_gather_blocks());
+    dispatch_gather_misses(cache, st, compute_stream, get_gather_blocks(), cond_cap);
 }
 
 void ggml_cuda_gpu_expert_prepare_decode_async(
@@ -2532,6 +2763,9 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
 
     const int32_t use_lfu    = is_lfu_slru_enabled() ? 1 : 0;
     const int32_t probe_mode = (get_lookahead_mode() == 2) ? 1 : 0;
+    const ese_cond_capture cond_cap = cache->uva_mode
+        ? ese_try_create_stream_cond_handle(compute_stream)
+        : ese_cond_capture{};
 
     // 1) Resolve on compute_stream immediately while step.ids_tensor->data is live!
     gpu_expert_resolve_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
@@ -2559,13 +2793,14 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
             st.min_hot_obs > 1u ? (st.min_hot_obs - 1u) : 1u,
             st.expert_total_bytes,
             use_lfu,
-            probe_mode);
+            probe_mode,
+            cond_cap.handle);
 
     // 2) Fork ONLY the miss gather (reading persistent d_n_misses/d_miss_*) onto aux_stream!
     // Use compact overlap CTA count so Shared/Dense FFN on compute_stream retains ~88% of GPU SMs.
     CUDA_CHECK(cudaEventRecord(route_event, compute_stream));
     CUDA_CHECK(cudaStreamWaitEvent(aux_stream, route_event, 0));
-    dispatch_gather_misses(cache, st, aux_stream, get_overlap_gather_blocks());
+    dispatch_gather_misses(cache, st, aux_stream, get_overlap_gather_blocks(), cond_cap);
     CUDA_CHECK(cudaEventRecord(done_event, aux_stream));
 }
 

@@ -57,7 +57,8 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"ngram_map_k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram_mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
     {"ngram_cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
-    {"suffix",        COMMON_SPECULATIVE_TYPE_SUFFIX}
+    {"suffix",        COMMON_SPECULATIVE_TYPE_SUFFIX},
+    {"sam",           COMMON_SPECULATIVE_TYPE_SUFFIX}
 };
 
 bool common_speculative_needs_checkpoint(const llama_model * model) {
@@ -1057,7 +1058,8 @@ struct common_speculative_state_suffix : public common_speculative_state {
             cache_size = prompt_tgt.size() + 1;
         }
 
-        const int ctx_len = std::min((int)(prompt_tgt.size() + 1), tree.max_depth());
+        const int sam_ctx_cap = std::max(tree.max_depth(), 256);
+        const int ctx_len = std::min((int)(prompt_tgt.size() + 1), sam_ctx_cap);
         llama_tokens context;
         context.reserve(ctx_len);
         const int ctx_start = (int)prompt_tgt.size() + 1 - ctx_len;
@@ -1112,6 +1114,7 @@ struct common_speculative_state_suffix : public common_speculative_state {
 struct common_speculative {
     std::vector<common_speculative_config> configs; // resolved stage config for each implementation
     std::vector<std::unique_ptr<common_speculative_state>> impls; // list of implementations to use and their states
+    llama_context * ctx_tgt = nullptr;
     common_speculative_checkpoint checkpoint;
     common_speculative_state * curr_impl = nullptr; // current implementation in use (for stats)
     std::unique_ptr<spec_tuner> tuner;
@@ -1585,7 +1588,8 @@ common_speculative * common_speculative_init(
 
     auto * result = new common_speculative {
         /* .configs = */ std::move(configs),
-        /* .impls = */ std::move(impls)
+        /* .impls = */ std::move(impls),
+        /* .ctx_tgt = */ ctx_tgt
     };
     common_speculative_prepare_request(result, params);
 
@@ -1669,6 +1673,20 @@ llama_tokens common_speculative_draft(
                 spec->tuner->has_target_only_arm() &&
                 impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
             impl_params.n_max = params.n_max;
+        }
+        const int32_t sparse_room = spec->ctx_tgt ? llama_flash_kv_sparse_page_room(spec->ctx_tgt) : 0;
+        if (sparse_room > 0) {
+            const int max_draft_in_page = std::max(0, (int) sparse_room - 1);
+            if (max_draft_in_page == 0) {
+                result.clear();
+                break;
+            }
+            if (impl_params.n_max > max_draft_in_page) {
+                impl_params.n_max = max_draft_in_page;
+            }
+            if (impl_params.n_min > impl_params.n_max) {
+                impl_params.n_min = impl_params.n_max;
+            }
         }
         result.clear();
 

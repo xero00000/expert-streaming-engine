@@ -269,6 +269,7 @@ struct io_link::impl {
     size_t sqes_size = 0;
     bool single_ring_mapping = false;
     bool coop_taskrun = false;
+    bool sqpoll_active = false;
     unsigned ring_entries = 0;
     unsigned * sq_head = nullptr;
     unsigned * sq_tail = nullptr;
@@ -483,19 +484,34 @@ struct io_link::impl {
 #if defined(__linux__)
         const uint32_t desired_entries = std::max<uint32_t>(128u, next_pow2_u32(cfg.queue_depth * 4u));
         io_uring_params params = {};
-        coop_taskrun = false;
-#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
-        params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
-        ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
-        if (ring_fd >= 0) {
-            coop_taskrun = true;
-        } else if (errno == EINVAL) {
+        coop_taskrun  = false;
+        sqpoll_active = false;
+#if defined(IORING_SETUP_SQPOLL)
+        if (cfg.use_sqpoll) {
             params = {};
+            params.flags = IORING_SETUP_SQPOLL;
+            params.sq_thread_idle = cfg.sq_thread_idle_ms > 0 ? cfg.sq_thread_idle_ms : 500u;
             ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
+            if (ring_fd >= 0) {
+                sqpoll_active = true;
+            }
         }
-#else
-        ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
 #endif
+        if (ring_fd < 0) {
+            params = {};
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+            params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+            ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
+            if (ring_fd >= 0) {
+                coop_taskrun = true;
+            } else if (errno == EINVAL) {
+                params = {};
+                ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
+            }
+#else
+            ring_fd = int(::syscall(__NR_io_uring_setup, desired_entries, &params));
+#endif
+        }
         if (ring_fd < 0) {
             return false;
         }
@@ -765,12 +781,15 @@ struct io_link::impl {
     void pump_io_uring_locked() {
         const uint32_t max_inflight = std::min<uint32_t>(cfg.queue_depth, ring_entries / 2u);
         unsigned to_submit = 0;
+        const unsigned sq_h = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
         unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
 
         for (uint32_t s = 0; s < k_max_batches && total_ring_inflight < max_inflight; ++s) {
             auto & slot = slots[s];
             if (!slot.in_use) continue;
-            while (slot.next_to_submit < slot.ops.size() && total_ring_inflight < max_inflight) {
+            while (slot.next_to_submit < slot.ops.size() &&
+                   total_ring_inflight < max_inflight &&
+                   ((tail + to_submit) - sq_h) < ring_entries) {
                 const uint32_t op_idx = uint32_t(slot.next_to_submit++);
                 const auto & op = slot.ops[op_idx];
                 const unsigned ring_idx = (tail + to_submit) & *sq_mask;
@@ -801,6 +820,25 @@ struct io_link::impl {
         if (to_submit == 0) return;
         __atomic_store_n(sq_tail, tail + to_submit, __ATOMIC_RELEASE);
 
+        if (sqpoll_active) {
+            // Full barrier required by io_uring SQPOLL protocol before reading sq_flags.
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(IORING_SQ_NEED_WAKEUP) && defined(IORING_ENTER_SQ_WAKEUP)
+            if (sq_flags && (__atomic_load_n(sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP)) {
+                int entered;
+                do {
+                    entered = int(::syscall(__NR_io_uring_enter, ring_fd, 0u, 0u,
+                            IORING_ENTER_SQ_WAKEUP, nullptr, 0));
+                } while (entered < 0 && errno == EINTR);
+                if (entered < 0) {
+                    throw std::runtime_error("flash_kv: io_uring SQPOLL wakeup failed: " +
+                            std::string(std::strerror(errno)));
+                }
+            }
+#endif
+            return;
+        }
+
         unsigned remaining = to_submit;
         while (remaining > 0) {
             int entered;
@@ -818,7 +856,7 @@ struct io_link::impl {
         }
     }
 
-    void reap_io_uring_locked(bool wait_at_least_one) {
+    uint32_t reap_io_uring_locked(bool wait_at_least_one) {
         auto drain = [&]() -> uint32_t {
             unsigned head = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
             unsigned tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
@@ -870,18 +908,26 @@ struct io_link::impl {
 #endif
         uint32_t reaped = drain();
         if (reaped == 0 && wait_at_least_one && total_ring_inflight > 0) {
+            unsigned enter_flags = IORING_ENTER_GETEVENTS;
+#if defined(IORING_SQ_NEED_WAKEUP) && defined(IORING_ENTER_SQ_WAKEUP)
+            if (sqpoll_active && sq_flags &&
+                (__atomic_load_n(sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP)) {
+                enter_flags |= IORING_ENTER_SQ_WAKEUP;
+            }
+#endif
             int waited;
             do {
                 waited = int(::syscall(__NR_io_uring_enter, ring_fd, 0u, 1u,
-                        IORING_ENTER_GETEVENTS, nullptr, 0));
+                        enter_flags, nullptr, 0));
             } while (waited < 0 && errno == EINTR);
             if (waited < 0) {
                 throw std::runtime_error("flash_kv: io_uring wait failed: " +
                         std::string(std::strerror(errno)));
             }
-            drain();
+            reaped += drain();
         }
         pump_io_uring_locked();
+        return reaped;
     }
 #endif
 
@@ -966,10 +1012,57 @@ struct io_link::impl {
         if (s < 0) return true;
 #if defined(__linux__)
         if (active_backend == io_backend::io_uring) {
-            reap_io_uring_locked(false);
+            (void) reap_io_uring_locked(false);
         }
 #endif
         return slots[s].completed >= slots[s].ops.size();
+    }
+
+    bool wait_any_completion() {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (active_backend == io_backend::io_uring) {
+#if defined(__linux__)
+            bool any_pending = total_ring_inflight > 0;
+            if (!any_pending) {
+                for (const auto & s : slots) {
+                    if (s.in_use && s.next_to_submit < s.ops.size()) {
+                        any_pending = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_pending) {
+                return false;
+            }
+            pump_io_uring_locked();
+            const uint32_t reaped = reap_io_uring_locked(/*wait_at_least_one=*/true);
+            return reaped > 0;
+#endif
+        }
+        auto count_ops = [&]() -> std::pair<size_t, size_t> {
+            size_t total_ops = 0;
+            size_t done_ops  = 0;
+            for (const auto & s : slots) {
+                if (s.in_use) {
+                    total_ops += s.ops.size();
+                    done_ops  += s.completed;
+                }
+            }
+            return { total_ops, done_ops };
+        };
+        const auto [total0, done0] = count_ops();
+        if (total0 == 0) {
+            return false;
+        }
+        if (done0 >= total0) {
+            return true;
+        }
+        cv.wait(lock, [&]() {
+            if (stop_workers) return true;
+            const auto [t, d] = count_ops();
+            return d > done0 || d >= t;
+        });
+        return true;
     }
 
     void finish(io_batch_handle & handle) {
@@ -1097,6 +1190,10 @@ bool io_link::poll(const io_batch_handle & handle) {
     return impl_->poll(handle);
 }
 
+bool io_link::wait_any_completion() {
+    return impl_->wait_any_completion();
+}
+
 void io_link::finish(io_batch_handle & handle) {
     impl_->finish(handle);
 }
@@ -1112,6 +1209,7 @@ io_link_stats io_link::stats() const {
     s.nocow_enabled    = impl_->nocow_enabled;
     s.fixed_file_reg   = impl_->fixed_file_reg;
     s.fixed_bufs_reg   = impl_->fixed_bufs_reg;
+    s.sqpoll_active    = impl_->sqpoll_active;
     s.capacity_bytes   = impl_->capacity;
     s.queue_depth      = impl_->cfg.queue_depth;
     s.read_batches     = impl_->stat_read_batches.load(std::memory_order_relaxed);

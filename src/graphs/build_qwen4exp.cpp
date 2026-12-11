@@ -86,53 +86,90 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         ggml_set_input(lctx.inp_qwen4exp_ple);
     }
     bool qwen4exp_gpu_sparse_decode = false;
-    if (qsa_ratio > 0 && !is_mtp && n_tokens == 1 && lctx.cparams.cb_eval == nullptr &&
-        kv_self.has_streamed_layers() && kv_self.stream.gpu_sparse != nullptr &&
-        kv_self.stream.sparse != nullptr && kv_self.stream.sparse_pool_pages > 0 &&
+    if (qsa_ratio > 0 && !is_mtp && n_tokens >= 1 && n_tokens <= 8 && lctx.cparams.cb_eval == nullptr &&
+        kv_self.has_streamed_layers() && kv_self.stream.sparse != nullptr &&
         kv_head >= 0 && (size_t) kv_head < kv_self.cells.size()) {
         const uint32_t ptoks  = kv_self.stream.sparse->page_tokens();
         const uint32_t topk   = kv_self.stream.sparse->default_top_k_pages();
-        const uint32_t poolk  = kv_self.stream.sparse_pool_pages >= topk
+        const uint32_t poolk  = (kv_self.stream.gpu_sparse != nullptr && kv_self.stream.sparse_pool_pages >= topk)
             ? kv_self.stream.sparse_pool_pages : topk;
         const uint32_t tpages = (uint32_t) (kv_head / (int32_t) ptoks) + 1u;
         const uint32_t pad    = llama_kv_cache::get_padding(flash_attn);
-        const int32_t compact_store = (int32_t) ((poolk - 1u) * ptoks) + (kv_head % (int32_t) ptoks);
-        const int32_t compact_n_kv  = (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad);
-        if (topk >= 3u && tpages > poolk && compact_store < compact_n_kv && compact_n_kv < n_kv) {
-            bool all_qsa_gpu_sparse = true;
-            for (int il = il_begin; il < il_end; ++il) {
-                if (hparams.is_recurrent(il)) continue;
-                if (!kv_self.has_gpu_sparse(il) || !kv_self.stream.sparse->has_layer(il) ||
-                    kv_self.is_compacted(il) || kv_self.is_nvme_streamed(il) ||
-                    compact_n_kv > (int32_t) kv_self.rows(il)) {
-                    all_qsa_gpu_sparse = false;
-                    break;
-                }
+
+        bool all_qsa_sparse = (topk >= 3u);
+        bool any_nvme_qsa   = false;
+        bool any_gpu_qsa    = false;
+        for (int il = il_begin; all_qsa_sparse && il < il_end; ++il) {
+            if (hparams.is_recurrent(il)) continue;
+            if (!kv_self.stream.sparse->has_layer(il) || kv_self.is_compacted(il)) {
+                all_qsa_sparse = false;
+                break;
             }
-            if (all_qsa_gpu_sparse) {
-                bool single_identity = false;
-                if (batch.n_tokens == 1 &&
-                    (!batch.n_seq_id || !batch.seq_id || (batch.n_seq_id[0] == 1 && batch.seq_id[0] != nullptr))) {
-                    const llama_seq_id seq0 = batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
+            const bool layer_gpu  = kv_self.has_gpu_sparse(il);
+            const bool layer_nvme = kv_self.is_nvme_streamed(il);
+            if (!layer_gpu && !layer_nvme) {
+                all_qsa_sparse = false;
+                break;
+            }
+            any_gpu_qsa  = any_gpu_qsa  || layer_gpu;
+            any_nvme_qsa = any_nvme_qsa || layer_nvme;
+            const uint32_t l_pool = layer_gpu ? poolk : topk;
+            const int32_t l_compact_store = (int32_t) ((l_pool - 1u) * ptoks) + (kv_head % (int32_t) ptoks);
+            const int32_t l_compact_n_kv  = (int32_t) GGML_PAD((int64_t) l_pool * ptoks, pad);
+            if (tpages <= l_pool || l_compact_store + n_tokens - 1 >= l_compact_n_kv ||
+                l_compact_n_kv >= n_kv || l_compact_n_kv > (int32_t) kv_self.rows(il)) {
+                all_qsa_sparse = false;
+                break;
+            }
+        }
+        // Phase 5B NVMe sparse supports n_tokens == 1; Phase 6 GPU sparse supports n_tokens = 1..8 within one page.
+        const bool batch_ok = any_nvme_qsa
+            ? (n_tokens == 1)
+            : (n_tokens == 1 || (((kv_head % (int32_t) ptoks) + n_tokens) <= (int32_t) ptoks));
+        if (all_qsa_sparse && (any_gpu_qsa || any_nvme_qsa) && batch_ok) {
+            {
+                bool single_identity = true;
+                llama_seq_id seq0 = batch.all_seq_id;
+                for (int32_t t = 0; t < n_tokens; ++t) {
+                    if (batch.n_seq_id && batch.seq_id) {
+                        if (batch.n_seq_id[t] != 1 || batch.seq_id[t] == nullptr) {
+                            single_identity = false;
+                            break;
+                        }
+                        if (t == 0) {
+                            seq0 = batch.seq_id[0][0];
+                        } else if (batch.seq_id[t][0] != seq0) {
+                            single_identity = false;
+                            break;
+                        }
+                    }
+                }
+                if (single_identity) {
                     single_identity = kv_self.is_qwen4exp_identity(seq0);
                 }
                 if (!single_identity) {
                     const auto layout = llama_qwen4exp_attention_layout(
                             lctx, batch, n_kv > int32_t(kv_self.n) ? n_kv : 0, false);
-                    single_identity = (layout.size() == 1 && layout[0].identity_order && layout[0].query_count == 1);
+                    single_identity = (layout.size() == 1 && layout[0].identity_order && layout[0].query_count == n_tokens);
                 }
                 if (single_identity) {
                     if (lctx.flash_kv_sparse_prefix_checked < 0) {
-                        const auto & cur_cell = kv_self.cells[kv_head];
-                        bool prefix_ok = !cur_cell.is_empty() && cur_cell.seq_id.size() == 1;
-                        if (prefix_ok) {
-                            const llama_seq_id seq0 = *cur_cell.seq_id.begin();
-                            const llama_pos q_pos = cur_cell.pos;
-                            for (int32_t r = 0; r < kv_head; ++r) {
-                                const auto & c = kv_self.cells[r];
-                                if (c.is_empty() || c.pos < 0 || c.pos > q_pos || !c.has_seq_id(seq0)) {
-                                    prefix_ok = false;
-                                    break;
+                        bool prefix_ok = false;
+                        if (kv_self.qwen4exp_identity_len > 0 && kv_self.qwen4exp_identity_len == kv_self.used &&
+                            (uint32_t) kv_head < kv_self.qwen4exp_identity_len) {
+                            prefix_ok = true;
+                        } else {
+                            const auto & cur_cell = kv_self.cells[kv_head];
+                            prefix_ok = !cur_cell.is_empty() && cur_cell.seq_id.size() == 1;
+                            if (prefix_ok) {
+                                const llama_seq_id pseq0 = *cur_cell.seq_id.begin();
+                                const llama_pos q_pos = cur_cell.pos;
+                                for (int32_t r = 0; r < kv_head; ++r) {
+                                    const auto & c = kv_self.cells[r];
+                                    if (c.is_empty() || c.pos < 0 || c.pos > q_pos || !c.has_seq_id(pseq0)) {
+                                        prefix_ok = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -158,7 +195,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
     }
     if (qwen4exp_gpu_sparse_decode && qwen4exp_kp_only_mode) {
         const int64_t rel = int64_t(kv_head) - int64_t(kv_self.qwen4exp_kp_tail_base);
-        if (rel < 0 || rel >= qwen4exp_kp_tail_cap) {
+        if (rel < 0 || rel + n_tokens > qwen4exp_kp_tail_cap) {
             // Flush accumulated kr_tail_l rows into kp_l on this single step, then resume GPU sparse decode.
             qwen4exp_gpu_sparse_decode = false;
         }
@@ -335,14 +372,28 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             layer.qwen4exp_hc_ffn_norm != nullptr &&
             layer.qwen4exp_hc_ffn_down != nullptr &&
             layer.qwen4exp_hc_ffn_up != nullptr) {
-            static const bool lookahead_enabled = []() {
+            // -1 = auto (full-attn layers when large experts >= 2 MiB & constrained < 30% coverage),
+            //  0 = off, 1 = all layers, 2 = probe, 3 = full-attention layers only
+            static const int lookahead_mode = []() -> int {
                 const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD");
-                return e != nullptr && e[0] != '\0' && e[0] != '0';
+                if (!e || !e[0] || std::strcmp(e, "auto") == 0) return -1;
+                if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
+                if (std::strcmp(e, "probe") == 0 || std::strcmp(e, "2") == 0) return 2;
+                if (std::strcmp(e, "full") == 0 || std::strcmp(e, "adaptive") == 0 || std::strcmp(e, "3") == 0) return 3;
+                return 1;
             }();
-            if (lookahead_enabled) {
+            const bool is_full_attn = !hparams.is_recurrent(il);
+            const auto & ge_lay = lctx.gpu_expert_cache.layers[(size_t) il];
+            const bool auto_profitable = is_full_attn && ge_lay.bytes_per_slot >= (2ULL << 20) &&
+                                         (ge_lay.n_slots * 100u < (uint32_t) n_expert * 30u);
+            const bool layer_want_la = (lookahead_mode == 1 || lookahead_mode == 2) ||
+                                       (lookahead_mode == 3 && is_full_attn) ||
+                                       (lookahead_mode == -1 && auto_profitable);
+            if (layer_want_la) {
                 static const bool full_gr = []() {
                     const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_FULL_GR");
-                    return e != nullptr && std::strcmp(e, "1") == 0;
+                    if (!e || !e[0]) return true; // hc_ffn GR boosts Qwen4 lookahead precision from 26.5% -> 66.8-70.3%
+                    return std::strcmp(e, "0") != 0;
                 }();
                 ggml_tensor * pred_in = attn_gr.mixed_input;
                 if (full_gr) {
@@ -355,15 +406,21 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 ggml_tensor * pred_logits = llm_build_lora_mm(
                         lctx, ctx0, layer.ffn_gate_inp, pred_in);
                 ggml_build_forward_expand(gf, pred_logits);
+                // Adaptive max_pf hint (passed via ids_row_stride_elems): wider PCIe window on
+                // Full-Attention layers (especially at long context), conservative 1 on fast DeltaNet.
+                const uint32_t adaptive_pf = is_full_attn
+                    ? (n_kv > 32768 ? 3u : 2u)
+                    : 1u;
                 ggml_gpu_expert_step pf_step = {};
-                pf_step.cache            = lctx.gpu_expert_cache.handle;
-                pf_step.layer_idx        = il;
-                pf_step.device           = lctx.gpu_expert_cache.layers[(size_t) il].device;
-                pf_step.n_expert_used    = (uint32_t) n_expert_used;
-                pf_step.n_tokens         = 1u;
-                pf_step.mode             = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
-                pf_step.ids_tensor       = pred_logits;
-                pf_step.route_ready_node = pred_logits;
+                pf_step.cache                = lctx.gpu_expert_cache.handle;
+                pf_step.layer_idx            = il;
+                pf_step.device               = lctx.gpu_expert_cache.layers[(size_t) il].device;
+                pf_step.n_expert_used        = (uint32_t) n_expert_used;
+                pf_step.n_tokens             = 1u;
+                pf_step.ids_row_stride_elems = adaptive_pf;
+                pf_step.mode                 = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
+                pf_step.ids_tensor           = pred_logits;
+                pf_step.route_ready_node     = pred_logits;
                 lctx.gpu_expert_steps.push_back(pf_step);
             }
         }

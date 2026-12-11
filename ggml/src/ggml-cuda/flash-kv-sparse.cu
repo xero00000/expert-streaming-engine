@@ -32,10 +32,181 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+#define ESE_FKV_GRAPH_CONDITIONAL 1
+using fkv_cond_handle_t = cudaGraphConditionalHandle;
+#else
+#define ESE_FKV_GRAPH_CONDITIONAL 0
+using fkv_cond_handle_t = unsigned long long;
+#endif
+
 namespace {
+
+struct fkv_cond_capture {
+    fkv_cond_handle_t handle = 0ULL;
+    void *            graph  = nullptr;
+};
+
+static __device__ __forceinline__ void fkv_set_graph_conditional(fkv_cond_handle_t handle, unsigned int val) {
+#if ESE_FKV_GRAPH_CONDITIONAL
+    if (handle != (cudaGraphConditionalHandle) 0) {
+        cudaGraphSetConditional(handle, val);
+    }
+#else
+    (void) handle;
+    (void) val;
+#endif
+}
+
+static bool fkv_cuda_graph_conditional_enabled() {
+#if ESE_FKV_GRAPH_CONDITIONAL
+    static const bool enabled = []() {
+        const char * dis = std::getenv("ESE_DISABLE_GRAPH_CONDITIONAL");
+        if (dis != nullptr && std::strcmp(dis, "1") == 0) {
+            return false;
+        }
+        int driver_ver = 0;
+        if (cudaDriverGetVersion(&driver_ver) != cudaSuccess || driver_ver < 12040) {
+            return false;
+        }
+        const char * en = std::getenv("ESE_GRAPH_CONDITIONAL");
+        if (en != nullptr) {
+            return std::strcmp(en, "1") == 0;
+        }
+        // Default ON for Hopper/Blackwell (sm_90+); opt-in via ESE_GRAPH_CONDITIONAL=1 on sm_8x
+        // where Ampere sub-graph dispatch (~6-8 us) exceeds flat early-exit gather (~1.5 us).
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+static fkv_cond_capture fkv_try_create_stream_cond_handle(cudaStream_t stream) {
+    fkv_cond_capture out;
+#if ESE_FKV_GRAPH_CONDITIONAL
+    if (!fkv_cuda_graph_conditional_enabled()) {
+        return out;
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t cap_graph = nullptr;
+    const cudaGraphNode_t * deps = nullptr;
+    size_t n_deps = 0;
+#if CUDART_VERSION >= 13000
+    if (cudaStreamGetCaptureInfo(stream, &status, nullptr, &cap_graph, &deps, nullptr, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return out;
+    }
+#else
+    if (cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, &cap_graph, &deps, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return out;
+    }
+#endif
+    if (status != cudaStreamCaptureStatusActive || cap_graph == nullptr) {
+        return out;
+    }
+    cudaGraphConditionalHandle handle = 0ULL;
+    if (cudaGraphConditionalHandleCreate(&handle, cap_graph, 0u, cudaGraphCondAssignDefault) != cudaSuccess || handle == 0ULL) {
+        (void) cudaGetLastError();
+        return out;
+    }
+    out.handle = handle;
+    out.graph  = reinterpret_cast<void *>(cap_graph);
+#else
+    (void) stream;
+#endif
+    return out;
+}
+
+static bool fkv_try_add_conditional_kernel_node(
+        cudaStream_t stream,
+        const fkv_cond_capture & cap,
+        dim3 grid_dim,
+        dim3 block_dim,
+        size_t shared_mem_bytes,
+        void * kernel_fn,
+        void ** kernel_params) {
+#if ESE_FKV_GRAPH_CONDITIONAL
+    if (cap.handle == 0ULL || cap.graph == nullptr) {
+        return false;
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t cap_graph = nullptr;
+    const cudaGraphNode_t * deps = nullptr;
+    size_t n_deps = 0;
+#if CUDART_VERSION >= 13000
+    if (cudaStreamGetCaptureInfo(stream, &status, nullptr, &cap_graph, &deps, nullptr, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#else
+    if (cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, &cap_graph, &deps, &n_deps) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+#endif
+    if (status != cudaStreamCaptureStatusActive || cap_graph == nullptr ||
+        cap_graph != reinterpret_cast<cudaGraph_t>(cap.graph)) {
+        return false;
+    }
+
+    cudaGraphNodeParams np = {};
+    np.type               = cudaGraphNodeTypeConditional;
+    np.conditional.handle = cap.handle;
+    np.conditional.type   = cudaGraphCondTypeIf;
+    np.conditional.size   = 1;
+
+    cudaGraphNode_t cond_node = nullptr;
+#if CUDART_VERSION >= 13000
+    cudaError_t err = cudaGraphAddNode(&cond_node, cap_graph, deps, nullptr, n_deps, &np);
+#else
+    cudaError_t err = cudaGraphAddNode(&cond_node, cap_graph, deps, n_deps, &np);
+#endif
+    if (err != cudaSuccess || cond_node == nullptr ||
+        np.conditional.phGraph_out == nullptr || np.conditional.phGraph_out[0] == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    cudaGraph_t body_graph = np.conditional.phGraph_out[0];
+    cudaKernelNodeParams kp = {};
+    kp.func           = kernel_fn;
+    kp.gridDim        = grid_dim;
+    kp.blockDim       = block_dim;
+    kp.sharedMemBytes = (unsigned int) shared_mem_bytes;
+    kp.kernelParams   = kernel_params;
+    kp.extra          = nullptr;
+
+    cudaGraphNode_t k_node = nullptr;
+    err = cudaGraphAddKernelNode(&k_node, body_graph, nullptr, 0, &kp);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+#if CUDART_VERSION >= 13000
+    err = cudaStreamUpdateCaptureDependencies(stream, &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies);
+#else
+    err = cudaStreamUpdateCaptureDependencies(stream, &cond_node, 1, cudaStreamSetCaptureDependencies);
+#endif
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) stream; (void) cap; (void) grid_dim; (void) block_dim;
+    (void) shared_mem_bytes; (void) kernel_fn; (void) kernel_params;
+    return false;
+#endif
+}
 
 constexpr uint32_t k_desc_blk          = 64u;   // 64 dims per Q8 mid/span descriptor scale block
 constexpr uint32_t k_desc_blk_i32      = k_desc_blk / 4u; // 16 int32s per 64-dim block
@@ -101,6 +272,7 @@ struct flash_kv_sparse_pass_arg {
     uint32_t open_slot_row;
     uint32_t compact_store;
     uint32_t force_cold;
+    uint32_t invalidate_from_page; // 0xffffffffu = none; >= mid_end = warm tail sync only; < mid_end = cold
     uint32_t is_seed;         // 1 during final-prefill D2D seed (cold fill, don't count decode stats)
     uint32_t n_commit_rows;   // 1 for single-token decode; 2..8 for batched speculative verification
     float    sticky_frac;     // span-normalized hysteresis for resident non-peak pages (default 0.25)
@@ -152,8 +324,9 @@ struct flash_kv_sparse_gpu_layer {
     // Stats: [0]=steps, [1]=pages_possible, [2]=pages_selected, [3]=cache_hits, [4]=cache_misses
     unsigned long long * d_stats   = nullptr; // [5]
 
-    // Host-side pending invalidation flag (consumed on next upload_pass_args)
-    bool host_force_cold = true;
+    // Host-side pending invalidation state (consumed on next upload_pass_args)
+    bool     host_force_cold           = true;
+    uint32_t host_invalidate_from_page = 0xffffffffu;
 };
 
 struct flash_kv_sparse_dev_scratch {
@@ -740,7 +913,9 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
             d_agg_minmax[1] = float_to_ordered(-INFINITY);
         }
         if (d_cut_info != nullptr) {
-            bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized == 0);
+            const uint32_t mid_end_c = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : arg.sink_pages;
+            const bool deep_inv = (arg.invalidate_from_page != 0xffffffffu && arg.invalidate_from_page < mid_end_c);
+            bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized == 0);
             if (!cold && arg.sink_pages > 0u && d_slot_to_page[0] != 0) {
                 cold = true;
             }
@@ -1454,7 +1629,8 @@ static __device__ __forceinline__ void flash_kv_sparse_finish_lru_block(
         int32_t * __restrict__ d_cache_initialized,
         unsigned long long * __restrict__ d_stats,
         uint32_t page_tokens,
-        uint32_t n_pages) {
+        uint32_t n_pages,
+        fkv_cond_handle_t cond_handle) {
     const uint32_t total_pages     = arg.total_pages;
     const uint32_t sink_pages      = arg.sink_pages;
     const uint32_t recent_pages    = arg.recent_pages;
@@ -1543,6 +1719,7 @@ static __device__ __forceinline__ void flash_kv_sparse_finish_lru_block(
         if (threadIdx.x == 0) {
             *d_cache_initialized = 1;
             *d_n_misses = (int32_t) tot_miss;
+            fkv_set_graph_conditional(cond_handle, tot_miss > 0u ? 1u : 0u);
             if (arg.is_seed == 0u) {
                 d_stats[0] += 1ULL;
                 d_stats[1] += (unsigned long long) total_pages;
@@ -1606,142 +1783,125 @@ static __device__ __forceinline__ void flash_kv_sparse_finish_lru_block(
     __syncthreads();
 
     const uint32_t n_miss_wanted = s_n_miss;
-    if (n_miss_wanted == 0u) {
-        for (uint32_t i = threadIdx.x; i < picked; i += blockDim.x) {
-            const int32_t p = d_wanted_pages[i];
-            if (p >= 0 && p < (int32_t) n_pages) {
-                d_wanted_flags[p] = 0u;
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            *d_n_misses = 0;
-            d_stats[0] += 1ULL;
-            d_stats[1] += (unsigned long long) total_pages;
-            d_stats[2] += (unsigned long long) eff_budget;
-            d_stats[3] += (unsigned long long) s_hits;
-            d_stats[4] += 0ULL;
-        }
-        return;
-    }
-
-    const uint32_t n_pool_mid = open_slot > mid_slot_begin ? (open_slot - mid_slot_begin) : 0u;
-    if (n_miss_wanted >= 4u && use_sh_pool && n_pool_mid > 0u && n_pool_mid <= k_block_threads) {
-        // Parallel 256-thread bitonic True-LRU selection: finds ALL n_miss_wanted victims in O(log^2 P)
-        // (~1.5 us regardless of whether 4 or 128 pages missed on a topic switch, bit-identical order!).
-        const uint32_t tid = threadIdx.x;
-        uint64_t key = UINT64_MAX;
-        if (tid < n_pool_mid) {
-            const uint32_t s  = mid_slot_begin + tid;
-            const uint32_t lu = s_slot_lu[s];
-            if (lu < step) {
-                key = ((uint64_t) lu << 16) | (uint64_t) s;
-            }
-        }
-        s_bitonic_key[tid] = key;
-        __syncthreads();
-
-        for (uint32_t k = 2u; k <= k_block_threads; k <<= 1) {
-            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
-                const uint32_t ixj = tid ^ j;
-                if (ixj > tid) {
-                    const uint64_t a = s_bitonic_key[tid];
-                    const uint64_t b = s_bitonic_key[ixj];
-                    const bool asc = ((tid & k) == 0u);
-                    if (asc ? (a > b) : (a < b)) {
-                        s_bitonic_key[tid] = b;
-                        s_bitonic_key[ixj] = a;
-                    }
-                }
-                __syncthreads();
-            }
-        }
-
-        const uint32_t max_emit = n_miss_wanted < n_pool_mid ? n_miss_wanted : n_pool_mid;
-        if (tid < max_emit) {
-            const uint64_t kv = s_bitonic_key[tid];
-            if (kv != UINT64_MAX) {
-                const int32_t vs    = (int32_t) (kv & 0xffffu);
-                const int32_t old_p = d_slot_to_page[vs];
-                if (old_p >= 0 && old_p < (int32_t) n_pages && d_page_to_slot[old_p] == vs) {
-                    d_page_to_slot[old_p] = -1;
+    if (n_miss_wanted > 0u) {
+        const uint32_t n_pool_mid = open_slot > mid_slot_begin ? (open_slot - mid_slot_begin) : 0u;
+        if (n_miss_wanted >= 4u && use_sh_pool && n_pool_mid > 0u && n_pool_mid <= k_block_threads) {
+            // Parallel 256-thread bitonic True-LRU selection: finds ALL n_miss_wanted victims in O(log^2 P)
+            // (~1.5 us regardless of whether 4 or 128 pages missed on a topic switch, bit-identical order!).
+            const uint32_t tid = threadIdx.x;
+            uint64_t key = UINT64_MAX;
+            if (tid < n_pool_mid) {
+                const uint32_t s  = mid_slot_begin + tid;
+                const uint32_t lu = s_slot_lu[s];
+                if (lu < step) {
+                    key = ((uint64_t) lu << 16) | (uint64_t) s;
                 }
             }
-        }
-        __syncthreads();
-
-        if (tid < max_emit) {
-            const uint64_t kv = s_bitonic_key[tid];
-            if (kv != UINT64_MAX) {
-                const int32_t vs = (int32_t) (kv & 0xffffu);
-                const int32_t p  = s_miss_pages[tid];
-                d_slot_to_page[vs]    = p;
-                d_page_to_slot[p]     = vs;
-                d_slot_last_used[vs]  = step;
-                d_miss_src_page[tid]  = p;
-                d_miss_dst_slot[tid]  = vs;
-                d_miss_n_rows[tid]    = (int32_t) page_tokens;
-                atomicAdd(&s_emitted_misses, 1);
-            }
-        }
-        __syncthreads();
-    } else {
-        for (uint32_t m = 0u; m < n_miss_wanted; ++m) {
-            uint32_t best_lu = 0xffffffffu;
-            int32_t  best_s  = -1;
-            for (uint32_t s = mid_slot_begin + threadIdx.x; s < open_slot; s += blockDim.x) {
-                const uint32_t lu = use_sh_pool ? s_slot_lu[s] : d_slot_last_used[s];
-                if (lu < step && (lu < best_lu || (lu == best_lu && (best_s < 0 || (int32_t) s < best_s)))) {
-                    best_lu = lu;
-                    best_s  = (int32_t) s;
-                }
-            }
-            #pragma unroll
-            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                const uint32_t olu = __shfl_down_sync(0xffffffffu, best_lu, offset);
-                const int32_t  os  = __shfl_down_sync(0xffffffffu, best_s,  offset);
-                if (os >= 0 && (best_s < 0 || olu < best_lu || (olu == best_lu && os < best_s))) {
-                    best_lu = olu;
-                    best_s  = os;
-                }
-            }
-            if (lane == 0u) {
-                s_wlru[warp_id]  = best_lu;
-                s_wslot[warp_id] = best_s;
-            }
+            s_bitonic_key[tid] = key;
             __syncthreads();
 
-            if (threadIdx.x == 0) {
-                uint32_t glu = 0xffffffffu;
-                int32_t  vs  = -1;
-                #pragma unroll
-                for (uint32_t w = 0; w < k_warps_per_blk; ++w) {
-                    const int32_t  ws  = s_wslot[w];
-                    const uint32_t wlu = s_wlru[w];
-                    if (ws >= 0 && (vs < 0 || wlu < glu || (wlu == glu && ws < vs))) {
-                        glu = wlu;
-                        vs  = ws;
+            for (uint32_t k = 2u; k <= k_block_threads; k <<= 1) {
+                for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                    const uint32_t ixj = tid ^ j;
+                    if (ixj > tid) {
+                        const uint64_t a = s_bitonic_key[tid];
+                        const uint64_t b = s_bitonic_key[ixj];
+                        const bool asc = ((tid & k) == 0u);
+                        if (asc ? (a > b) : (a < b)) {
+                            s_bitonic_key[tid] = b;
+                            s_bitonic_key[ixj] = a;
+                        }
                     }
+                    __syncthreads();
                 }
-                if (vs >= 0) {
-                    const int32_t p     = use_sh_pool ? s_miss_pages[m] : d_miss_src_page[m];
+            }
+
+            const uint32_t max_emit = n_miss_wanted < n_pool_mid ? n_miss_wanted : n_pool_mid;
+            if (tid < max_emit) {
+                const uint64_t kv = s_bitonic_key[tid];
+                if (kv != UINT64_MAX) {
+                    const int32_t vs    = (int32_t) (kv & 0xffffu);
                     const int32_t old_p = d_slot_to_page[vs];
                     if (old_p >= 0 && old_p < (int32_t) n_pages && d_page_to_slot[old_p] == vs) {
                         d_page_to_slot[old_p] = -1;
                     }
-                    d_slot_to_page[vs]   = p;
-                    d_page_to_slot[p]    = vs;
-                    d_slot_last_used[vs] = step;
-                    if (use_sh_pool) {
-                        s_slot_lu[vs] = step;
-                    }
-                    const int32_t out_idx    = s_emitted_misses++;
-                    d_miss_src_page[out_idx] = p;
-                    d_miss_dst_slot[out_idx] = vs;
-                    d_miss_n_rows[out_idx]   = (int32_t) page_tokens;
                 }
             }
             __syncthreads();
+
+            if (tid < max_emit) {
+                const uint64_t kv = s_bitonic_key[tid];
+                if (kv != UINT64_MAX) {
+                    const int32_t vs = (int32_t) (kv & 0xffffu);
+                    const int32_t p  = s_miss_pages[tid];
+                    d_slot_to_page[vs]    = p;
+                    d_page_to_slot[p]     = vs;
+                    d_slot_last_used[vs]  = step;
+                    d_miss_src_page[tid]  = p;
+                    d_miss_dst_slot[tid]  = vs;
+                    d_miss_n_rows[tid]    = (int32_t) page_tokens;
+                    atomicAdd(&s_emitted_misses, 1);
+                }
+            }
+            __syncthreads();
+        } else {
+            for (uint32_t m = 0u; m < n_miss_wanted; ++m) {
+                uint32_t best_lu = 0xffffffffu;
+                int32_t  best_s  = -1;
+                for (uint32_t s = mid_slot_begin + threadIdx.x; s < open_slot; s += blockDim.x) {
+                    const uint32_t lu = use_sh_pool ? s_slot_lu[s] : d_slot_last_used[s];
+                    if (lu < step && (lu < best_lu || (lu == best_lu && (best_s < 0 || (int32_t) s < best_s)))) {
+                        best_lu = lu;
+                        best_s  = (int32_t) s;
+                    }
+                }
+                #pragma unroll
+                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                    const uint32_t olu = __shfl_down_sync(0xffffffffu, best_lu, offset);
+                    const int32_t  os  = __shfl_down_sync(0xffffffffu, best_s,  offset);
+                    if (os >= 0 && (best_s < 0 || olu < best_lu || (olu == best_lu && os < best_s))) {
+                        best_lu = olu;
+                        best_s  = os;
+                    }
+                }
+                if (lane == 0u) {
+                    s_wlru[warp_id]  = best_lu;
+                    s_wslot[warp_id] = best_s;
+                }
+                __syncthreads();
+
+                if (threadIdx.x == 0) {
+                    uint32_t glu = 0xffffffffu;
+                    int32_t  vs  = -1;
+                    #pragma unroll
+                    for (uint32_t w = 0; w < k_warps_per_blk; ++w) {
+                        const int32_t  ws  = s_wslot[w];
+                        const uint32_t wlu = s_wlru[w];
+                        if (ws >= 0 && (vs < 0 || wlu < glu || (wlu == glu && ws < vs))) {
+                            glu = wlu;
+                            vs  = ws;
+                        }
+                    }
+                    if (vs >= 0) {
+                        const int32_t p     = use_sh_pool ? s_miss_pages[m] : d_miss_src_page[m];
+                        const int32_t old_p = d_slot_to_page[vs];
+                        if (old_p >= 0 && old_p < (int32_t) n_pages && d_page_to_slot[old_p] == vs) {
+                            d_page_to_slot[old_p] = -1;
+                        }
+                        d_slot_to_page[vs]   = p;
+                        d_page_to_slot[p]    = vs;
+                        d_slot_last_used[vs] = step;
+                        if (use_sh_pool) {
+                            s_slot_lu[vs] = step;
+                        }
+                        const int32_t out_idx    = s_emitted_misses++;
+                        d_miss_src_page[out_idx] = p;
+                        d_miss_dst_slot[out_idx] = vs;
+                        d_miss_n_rows[out_idx]   = (int32_t) page_tokens;
+                    }
+                }
+                __syncthreads();
+            }
         }
     }
 
@@ -1753,9 +1913,44 @@ static __device__ __forceinline__ void flash_kv_sparse_finish_lru_block(
     }
     __syncthreads();
 
+    // Surgical warm-tail sync after speculative rollback (arg.invalidate_from_page >= mid_end):
+    // refreshes only affected recent-ring and open-slot pages while keeping all historical
+    // middle-pool VRAM pages 100% resident!
+    if (arg.invalidate_from_page != 0xffffffffu && threadIdx.x == 0) {
+        const uint32_t tail_p_begin = arg.invalidate_from_page;
+        const uint32_t n_recent = (recent_ring_cap > 0u && total_pages > mid_end + 1u)
+            ? min(recent_ring_cap, (total_pages - 1u) - mid_end) : 0u;
+        for (uint32_t r = 0u; r < n_recent; ++r) {
+            const uint32_t p        = mid_end + r;
+            const uint32_t dst_slot = sink_pages + (p % recent_ring_cap);
+            if (d_slot_to_page[dst_slot] != (int32_t) p || p >= tail_p_begin) {
+                const int32_t old_p = d_slot_to_page[dst_slot];
+                if (old_p >= 0 && old_p < (int32_t) n_pages && d_page_to_slot[old_p] == (int32_t) dst_slot) {
+                    d_page_to_slot[old_p] = -1;
+                }
+                d_slot_to_page[dst_slot]   = (int32_t) p;
+                d_page_to_slot[p]          = (int32_t) dst_slot;
+                d_slot_last_used[dst_slot] = step;
+                if (s_emitted_misses < (int32_t) top_k_pages) {
+                    const int32_t out_idx    = s_emitted_misses++;
+                    d_miss_src_page[out_idx] = (int32_t) p;
+                    d_miss_dst_slot[out_idx] = (int32_t) dst_slot;
+                    d_miss_n_rows[out_idx]   = (int32_t) page_tokens;
+                }
+            }
+        }
+        if (total_pages > 0u && arg.open_slot_row > 0u && s_emitted_misses < (int32_t) top_k_pages) {
+            const int32_t out_idx    = s_emitted_misses++;
+            d_miss_src_page[out_idx] = (int32_t) (total_pages - 1u);
+            d_miss_dst_slot[out_idx] = (int32_t) open_slot;
+            d_miss_n_rows[out_idx]   = (int32_t) arg.open_slot_row;
+        }
+    }
+
     if (threadIdx.x == 0) {
         const int32_t n_misses = s_emitted_misses;
         *d_n_misses = n_misses;
+        fkv_set_graph_conditional(cond_handle, n_misses > 0 ? 1u : 0u);
         d_stats[0] += 1ULL;
         d_stats[1] += (unsigned long long) total_pages;
         d_stats[2] += (unsigned long long) eff_budget;
@@ -1926,7 +2121,8 @@ __global__ void flash_kv_sparse_select_super_kernel(
         s_hist[b] = 0u;
     }
     if (threadIdx.x == 0u) {
-        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized == 0);
+        const bool deep_inv = (arg.invalidate_from_page != 0xffffffffu && arg.invalidate_from_page < mid_end);
+        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized == 0);
         if (!cold && sink_pages > 0u && d_slot_to_page[0] != 0) {
             cold = true;
         }
@@ -2171,7 +2367,8 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
         uint32_t score_stride_flat,
         uint32_t score_stride_cand,
         uint32_t n_pages,
-        uint32_t n_head_q) {
+        uint32_t n_head_q,
+        fkv_cond_handle_t cond_handle) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
     const uint32_t total_pages    = arg.total_pages;
     const uint32_t sink_pages     = arg.sink_pages;
@@ -2216,7 +2413,8 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
     }
 
     if (threadIdx.x == 0) {
-        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized == 0);
+        const bool deep_inv = (arg.invalidate_from_page != 0xffffffffu && arg.invalidate_from_page < mid_end);
+        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized == 0);
         if (!cold && sink_pages > 0u && d_slot_to_page[0] != 0) {
             cold = true;
         }
@@ -2638,7 +2836,7 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
             d_slot_to_page, d_page_to_slot, d_slot_last_used,
             d_miss_src_page, d_miss_dst_slot, d_miss_n_rows,
             d_n_misses, d_cache_initialized, d_stats,
-            page_tokens, n_pages);
+            page_tokens, n_pages, cond_handle);
 }
 
 // -----------------------------------------------------------------------------
@@ -2973,7 +3171,8 @@ __global__ void flash_kv_sparse_mb_lru_kernel(
         uint32_t * __restrict__ d_step_counter,
         unsigned long long * __restrict__ d_stats,
         uint32_t page_tokens,
-        uint32_t n_pages) {
+        uint32_t n_pages,
+        fkv_cond_handle_t cond_handle) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
     const uint32_t total_pages = arg.total_pages;
     const uint32_t sink_pages  = arg.sink_pages;
@@ -3144,7 +3343,7 @@ __global__ void flash_kv_sparse_mb_lru_kernel(
             d_slot_to_page, d_page_to_slot, d_slot_last_used,
             d_miss_src_page, d_miss_dst_slot, d_miss_n_rows,
             d_n_misses, d_cache_initialized, d_stats,
-            page_tokens, n_pages);
+            page_tokens, n_pages, cond_handle);
 }
 
 static void launch_resolve_cache(
@@ -3152,7 +3351,8 @@ static void launch_resolve_cache(
         flash_kv_sparse_gpu_layer & ly,
         flash_kv_sparse_dev_scratch & ds,
         cudaStream_t stream,
-        bool use_cand = false) {
+        bool use_cand = false,
+        fkv_cond_handle_t cond_handle = 0ULL) {
     if (!use_cand && ds.d_agg != nullptr && ly.desc.n_pages > k_mb_page_threshold) {
         flash_kv_sparse_mb_agg_kernel<<<k_mb_blocks, k_block_threads, 0, stream>>>(
                 d_arg, ds.d_scores, ds.d_head_max, ds.d_head_sum,
@@ -3172,7 +3372,7 @@ static void launch_resolve_cache(
                 ly.d_slot_to_page, ly.d_page_to_slot, ly.d_slot_last_used,
                 ly.d_miss_src_page, ly.d_miss_dst_slot, ly.d_miss_n_rows,
                 ly.d_n_misses, ly.d_cache_initialized, ly.d_step_counter, ly.d_stats,
-                ly.desc.page_tokens, ly.desc.n_pages);
+                ly.desc.page_tokens, ly.desc.n_pages, cond_handle);
     } else {
         const uint32_t cand_stride = std::min<uint32_t>(k_super_max_cand, ds.max_n_pages);
         const bool pre_agg = use_cand && (ds.d_agg != nullptr) && (ds.d_agg_minmax != nullptr);
@@ -3201,7 +3401,8 @@ static void launch_resolve_cache(
                 ds.max_n_pages,
                 cand_stride,
                 ly.desc.n_pages,
-                ly.desc.n_head_q);
+                ly.desc.n_head_q,
+                cond_handle);
     }
 }
 
@@ -3210,7 +3411,8 @@ static void launch_score_and_resolve(
         const float * q_cur,
         flash_kv_sparse_gpu_layer & ly,
         flash_kv_sparse_dev_scratch & ds,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        fkv_cond_handle_t cond_handle = 0ULL) {
     if (ly.d_super_k_mid_q8 != nullptr && ds.d_cand_pages != nullptr && ds.d_n_cand != nullptr &&
         ds.d_agg != nullptr && ds.d_agg_minmax != nullptr) {
         // 2-Level Hierarchical Super-Page Pipeline (32-SM parallel agg, CUDA Graph safe, 0 host syncs):
@@ -3235,10 +3437,10 @@ static void launch_score_and_resolve(
         flash_kv_sparse_mb_agg_fast_kernel<<<k_agg_fast_blocks, k_block_threads, 0, stream>>>(
                 d_arg, ds.d_scores, ds.d_head_max, ds.d_head_sum, ds.d_n_cand,
                 ds.d_agg, ds.d_agg_minmax, ds.max_n_pages, cand_stride, 0u, ly.desc.n_head_q);
-        launch_resolve_cache(d_arg, ly, ds, stream, /*use_cand=*/true);
+        launch_resolve_cache(d_arg, ly, ds, stream, /*use_cand=*/true, cond_handle);
     } else {
         launch_score_pages_gqa(d_arg, q_cur, ly, ds, stream, /*use_cand=*/false);
-        launch_resolve_cache(d_arg, ly, ds, stream, /*use_cand=*/false);
+        launch_resolve_cache(d_arg, ly, ds, stream, /*use_cand=*/false, cond_handle);
     }
 }
 
@@ -3637,7 +3839,8 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_clear(struct ggml_cuda_flash_kv
         CUDA_CHECK(cudaMemset(ly.d_open_page_id, 0xff, sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(ly.d_slot_to_page, 0xff, ly.desc.top_k_pages * sizeof(int32_t)));
         CUDA_CHECK(cudaMemset(ly.d_page_to_slot, 0xff, ly.desc.n_pages * sizeof(int32_t)));
-        ly.host_force_cold = true;
+        ly.host_force_cold           = true;
+        ly.host_invalidate_from_page = 0xffffffffu;
     }
     (void) cudaSetDevice(prev_dev);
 }
@@ -3646,12 +3849,23 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_invalidate_vram(
         struct ggml_cuda_flash_kv_sparse_cache * cache,
         int32_t layer_idx) {
     if (!cache) return;
-    if (layer_idx < 0) {
+    if (layer_idx <= -2) {
+        // Encoded surgical tail invalidation from row_begin = -(layer_idx + 2).
+        const uint32_t row_begin = (uint32_t) (-(int64_t) layer_idx - 2);
         for (auto & ly : cache->layers) {
-            ly.host_force_cold = true;
+            const uint32_t p_begin = ly.desc.page_tokens > 0u ? (row_begin / ly.desc.page_tokens) : 0u;
+            if (p_begin < ly.host_invalidate_from_page) {
+                ly.host_invalidate_from_page = p_begin;
+            }
+        }
+    } else if (layer_idx < 0) {
+        for (auto & ly : cache->layers) {
+            ly.host_force_cold           = true;
+            ly.host_invalidate_from_page = 0xffffffffu;
         }
     } else if (auto * ly = find_layer(cache, layer_idx)) {
-        ly->host_force_cold = true;
+        ly->host_force_cold           = true;
+        ly->host_invalidate_from_page = 0xffffffffu;
     }
 }
 
@@ -3714,7 +3928,8 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
     }
     CUDA_CHECK(cudaMemset(ly->d_open_page_id, 0xff, sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(ly->d_cache_initialized, 0, sizeof(int32_t)));
-    ly->host_force_cold = true;
+    ly->host_force_cold           = true;
+    ly->host_invalidate_from_page = 0xffffffffu;
     (void) cudaSetDevice(prev_dev);
 }
 
@@ -3802,12 +4017,14 @@ void ggml_cuda_flash_kv_sparse_upload_pass_args(
         arg.select_k_pages = sel_k;
         arg.open_slot_row  = st.gpu_sparse_write_row % ly->desc.page_tokens;
         arg.compact_store  = st.gpu_sparse_compact_store;
-        arg.force_cold     = ly->host_force_cold ? 1u : 0u;
-        arg.is_seed        = 0u;
-        arg.n_commit_rows  = st.gpu_sparse_n_tokens > 0u ? st.gpu_sparse_n_tokens : 1u;
-        arg.sticky_frac    = sticky_frac;
-        arg.peak_frac      = peak_frac;
-        ly->host_force_cold = false;
+        arg.force_cold           = ly->host_force_cold ? 1u : 0u;
+        arg.invalidate_from_page = ly->host_force_cold ? 0xffffffffu : ly->host_invalidate_from_page;
+        arg.is_seed              = 0u;
+        arg.n_commit_rows        = st.gpu_sparse_n_tokens > 0u ? st.gpu_sparse_n_tokens : 1u;
+        arg.sticky_frac          = sticky_frac;
+        arg.peak_frac            = peak_frac;
+        ly->host_force_cold           = false;
+        ly->host_invalidate_from_page = 0xffffffffu;
 
         ds.h_pass_args[(size_t) ly->local_idx] = arg;
         any_updated = true;
@@ -3887,7 +4104,8 @@ void ggml_cuda_flash_kv_sparse_update_desc_prefill(
                     ly->desc.head_dim_k, ly->d_pad, ly->n_blks);
         }
     }
-    ly->host_force_cold = true;
+    ly->host_force_cold           = true;
+    ly->host_invalidate_from_page = 0xffffffffu;
 }
 
 void ggml_cuda_flash_kv_sparse_prefill_seed(
@@ -3917,8 +4135,9 @@ void ggml_cuda_flash_kv_sparse_prefill_seed(
     arg.select_k_pages = sel_k;
     arg.open_slot_row  = end_row % ptoks;
     arg.compact_store  = (arg.top_k_pages - 1u) * ptoks + arg.open_slot_row;
-    arg.force_cold     = 1u;
-    arg.is_seed        = 1u;
+    arg.force_cold           = 1u;
+    arg.invalidate_from_page = 0xffffffffu;
+    arg.is_seed              = 1u;
     arg.sticky_frac    = 0.0f;
     arg.peak_frac      = 0.0f;
 
@@ -3952,7 +4171,8 @@ void ggml_cuda_flash_kv_sparse_prefill_seed(
             ly->d_n_misses,
             ly->desc.page_tokens);
 
-    ly->host_force_cold = false;
+    ly->host_force_cold           = false;
+    ly->host_invalidate_from_page = 0xffffffffu;
 }
 
 void ggml_cuda_flash_kv_sparse_decode_prepare(
@@ -4010,20 +4230,57 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
             ly->d_pad,
             ly->n_blks);
 
-    launch_score_and_resolve(d_arg, static_cast<const float *>(step.sparse_q_node->data), *ly, ds, stream);
+    const fkv_cond_capture cond_cap = fkv_try_create_stream_cond_handle(stream);
+    launch_score_and_resolve(
+            d_arg, static_cast<const float *>(step.sparse_q_node->data), *ly, ds, stream, cond_cap.handle);
+
+    const char * src_k      = static_cast<const char *>(ly->dev_host_k);
+    char *       dst_k      = static_cast<char *>(ly->desc.vram_k);
+    size_t       k_rb       = ly->desc.k_row_bytes;
+    const char * src_v      = static_cast<const char *>(ly->dev_host_v);
+    char *       dst_v      = static_cast<char *>(ly->desc.vram_v);
+    size_t       v_rb       = ly->desc.v_row_bytes;
+    const int32_t * p_src   = ly->d_miss_src_page;
+    const int32_t * p_dst   = ly->d_miss_dst_slot;
+    const int32_t * p_rows  = ly->d_miss_n_rows;
+    const int32_t * p_nmiss = ly->d_n_misses;
+    uint32_t        ptok    = ly->desc.page_tokens;
+
+    if (cond_cap.handle != 0ULL && cond_cap.graph != nullptr) {
+        void * kargs[] = {
+            (void *) &src_k,
+            (void *) &dst_k,
+            (void *) &k_rb,
+            (void *) &src_v,
+            (void *) &dst_v,
+            (void *) &v_rb,
+            (void *) &p_src,
+            (void *) &p_dst,
+            (void *) &p_rows,
+            (void *) &p_nmiss,
+            (void *) &ptok,
+        };
+        if (fkv_try_add_conditional_kernel_node(
+                stream, cond_cap,
+                dim3(k_gather_blocks), dim3(k_block_threads), 0,
+                reinterpret_cast<void *>(&flash_kv_sparse_gather_misses_uva_kernel),
+                kargs)) {
+            return;
+        }
+    }
 
     flash_kv_sparse_gather_misses_uva_kernel<<<k_gather_blocks, k_block_threads, 0, stream>>>(
-            static_cast<const char *>(ly->dev_host_k),
-            static_cast<char *>(ly->desc.vram_k),
-            ly->desc.k_row_bytes,
-            static_cast<const char *>(ly->dev_host_v),
-            static_cast<char *>(ly->desc.vram_v),
-            ly->desc.v_row_bytes,
-            ly->d_miss_src_page,
-            ly->d_miss_dst_slot,
-            ly->d_miss_n_rows,
-            ly->d_n_misses,
-            ly->desc.page_tokens);
+            src_k,
+            dst_k,
+            k_rb,
+            src_v,
+            dst_v,
+            v_rb,
+            p_src,
+            p_dst,
+            p_rows,
+            p_nmiss,
+            ptok);
 }
 
 void ggml_cuda_flash_kv_sparse_decode_post_fa(

@@ -9896,6 +9896,18 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                                     k_max_spans);
                             fk_step->host_k = hk;
                             fk_step->host_v = hv;
+                            if (n_k_spans > 0 &&
+                                fk->sparse_k_spans[n_k_spans - 1].dst_off == SIZE_MAX &&
+                                fk->sparse_k_spans[n_k_spans - 1].nbytes == 0) {
+                                fk_step->write_k_off = fk->sparse_k_spans[n_k_spans - 1].src_off;
+                                --n_k_spans;
+                            }
+                            if (n_v_spans > 0 &&
+                                fk->sparse_v_spans[n_v_spans - 1].dst_off == SIZE_MAX &&
+                                fk->sparse_v_spans[n_v_spans - 1].nbytes == 0) {
+                                fk_step->write_v_off = fk->sparse_v_spans[n_v_spans - 1].src_off;
+                                --n_v_spans;
+                            }
 
                             ggml_cuda_flash_kv_enqueue_h2d_sparse(
                                     copy_stream, *fk_step,

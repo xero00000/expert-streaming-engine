@@ -57,6 +57,7 @@ static ggml_tensor turbo_f16_staging_tensor(const ggml_tensor * src, half * data
 }
 
 static void ggml_cuda_flash_attn_ext_turbo(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     GGML_ASSERT(is_turbo_kv_type(K->type) || is_turbo_kv_type(V->type));
@@ -68,26 +69,66 @@ static void ggml_cuda_flash_attn_ext_turbo(ggml_backend_cuda_context & ctx, ggml
     GGML_ASSERT(!std::getenv("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN") &&
         "requested native Turbo Flash Attention path is unavailable for this shape");
 
-    ggml_cuda_pool_alloc<half> k_data(ctx.pool());
-    ggml_cuda_pool_alloc<half> v_data(ctx.pool());
+    static const bool disable_rot_fast = []() {
+        const char * e = std::getenv("ESE_TURBO_KV_NO_MMA");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+
+    // Fast rotated-domain prefill path: skip 100% of K/V inverse Gaussian/FWHT rotations by
+    // rotating Q once (O(n_q)) + raw-unpacking K/V to rotated F16 + running ggml's Tensor-Core
+    // fattn-mma-f16 + inverse-rotating O once in-place! Valid whenever Q/dst are F32 and
+    // aligned to the 128-dim Turbo block width.
+    const bool use_rot_fast = !disable_rot_fast &&
+        Q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        (Q->ne[0] % 128) == 0 &&
+        (!is_turbo_kv_type(K->type) || K->ne[0] == Q->ne[0]) &&
+        (!is_turbo_kv_type(V->type) || V->ne[0] == Q->ne[0]);
+
+    ggml_cuda_pool_alloc<float> q_rot_data(ctx.pool());
+    ggml_cuda_pool_alloc<half>  k_data(ctx.pool());
+    ggml_cuda_pool_alloc<half>  v_data(ctx.pool());
+    ggml_tensor local_Q = *Q;
     ggml_tensor local_K = *K;
     ggml_tensor local_V = *V;
 
+    if (use_rot_fast && is_turbo_kv_type(K->type)) {
+        q_rot_data.alloc(ggml_nelements(Q));
+        ggml_cuda_turbo_kv_rotate_f32(ctx, Q, q_rot_data.get(), K->type, /*inverse=*/false);
+        local_Q.data  = q_rot_data.get();
+        local_Q.nb[0] = sizeof(float);
+        local_Q.nb[1] = local_Q.nb[0] * local_Q.ne[0];
+        local_Q.nb[2] = local_Q.nb[1] * local_Q.ne[1];
+        local_Q.nb[3] = local_Q.nb[2] * local_Q.ne[2];
+    }
+
     if (is_turbo_kv_type(K->type)) {
         k_data.alloc(ggml_nelements(K));
-        ggml_cuda_turbo_kv_dequantize_f16(ctx, K, k_data.get());
+        if (use_rot_fast) {
+            ggml_cuda_turbo_kv_unpack_rotated_f16(ctx, K, k_data.get());
+        } else {
+            ggml_cuda_turbo_kv_dequantize_f16(ctx, K, k_data.get());
+        }
         local_K = turbo_f16_staging_tensor(K, k_data.get());
     }
     if (is_turbo_kv_type(V->type)) {
         v_data.alloc(ggml_nelements(V));
-        ggml_cuda_turbo_kv_dequantize_f16(ctx, V, v_data.get());
+        if (use_rot_fast) {
+            ggml_cuda_turbo_kv_unpack_rotated_f16(ctx, V, v_data.get());
+        } else {
+            ggml_cuda_turbo_kv_dequantize_f16(ctx, V, v_data.get());
+        }
         local_V = turbo_f16_staging_tensor(V, v_data.get());
     }
 
     ggml_tensor local_dst = *dst;
+    local_dst.src[0] = &local_Q;
     local_dst.src[1] = &local_K;
     local_dst.src[2] = &local_V;
     ggml_cuda_flash_attn_ext(ctx, &local_dst);
+
+    if (use_rot_fast && is_turbo_kv_type(V->type)) {
+        ggml_cuda_turbo_kv_rotate_f32(ctx, dst, static_cast<float *>(dst->data), V->type, /*inverse=*/true);
+    }
 }
 
 // Pascal has no other kernel for head size 512 (the Gemma-4 global layers), in prefill or decode.

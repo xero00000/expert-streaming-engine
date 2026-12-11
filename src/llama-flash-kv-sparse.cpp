@@ -58,13 +58,25 @@ static void update_f16_minmax_avx2(
     }
 }
 
+__attribute__((always_inline, target("avx2,fma,f16c")))
+static inline float hsum8_avx2(__m256 v) {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum4 = _mm_add_ps(lo, hi);
+    sum4 = _mm_hadd_ps(sum4, sum4);
+    sum4 = _mm_hadd_ps(sum4, sum4);
+    return _mm_cvtss_f32(sum4);
+}
+
 __attribute__((target("avx2,fma,f16c")))
-static void score_pages_avx2(
+static void score_pages_avx2_range(
         const ggml_fp16_t * k_min_all,
         const ggml_fp16_t * k_max_all,
         const uint8_t * page_valid,
         size_t page_elems,
         uint32_t mid_begin,
+        uint32_t mi_begin,
+        uint32_t mi_end,
         uint32_t n_mid,
         uint32_t n_hq,
         uint32_t n_hkv,
@@ -73,12 +85,10 @@ static void score_pages_avx2(
         const float * q_pos,
         const float * q_neg,
         float * head_scores,
-        float * head_max) {
-    float kmn_f[1024];
-    float kmx_f[1024];
-    const uint32_t d_cap = (D <= 1024u ? D : 1024u) & ~7u;
+        float * local_head_max) {
+    const uint32_t d_cap = D & ~7u;
 
-    for (uint32_t mi = 0; mi < n_mid; ++mi) {
+    for (uint32_t mi = mi_begin; mi < mi_end; ++mi) {
         const uint32_t p = mid_begin + mi;
         if (!page_valid[p]) {
             for (uint32_t hq = 0; hq < n_hq; ++hq) {
@@ -92,40 +102,77 @@ static void score_pages_avx2(
         for (uint32_t hkv = 0; hkv < n_hkv; ++hkv) {
             const ggml_fp16_t * kmn16 = pmin16 + (size_t) hkv * D;
             const ggml_fp16_t * kmx16 = pmax16 + (size_t) hkv * D;
-            for (uint32_t d = 0; d < d_cap; d += 8u) {
-                _mm256_storeu_ps(kmn_f + d, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kmn16 + d))));
-                _mm256_storeu_ps(kmx_f + d, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kmx16 + d))));
-            }
             const uint32_t hq_begin = hkv * gqa;
             const uint32_t hq_end   = std::min<uint32_t>(n_hq, hq_begin + gqa);
-            for (uint32_t hq = hq_begin; hq < hq_end; ++hq) {
+
+            // Process 4 GQA query heads simultaneously per FP16->FP32 descriptor load
+            // (eliminates stack kmn_f/kmx_f spill & cuts K descriptor bandwidth 4x).
+            uint32_t hq = hq_begin;
+            for (; hq + 3u < hq_end; hq += 4u) {
+                const float * qp0 = q_pos + (size_t) (hq + 0u) * D;
+                const float * qn0 = q_neg + (size_t) (hq + 0u) * D;
+                const float * qp1 = q_pos + (size_t) (hq + 1u) * D;
+                const float * qn1 = q_neg + (size_t) (hq + 1u) * D;
+                const float * qp2 = q_pos + (size_t) (hq + 2u) * D;
+                const float * qn2 = q_neg + (size_t) (hq + 2u) * D;
+                const float * qp3 = q_pos + (size_t) (hq + 3u) * D;
+                const float * qn3 = q_neg + (size_t) (hq + 3u) * D;
+
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                __m256 acc2 = _mm256_setzero_ps();
+                __m256 acc3 = _mm256_setzero_ps();
+
+                for (uint32_t d = 0; d < d_cap; d += 8u) {
+                    const __m256 kmn = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kmn16 + d)));
+                    const __m256 kmx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kmx16 + d)));
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp0 + d), kmx, acc0);
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qn0 + d), kmn, acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(qp1 + d), kmx, acc1);
+                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(qn1 + d), kmn, acc1);
+                    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(qp2 + d), kmx, acc2);
+                    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(qn2 + d), kmn, acc2);
+                    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(qp3 + d), kmx, acc3);
+                    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(qn3 + d), kmn, acc3);
+                }
+
+                float d0 = hsum8_avx2(acc0);
+                float d1 = hsum8_avx2(acc1);
+                float d2 = hsum8_avx2(acc2);
+                float d3 = hsum8_avx2(acc3);
+                for (uint32_t dr = d_cap; dr < D; ++dr) {
+                    const float kmx_s = ggml_fp16_to_fp32(kmx16[dr]);
+                    const float kmn_s = ggml_fp16_to_fp32(kmn16[dr]);
+                    d0 += qp0[dr] * kmx_s + qn0[dr] * kmn_s;
+                    d1 += qp1[dr] * kmx_s + qn1[dr] * kmn_s;
+                    d2 += qp2[dr] * kmx_s + qn2[dr] * kmn_s;
+                    d3 += qp3[dr] * kmx_s + qn3[dr] * kmn_s;
+                }
+                head_scores[(size_t) (hq + 0u) * n_mid + mi] = d0;
+                head_scores[(size_t) (hq + 1u) * n_mid + mi] = d1;
+                head_scores[(size_t) (hq + 2u) * n_mid + mi] = d2;
+                head_scores[(size_t) (hq + 3u) * n_mid + mi] = d3;
+                if (d0 > local_head_max[hq + 0u]) local_head_max[hq + 0u] = d0;
+                if (d1 > local_head_max[hq + 1u]) local_head_max[hq + 1u] = d1;
+                if (d2 > local_head_max[hq + 2u]) local_head_max[hq + 2u] = d2;
+                if (d3 > local_head_max[hq + 3u]) local_head_max[hq + 3u] = d3;
+            }
+            for (; hq < hq_end; ++hq) {
                 const float * qp = q_pos + (size_t) hq * D;
                 const float * qn = q_neg + (size_t) hq * D;
                 __m256 acc0 = _mm256_setzero_ps();
-                __m256 acc1 = _mm256_setzero_ps();
-                uint32_t d = 0;
-                for (; d + 15u < d_cap; d += 16u) {
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d),      _mm256_loadu_ps(kmx_f + d),      acc0);
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qn + d),      _mm256_loadu_ps(kmn_f + d),      acc0);
-                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 8u), _mm256_loadu_ps(kmx_f + d + 8u), acc1);
-                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(qn + d + 8u), _mm256_loadu_ps(kmn_f + d + 8u), acc1);
+                for (uint32_t d = 0; d < d_cap; d += 8u) {
+                    const __m256 kmn = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kmn16 + d)));
+                    const __m256 kmx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kmx16 + d)));
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d), kmx, acc0);
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qn + d), kmn, acc0);
                 }
-                for (; d < d_cap; d += 8u) {
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d), _mm256_loadu_ps(kmx_f + d), acc0);
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(qn + d), _mm256_loadu_ps(kmn_f + d), acc0);
-                }
-                acc0 = _mm256_add_ps(acc0, acc1);
-                const __m128 lo = _mm256_castps256_ps128(acc0);
-                const __m128 hi = _mm256_extractf128_ps(acc0, 1);
-                __m128 sum4 = _mm_add_ps(lo, hi);
-                sum4 = _mm_hadd_ps(sum4, sum4);
-                sum4 = _mm_hadd_ps(sum4, sum4);
-                float dot = _mm_cvtss_f32(sum4);
+                float dot = hsum8_avx2(acc0);
                 for (uint32_t dr = d_cap; dr < D; ++dr) {
                     dot += qp[dr] * ggml_fp16_to_fp32(kmx16[dr]) + qn[dr] * ggml_fp16_to_fp32(kmn16[dr]);
                 }
                 head_scores[(size_t) hq * n_mid + mi] = dot;
-                if (dot > head_max[hq]) head_max[hq] = dot;
+                if (dot > local_head_max[hq]) local_head_max[hq] = dot;
             }
         }
     }
@@ -133,6 +180,106 @@ static void score_pages_avx2(
 #endif
 
 } // namespace
+
+struct sparse_page_index::score_pool {
+    std::vector<std::thread> workers;
+    std::mutex mtx;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    const std::function<void(uint32_t, uint32_t)> * cur_fn = nullptr;
+    uint32_t cur_n = 0;
+    uint64_t gen = 0;
+    uint32_t done_workers = 0;
+    bool stop = false;
+
+    explicit score_pool(uint32_t n_workers) {
+        workers.reserve(n_workers);
+        const uint32_t total = n_workers + 1u; // +1 for caller thread (index 0)
+        for (uint32_t w = 0; w < n_workers; ++w) {
+            workers.emplace_back([this, w, total]() {
+                uint64_t my_gen = 0;
+                while (true) {
+                    const std::function<void(uint32_t, uint32_t)> * fn = nullptr;
+                    uint32_t n = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv_start.wait(lock, [&]() { return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        fn     = cur_fn;
+                        n      = cur_n;
+                    }
+                    const uint32_t tid   = w + 1u;
+                    const uint32_t begin = (uint32_t) (((uint64_t) n * tid) / total);
+                    const uint32_t end   = (uint32_t) (((uint64_t) n * (tid + 1u)) / total);
+                    if (begin < end && fn != nullptr) {
+                        (*fn)(begin, end);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        ++done_workers;
+                        if (done_workers == workers.size()) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~score_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv_start.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void run(uint32_t n_items, const std::function<void(uint32_t, uint32_t)> & fn) {
+        if (n_items == 0) return;
+        const uint32_t total = (uint32_t) workers.size() + 1u;
+        if (workers.empty() || n_items < 2u) {
+            fn(0u, n_items);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            cur_fn       = &fn;
+            cur_n        = n_items;
+            done_workers = 0;
+            ++gen;
+        }
+        cv_start.notify_all();
+        const uint32_t end0 = (uint32_t) (((uint64_t) n_items) / total);
+        if (end0 > 0u) {
+            fn(0u, end0);
+        }
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_done.wait(lock, [&]() { return done_workers == workers.size(); });
+    }
+};
+
+void sparse_page_index::ensure_score_pool() {
+    if (pool_ != nullptr) return;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const uint32_t n_threads = std::min<uint32_t>(8u, std::max<uint32_t>(1u, hw > 2u ? hw / 2u : hw));
+    if (n_threads > 1u) {
+        pool_ = new score_pool(n_threads - 1u);
+    }
+}
+
+void sparse_page_index::parallel_for(uint32_t n_items, const std::function<void(uint32_t, uint32_t)> & fn) {
+    if (n_items == 0) return;
+    ensure_score_pool();
+    if (pool_ != nullptr && n_items >= 4u) {
+        pool_->run(n_items, fn);
+    } else {
+        fn(0u, n_items);
+    }
+}
 
 void sparse_page_index::compute_page_partition(
         uint32_t top_k_pages,
@@ -193,6 +340,8 @@ sparse_page_index::sparse_page_index(
 
 sparse_page_index::~sparse_page_index() {
     wait_pending_updates();
+    delete pool_;
+    pool_ = nullptr;
 }
 
 int32_t sparse_page_index::find_entry(int32_t layer_idx) const {
@@ -239,7 +388,12 @@ void sparse_page_index::clear_all() {
     }
 }
 
-void sparse_page_index::update_layer_rows(layer_index & li, const void * host_k, uint32_t row_start, uint32_t n_rows) {
+void sparse_page_index::update_layer_rows(
+        layer_index & li,
+        const void * host_k,
+        uint32_t row_start,
+        uint32_t n_rows,
+        uint32_t base_row_offset) {
     if (!host_k || n_rows == 0) {
         return;
     }
@@ -263,7 +417,7 @@ void sparse_page_index::update_layer_rows(layer_index & li, const void * host_k,
         const bool reset_page = (li.page_valid[p] == 0) || ((r % page_tokens_) == 0);
         ggml_fp16_t * p_min = li.k_min.data() + (size_t) p * li.page_elems;
         ggml_fp16_t * p_max = li.k_max.data() + (size_t) p * li.page_elems;
-        const uint8_t * row_ptr = base + (size_t) r * cfg.k_row_bytes;
+        const uint8_t * row_ptr = base + (size_t) (r - base_row_offset) * cfg.k_row_bytes;
 
         for (uint32_t h = 0; h < cfg.n_head_kv; ++h) {
             const uint8_t * head_ptr = row_ptr + (size_t) h * li.k_head_bytes;
@@ -337,7 +491,37 @@ void sparse_page_index::rebuild_rows(int32_t layer_idx, const void * host_k, uin
     for (uint32_t p = first_p; p <= last_p; ++p) {
         li.page_valid[p] = 0;
     }
-    update_layer_rows(li, host_k, aligned_start, std::min<uint32_t>(row_start + n_rows, aligned_end) - aligned_start);
+    update_layer_rows(li, host_k, aligned_start, std::min<uint32_t>(row_start + n_rows, aligned_end) - aligned_start, 0u);
+}
+
+void sparse_page_index::invalidate_pages(int32_t layer_idx, uint32_t first_page, uint32_t last_page) {
+    const int32_t entry = find_entry(layer_idx);
+    if (entry < 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mtx_);
+    layer_index & li = layers_[(size_t) entry];
+    if (li.n_pages == 0 || first_page >= li.n_pages) {
+        return;
+    }
+    const uint32_t p_end = std::min<uint32_t>(li.n_pages - 1u, last_page);
+    for (uint32_t p = first_page; p <= p_end; ++p) {
+        li.page_valid[p] = 0;
+    }
+}
+
+void sparse_page_index::update_rows_external(
+        int32_t layer_idx,
+        const void * k_ptr,
+        uint32_t row_start,
+        uint32_t n_rows,
+        uint32_t base_row_offset) {
+    const int32_t entry = find_entry(layer_idx);
+    if (entry < 0 || !k_ptr || n_rows == 0 || row_start < base_row_offset) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mtx_);
+    update_layer_rows(layers_[(size_t) entry], k_ptr, row_start, n_rows, base_row_offset);
 }
 
 bool sparse_page_index::get_layer_descriptors(
@@ -383,25 +567,23 @@ void sparse_page_index::on_d2h_done(int32_t step_idx) {
     }
 }
 
-void sparse_page_index::select_sparse(
-        int32_t step_idx,
+void sparse_page_index::select_pages_for_query(
+        int32_t layer_idx,
         const void * q_host,
         size_t q_nbytes,
-        void ** out_host_k,
-        void ** out_host_v,
-        struct ggml_flash_kv_copy_span * out_k_spans,
-        int32_t * out_n_k_spans,
-        struct ggml_flash_kv_copy_span * out_v_spans,
-        int32_t * out_n_v_spans,
-        int32_t max_spans) {
+        uint32_t total_pages,
+        uint32_t top_k_pages,
+        uint32_t sink_pages,
+        uint32_t recent_pages,
+        std::vector<uint32_t> & out_selected_pages) {
     const uint64_t t0 = now_us();
-    const sparse_step_plan & st = pass_steps_[(size_t) step_idx];
-    const int32_t entry = find_entry(st.layer_idx);
+    const int32_t entry = find_entry(layer_idx);
+    out_selected_pages.clear();
+    if (entry < 0) {
+        return;
+    }
     const layer_index & li = layers_[(size_t) entry];
     const auto & cfg = li.cfg;
-
-    if (out_host_k) *out_host_k = st.host_k;
-    if (out_host_v) *out_host_v = st.host_v;
 
     const uint32_t D        = cfg.head_dim_k;
     const uint32_t n_hq     = cfg.n_head_q;
@@ -410,19 +592,15 @@ void sparse_page_index::select_sparse(
     const size_t   q_elems  = (size_t) n_hq * (size_t) D;
     const float *  q_ptr    = static_cast<const float *>(q_host);
 
-    const uint32_t total_pages  = st.total_pages;
-    const uint32_t k_budget     = st.top_k_pages;
-    const uint32_t sink_pages   = st.sink_pages;
-    const uint32_t recent_pages = st.recent_pages;
-    const uint32_t mid_begin    = sink_pages;
-    const uint32_t mid_end      = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
-    const uint32_t k_mid        = (k_budget > sink_pages + recent_pages) ? (k_budget - sink_pages - recent_pages) : 0u;
+    const uint32_t k_budget = top_k_pages;
+    const uint32_t mid_begin = sink_pages;
+    const uint32_t mid_end   = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
+    const uint32_t k_mid     = (k_budget > sink_pages + recent_pages) ? (k_budget - sink_pages - recent_pages) : 0u;
 
-    scratch_selected_.clear();
-    scratch_selected_.reserve(k_budget);
+    out_selected_pages.reserve(k_budget);
 
     for (uint32_t p = 0; p < sink_pages && p < total_pages; ++p) {
-        scratch_selected_.push_back(p);
+        out_selected_pages.push_back(p);
     }
 
     if (k_mid > 0 && mid_end > mid_begin && q_ptr != nullptr && q_nbytes >= q_elems * sizeof(float)) {
@@ -444,112 +622,126 @@ void sparse_page_index::select_sparse(
         }
 
         const uint32_t n_mid = mid_end - mid_begin;
-        // Store per-head raw upper-bound scores [n_hq * n_mid] and per-head max [n_hq]
-        // so we aggregate via scale-normalized softmax mass sum_h exp(scale * (s_{h,p} - m_h)).
-        // This prevents high-norm syntax heads from drowning out retrieval/needle heads!
         scratch_kmin_.resize((size_t) n_hq * (size_t) n_mid);
         scratch_kmax_.assign(n_hq, -std::numeric_limits<float>::infinity());
         float * head_scores = scratch_kmin_.data();
         float * head_max    = scratch_kmax_.data();
 
+        std::mutex max_mtx;
+        auto score_range = [&](uint32_t mi_begin, uint32_t mi_end) {
+            std::vector<float> local_max(n_hq, -std::numeric_limits<float>::infinity());
 #if ESE_SPARSE_HAS_X86_SIMD_DISPATCH
-        if (cpu_supports_avx2_fma_f16c()) {
-            score_pages_avx2(
-                    li.k_min.data(), li.k_max.data(), li.page_valid.data(),
-                    li.page_elems, mid_begin, n_mid, n_hq, n_hkv, gqa, D,
-                    scratch_q_pos_.data(), scratch_q_neg_.data(),
-                    head_scores, head_max);
-        } else
+            if (cpu_supports_avx2_fma_f16c()) {
+                score_pages_avx2_range(
+                        li.k_min.data(), li.k_max.data(), li.page_valid.data(),
+                        li.page_elems, mid_begin, mi_begin, mi_end, n_mid, n_hq, n_hkv, gqa, D,
+                        scratch_q_pos_.data(), scratch_q_neg_.data(),
+                        head_scores, local_max.data());
+            } else
 #endif
-        {
-            float kmn_s[1024];
-            float kmx_s[1024];
-            const uint32_t d_cap = D <= 1024u ? D : 1024u;
-            for (uint32_t mi = 0; mi < n_mid; ++mi) {
-                const uint32_t p = mid_begin + mi;
-                if (!li.page_valid[p]) {
-                    for (uint32_t hq = 0; hq < n_hq; ++hq) {
-                        head_scores[(size_t) hq * n_mid + mi] = -std::numeric_limits<float>::infinity();
+            {
+                float kmn_s[1024];
+                float kmx_s[1024];
+                const uint32_t d_cap = D <= 1024u ? D : 1024u;
+                for (uint32_t mi = mi_begin; mi < mi_end; ++mi) {
+                    const uint32_t p = mid_begin + mi;
+                    if (!li.page_valid[p]) {
+                        for (uint32_t hq = 0; hq < n_hq; ++hq) {
+                            head_scores[(size_t) hq * n_mid + mi] = -std::numeric_limits<float>::infinity();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                const ggml_fp16_t * pmin16 = li.k_min.data() + (size_t) p * li.page_elems;
-                const ggml_fp16_t * pmax16 = li.k_max.data() + (size_t) p * li.page_elems;
+                    const ggml_fp16_t * pmin16 = li.k_min.data() + (size_t) p * li.page_elems;
+                    const ggml_fp16_t * pmax16 = li.k_max.data() + (size_t) p * li.page_elems;
 
-                for (uint32_t hkv = 0; hkv < n_hkv; ++hkv) {
-                    const ggml_fp16_t * kmn16 = pmin16 + (size_t) hkv * D;
-                    const ggml_fp16_t * kmx16 = pmax16 + (size_t) hkv * D;
-                    const uint32_t hq_begin = hkv * gqa;
-                    const uint32_t hq_end   = std::min<uint32_t>(n_hq, hq_begin + gqa);
-                    ggml_fp16_to_fp32_row(kmn16, kmn_s, (int64_t) d_cap);
-                    ggml_fp16_to_fp32_row(kmx16, kmx_s, (int64_t) d_cap);
-                    for (uint32_t hq = hq_begin; hq < hq_end; ++hq) {
-                        const float * qp = scratch_q_pos_.data() + (size_t) hq * D;
-                        const float * qn = scratch_q_neg_.data() + (size_t) hq * D;
-                        float dot = 0.0f;
-                        for (uint32_t d = 0; d < d_cap; ++d) {
-                            dot += qp[d] * kmx_s[d] + qn[d] * kmn_s[d];
+                    for (uint32_t hkv = 0; hkv < n_hkv; ++hkv) {
+                        const ggml_fp16_t * kmn16 = pmin16 + (size_t) hkv * D;
+                        const ggml_fp16_t * kmx16 = pmax16 + (size_t) hkv * D;
+                        const uint32_t hq_begin = hkv * gqa;
+                        const uint32_t hq_end   = std::min<uint32_t>(n_hq, hq_begin + gqa);
+                        ggml_fp16_to_fp32_row(kmn16, kmn_s, (int64_t) d_cap);
+                        ggml_fp16_to_fp32_row(kmx16, kmx_s, (int64_t) d_cap);
+                        for (uint32_t hq = hq_begin; hq < hq_end; ++hq) {
+                            const float * qp = scratch_q_pos_.data() + (size_t) hq * D;
+                            const float * qn = scratch_q_neg_.data() + (size_t) hq * D;
+                            float dot = 0.0f;
+                            for (uint32_t d = 0; d < d_cap; ++d) {
+                                dot += qp[d] * kmx_s[d] + qn[d] * kmn_s[d];
+                            }
+                            for (uint32_t d = d_cap; d < D; ++d) {
+                                dot += qp[d] * ggml_fp16_to_fp32(kmx16[d]) + qn[d] * ggml_fp16_to_fp32(kmn16[d]);
+                            }
+                            head_scores[(size_t) hq * n_mid + mi] = dot;
+                            if (dot > local_max[hq]) local_max[hq] = dot;
                         }
-                        for (uint32_t d = d_cap; d < D; ++d) {
-                            dot += qp[d] * ggml_fp16_to_fp32(kmx16[d]) + qn[d] * ggml_fp16_to_fp32(kmn16[d]);
-                        }
-                        head_scores[(size_t) hq * n_mid + mi] = dot;
-                        if (dot > head_max[hq]) head_max[hq] = dot;
                     }
                 }
             }
+            std::lock_guard<std::mutex> lock(max_mtx);
+            for (uint32_t hq = 0; hq < n_hq; ++hq) {
+                if (local_max[hq] > head_max[hq]) head_max[hq] = local_max[hq];
+            }
+        };
+
+        if (n_mid >= 256u) {
+            parallel_for(n_mid, score_range);
+        } else {
+            score_range(0u, n_mid);
         }
 
-        // Aggregate across query heads via sharpness-ordered Round-Robin Per-Head Top-R Union:
-        // Every query head independently ranks all candidate middle pages and gets guaranteed
-        // equal top-R turns (round 0 = #1 page of every head, round 1 = #2 of every head, ...).
-        // This guarantees a single needle/induction head is never drowned out by flat syntax heads!
         const uint32_t take = std::min<uint32_t>(k_mid, n_mid);
         if (take >= n_mid) {
             for (uint32_t mi = 0; mi < n_mid; ++mi) {
-                scratch_selected_.push_back(mid_begin + mi);
+                out_selected_pages.push_back(mid_begin + mi);
             }
         } else {
             const uint32_t per_head_r = std::min<uint32_t>(
                     n_mid,
                     std::min<uint32_t>(take, std::max<uint32_t>(8u, 3u * ((take + n_hq - 1u) / n_hq) + 4u)));
-            scratch_scores_.resize(n_mid);
             scratch_head_top_.resize((size_t) n_hq * (size_t) per_head_r);
             scratch_head_order_.resize(n_hq);
             std::vector<float> head_sharp(n_hq, -std::numeric_limits<float>::infinity());
 
-            for (uint32_t hq = 0; hq < n_hq; ++hq) {
-                scratch_head_order_[hq] = hq;
-                const float m_h = head_max[hq];
-                const float * hs = head_scores + (size_t) hq * n_mid;
-                double sum_valid = 0.0;
-                uint32_t n_valid = 0;
-                for (uint32_t mi = 0; mi < n_mid; ++mi) {
-                    const float v = hs[mi];
-                    scratch_scores_[mi] = { v, mi };
-                    if (std::isfinite(v)) {
-                        sum_valid += v;
-                        ++n_valid;
-                    }
-                }
-                if (n_valid > 0 && std::isfinite(m_h)) {
-                    head_sharp[hq] = m_h - (float) (sum_valid / (double) n_valid);
-                }
+            auto rank_heads = [&](uint32_t hq_begin, uint32_t hq_end) {
+                std::vector<std::pair<float, uint32_t>> local_scores(n_mid);
                 auto cmp = [](const auto & a, const auto & b) {
                     return a.first > b.first || (a.first == b.first && a.second < b.second);
                 };
-                if (per_head_r < n_mid) {
-                    std::nth_element(scratch_scores_.begin(), scratch_scores_.begin() + per_head_r,
-                                     scratch_scores_.end(), cmp);
+                for (uint32_t hq = hq_begin; hq < hq_end; ++hq) {
+                    scratch_head_order_[hq] = hq;
+                    const float m_h = head_max[hq];
+                    const float * hs = head_scores + (size_t) hq * n_mid;
+                    double sum_valid = 0.0;
+                    uint32_t n_valid = 0;
+                    for (uint32_t mi = 0; mi < n_mid; ++mi) {
+                        const float v = hs[mi];
+                        local_scores[mi] = { v, mi };
+                        if (std::isfinite(v)) {
+                            sum_valid += v;
+                            ++n_valid;
+                        }
+                    }
+                    if (n_valid > 0 && std::isfinite(m_h)) {
+                        head_sharp[hq] = m_h - (float) (sum_valid / (double) n_valid);
+                    }
+                    if (per_head_r < n_mid) {
+                        std::nth_element(local_scores.begin(), local_scores.begin() + per_head_r,
+                                         local_scores.end(), cmp);
+                    }
+                    std::sort(local_scores.begin(), local_scores.begin() + per_head_r, cmp);
+                    uint32_t * dst_top = scratch_head_top_.data() + (size_t) hq * per_head_r;
+                    for (uint32_t r = 0; r < per_head_r; ++r) {
+                        dst_top[r] = local_scores[r].second;
+                    }
                 }
-                std::sort(scratch_scores_.begin(), scratch_scores_.begin() + per_head_r, cmp);
-                uint32_t * dst_top = scratch_head_top_.data() + (size_t) hq * per_head_r;
-                for (uint32_t r = 0; r < per_head_r; ++r) {
-                    dst_top[r] = scratch_scores_[r].second;
-                }
+            };
+
+            if (n_mid >= 256u && n_hq >= 4u) {
+                parallel_for(n_hq, rank_heads);
+            } else {
+                rank_heads(0u, n_hq);
             }
 
-            // Sharpest heads (highest peak-over-mean margin) break ties first on the boundary round.
             std::sort(scratch_head_order_.begin(), scratch_head_order_.end(),
                       [&head_sharp](uint32_t a, uint32_t b) {
                           return head_sharp[a] > head_sharp[b] || (head_sharp[a] == head_sharp[b] && a < b);
@@ -563,14 +755,12 @@ void sparse_page_index::select_sparse(
                     const uint32_t mi = scratch_head_top_[(size_t) hq * per_head_r + r];
                     if (!scratch_chosen_[mi]) {
                         scratch_chosen_[mi] = 1;
-                        scratch_selected_.push_back(mid_begin + mi);
+                        out_selected_pages.push_back(mid_begin + mi);
                         ++picked;
                     }
                 }
             }
 
-            // Fallback (only if heavy head overlap exhausted per_head_r before filling `take`):
-            // fill remaining slots by max_h (s_{h,p} - m_h).
             if (picked < take) {
                 const uint32_t rem = take - picked;
                 scratch_scores_.clear();
@@ -595,17 +785,47 @@ void sparse_page_index::select_sparse(
                 }
                 const uint32_t n_fill = std::min<uint32_t>(rem, (uint32_t) scratch_scores_.size());
                 for (uint32_t i = 0; i < n_fill; ++i) {
-                    scratch_selected_.push_back(mid_begin + scratch_scores_[i].second);
+                    out_selected_pages.push_back(mid_begin + scratch_scores_[i].second);
                 }
             }
         }
     }
 
     for (uint32_t p = mid_end; p < total_pages; ++p) {
-        scratch_selected_.push_back(p);
+        out_selected_pages.push_back(p);
     }
 
-    std::sort(scratch_selected_.begin(), scratch_selected_.end());
+    std::sort(out_selected_pages.begin(), out_selected_pages.end());
+
+    stat_sparse_steps_.fetch_add(1, std::memory_order_relaxed);
+    stat_pages_possible_.fetch_add(total_pages, std::memory_order_relaxed);
+    stat_pages_selected_.fetch_add(out_selected_pages.size(), std::memory_order_relaxed);
+    stat_score_us_.fetch_add(now_us() - t0, std::memory_order_relaxed);
+}
+
+void sparse_page_index::select_sparse(
+        int32_t step_idx,
+        const void * q_host,
+        size_t q_nbytes,
+        void ** out_host_k,
+        void ** out_host_v,
+        struct ggml_flash_kv_copy_span * out_k_spans,
+        int32_t * out_n_k_spans,
+        struct ggml_flash_kv_copy_span * out_v_spans,
+        int32_t * out_n_v_spans,
+        int32_t max_spans) {
+    const sparse_step_plan & st = pass_steps_[(size_t) step_idx];
+    const int32_t entry = find_entry(st.layer_idx);
+    const layer_index & li = layers_[(size_t) entry];
+    const auto & cfg = li.cfg;
+
+    if (out_host_k) *out_host_k = st.host_k;
+    if (out_host_v) *out_host_v = st.host_v;
+
+    select_pages_for_query(
+            st.layer_idx, q_host, q_nbytes,
+            st.total_pages, st.top_k_pages, st.sink_pages, st.recent_pages,
+            scratch_selected_);
 
     // Emit coalesced H2D spans for all prior rows in the selected pages (strictly excluding write_row
     // in the final page, which k_cpy/v_cpy writes directly into compact_store_head!).
@@ -643,11 +863,7 @@ void sparse_page_index::select_sparse(
     if (out_n_k_spans) *out_n_k_spans = nk;
     if (out_n_v_spans) *out_n_v_spans = nv;
 
-    stat_sparse_steps_.fetch_add(1, std::memory_order_relaxed);
-    stat_pages_possible_.fetch_add(total_pages, std::memory_order_relaxed);
-    stat_pages_selected_.fetch_add(n_sel, std::memory_order_relaxed);
     stat_spans_emitted_.fetch_add((uint64_t) nk, std::memory_order_relaxed);
-    stat_score_us_.fetch_add(now_us() - t0, std::memory_order_relaxed);
 }
 
 void sparse_page_index::c_on_d2h_done(void * user_data, int32_t step_idx) {

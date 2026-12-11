@@ -6,6 +6,63 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-11
+
+### Added
+
+- **Linear-Time Suffix Automaton (`SAM`) Speculative Drafter & Batched FlashKV Sparse Verification**
+  (`common/suffix-tree.{h,cpp}`, `common/speculative.cpp`, `include/llama.h`, `src/llama.cpp`,
+  `src/llama-build-context.cpp`, `src/graphs/build_qwen4exp.cpp`,
+  `ggml/src/ggml-cuda/flash-kv-sparse.cu`, `tests/test-ngram-cache.cpp`):
+  - Adds an online `O(N)` suffix automaton (`--spec-type sam:n_max=6,n_min=2`) building 256K
+    states in `12.41 ms` (`1.12 µs/query`), paired with batched FlashKV Sparse multi-token
+    verification and surgical warm-tail rollback (`--spec-ckpt-mode per-step`, `0` full-prefill
+    restores on rejection).
+  - Delivers **`282.62 tok/s` at 4K** (`2.49×` non-spec, `+25.5%` vs `v0.8.0` `ngram-mod`),
+    **`175.19 tok/s` at 60K** (`1.70×` vs `v1.6.0`, **`4.34×`** vs stock `ik_llama.cpp`, 100%
+    NIAH PASS), and **`108.08 tok/s` TG / `1,177.92 tok/s` PP at 120K** (`+16.5%` vs matched
+    non-spec on low-repetition prose, `3.04×` vs stock, 100% NIAH PASS) on a single 10 GB RTX
+    3080 with bit-exact greedy parity.
+- **Multi-Layer Concurrent Async `io_uring` (`SQPOLL`) + NVMe Sparse Top-K + Parallel 4-Head AVX2 Quest Scorer**
+  (`src/llama-flash-kv-io.{h,cpp}`, `src/llama-flash-kv-nvme-stream.{h,cpp}`,
+  `src/llama-flash-kv-sparse.{h,cpp}`, `ggml/src/ggml-cuda.cu`, `src/llama-context.h`,
+  `src/llama.cpp`, `src/llama-build-context.cpp`, `src/graphs/build_qwen4exp.cpp`,
+  `tests/test-flash-kv-stream.cpp`):
+  - Adds optional zero-syscall `IORING_SETUP_SQPOLL` (`ESE_FLASH_KV_SQPOLL=1` with graceful
+    `COOP_TASKRUN` fallback), rewrites `nvme_live_streamer::worker_loop()` into a true multi-slot
+    concurrent async event loop, enables `--flash-kv-sparse` on 100%-NVMe-streamed KV layers with
+    a per-layer CUDA-pinned Host Page LRU Cache (`26.7 MiB` for 10 layers on Qwen4), overlapped
+    prefill descriptor indexing, and a parallel 4-head AVX2 Quest scorer (`3.15×` faster CPU
+    scoring, `1,787 -> 567 µs/step`).
+  - Lifts real-NVMe 60K (`O_DIRECT=1, NOCOW=1, SQPOLL=1`, `--flash-kv-host-mib 1`) **`Qwen4-35B`
+    `8.02×` from `5.44 -> 43.65 tok/s`** (`95.3%` page hit, 100% NIAH PASS — beating stock
+    `ik_llama.cpp`'s `40.39 tok/s` RAM/VRAM speed while keeping 100% of KV on NVMe!) and
+    **`Gemma-4-26B` `5.11×` from `4.27 -> 21.80 tok/s`** (`92.7%` hit, `13.75×` KV VRAM
+    reduction, 100% NIAH PASS).
+- **Auto-Adaptive Confidence-Gated Expert Lookahead Prefetch**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `src/graphs/build_qwen4exp.cpp`,
+  `src/graphs/build_gemma4.cpp`, `tests/test-gpu-expert-cache.cpp`):
+  - Adds relative-margin router confidence gating (`ESE_EXPERT_GPU_LOOKAHEAD_CONF`, default
+    `0.25f`), per-step adaptive `max_pf`, gated-residual `hc_ffn` prediction on `Qwen4`
+    (`26.5% -> 66.8–70.3%` precision), and `auto` activation on constrained caches (`Gemma-4`
+    `< 35%` coverage; `Qwen4` full-attn `bytes_per_slot >= 2 MiB` & `< 30%` coverage), lifting
+    `Gemma-4-26B` at `1500 MiB` (`~11%` coverage) **`+7.6%` (`59.41 -> 63.91 tok/s`, `86.1%`
+    precision, `-29%` speculative DMA)** while staying `0 ns` OFF on high-coverage caches.
+- **Hybrid Tensor-Core `TurboKV` Prefill & Portable CUDA 12.4+/13.x Graph Conditional Miss-Skip**
+  (`ggml/src/ggml-cuda/turbo-kv.{cu,cuh}`, `ggml/src/ggml-cuda/fattn.cu`,
+  `ggml/src/ggml-cuda/expert-cache-gpu.cu`, `ggml/src/ggml-cuda/flash-kv-sparse.cu`,
+  `tests/test-turbo-kv-cuda.cpp`):
+  - Adds a two-regime internal TurboKV prefill pipeline: rotated-domain zero-WHT unpack
+    (`k_turbo_unpack_rotated_f16` with register-shuffle FP16 codebook) + `fattn-mma-f16`
+    (**`1.22×–1.48×` faster**, reaching **`63.61 TFLOP/s`** on `turbo4_0 D=256 64K` and
+    **`54.19 TFLOP/s`** on `turbo4_0 D=128 16K`), plus automatic zero-scratch PTX `mma.sync`
+    (`k_turbo_flash_attn_mma_prefill`, `268.0 -> 2.0 MiB` scratch at `D=128 64K`) above `128 MiB`
+    (`ESE_TURBO_KV_SCRATCH_LIMIT_MIB`). TurboKV remains staged off the main `-ctk`/`-ctv` CLI.
+  - Adds CUDA 12.4–12.8 & 13.0+ portable `cudaGraphConditionalHandle` hardware miss-skip for
+    both GPU Expert Streaming and FlashKV Sparse (default ON for Hopper/Blackwell `sm_90+`,
+    opt-in `ESE_GRAPH_CONDITIONAL=1` on `sm_8x` after Ampere A/B testing showed ~6–8 µs
+    conditional sub-graph overhead vs our ~1.2 µs flat early-exit gather kernel).
+
 ## [1.6.0] - 2026-12-11
 
 ### Added
