@@ -6,7 +6,7 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ## 1. Current Flagship Benchmarks (v1.3.0)
 
-> **New in `v1.3.0`:** Zero-Mask Implicit Causal FlashAttention (`-94.8%` `CUDA_Host` compute RAM on `Gemma-4-26B` `120K`, bit-identical) and Zero-Dense-Mask Query-Chunked QSA (`2.59×` faster `1M` prefill on a single 10 GB RTX 3080 — **`473.67 tok/s` / `35.4 min` at full `-ub 512`** vs `182.88 tok/s` / `91.8 min`, plus **`29.28 tok/s`** `+11.9%` decode, `1.79×` faster `509K` at `728.25 tok/s`, and `O(1)` `521.5–700.0 MiB` compute VRAM). See **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
+> **New in `v1.4.0`:** Incremental `kp_l` + `kr_tail_l` block-key cache (`-1.87 GiB` VRAM at 1M, flat `521.5 MiB` compute VRAM), fused Ampere Tensor Core `ggml_indexer_topk` QSA + early-exit radix Top-K, and an `O(1)` incremental identity KV layout fast path — sustaining **flat `>1,000 tok/s` prefill from 60K through 509K** (`1,016.47 tok/s` / `8.34 min` PP and **`76.38 tok/s` TG** at 509K) and cutting **1M (`1,007,088` tok, `-ub 512`) prefill to `20.35–20.54 min` (`817.19–824.80 tok/s`, `4.47×–4.51×` vs `v1.0`)** while lifting **1M decode `+64.5%` to `48.18 tok/s`** (`4,250` slots / `88.7%` hit) on a single 10 GB RTX 3080. See **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
 
 ### Reference Test Rig
 - **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
@@ -26,8 +26,8 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 | **120K** (`118,648` / `-c 131072`) | `f16` | 37.09 tok/s | 89.89 / 867.20 (`136.8 s`) | **82.09** / **87.2** · **807.09 tok/s** (`147.0 s`) *(94.74 @ `-n 256`)* | 4,874 / 90.5% *(92.8%)* | 19,554× | **PASS** |
 | **250K** (`254,488` / `-c 262144`) | `f16` | OOM (`f16`) | — | **64.06** / **70.3** · **615.09 tok/s** (`6.9 min`) | 4,766 / 88.3% | 36,444× | **PASS** |
 | **250K** (`254,488` / `-c 262144`) | `q4_0` | — | 65.61 / 659.05 (`6.4 min`) | **66.72** / **70.7** · **682.22 tok/s** (`6.2 min`) | 4,860 / 89.7% | 30,648× | **PASS** |
-| **509K** (`508,888` / `-c 524288`) | `q4_0` | 27.75 tok/s | 56.00 / 422.20 (`20.1 min`) | **44.53** / **47.0** · **407.96 tok/s** (`20.8 min`) *(**v1.3.0: `728.25 tok/s` / `11.6 min`**)* | 4,141 / 83.1% *(v1.3: `87.0%`)* | 82,127× | **PASS** |
-| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | OOM (`q4_0`) | 32.34 / 180.53 (`93.0 min`, `-ub 256`) | **26.16** / **27.7** · **182.88 tok/s** (`91.8 min`) *(**v1.3.0 `-ub 512`: `29.28 TG` · `473.67 PP` / `35.4 min`**)* | 2,710 / 77.3% *(v1.3: `2,567 / 78.2%`)* | **105,467×** | **PASS** |
+| **509K** (`508,888` / `-c 524288`) | `q4_0` | 27.75 tok/s | 56.00 / 422.20 (`20.1 min`) | **44.53** / **47.0** · **407.96 tok/s** (`20.8 min`) *(**v1.4.0: `76.38 TG` · `1,016.47 PP` / `8.34 min`**)* | 4,141 / 83.1% *(v1.4: `4,894 / 90.7%`)* | 82,127× | **PASS** |
+| **1M** (`1,007,088` / `-c 1048576`) | `q4_0` | OOM (`q4_0`) | 32.34 / 180.53 (`93.0 min`, `-ub 256`) | **26.16** / **27.7** · **182.88 tok/s** (`91.8 min`) *(**v1.4.0 `-ub 512`: `48.18 TG` · `817.19 PP` / `20.54 min`**)* | 2,710 / 77.3% *(v1.4: `4,250 / 88.7%`)* | **105,467×** | **PASS** |
 
 ### 32K RULER Long-Context Quality Validation (`Qwen4-35B-A3B`, Single RTX 3080)
 

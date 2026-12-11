@@ -1639,16 +1639,25 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
     if (u_batch.embd) return false;
     if (the_prev->recurrent_state_identity != llama_recurrent_state_identity(model, u_batch)) return false;
     if (model.arch == LLM_ARCH_QWEN4EXP) {
-        const auto layout = llama_qwen4exp_attention_layout(*this, u_batch);
-        if (qwen4exp_attention_inputs.empty()) {
-            if (layout.size() != 1 || !layout[0].identity_order || layout[0].query_count != 1) return false;
-        } else {
-            if (layout.size() != qwen4exp_attention_inputs.size()) return false;
-            for (size_t i = 0; i < layout.size(); ++i) {
-                const auto & old = qwen4exp_attention_inputs[i];
-                if (layout[i].sequence != old.sequence || layout[i].first_query != old.first_query ||
-                        layout[i].query_count != old.query_count || layout[i].key_count != old.key_count ||
-                        layout[i].identity_order != old.identity_order) return false;
+        if (qwen4exp_kp_graph_non_sparse) return false;
+        bool fast_sparse_ok = false;
+        if (qwen4exp_attention_inputs.empty() && u_batch.n_tokens == 1 &&
+            (!u_batch.n_seq_id || !u_batch.seq_id || (u_batch.n_seq_id[0] == 1 && u_batch.seq_id[0] != nullptr))) {
+            const llama_seq_id seq0 = u_batch.seq_id ? u_batch.seq_id[0][0] : u_batch.all_seq_id;
+            fast_sparse_ok = kv_self.is_qwen4exp_identity(seq0);
+        }
+        if (!fast_sparse_ok) {
+            const auto layout = llama_qwen4exp_attention_layout(*this, u_batch, 0, false);
+            if (qwen4exp_attention_inputs.empty()) {
+                if (layout.size() != 1 || !layout[0].identity_order || layout[0].query_count != 1) return false;
+            } else {
+                if (layout.size() != qwen4exp_attention_inputs.size()) return false;
+                for (size_t i = 0; i < layout.size(); ++i) {
+                    const auto & old = qwen4exp_attention_inputs[i];
+                    if (layout[i].sequence != old.sequence || layout[i].first_query != old.first_query ||
+                            layout[i].query_count != old.query_count || layout[i].key_count != old.key_count ||
+                            layout[i].identity_order != old.identity_order) return false;
+                }
             }
         }
     }
@@ -1698,6 +1707,17 @@ bool llama_context::update_cache_copies() {
         for (size_t il = 0; il < dsa_cache_copies.size(); ++il) {
             auto & c = dsa_cache_copies[il];
             if (!c.cpy) continue;
+            if (il < kv_self.kr_tail_l.size() && kv_self.kr_tail_l[il] != nullptr &&
+                c.cpy->op == GGML_OP_CPY && c.cpy->view_src == kv_self.kr_tail_l[il]) {
+                const int64_t rel = int64_t(kv_self.head) - int64_t(kv_self.qwen4exp_kp_tail_base);
+                if (rel < 0 || rel >= kv_self.kr_tail_l[il]->ne[1]) {
+                    return false;
+                }
+                c.cpy->view_offs    = (size_t) rel * c.step;
+                c.cpy->src[1]->data = (char *) kv_self.kr_tail_l[il]->data + c.cpy->view_offs;
+                c.cpy->data         = c.cpy->src[1]->data;
+                continue;
+            }
             // The registered cpy must still be rooted at this layer's kr_l cache. If
             // the graph was rebuilt with a different shape, refuse reuse and rebuild.
             if (c.cpy->op != GGML_OP_CPY ||
@@ -3250,6 +3270,9 @@ static bool llama_kv_cache_init(
     }
     if (has_qwen4exp_indexer) {
         cache.kp_l.resize(n_layer, nullptr);
+        cache.kr_tail_l.resize(n_layer, nullptr);
+        cache.qwen4exp_kp_tail_base = 0;
+        cache.qwen4exp_kp_ratio = 0;
     }
 
     std::vector<size_t> mem_split(model.splits.size(), 0);
@@ -3525,14 +3548,36 @@ static bool llama_kv_cache_init(
                 ggml_set_name(v, v_name.c_str());
             }
 
-            // Qwen4Exp caches the raw single-head indexer key for every full-
-            // attention position. Pooling, normalization and RoPE happen only
-            // after complete four-token blocks are formed during selection.
+            // Qwen4Exp indexer cache:
+            // Under single-sequence FlashKV streaming, store the 4:1 pooled+normed+RoPE'd
+            // block keys in kp_l (F16, 4x smaller VRAM — saving ~1.9 GiB at 1M) plus a
+            // compact kr_tail_l staging buffer (1 MiB/layer) instead of full-length kr_l.
             if (has_qwen4exp_indexer && model.layers[i].qwen4exp_indexer_k_proj != nullptr) {
-                ggml_tensor * idxk = ggml_new_tensor_2d(
-                    ctx, idx_type_k, hparams.indexer_head_size, kv_size);
-                ggml_format_name(idxk, "cache_kr_l%d", i);
-                cache.kr_l[i] = idxk;
+                const uint32_t qsa_ratio_i = i < (int) hparams.qwen4exp_compress_ratios.size()
+                        ? hparams.qwen4exp_compress_ratios[i] : 0u;
+                static const bool disable_kp_cache = []() {
+                    const char * e = std::getenv("ESE_DISABLE_QWEN4_KP_CACHE");
+                    return e != nullptr && e[0] != '\0' && e[0] != '0';
+                }();
+                const bool use_stream_kp_only = !disable_kp_cache &&
+                        cache.is_streamed(i) && cparams.n_seq_max == 1 && cparams.cb_eval == nullptr &&
+                        qsa_ratio_i > 1u && kv_size >= qsa_ratio_i;
+                if (use_stream_kp_only) {
+                    const int64_t n_kp_blocks = (int64_t(kv_size) + int64_t(qsa_ratio_i) - 1) / int64_t(qsa_ratio_i);
+                    ggml_tensor * idxp = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, n_kp_blocks);
+                    ggml_format_name(idxp, "cache_kp_l%d", i);
+                    cache.kp_l[i] = idxp;
+                    const int64_t tail_cap = std::min<int64_t>(kv_size, 2048);
+                    ggml_tensor * tail = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, tail_cap);
+                    ggml_format_name(tail, "cache_kr_tail_l%d", i);
+                    cache.kr_tail_l[i] = tail;
+                    cache.qwen4exp_kp_ratio = qsa_ratio_i;
+                } else {
+                    ggml_tensor * idxk = ggml_new_tensor_2d(
+                        ctx, idx_type_k, hparams.indexer_head_size, kv_size);
+                    ggml_format_name(idxk, "cache_kr_l%d", i);
+                    cache.kr_l[i] = idxk;
+                }
             }
 
             if (model.arch == LLM_ARCH_OPENPANGU) {
@@ -4072,6 +4117,13 @@ static void llama_kv_cache_swap_storage(llama_kv_cache & left, llama_kv_cache & 
     swap(left.v_l, right.v_l);
     swap(left.s_l, right.s_l);
     swap(left.kr_l, right.kr_l);
+    swap(left.kp_l, right.kp_l);
+    swap(left.kr_tail_l, right.kr_tail_l);
+    swap(left.qwen4exp_kp_tail_base, right.qwen4exp_kp_tail_base);
+    swap(left.qwen4exp_kp_ratio, right.qwen4exp_kp_ratio);
+    swap(left.qwen4exp_identity_len, right.qwen4exp_identity_len);
+    swap(left.qwen4exp_identity_seq, right.qwen4exp_identity_seq);
+    swap(left.qwen4exp_identity_max_order, right.qwen4exp_identity_max_order);
     swap(left.save_per_step_ssm, right.save_per_step_ssm);
     swap(left.split_k_l, right.split_k_l);
     swap(left.split_v_l, right.split_v_l);
@@ -4204,8 +4256,14 @@ static bool llama_kv_cache_find_slot(
             }
         }
         const uint32_t used_before = cache.used;
+        const bool can_extend_identity =
+            qwen4exp_single_seq &&
+            cache.head == used_before &&
+            (used_before == 0 || (cache.qwen4exp_identity_len == used_before && qwen4exp_seq0 == cache.qwen4exp_identity_seq));
         if (qwen4exp_single_seq) {
-            if (used_before > 0) {
+            if (can_extend_identity) {
+                qwen4exp_single_order = (used_before == 0) ? -1 : cache.qwen4exp_identity_max_order;
+            } else if (used_before > 0) {
                 uint32_t seen_used = 0;
                 for (const auto & cell : cache.cells) {
                     if (cell.pos < 0) continue;
@@ -4237,6 +4295,11 @@ static bool llama_kv_cache_find_slot(
                 if (entry.second > std::numeric_limits<int64_t>::max() - 1 - n_tokens) return false;
         }
     }
+    const bool extend_qwen4exp_identity =
+        cache.qwen4exp_ordered && qwen4exp_single_seq &&
+        cache.head == cache.used &&
+        (cache.used == 0 || (cache.qwen4exp_identity_len == cache.used && qwen4exp_seq0 == cache.qwen4exp_identity_seq));
+    bool all_pos_nonneg = true;
     for (uint32_t i = 0; i < n_tokens; i++) {
         auto & cell = cache.cells[cache.head + i];
         if (cache.qwen4exp_ordered) cell.delta = 0;
@@ -4253,6 +4316,7 @@ static bool llama_kv_cache_find_slot(
             cell.qwen4exp_order = -1;
         }
         cell.pos = batch.pos[i];
+        if (batch.pos[i] < 0) all_pos_nonneg = false;
 
         for (int32_t j = 0; j < batch.n_seq_id[i]; j++) {
             cache.cells[cache.head + i].seq_id.insert(batch.seq_id[i][j]);
@@ -4260,6 +4324,13 @@ static bool llama_kv_cache_find_slot(
     }
 
     cache.used += n_tokens;
+    if (extend_qwen4exp_identity && all_pos_nonneg) {
+        cache.qwen4exp_identity_len       = cache.used;
+        cache.qwen4exp_identity_seq       = qwen4exp_seq0;
+        cache.qwen4exp_identity_max_order = qwen4exp_single_order;
+    } else {
+        cache.qwen4exp_identity_len = 0;
+    }
 
     return true;
 }
@@ -4423,6 +4494,9 @@ static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache) {
 }
 
 static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache, uint32_t pad) {
+    if (cache.qwen4exp_identity_len > 0 && cache.qwen4exp_identity_len == cache.used && cache.used <= cache.size) {
+        return cache.used;
+    }
     if (cache.used > 0 && cache.used <= cache.size / 4) {
         uint32_t seen = 0;
         uint32_t last_used = 0;
@@ -5013,6 +5087,10 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     }
     cache.head = 0;
     cache.used = 0;
+    cache.qwen4exp_kp_tail_base = 0;
+    cache.qwen4exp_identity_len = 0;
+    cache.qwen4exp_identity_seq = -1;
+    cache.qwen4exp_identity_max_order = -1;
     if (cache.qwen4exp_ordered) cache.has_shift = false;
 
     for (auto & buf : cache.bufs) {
@@ -5118,6 +5196,15 @@ static bool llama_kv_cache_seq_rm(
 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
+    cache.qwen4exp_identity_len = 0;
+
+    if (cache.qwen4exp_kp_tail_base > 0 && cache.qwen4exp_kp_ratio > 0) {
+        if (cache.used == 0) {
+            cache.qwen4exp_kp_tail_base = 0;
+        } else if (new_head < cache.qwen4exp_kp_tail_base) {
+            cache.qwen4exp_kp_tail_base = (new_head / cache.qwen4exp_kp_ratio) * cache.qwen4exp_kp_ratio;
+        }
+    }
 
     if (compact_apply) {
         cache.head_swa     = compact_head;
@@ -5183,6 +5270,7 @@ static void llama_kv_cache_seq_cp(
     // otherwise, this is the KV cache of a Transformer-like model
 
     cache.head = 0;
+    cache.qwen4exp_identity_len = 0;
 
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (cache.cells[i].has_seq_id(seq_id_src) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
@@ -5212,6 +5300,15 @@ static void llama_kv_cache_seq_keep(struct llama_kv_cache & cache, llama_seq_id 
 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
+    cache.qwen4exp_identity_len = 0;
+
+    if (cache.qwen4exp_kp_tail_base > 0 && cache.qwen4exp_kp_ratio > 0) {
+        if (cache.used == 0) {
+            cache.qwen4exp_kp_tail_base = 0;
+        } else if (new_head < cache.qwen4exp_kp_tail_base) {
+            cache.qwen4exp_kp_tail_base = (new_head / cache.qwen4exp_kp_ratio) * cache.qwen4exp_kp_ratio;
+        }
+    }
 }
 
 static void llama_kv_cache_seq_add(
@@ -5274,6 +5371,7 @@ static void llama_kv_cache_seq_add(
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     cache.head = new_head != cache.size ? new_head : 0;
+    cache.qwen4exp_identity_len = 0;
 }
 
 static void llama_kv_cache_seq_div(
@@ -5305,6 +5403,7 @@ static void llama_kv_cache_seq_div(
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (((cache.qwen4exp_ordered && seq_id < 0) || cache.cells[i].has_seq_id(seq_id)) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
+            cache.qwen4exp_identity_len = 0;
 
             {
                 llama_pos p_old = cache.cells[i].pos;
@@ -5363,6 +5462,7 @@ static void llama_kv_cache_defrag(struct llama_kv_cache & cache) {
         return;
     }
     cache.do_defrag = true;
+    cache.qwen4exp_identity_len = 0;
 }
 
 static uint32_t llama_kv_cache_get_padding(const struct llama_cparams & cparams) {
@@ -5371,7 +5471,8 @@ static uint32_t llama_kv_cache_get_padding(const struct llama_cparams & cparams)
 }
 
 std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_layout(
-        const llama_context & context, const llama_batch & batch, int32_t reservation_rows) {
+        const llama_context & context, const llama_batch & batch, int32_t reservation_rows,
+        bool populate_physical_rows) {
     std::vector<llama_context::qwen4exp_attention_input> result;
     const auto & kv = context.kv_self;
     const uint32_t padding = llama_kv_cache_get_padding(context.cparams);
@@ -5384,41 +5485,57 @@ std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_la
         if (result.empty() || result.back().sequence != sequence) {
             llama_context::qwen4exp_attention_input group;
             group.sequence = sequence; group.first_query = query;
-            group.physical_rows.reserve(kv.n);
-            const auto order = [&](int32_t row) {
-                return kv.cells[row].qwen4exp_order >= 0 ? kv.cells[row].qwen4exp_order : int64_t(kv.cells[row].pos);
-            };
-            bool already_sorted = true;
-            int64_t prev_order = INT64_MIN;
-            for (uint32_t row = 0; row < kv.n; ++row) {
-                if (kv.cells[row].pos >= 0 && kv.cells[row].has_seq_id(sequence)) {
-                    const int64_t cur_order = order(int32_t(row));
-                    if (!group.physical_rows.empty() && cur_order <= prev_order) {
-                        already_sorted = false;
+            if (kv.is_qwen4exp_identity(sequence)) {
+                const size_t n_id = size_t(kv.qwen4exp_identity_len);
+                if (populate_physical_rows) {
+                    group.physical_rows.resize(n_id);
+                    for (size_t i = 0; i < n_id; ++i) {
+                        group.physical_rows[i] = int32_t(i);
                     }
-                    prev_order = cur_order;
-                    group.physical_rows.push_back(int32_t(row));
                 }
-            }
-            if (!already_sorted) {
-                std::sort(group.physical_rows.begin(), group.physical_rows.end(), [&](int32_t a, int32_t b) {
-                    return order(a) < order(b);
-                });
-                for (size_t i = 1; i < group.physical_rows.size(); ++i) {
-                    if (order(group.physical_rows[i - 1]) == order(group.physical_rows[i]))
-                        throw std::runtime_error("Qwen attention cache contains duplicate chronological token order");
+                group.key_count = reservation_rows > 0 ? reservation_rows :
+                        int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(n_id, padding))));
+                group.identity_order = reservation_rows > 0
+                        ? (context.cparams.n_seq_max <= 1)
+                        : (n_id > 0);
+                result.push_back(std::move(group));
+            } else {
+                group.physical_rows.reserve(kv.n);
+                const auto order = [&](int32_t row) {
+                    return kv.cells[row].qwen4exp_order >= 0 ? kv.cells[row].qwen4exp_order : int64_t(kv.cells[row].pos);
+                };
+                bool already_sorted = true;
+                int64_t prev_order = INT64_MIN;
+                for (uint32_t row = 0; row < kv.n; ++row) {
+                    if (kv.cells[row].pos >= 0 && kv.cells[row].has_seq_id(sequence)) {
+                        const int64_t cur_order = order(int32_t(row));
+                        if (!group.physical_rows.empty() && cur_order <= prev_order) {
+                            already_sorted = false;
+                        }
+                        prev_order = cur_order;
+                        group.physical_rows.push_back(int32_t(row));
+                    }
                 }
+                if (!already_sorted) {
+                    std::sort(group.physical_rows.begin(), group.physical_rows.end(), [&](int32_t a, int32_t b) {
+                        return order(a) < order(b);
+                    });
+                    for (size_t i = 1; i < group.physical_rows.size(); ++i) {
+                        if (order(group.physical_rows[i - 1]) == order(group.physical_rows[i]))
+                            throw std::runtime_error("Qwen attention cache contains duplicate chronological token order");
+                    }
+                }
+                group.key_count = reservation_rows > 0 ? reservation_rows :
+                        int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(group.physical_rows.size(), padding))));
+                bool identity = reservation_rows > 0
+                        ? (context.cparams.n_seq_max <= 1)
+                        : !group.physical_rows.empty();
+                for (size_t i = 0; identity && reservation_rows == 0 && i < group.physical_rows.size(); ++i) {
+                    identity = (group.physical_rows[i] == int32_t(i));
+                }
+                group.identity_order = identity;
+                result.push_back(std::move(group));
             }
-            group.key_count = reservation_rows > 0 ? reservation_rows :
-                    int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(group.physical_rows.size(), padding))));
-            bool identity = reservation_rows > 0
-                    ? (context.cparams.n_seq_max <= 1)
-                    : !group.physical_rows.empty();
-            for (size_t i = 0; identity && reservation_rows == 0 && i < group.physical_rows.size(); ++i) {
-                identity = (group.physical_rows[i] == int32_t(i));
-            }
-            group.identity_order = identity;
-            result.push_back(std::move(group));
         }
         ++result.back().query_count;
     }
@@ -5443,15 +5560,21 @@ void llm_load_arch(llama_model_loader & ml, llama_model & model) {
 void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch & batch) {
     const auto & kv_self = lctx.kv_self;
     if (!lctx.qwen4exp_attention_inputs.empty()) {
-        const auto layout = llama_qwen4exp_attention_layout(lctx, batch);
+        const auto layout = llama_qwen4exp_attention_layout(lctx, batch, 0, false);
         if (layout.size() != lctx.qwen4exp_attention_inputs.size())
             throw std::runtime_error("Qwen attention input sequence layout changed");
         for (size_t i = 0; i < layout.size(); ++i) {
             auto & input = lctx.qwen4exp_attention_inputs[i];
             const auto & group = layout[i];
+            const bool fast_id = group.physical_rows.empty() && group.identity_order &&
+                    kv_self.is_qwen4exp_identity(group.sequence);
+            const size_t n_phys = fast_id ? size_t(kv_self.qwen4exp_identity_len) : group.physical_rows.size();
+            auto phys_row = [&](size_t idx) -> int32_t {
+                return fast_id ? int32_t(idx) : group.physical_rows[idx];
+            };
             if (group.sequence != input.sequence || group.first_query != input.first_query ||
                     group.query_count != input.query_count || group.key_count != input.key_count ||
-                    (input.uses_identity_order && !group.identity_order) || group.physical_rows.empty())
+                    (input.uses_identity_order && !group.identity_order) || n_phys == 0)
                 throw std::runtime_error("Qwen attention input shape changed");
             if (input.use_compact_mask) {
                 GGML_ASSERT(input.n_visible && input.n_visible->buffer &&
@@ -5473,8 +5596,8 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                 auto * rows = static_cast<int32_t *>(input.rows->data);
                 for (int64_t head = 0; head < input.rows->ne[1]; ++head)
                     for (int32_t row = 0; row < input.key_count; ++row)
-                        rows[head * input.key_count + row] = row < int32_t(group.physical_rows.size())
-                                ? group.physical_rows[row] : group.physical_rows.front();
+                        rows[head * input.key_count + row] = row < int32_t(n_phys)
+                                ? phys_row(row) : phys_row(0);
             }
             const ggml_half h_inf = ggml_fp32_to_fp16(-INFINITY);
             const ggml_half h_zero = ggml_fp32_to_fp16(0.0f);
@@ -5499,28 +5622,33 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
             auto * enabled = (input.tail_enabled && input.tail_enabled->buffer)
                     ? static_cast<float *>(input.tail_enabled->data) : nullptr;
             const int64_t ratio = input.block_map->ne[0];
-            // group.physical_rows is strictly sorted by order(row) in llama_qwen4exp_attention_layout,
-            // so visible count per query is an O(log n_kv) binary search instead of an O(n_kv) scan.
-            const size_t n_phys = group.physical_rows.size();
+            // Logical rows are strictly sorted by order(row), so visible count per query
+            // is O(log n_kv) binary search (or O(1) when identity-ordered).
             for (int32_t query = 0; query < group.query_count; ++query) {
                 const int32_t query_index = group.first_query + query;
                 const auto position = batch.pos[query_index];
                 const size_t query_row = size_t(kv_self.head) + query_index;
-                const int64_t query_order = query_row < kv_self.cells.size() &&
-                    kv_self.cells[query_row].pos == position && kv_self.cells[query_row].has_seq_id(group.sequence)
-                    ? kv_self.cells[query_row].qwen4exp_order : -1;
-                size_t lo = 0;
-                size_t hi = n_phys;
-                while (lo < hi) {
-                    const size_t mid = lo + (hi - lo) / 2;
-                    const auto & cell = kv_self.cells[group.physical_rows[mid]];
-                    if (query_order >= 0 ? cell.qwen4exp_order <= query_order : cell.pos <= position) {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
+                size_t visible = 0;
+                if (fast_id && query_row < n_phys && kv_self.cells[query_row].pos == position &&
+                    kv_self.cells[query_row].qwen4exp_order >= 0) {
+                    visible = query_row + 1;
+                } else {
+                    const int64_t query_order = query_row < kv_self.cells.size() &&
+                        kv_self.cells[query_row].pos == position && kv_self.cells[query_row].has_seq_id(group.sequence)
+                        ? kv_self.cells[query_row].qwen4exp_order : -1;
+                    size_t lo = 0;
+                    size_t hi = n_phys;
+                    while (lo < hi) {
+                        const size_t mid = lo + (hi - lo) / 2;
+                        const auto & cell = kv_self.cells[phys_row(mid)];
+                        if (query_order >= 0 ? cell.qwen4exp_order <= query_order : cell.pos <= position) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
                     }
+                    visible = lo;
                 }
-                const size_t visible = lo;
                 if (input.use_compact_mask) {
                     n_vis_i32[query] = int32_t(visible);
                     if (n_vis_blk_i32) {
@@ -5547,7 +5675,7 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                 auto * starts = static_cast<int32_t *>(input.block_pos->data);
                 for (int64_t block = 0; block < n_blocks; ++block) {
                     const size_t first = size_t(block * ratio);
-                    starts[block] = first < group.physical_rows.size() ? kv_self.cells[group.physical_rows[first]].pos : 0;
+                    starts[block] = first < n_phys ? kv_self.cells[phys_row(first)].pos : 0;
                 }
             }
             if (input.block_end && input.block_end->buffer) {
@@ -5563,7 +5691,11 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                         map[block * ratio + offset] = int32_t(block * ratio + offset);
                 }
             }
-            input.physical_rows = group.physical_rows;
+            if (fast_id) {
+                input.physical_rows.clear();
+            } else {
+                input.physical_rows = group.physical_rows;
+            }
         }
     }
 
@@ -10580,9 +10712,16 @@ static bool llama_flash_kv_will_use_gpu_sparse(const llama_context & lctx, const
         return false;
     }
     if (lctx.model.arch == LLM_ARCH_QWEN4EXP) {
-        const auto layout = llama_qwen4exp_attention_layout(lctx, u_batch);
-        if (layout.size() != 1 || !layout[0].identity_order || layout[0].query_count != 1) {
-            return false;
+        bool fast_ok = false;
+        if (!u_batch.n_seq_id || !u_batch.seq_id || (u_batch.n_seq_id[0] == 1 && u_batch.seq_id[0] != nullptr)) {
+            const llama_seq_id seq0 = u_batch.seq_id ? u_batch.seq_id[0][0] : u_batch.all_seq_id;
+            fast_ok = kv.is_qwen4exp_identity(seq0);
+        }
+        if (!fast_ok) {
+            const auto layout = llama_qwen4exp_attention_layout(lctx, u_batch, 0, false);
+            if (layout.size() != 1 || !layout[0].identity_order || layout[0].query_count != 1) {
+                return false;
+            }
         }
     }
     bool any_streamed = false;
@@ -11921,6 +12060,10 @@ static int llama_decode_internal(
             lctx.qwen4exp_ple_sequences->stage_commit();
             ple_stage_guard.committed = true;
         }
+        if (lctx.qwen4exp_kp_pending_commit) {
+            lctx.kv_self.qwen4exp_kp_tail_base = lctx.qwen4exp_kp_pending_tail_base;
+            lctx.qwen4exp_kp_pending_commit = false;
+        }
         if (lctx.qwen4exp_ple_sequences_pending) {
             lctx.qwen4exp_ple_sequences = std::move(lctx.qwen4exp_ple_sequences_pending);
         }
@@ -12659,6 +12802,7 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
 
     // defrag moves cells from the end of the cache into earlier holes
     kv_self.cells_disordered = true;
+    kv_self.qwen4exp_identity_len = 0;
 
     //LLAMA_LOG_INFO("(tmp log) KV defrag cell moves: %u\n", n_moves);
 
@@ -20516,8 +20660,10 @@ struct llama_data_read {
                 kv_self.cells_disordered = true;
             }
 
-            if (qwen_ordered)
+            if (qwen_ordered) {
                 for (uint32_t i = 0; i < cell_count; ++i) kv_self.cells[kv_self.head + i].qwen4exp_order = token_order[i];
+                kv_self.qwen4exp_identity_len = 0;
+            }
 
             // DEBUG CHECK: kv_self.head should be our first cell, kv_self.head + cell_count - 1 should be our last cell (verify seq_id and pos values)
             // Assume that this is one contiguous block of cells

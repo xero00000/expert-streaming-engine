@@ -596,10 +596,35 @@ ggml_tensor * qwen4exp_build_qsa_top_blocks_compact(
     const int64_t n_heads   = query->ne[1];
     const int64_t n_queries = query->ne[2];
     const int64_t n_blocks  = block_keys->ne[1];
+    GGML_ASSERT(block_keys->ne[0] == head_dim);
     GGML_ASSERT(n_visible_blocks->ne[1] >= n_queries);
+    GGML_ASSERT(selected_blocks > 0 && selected_blocks <= n_blocks);
 
-    // Cap peak F32 score tensor (n_heads * q_chunk * n_blocks * 4 bytes) to ~128 MiB
-    // so long-context prefill (256K-1M at -ub 512) stays within ~500 MiB compute VRAM.
+    const float scale = 1.0f / std::sqrt(float(head_dim));
+
+    static const bool disable_fused_qsa_topk = []() {
+        const char * e = std::getenv("ESE_DISABLE_FUSED_QSA_TOPK");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (!disable_fused_qsa_topk &&
+        block_keys->type == GGML_TYPE_F16 &&
+        query->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(query) &&
+        n_blocks > selected_blocks &&
+        head_dim == 128 &&
+        n_heads <= 64) {
+        ggml_tensor * vis_sub = n_visible_blocks->ne[1] == n_queries
+                ? n_visible_blocks
+                : ggml_view_2d(ctx, n_visible_blocks, 1, n_queries, n_visible_blocks->nb[1], 0);
+        ggml_tensor * w_shape = ggml_view_2d(ctx, query, n_heads, n_queries,
+                (size_t) n_heads * query->nb[0], 0);
+        ggml_tensor * w = ggml_fill(ctx, w_shape, scale);
+        return ggml_indexer_topk(ctx, block_keys, query, w, vis_sub, nullptr,
+                GGML_UNARY_OP_RELU, (int) selected_blocks, 0, false, nullptr);
+    }
+
+    // Cap peak F32 score tensor (n_blocks * n_heads * q_chunk * 4 bytes) to ~128 MiB
+    // so long-context prefill (256K-1M at -ub 512) stays within ~520 MiB compute VRAM.
     constexpr int64_t k_max_score_elems = 32LL * 1024LL * 1024LL;
     int64_t q_chunk = n_queries;
     if (n_queries > 1 && n_heads * n_queries * n_blocks > k_max_score_elems) {
@@ -608,10 +633,24 @@ ggml_tensor * qwen4exp_build_qsa_top_blocks_compact(
         q_chunk = std::min<int64_t>(q_chunk, n_queries);
     }
 
+    auto score_chunk = [&](ggml_tensor * q_sub, ggml_tensor * vis_sub, int64_t qc) -> ggml_tensor * {
+        ggml_tensor * q_2d = ggml_reshape_2d(ctx, q_sub, head_dim, n_heads * qc);
+        // block_keys is [head_dim, n_blocks] (F16 kp_l -> Tensor Core HGEMM, or F32).
+        // Use FP32 accumulation (GGML_PREC_F32_ACC) to match the F64/fused MMA oracle
+        // without allocating/converting an intermediate F16 dst buffer in cuBLAS.
+        ggml_tensor * scores_raw = ggml_mul_mat(ctx, block_keys, q_2d);
+        ggml_mul_mat_set_prec(scores_raw, GGML_PREC_F32_ACC);
+        scores_raw = ggml_reshape_3d(ctx, scores_raw, n_blocks, n_heads, qc);
+        // Fused ReLU + head reduction + scale + implicit causal block mask (zero block_mask, zero transpose).
+        ggml_tensor * scores = ggml_qsa_score_mask(ctx, scores_raw, vis_sub, scale);
+        return ggml_cont(ctx, ggml_top_k(ctx, scores, selected_blocks));
+    };
+
     if (q_chunk >= n_queries) {
-        ggml_tensor * blk_mask = ggml_visible_mask(ctx, n_visible_blocks, n_blocks, GGML_TYPE_F32);
-        const auto sel = qwen4exp_build_qsa_top_blocks(ctx, query, block_keys, blk_mask, selected_blocks);
-        return sel.top_blocks;
+        ggml_tensor * vis_sub = n_visible_blocks->ne[1] == n_queries
+                ? n_visible_blocks
+                : ggml_view_2d(ctx, n_visible_blocks, 1, n_queries, n_visible_blocks->nb[1], 0);
+        return score_chunk(query, vis_sub, n_queries);
     }
 
     std::vector<ggml_tensor *> chunks;
@@ -622,12 +661,11 @@ ggml_tensor * qwen4exp_build_qsa_top_blocks_compact(
                 query->nb[1], query->nb[2], (size_t) q0 * query->nb[2]);
         ggml_tensor * vis_sub = ggml_view_2d(ctx, n_visible_blocks, 1, qc,
                 n_visible_blocks->nb[1], (size_t) q0 * n_visible_blocks->nb[1]);
-        ggml_tensor * blk_mask_sub = ggml_visible_mask(ctx, vis_sub, n_blocks, GGML_TYPE_F32);
-        const auto sel = qwen4exp_build_qsa_top_blocks(ctx, q_sub, block_keys, blk_mask_sub, selected_blocks);
+        ggml_tensor * top_sub = score_chunk(q_sub, vis_sub, qc);
         // Expand each chunk before building the next so ggml_gallocr immediately frees
-        // chunk score/mask buffers and retains only the tiny [selected_blocks, qc] top_blocks.
-        ggml_build_forward_expand(gf, sel.top_blocks);
-        chunks.push_back(sel.top_blocks);
+        // chunk score buffers and retains only the tiny [selected_blocks, qc] top_blocks.
+        ggml_build_forward_expand(gf, top_sub);
+        chunks.push_back(top_sub);
     }
 
     while (chunks.size() > 1) {

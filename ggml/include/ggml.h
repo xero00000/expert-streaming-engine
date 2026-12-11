@@ -2569,6 +2569,15 @@ extern "C" {
             int64_t               n_kv,
             enum ggml_type        type);
 
+    // Fused QSA score head-reduction + implicit causal block mask:
+    // scores_raw is F32 [n_blocks, n_heads, n_queries], n_visible_blocks is I32 [1, n_queries].
+    // Result is F32 [n_blocks, n_queries]: scale * sum_h(max(0, scores_raw[b, h, q])) for b < n_vis[q], else -INFINITY.
+    GGML_API struct ggml_tensor * ggml_qsa_score_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * scores_raw,
+            struct ggml_tensor  * n_visible_blocks,
+            float                 scale);
+
 
     // sort rows
     enum ggml_sort_order {

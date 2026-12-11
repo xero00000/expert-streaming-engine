@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 //
 #include "argsort.cuh"
+#include "indexer_topk.cuh"
 #include "sumrows.cuh"
 
 template<typename T>
@@ -641,6 +642,16 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t nrows = ggml_nrows(src0);
 
     enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
+    const int ntop = dst->op_params[1];
+    static const bool disable_radix_topk = []() {
+        const char * e = std::getenv("ESE_CUDA_DISABLE_RADIX_TOPK");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (!disable_radix_topk && order == GGML_SORT_ORDER_DESC &&
+        ntop > 0 && ntop < ncols && nrows > 1 && ncols > 1024 &&
+        ggml_cuda_select_top_k(src0_d, (int *) dst_d, (int) ncols, (int) nrows, (int) ncols, ntop, stream)) {
+        return;
+    }
 
 #ifdef GGML_CUDA_USE_CUB
     const int    ncols_pad      = next_power_of_2(ncols);

@@ -182,6 +182,29 @@ struct llama_kv_cache {
     // already normalized and rotated. Empty unless the model scores blocks.
     std::vector<struct ggml_tensor *> kp_l;
 
+    // Compact raw-key tail staging buffer for streamed Qwen4Exp incremental kp_l mode:
+    // holds un-pooled raw keys [qwen4exp_kp_tail_base .. kv_head) so kr_l (full kv_size)
+    // is omitted on VRAM (~1.9 GiB saved at 1M) while keeping CUDA Graphs and multi-turn exact.
+    std::vector<struct ggml_tensor *> kr_tail_l;
+    uint32_t qwen4exp_kp_tail_base = 0;
+    uint32_t qwen4exp_kp_ratio     = 0;
+
+    // O(1) incremental fast-path metadata for contiguous single-sequence ordered KV caches:
+    // when qwen4exp_identity_len > 0, cells[0 .. qwen4exp_identity_len - 1] are guaranteed
+    // to be occupied exclusively by qwen4exp_identity_seq in strictly increasing order
+    // ending with qwen4exp_identity_max_order, and all higher cells are empty (len == used).
+    uint32_t     qwen4exp_identity_len       = 0;
+    llama_seq_id qwen4exp_identity_seq       = -1;
+    int64_t      qwen4exp_identity_max_order = -1;
+
+    bool is_qwen4exp_identity(llama_seq_id seq) const {
+        return qwen4exp_identity_len > 0 &&
+               qwen4exp_identity_len == used &&
+               used <= n &&
+               used <= cells.size() &&
+               seq == qwen4exp_identity_seq;
+    }
+
     // When true, the delta_net graph builder will enable per-step SSM state saves
     bool save_per_step_ssm = false;
 
@@ -1005,6 +1028,11 @@ struct llama_context {
     // pool every block; set on state restore and defrag, cleared by that graph's host fill
     bool qsa_pooled_stale = false;
 
+    // Pending commit state for incremental Qwen4Exp kp_l pooling (applied on graph success).
+    uint32_t qwen4exp_kp_pending_tail_base = 0;
+    bool     qwen4exp_kp_pending_commit    = false;
+    bool     qwen4exp_kp_graph_non_sparse  = false;
+
     // token at each position of a sequence, read by the PLE n-gram hash
     std::map<llama_seq_id, std::vector<llama_token>> ple_hist;
 
@@ -1164,5 +1192,6 @@ struct llama_context {
 };
 
 std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_layout(
-        const llama_context & context, const llama_batch & batch, int32_t reservation_rows = 0);
+        const llama_context & context, const llama_batch & batch, int32_t reservation_rows = 0,
+        bool populate_physical_rows = true);
 void llama_qwen4exp_set_attention_inputs(llama_context & context, const llama_batch & batch);

@@ -110,9 +110,18 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 }
             }
             if (all_qsa_gpu_sparse) {
-                const auto layout = llama_qwen4exp_attention_layout(
-                        lctx, batch, n_kv > int32_t(kv_self.n) ? n_kv : 0);
-                if (layout.size() == 1 && layout[0].identity_order && layout[0].query_count == 1) {
+                bool single_identity = false;
+                if (batch.n_tokens == 1 &&
+                    (!batch.n_seq_id || !batch.seq_id || (batch.n_seq_id[0] == 1 && batch.seq_id[0] != nullptr))) {
+                    const llama_seq_id seq0 = batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
+                    single_identity = kv_self.is_qwen4exp_identity(seq0);
+                }
+                if (!single_identity) {
+                    const auto layout = llama_qwen4exp_attention_layout(
+                            lctx, batch, n_kv > int32_t(kv_self.n) ? n_kv : 0, false);
+                    single_identity = (layout.size() == 1 && layout[0].identity_order && layout[0].query_count == 1);
+                }
+                if (single_identity) {
                     if (lctx.flash_kv_sparse_prefix_checked < 0) {
                         const auto & cur_cell = kv_self.cells[kv_head];
                         bool prefix_ok = !cur_cell.is_empty() && cur_cell.seq_id.size() == 1;
@@ -137,9 +146,27 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         }
     }
 
+    lctx.qwen4exp_kp_pending_commit   = false;
+    lctx.qwen4exp_kp_graph_non_sparse = false;
+    bool qwen4exp_kp_only_mode = false;
+    int64_t qwen4exp_kp_tail_cap = 0;
+    if (il_qsa >= 0 && (size_t) il_qsa < kv_self.kp_l.size() && kv_self.kp_l[il_qsa] != nullptr &&
+        (size_t) il_qsa < kv_self.kr_tail_l.size() && kv_self.kr_tail_l[il_qsa] != nullptr &&
+        ((size_t) il_qsa >= kv_self.kr_l.size() || kv_self.kr_l[il_qsa] == nullptr)) {
+        qwen4exp_kp_only_mode = true;
+        qwen4exp_kp_tail_cap  = kv_self.kr_tail_l[il_qsa]->ne[1];
+    }
+    if (qwen4exp_gpu_sparse_decode && qwen4exp_kp_only_mode) {
+        const int64_t rel = int64_t(kv_head) - int64_t(kv_self.qwen4exp_kp_tail_base);
+        if (rel < 0 || rel >= qwen4exp_kp_tail_cap) {
+            // Flush accumulated kr_tail_l rows into kp_l on this single step, then resume GPU sparse decode.
+            qwen4exp_gpu_sparse_decode = false;
+        }
+    }
+
     if (qsa_ratio > 0 && !qwen4exp_gpu_sparse_decode) {
         lctx.qwen4exp_attention_inputs = llama_qwen4exp_attention_layout(
-                lctx, batch, n_kv > int32_t(kv_self.n) ? n_kv : 0);
+                lctx, batch, n_kv > int32_t(kv_self.n) ? n_kv : 0, false);
         int64_t cache_heads = 1;
         for (int il = il_begin; il < il_end; ++il)
             if (!hparams.is_recurrent(il)) cache_heads = std::max(cache_heads, int64_t(hparams.n_head_kv(il)));
@@ -201,13 +228,9 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             const int64_t top_blocks_limit = hparams.indexer_top_k / qsa_ratio;
             if (blocks > top_blocks_limit || lctx.cparams.cb_eval != nullptr) {
                 if (input.use_compact_mask) {
-                    // For <= 64K context (blocks <= 16384, <= 32 MiB F32), materialize block_mask
-                    // once and reuse across QSA layers. Above 64K, qwen4exp_build_qsa_top_blocks_compact
-                    // generates per-chunk block masks on the fly to avoid 64-512 MiB persistent VRAM.
-                    if (blocks <= 16384) {
-                        input.block_mask = ggml_visible_mask(ctx0, input.n_visible_blocks, blocks, GGML_TYPE_F32);
-                        ggml_build_forward_expand(gf, input.block_mask);
-                    }
+                    // Compact QSA uses fused ggml_qsa_score_mask directly from n_visible_blocks:
+                    // zero persistent [blocks, queries] block_mask allocation at every context length.
+                    input.block_mask = nullptr;
                 } else {
                     ggml_tensor * mask_transposed = ggml_cont(ctx0, ggml_transpose(ctx0, input.causal_mask));
                     ggml_tensor * block_mask = ggml_get_rows(ctx0, mask_transposed, input.block_end);
@@ -352,18 +375,100 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         } else {
             const int64_t ratio = hparams.qwen4exp_compress_ratios[il];
             GGML_ASSERT(ratio == qsa_ratio && ratio > 0);
-            GGML_ASSERT((size_t) il < kv_self.kr_l.size() && kv_self.kr_l[il]);
             const char * arithmetic_policy = std::getenv("ESE_QWEN4EXP_EXPERT_F32");
             const auto indexer_precision = arithmetic_policy && std::strcmp(arithmetic_policy, "1") == 0
                 ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
             ggml_tensor * raw_key = llm_build_lora_mm(
                     lctx, ctx0, layer.qwen4exp_indexer_k_proj, attn_gr.mixed_input, indexer_precision);
             cb(raw_key, "qwen4exp_indexer_key", il);
-            const auto cached = qwen4exp_build_qsa_cached_keys(
-                    ctx0, raw_key, kv_self.kr_l[il], kv_head, n_kv);
-            lctx.dsa_cache_copies[il].cpy = cached.write;
-            lctx.dsa_cache_copies[il].step = kv_self.kr_l[il]->nb[1];
-            ggml_build_forward_expand(gf, cached.write);
+
+            const bool layer_kp_only = qwen4exp_kp_only_mode &&
+                    (size_t) il < kv_self.kp_l.size() && kv_self.kp_l[il] != nullptr &&
+                    (size_t) il < kv_self.kr_tail_l.size() && kv_self.kr_tail_l[il] != nullptr;
+            qwen4exp_qsa_cache_result cached = {};
+            if (layer_kp_only) {
+                ggml_tensor * kp_cache   = kv_self.kp_l[il];
+                ggml_tensor * tail_cache = kv_self.kr_tail_l[il];
+                const int64_t tail_base  = worst_case ? 0 : int64_t(kv_self.qwen4exp_kp_tail_base);
+                const int64_t pending    = worst_case ? 0 : std::max<int64_t>(0, int64_t(kv_head) - tail_base);
+                if (qwen4exp_gpu_sparse_decode) {
+                    // Single-token sparse decode: append raw_key into kr_tail_l at relative offset
+                    // so dsa_cache_copies patches it in-place with zero CUDA Graph rebuilds.
+                    GGML_ASSERT(pending >= 0 && pending + n_tokens <= tail_cache->ne[1]);
+                    ggml_tensor * dst_tail = ggml_view_2d(ctx0, tail_cache,
+                            tail_cache->ne[0], n_tokens, tail_cache->nb[1],
+                            size_t(pending) * tail_cache->nb[1]);
+                    ggml_tensor * write = ggml_cpy(ctx0, raw_key, dst_tail);
+                    lctx.dsa_cache_copies[il].cpy  = write;
+                    lctx.dsa_cache_copies[il].step = tail_cache->nb[1];
+                    ggml_build_forward_expand(gf, write);
+                } else {
+                    GGML_ASSERT(!lctx.qwen4exp_attention_inputs.empty());
+                    const auto & input0 = lctx.qwen4exp_attention_inputs[0];
+                    const int64_t total_raw    = pending + n_tokens;
+                    const int64_t n_new_blocks = total_raw / ratio;
+                    const int64_t n_new_tail   = total_raw % ratio;
+                    const int64_t first_block  = tail_base / ratio;
+
+                    if (n_new_blocks > 0) {
+                        ggml_tensor * src_keys = raw_key;
+                        if (pending > 0) {
+                            GGML_ASSERT(pending <= tail_cache->ne[1]);
+                            ggml_tensor * prev_tail = ggml_view_2d(ctx0, tail_cache,
+                                    tail_cache->ne[0], pending, tail_cache->nb[1], 0);
+                            if (prev_tail->type != raw_key->type) {
+                                prev_tail = ggml_cast(ctx0, prev_tail, raw_key->type);
+                            }
+                            src_keys = ggml_concat(ctx0, prev_tail, raw_key, 1);
+                        }
+                        GGML_ASSERT(input0.block_pos && first_block + n_new_blocks <= input0.block_pos->ne[0]);
+                        GGML_ASSERT(first_block + n_new_blocks <= kp_cache->ne[1]);
+                        ggml_tensor * new_bk = qwen4exp_build_qsa_pooled_keys(ctx0,
+                                src_keys, layer.qwen4exp_indexer_k_norm,
+                                ratio, n_new_blocks, hparams.f_norm_rms_eps);
+                        new_bk = ggml_reshape_3d(ctx0, new_bk, hparams.indexer_head_size, 1, n_new_blocks);
+                        ggml_tensor * new_bp = ggml_view_1d(ctx0, input0.block_pos,
+                                n_new_blocks, size_t(first_block) * input0.block_pos->nb[0]);
+                        new_bk = qwen4exp_build_qsa_rope(ctx0, new_bk, new_bp, n_rot,
+                                n_ctx_orig, freq_base, freq_scale,
+                                ext_factor, attn_factor, beta_fast, beta_slow);
+                        new_bk = ggml_reshape_2d(ctx0, new_bk, hparams.indexer_head_size, n_new_blocks);
+                        ggml_tensor * kp_dst = ggml_view_2d(ctx0, kp_cache,
+                                kp_cache->ne[0], n_new_blocks, kp_cache->nb[1],
+                                size_t(first_block) * kp_cache->nb[1]);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_bk, kp_dst));
+
+                        if (n_new_tail > 0) {
+                            ggml_tensor * tail_src = n_new_tail <= n_tokens
+                                    ? ggml_view_2d(ctx0, raw_key, raw_key->ne[0], n_new_tail, raw_key->nb[1],
+                                            size_t(n_tokens - n_new_tail) * raw_key->nb[1])
+                                    : ggml_view_2d(ctx0, src_keys, src_keys->ne[0], n_new_tail, src_keys->nb[1],
+                                            size_t(n_new_blocks * ratio) * src_keys->nb[1]);
+                            ggml_tensor * tail_dst = ggml_view_2d(ctx0, tail_cache,
+                                    tail_cache->ne[0], n_new_tail, tail_cache->nb[1], 0);
+                            ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_src, tail_dst));
+                        }
+                    } else if (n_tokens > 0) {
+                        GGML_ASSERT(pending + n_tokens <= tail_cache->ne[1]);
+                        ggml_tensor * tail_dst = ggml_view_2d(ctx0, tail_cache,
+                                tail_cache->ne[0], n_tokens, tail_cache->nb[1],
+                                size_t(pending) * tail_cache->nb[1]);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, raw_key, tail_dst));
+                    }
+                    lctx.qwen4exp_kp_graph_non_sparse = true;
+                    if (!worst_case) {
+                        lctx.qwen4exp_kp_pending_tail_base = uint32_t(tail_base + n_new_blocks * ratio);
+                        lctx.qwen4exp_kp_pending_commit    = true;
+                    }
+                }
+            } else {
+                GGML_ASSERT((size_t) il < kv_self.kr_l.size() && kv_self.kr_l[il]);
+                cached = qwen4exp_build_qsa_cached_keys(
+                        ctx0, raw_key, kv_self.kr_l[il], kv_head, n_kv);
+                lctx.dsa_cache_copies[il].cpy = cached.write;
+                lctx.dsa_cache_copies[il].step = kv_self.kr_l[il]->nb[1];
+                ggml_build_forward_expand(gf, cached.write);
+            }
 
             for (auto & input : lctx.qwen4exp_attention_inputs) {
                 const int64_t sequence_keys = input.key_count;
@@ -374,28 +479,36 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 const bool need_qsa_selection =
                     complete_blocks > (hparams.indexer_top_k / ratio) || lctx.cparams.cb_eval != nullptr;
                 if (complete_blocks > 0 && need_qsa_selection) {
-                    ggml_tensor * ordered_keys = nullptr;
-                    if (input.identity_order && sequence_keys <= cached.cached_keys->ne[1]) {
+                    ggml_tensor * block_keys = nullptr;
+                    if (layer_kp_only) {
+                        GGML_ASSERT(input.identity_order && complete_blocks <= kv_self.kp_l[il]->ne[1]);
                         input.uses_identity_order = true;
-                        ordered_keys = ggml_view_2d(ctx0, cached.cached_keys,
-                                cached.cached_keys->ne[0], sequence_keys, cached.cached_keys->nb[1], 0);
+                        block_keys = ggml_view_2d(ctx0, kv_self.kp_l[il],
+                                hparams.indexer_head_size, complete_blocks, kv_self.kp_l[il]->nb[1], 0);
                     } else {
-                        auto * ids = ggml_view_2d(ctx0, input.rows, sequence_keys, 1, input.rows->nb[1], 0);
-                        ordered_keys = qwen4exp_build_cache_rows(ctx0, cached.cached_keys, ids);
+                        ggml_tensor * ordered_keys = nullptr;
+                        if (input.identity_order && sequence_keys <= cached.cached_keys->ne[1]) {
+                            input.uses_identity_order = true;
+                            ordered_keys = ggml_view_2d(ctx0, cached.cached_keys,
+                                    cached.cached_keys->ne[0], sequence_keys, cached.cached_keys->nb[1], 0);
+                        } else {
+                            auto * ids = ggml_view_2d(ctx0, input.rows, sequence_keys, 1, input.rows->nb[1], 0);
+                            ordered_keys = qwen4exp_build_cache_rows(ctx0, cached.cached_keys, ids);
+                        }
+                        GGML_ASSERT(input.block_pos &&
+                                input.block_end && input.block_map);
+                        ggml_tensor * block_pos = input.block_pos;
+                        block_keys = qwen4exp_build_qsa_pooled_keys(ctx0,
+                                ordered_keys, layer.qwen4exp_indexer_k_norm,
+                                ratio, complete_blocks, hparams.f_norm_rms_eps);
+                        block_keys = ggml_reshape_3d(ctx0, block_keys,
+                                hparams.indexer_head_size, 1, complete_blocks);
+                        block_keys = qwen4exp_build_qsa_rope(ctx0, block_keys, block_pos, n_rot,
+                                n_ctx_orig, freq_base, freq_scale,
+                                ext_factor, attn_factor, beta_fast, beta_slow);
+                        block_keys = ggml_reshape_2d(ctx0, block_keys,
+                                hparams.indexer_head_size, complete_blocks);
                     }
-                    GGML_ASSERT(input.block_pos &&
-                            input.block_end && input.block_map);
-                    ggml_tensor * block_pos = input.block_pos;
-                    ggml_tensor * block_keys = qwen4exp_build_qsa_pooled_keys(ctx0,
-                            ordered_keys, layer.qwen4exp_indexer_k_norm,
-                            ratio, complete_blocks, hparams.f_norm_rms_eps);
-                    block_keys = ggml_reshape_3d(ctx0, block_keys,
-                            hparams.indexer_head_size, 1, complete_blocks);
-                    block_keys = qwen4exp_build_qsa_rope(ctx0, block_keys, block_pos, n_rot,
-                            n_ctx_orig, freq_base, freq_scale,
-                            ext_factor, attn_factor, beta_fast, beta_slow);
-                    block_keys = ggml_reshape_2d(ctx0, block_keys,
-                            hparams.indexer_head_size, complete_blocks);
 
                     ggml_tensor * index_query = llm_build_lora_mm(
                             lctx, ctx0, layer.qwen4exp_indexer_q_proj, ggml_view_2d(ctx0, attn_gr.mixed_input,
@@ -430,6 +543,9 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                             if (block_mask->type != GGML_TYPE_F32) {
                                 block_mask = ggml_cast(ctx0, block_mask, GGML_TYPE_F32);
                             }
+                        }
+                        if (block_keys->type != GGML_TYPE_F32) {
+                            block_keys = ggml_cast(ctx0, block_keys, GGML_TYPE_F32);
                         }
                         const auto selection = qwen4exp_build_qsa_top_blocks(ctx0,
                                 index_query, block_keys, block_mask, selected_blocks);

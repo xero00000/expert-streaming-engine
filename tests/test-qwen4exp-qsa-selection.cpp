@@ -268,6 +268,116 @@ static void run(ggml_backend_t compute, ggml_backend_t cpu, int dims, int heads,
     lctx.qwen4exp_attention_inputs.clear();
 }
 
+static void check_compact_qsa(ggml_backend_t compute, ggml_backend_t cpu) {
+    constexpr int dims = 128, heads = 4, blocks = 2048, selected = 512;
+    const double scale = 1.0 / std::sqrt(double(dims));
+
+    std::vector<ggml_fp16_t> keys_f16(dims * blocks);
+    std::vector<double> keys_f64(dims * blocks);
+    for (int b = 0; b < blocks; ++b) {
+        for (int d = 0; d < dims; ++d) {
+            const float v = 0.25f * std::sin(b * 0.173f + d * 0.29f) + 0.15f * std::cos(b * 0.041f - d * 0.13f);
+            keys_f16[b * dims + d] = ggml_fp32_to_fp16(v);
+            keys_f64[b * dims + d] = double(ggml_fp16_to_fp32(keys_f16[b * dims + d]));
+        }
+    }
+
+    for (int queries : {1, 5, 16, 65}) {
+        auto * in  = ggml_init({8 * 1024 * 1024, nullptr, true});
+        auto * ctx = ggml_init({16 * 1024 * 1024, nullptr, true});
+        require(in && ctx, "compact qsa contexts");
+
+        auto * k_t   = ggml_new_tensor_2d(in, GGML_TYPE_F16, dims, blocks);
+        auto * q_t   = ggml_new_tensor_3d(in, GGML_TYPE_F32, dims, heads, queries);
+        auto * vis_t = ggml_new_tensor_2d(in, GGML_TYPE_I32, 1, queries);
+        ggml_set_input(k_t); ggml_set_input(q_t); ggml_set_input(vis_t);
+        auto * leaf_buf = ggml_backend_alloc_ctx_tensors(in, cpu);
+        require(leaf_buf, "compact qsa leaf alloc");
+
+        auto * graph = ggml_new_graph_custom(ctx, 512, false);
+        auto * top = qwen4exp_build_qsa_top_blocks_compact(ctx, graph, q_t, k_t, vis_t, selected);
+        ggml_set_output(top);
+        ggml_build_forward_expand(graph, top);
+
+        ggml_backend_t backends[] = {compute, cpu};
+        auto * sched = ggml_backend_sched_new(backends, nullptr, compute == cpu ? 1 : 2, 512, false);
+        require(sched, "compact qsa sched");
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            auto * node = graph->nodes[i];
+            if (ggml_is_noop(node)) continue;
+            if (ggml_backend_supports_op(compute, node)) {
+                ggml_backend_sched_set_tensor_backend(sched, node, compute);
+            } else {
+                ggml_backend_sched_set_tensor_backend(sched, node, cpu);
+            }
+        }
+        require(ggml_backend_sched_alloc_graph(sched, graph), "compact qsa alloc");
+
+        std::vector<float> qvals(dims * heads * queries);
+        std::vector<int32_t> vis(queries);
+        for (int q = 0; q < queries; ++q) {
+            // Mix partial visibility (e.g. 700..2048) to test causal masking + early-exit.
+            vis[q] = std::min(blocks, 700 + q * 21);
+            for (int h = 0; h < heads; ++h) {
+                for (int d = 0; d < dims; ++d) {
+                    const float v = 0.3f * std::cos(q * 0.31f + h * 0.71f + d * 0.19f) +
+                                    0.1f * std::sin(q * 0.11f - h * 0.37f + d * 0.43f);
+                    // Quantize input to FP16 grid so F16 MMA and F64 oracle have matching query values.
+                    qvals[(q * heads + h) * dims + d] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+                }
+            }
+        }
+
+        ggml_backend_tensor_set(k_t, keys_f16.data(), 0, keys_f16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(q_t, qvals.data(), 0, qvals.size() * sizeof(float));
+        ggml_backend_tensor_set(vis_t, vis.data(), 0, vis.size() * sizeof(int32_t));
+        require(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS, "compact qsa compute");
+
+        std::vector<int32_t> got(selected * queries);
+        ggml_backend_tensor_get(top, got.data(), 0, got.size() * sizeof(int32_t));
+
+        int total_mismatches = 0;
+        for (int q = 0; q < queries; ++q) {
+            std::vector<double> scores(blocks, -INFINITY);
+            for (int b = 0; b < vis[q]; ++b) {
+                double s = 0.0;
+                for (int h = 0; h < heads; ++h) {
+                    double dot = 0.0;
+                    for (int d = 0; d < dims; ++d) {
+                        dot += keys_f64[b * dims + d] * double(qvals[(q * heads + h) * dims + d]);
+                    }
+                    if (dot > 0.0) s += dot;
+                }
+                scores[b] = s * scale;
+            }
+            std::vector<int> ranked(blocks);
+            std::iota(ranked.begin(), ranked.end(), 0);
+            std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return scores[a] > scores[b]; });
+            const double cut = scores[ranked[selected - 1]];
+            for (int r = 0; r < selected; ++r) {
+                const int idx = got[q * selected + r];
+                if (idx < 0 || idx >= vis[q]) {
+                    std::fprintf(stderr, "compact_qsa OOB/masked idx=%d >= vis=%d at q=%d rank=%d\n", idx, vis[q], q, r);
+                    require(false, "compact_qsa selected masked/invalid block");
+                }
+                if (scores[idx] < cut - 1e-4) {
+                    std::fprintf(stderr, "compact_qsa score mismatch q=%d rank=%d got=%d (%.6f) cut=%.6f exp=%d (%.6f)\n",
+                            q, r, idx, scores[idx], cut, ranked[r], scores[ranked[r]]);
+                    ++total_mismatches;
+                }
+            }
+        }
+        require(total_mismatches == 0, "compact_qsa top-k disagrees with F64 oracle");
+        std::printf("compact_qsa: dims=%d heads=%d blocks=%d queries=%d selected=%d PASS\n",
+                dims, heads, blocks, queries, selected);
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(leaf_buf);
+        ggml_free(ctx);
+        ggml_free(in);
+    }
+}
+
 int main(int argc, char ** argv) {
     try {
         auto * cpu = ggml_backend_cpu_init(); require(cpu, "CPU backend");
@@ -284,6 +394,7 @@ int main(int argc, char ** argv) {
         (void) argc; (void) argv;
 #endif
         check_log(compute, cpu);
+        check_compact_qsa(compute, cpu);
         int cases = 0;
         for (int dims : {8, 128}) for (int heads : {2, 4}) for (int owned : {31, 32, 33, 255, 256, 257, 511, 512, 513})
             for (int queries : {1, 4}) for (int shift : {0, 11}) {

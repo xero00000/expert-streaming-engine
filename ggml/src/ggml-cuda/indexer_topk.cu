@@ -1,5 +1,6 @@
 #include "indexer_topk.cuh"
 #include <cfloat>
+#include <cstring>
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "convert.cuh"
@@ -113,7 +114,7 @@ static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const h
     const int tid  = warp*WARP_SIZE + lane;
     const int col0 = blockIdx.x*nwarps*nc_warp + warp*nc_warp;
     const int ratio = blocks ? ratio_arg : 1;
-    const int ntok  = blocks ? ntok_arg  : 1;
+    const int ntok  = ntok_arg;
     const int nkcol = blocks ? nkcol_arg : ncols;
 
     for (int i = ntok*nhead*D2_pad + tid; i < max_head*D2_pad; i += nwarps*WARP_SIZE) {
@@ -147,7 +148,7 @@ static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const h
     const int col = col0 + lane;
     const int row_end = min(nrows, (blockIdx.y + 1)*rows_per_block);
     for (int row = blockIdx.y*rows_per_block; row < row_end; row += ntok) {
-        const int nt = blocks ? min(ntok, row_end - row) : 1;
+        const int nt = ntok > 1 ? min(ntok, row_end - row) : 1;
         __syncthreads();
         const int4 * q_row = (const int4 *)(q + (size_t)row*nhead*D2);
         for (int i = tid; i < nt*nhead*D2/4; i += nwarps*WARP_SIZE) {
@@ -156,13 +157,29 @@ static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const h
         __syncthreads();
 
         auto this_m = (const mask_t *)((const char *)m + nbm*row);
-        float sum = !blocks && col < ncols ? indexer_mask_value(this_m, col) : 0.0f;
+        float sum = !blocks && ntok == 1 && col < ncols ? indexer_mask_value(this_m, col) : 0.0f;
         if constexpr (!blocks && std::is_same_v<mask_t, int>) {
-            if (col0 >= *this_m) {
-                if (col < ncols) {
-                    dst[(size_t)ncols*row + col] = sum;
+            if (ntok == 1) {
+                if (col0 >= *this_m) {
+                    if (col < ncols) {
+                        dst[(size_t)ncols*row + col] = sum;
+                    }
+                    continue;
                 }
-                continue;
+            } else {
+                int max_vis = 0;
+                for (int t = 0; t < nt; ++t) {
+                    const int v = *(const int *)((const char *)m + nbm*(row + t));
+                    if (v > max_vis) max_vis = v;
+                }
+                if (col0 >= max_vis) {
+                    if (col < ncols) {
+                        for (int t = 0; t < nt; ++t) {
+                            dst[(size_t)ncols*(row + t) + col] = -INFINITY;
+                        }
+                    }
+                    continue;
+                }
             }
         }
         const float * this_w = w + nhead*row;
@@ -200,7 +217,12 @@ static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const h
                         relu = relu > 0.0f ? relu : 0.0f;
                         s += relu * this_w[t*nhead + h];
                     }
-                    kq_s[warp][t][lane] = s;
+                    if constexpr (blocks) {
+                        kq_s[warp][t][lane] = s;
+                    } else if (col < ncols) {
+                        auto t_m = (const mask_t *)((const char *)m + nbm*(row + t));
+                        dst[(size_t)ncols*(row + t) + col] = indexer_mask_value(t_m, col) + s;
+                    }
                 }
             }
             __syncwarp();
@@ -220,7 +242,7 @@ static __global__ void __launch_bounds__(8*WARP_SIZE, 2) k_indexer_score(const h
                     }
                 }
             }
-        } else if (col < ncols) {
+        } else if (ntok == 1 && col < ncols) {
             dst[(size_t)ncols*row + col] = sum;
         }
     }
@@ -238,9 +260,9 @@ template <typename mask_t>
 static void indexer_score_cuda(const half2 * q, const ggml_tensor * k, const float * w, const mask_t * m,
         float * dst, size_t nbm, int ncols, int nrows, int nhead, int ratio, cudaStream_t stream) {
     constexpr int nwarps = 8;
-    constexpr int rows_per_block = indexer_score_rows_per_block;
     const int nkcol = k->ne[1];
-    const int ntok = ratio > 1 && 16 % nhead == 0 ? 16/nhead : 1;
+    const int ntok = (16 % nhead == 0 && nhead < 16) ? 16 / nhead : 1;
+    const int rows_per_block = (ratio == 1 && ntok > 1) ? 64 : indexer_score_rows_per_block;
     const dim3 grid((nkcol + nwarps*WARP_SIZE - 1)/(nwarps*WARP_SIZE), (nrows + rows_per_block - 1)/rows_per_block, 1);
     const dim3 block(WARP_SIZE, nwarps, 1);
     if (ratio > 1) {
@@ -250,9 +272,9 @@ static void indexer_score_cuda(const half2 * q, const ggml_tensor * k, const flo
             k_indexer_score<false, mask_t, true><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, ratio, ntok, nkcol);
         }
     } else if (k->type == GGML_TYPE_Q8_0) {
-        k_indexer_score<true, mask_t, false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, 1, 1, nkcol);
+        k_indexer_score<true, mask_t, false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, 1, ntok, nkcol);
     } else {
-        k_indexer_score<false, mask_t, false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, 1, 1, nkcol);
+        k_indexer_score<false, mask_t, false><<<grid, block, 0, stream>>>(q, (const char *)k->data, w, m, dst, k->nb[1], nbm, ncols, nrows, nhead, rows_per_block, 1, ntok, nkcol);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -300,19 +322,20 @@ static __device__ __forceinline__ int topk_block_exclusive_sum(int v, int * scra
 
 // radix select of the k largest values per row, sorted by value (-0 equal to +0), lower column first on ties
 template <int block_size>
-static __global__ void k_topk_select(const float * __restrict__ x, int * __restrict__ dst, const int ncols, const int k, const int P) {
+static __global__ void k_topk_select(const float * __restrict__ x, int * __restrict__ dst, const int ncols, const int dst_stride, const int k, const int P) {
     constexpr int nbins = 256;
     constexpr int unroll = 4;
     extern __shared__ uint64_t sel[];
 
     const int tid = threadIdx.x;
     x   += int64_t(ncols)*blockIdx.x;
-    dst += int64_t(k)*blockIdx.x;
+    dst += int64_t(dst_stride)*blockIdx.x;
 
     __shared__ int hist[nbins];
     __shared__ int scratch[block_size/WARP_SIZE];
     __shared__ uint32_t s_prefix;
     __shared__ int s_rank;
+    __shared__ int s_done;
 
     uint32_t prefix = 0, prefix_mask = 0;
     int rank = k;
@@ -353,12 +376,14 @@ static __global__ void k_topk_select(const float * __restrict__ x, int * __restr
                 for (; j < 7 && above + local[j] < rank; ++j) above += local[j];
                 s_prefix = prefix | ((uint32_t)(nbins - 1 - 8*tid - j) << shift);
                 s_rank   = rank - above;
+                s_done   = (local[j] == s_rank) ? 1 : 0;
             }
         }
         __syncthreads();
         prefix = s_prefix;
         rank   = s_rank;
         prefix_mask |= (uint32_t)(nbins - 1) << shift;
+        if (s_done) break;
     }
 
     // prefix is now the key of the smallest selected value, and rank values equal to it are taken
@@ -404,19 +429,33 @@ static __global__ void k_topk_select(const float * __restrict__ x, int * __restr
 
 #endif
 
-static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, int * sorted, int * dst,
-        int ncols, int nrows, int n_top_k) {
+bool ggml_cuda_select_top_k(const float * score, int * dst, int ncols, int nrows, int dst_stride, int n_top_k, cudaStream_t stream) {
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
-    constexpr int max_sorted = 4096; // P*8 bytes of shared memory
+    constexpr int max_sorted = 4096; // P*8 bytes of shared memory (<= 32 KiB)
+    if (nrows <= 1 || n_top_k <= 0 || n_top_k > ncols || n_top_k > max_sorted) {
+        return false;
+    }
     int P = 1;
     while (P < n_top_k) P *= 2;
+    if (P > max_sorted) {
+        return false;
+    }
+    k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), stream>>>(score, dst, ncols, dst_stride, n_top_k, P);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED(score); GGML_UNUSED(dst); GGML_UNUSED(ncols); GGML_UNUSED(nrows);
+    GGML_UNUSED(dst_stride); GGML_UNUSED(n_top_k); GGML_UNUSED(stream);
+    return false;
+#endif
+}
+
+static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, int * sorted, int * dst,
+        int ncols, int nrows, int n_top_k) {
     // a single row is faster on the CUB radix sort
-    if (nrows > 1 && P <= max_sorted) {
-        k_topk_select<512><<<nrows, 512, P*sizeof(uint64_t), ctx.stream()>>>(score, dst, ncols, n_top_k, P);
-        CUDA_CHECK(cudaGetLastError());
+    if (ggml_cuda_select_top_k(score, dst, ncols, nrows, n_top_k, n_top_k, ctx.stream())) {
         return;
     }
-#endif
     argsort_f32_i32_cuda_cub(ctx.pool(), score, sorted, ncols, nrows, GGML_SORT_ORDER_DESC, ctx.stream());
     CUDA_CHECK(cudaGetLastError());
     k_copy_topk<<<nrows, 256, 0, ctx.stream()>>>(sorted, dst, ncols, n_top_k);
@@ -551,9 +590,13 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if ((k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) && q->type == GGML_TYPE_F32) {
         const bool use_mma = new_mma_available(ggml_cuda_info().devices[ctx.device].cc) && q->ne[0] == 128 && q->ne[1] <= 64 &&
             (!c || (ratio > 1 && q->ne[2] >= indexer_score_rows_per_block));
-        constexpr size_t k_max_buf_size = 1 << 28;
-        size_t per_row = size_t(n_kv)*((use_mma ? 0 : q->ne[1]*sizeof(half)) + sizeof(int) + sizeof(float)) + q->ne[0]*q->ne[1]*sizeof(half);
-        int max_rows = (k_max_buf_size + per_row - 1)/per_row;
+        const bool radix_select = !select_groups && dst->ne[0] > 0 && dst->ne[0] <= 4096 && q->ne[2] > 1;
+        const size_t k_max_buf_size = radix_select ? (1ULL << 27) : (1ULL << 28);
+        size_t per_row = size_t(n_kv)*((use_mma ? 0 : q->ne[1]*sizeof(float)) + (radix_select ? 0 : sizeof(int)) + sizeof(float)) + q->ne[0]*q->ne[1]*sizeof(half);
+        int max_rows = (int) std::max<size_t>(1, k_max_buf_size / std::max<size_t>(1, per_row));
+        if (radix_select && max_rows >= 64) {
+            max_rows = (max_rows / 64) * 64;
+        }
         max_rows = std::min<int>(max_rows, q->ne[2]);
         int nstep = (q->ne[2] + max_rows - 1)/max_rows;
 
@@ -562,7 +605,12 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             kq.alloc(k->ne[1]*q->ne[1]*max_rows);
         }
         ggml_cuda_pool_alloc<float> score(ctx.pool(), int64_t(n_kv)*max_rows);
-        ggml_cuda_pool_alloc<int>   sorted(ctx.pool(), int64_t(n_kv)*max_rows);
+        ggml_cuda_pool_alloc<int>   sorted(ctx.pool());
+        if (!radix_select || max_rows <= 1) {
+            sorted.alloc(int64_t(n_kv)*max_rows);
+        } else if ((q->ne[2] % max_rows) == 1) {
+            sorted.alloc(int64_t(n_kv));
+        }
         ggml_cuda_pool_alloc<half>  q_f16(ctx.pool(), q->ne[0]*q->ne[1]*max_rows);
         ggml_cuda_pool_alloc<half>  k_f16(ctx.pool());
 
@@ -792,9 +840,50 @@ static __global__ void k_visible_mask(int ne0, const int * n_visible, mask_t * d
     for (int j = threadIdx.x; j < ne0; j += blockDim.x) dst[j] = j < n ? 0.0f : -INFINITY;
 }
 
+static __global__ void k_qsa_score_reduce_mask(
+        const int64_t n_blocks, const int n_heads,
+        const size_t nb01, const size_t nb02, const size_t nb11, const size_t nb1,
+        const float scale,
+        const char * __restrict__ src, const char * __restrict__ n_visible, char * __restrict__ dst) {
+    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) {
+        return;
+    }
+    const int q = blockIdx.y;
+    const int n_vis = *(const int *)(n_visible + int64_t(q) * nb11);
+    float * out = (float *)(dst + int64_t(q) * nb1);
+    if (b >= n_vis) {
+        out[b] = -INFINITY;
+        return;
+    }
+    const char * q_base = src + int64_t(q) * nb02;
+    float sum = 0.0f;
+    for (int h = 0; h < n_heads; ++h) {
+        const float v = ((const float *)(q_base + int64_t(h) * nb01))[b];
+        sum += fmaxf(0.0f, v);
+    }
+    out[b] = sum * scale;
+}
+
 void ggml_cuda_op_indexer_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto mask = dst->src[0];
     auto topk = dst->src[1];
+    if (dst->op_params[1] == 1) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+        GGML_ASSERT(topk != nullptr && topk->type == GGML_TYPE_I32 && topk->ne[0] == 1);
+        float scale = 1.0f;
+        std::memcpy(&scale, dst->op_params, sizeof(float));
+        const int64_t n_blocks  = dst->ne[0];
+        const int     n_queries = (int) dst->ne[1];
+        const int     n_heads   = (int) mask->ne[1];
+        const dim3 grid((unsigned int)((n_blocks + 255) / 256), (unsigned int) n_queries, 1);
+        k_qsa_score_reduce_mask<<<grid, 256, 0, ctx.stream()>>>(
+                n_blocks, n_heads,
+                mask->nb[1], mask->nb[2], topk->nb[1], dst->nb[1],
+                scale,
+                (const char *)mask->data, (const char *)topk->data, (char *)dst->data);
+        return;
+    }
     if (mask->type == GGML_TYPE_I32) {
         if (dst->type == GGML_TYPE_F16) {
             k_visible_mask<<<ggml_nrows(dst), 256, 0, ctx.stream()>>>(dst->ne[0], (const int *)mask->data, (half *)dst->data);

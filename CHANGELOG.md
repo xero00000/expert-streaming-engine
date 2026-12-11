@@ -6,6 +6,45 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-11
+
+### Added
+
+- **Incremental `kp_l` Pooled Block-Key Cache & Compact `kr_tail_l` Staging (`Qwen4-35B`)**
+  (`src/llama-context.h`, `src/llama.cpp`, `src/graphs/build_qwen4exp.cpp`):
+  - Replaces full-length `F16 [128, n_ctx]` `kr_l` VRAM (`2,560 MiB` at 1M) under
+    `--flash-kv-stream` (`n_seq_max == 1`, `ESE_DISABLE_QWEN4_KP_CACHE=1` opt-out) with an
+    incremental `F16` pooled block-key cache `kp_l` (`640 MiB` at 1M) plus a `2,048`-row
+    `kr_tail_l` staging buffer (`5 MiB`), saving **`1.87 GiB` VRAM at 1M** (`-955 MiB` at 509K,
+    `-475 MiB` at 250K) and capping `CUDA0 compute` flat at **`521.5 MiB`** through 1M.
+  - Hands freed VRAM directly to the GPU expert cache (`3,592 -> 4,250` slots / `88.7%` hit at
+    1M vs `2,567` / `78.2%` in `v1.3.0`; `4,425 -> 4,894` / `90.7%` hit at 509K) while
+    preserving CUDA Graph reuse via `patch_dsa_cache_copies` on `kr_tail_l`.
+- **Fused Tensor Core QSA Scorer (`ggml_indexer_topk`), `ggml_qsa_score_mask` & Early-Exit Radix Top-K**
+  (`ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/indexer_topk.cuh`,
+  `ggml/src/ggml-cuda/indexer_topk.cu`, `ggml/src/ggml-cuda/argsort.cu`,
+  `src/llama-qwen4exp-ops.cpp`, `tests/test-qwen4exp-qsa-selection.cpp`):
+  - Wires `qwen4exp_build_qsa_top_blocks_compact` directly through fused Ampere MMA Tensor Core
+    `ggml_indexer_topk` (`k_indexer_score` with `ntok = 16 / nhead = 4` query packing and
+    `rows_per_block = 64`), eliminating intermediate `[n_blocks, n_heads, q_chunk]` tensors and
+    unnecessary CUB `sorted` pool scratch (`ESE_DISABLE_FUSED_QSA_TOPK=1` opt-out).
+  - Adds `ggml_qsa_score_mask` (`k_qsa_score_reduce_mask` CUDA + CPU fallback) with
+    `GGML_PREC_F32_ACC`, wires early-exit `k_topk_select` into `ggml_cuda_op_argsort` for
+    `ggml_top_k` (`ESE_CUDA_DISABLE_RADIX_TOPK=1` opt-out), and adds F64-oracle
+    `check_compact_qsa` unit tests on both CUDA and CPU.
+- **`O(1)` Incremental Identity KV Layout Fast Path**
+  (`src/llama-context.h`, `src/llama.cpp`, `src/graphs/build_qwen4exp.cpp`):
+  - Eliminates redundant per-token and per-ubatch `O(n_kv)` `std::set` CPU scans across
+    `llama_kv_cache_find_slot`, `llama_kv_cache_cell_max`, `can_reuse_graph`,
+    `llama_flash_kv_will_use_gpu_sparse`, `llama_qwen4exp_attention_layout`, and
+    `llama_qwen4exp_set_attention_inputs` for contiguous single-sequence ordered KV caches (reset
+    cleanly on any non-append mutation).
+  - Lifts single-RTX-3080 `Qwen4-35B` throughput across the full ladder (all 100% NIAH PASS):
+    **`1,028.11 tok/s`** PP / **`95.75`** TG at 60K, **`1,022.30`** PP / **`89.49`** TG at 120K,
+    **`1,003.65`** PP / **`84.78`** TG (`+29.7%`) at 250K, **`1,016.47 tok/s` (`8.34 min`, `2.49×`
+    vs `v1.0`)** PP / **`76.38 tok/s` (`+89.2%`)** TG at 509K, and **`817.19–824.80 tok/s`
+    (`20.35–20.54 min`, `4.47×–4.51×` vs `v1.0`)** PP / **`48.18 tok/s` (`+64.5%`)** TG at 1M.
+
 ## [1.3.0] - 2026-12-10
 
 ### Added

@@ -11598,6 +11598,25 @@ struct ggml_tensor * ggml_visible_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_qsa_score_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * scores_raw,
+            struct ggml_tensor  * n_visible_blocks,
+            float                 scale) {
+    GGML_ASSERT(scores_raw->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_visible_blocks->type == GGML_TYPE_I32 && n_visible_blocks->ne[0] == 1);
+    GGML_ASSERT(scores_raw->ne[2] == n_visible_blocks->ne[1] && scores_raw->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, scores_raw->ne[0], scores_raw->ne[2]);
+    result->src[0] = scores_raw;
+    result->src[1] = n_visible_blocks;
+    result->op = GGML_OP_MASK_TOPK;
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, 1);
+
+    return result;
+}
+
 
 // ggml_argsort
 
@@ -26891,6 +26910,39 @@ static void ggml_compute_forward_hc_pre(
     }
 }
 
+static void ggml_compute_forward_qsa_score_mask(const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * src = dst->src[0]; // F32 [n_blocks, n_heads, n_queries]
+    const struct ggml_tensor * vis = dst->src[1]; // I32 [1, n_queries]
+    const float scale = ggml_get_op_params_f32(dst, 0);
+
+    const int64_t n_blocks  = dst->ne[0];
+    const int64_t n_queries = dst->ne[1];
+    const int64_t n_heads   = src->ne[1];
+
+    const int64_t npt   = (n_queries + params->nth - 1) / params->nth;
+    const int64_t first = npt * params->ith;
+    const int64_t last  = MIN(first + npt, n_queries);
+
+    for (int64_t q = first; q < last; ++q) {
+        const int32_t n_vis = *(const int32_t *)((const char *)vis->data + q * vis->nb[1]);
+        const int64_t limit = n_vis < 0 ? 0 : (n_vis > n_blocks ? n_blocks : n_vis);
+        float * out = (float *)((char *)dst->data + q * dst->nb[1]);
+        const char * q_base = (const char *)src->data + q * src->nb[2];
+        for (int64_t b = 0; b < limit; ++b) {
+            float sum = 0.0f;
+            for (int64_t h = 0; h < n_heads; ++h) {
+                const float v = ((const float *)(q_base + h * src->nb[1]))[b];
+                if (v > 0.0f) sum += v;
+            }
+            out[b] = sum * scale;
+        }
+        for (int64_t b = limit; b < n_blocks; ++b) {
+            out[b] = -INFINITY;
+        }
+    }
+}
+
 static void ggml_compute_forward_visible_mask(const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
     const struct ggml_tensor * vis = dst->src[0];
@@ -29305,7 +29357,9 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MASK_TOPK:
             {
-                if (tensor->src[0]->type == GGML_TYPE_I32) {
+                if (tensor->op_params[1] == 1) {
+                    ggml_compute_forward_qsa_score_mask(params, tensor);
+                } else if (tensor->src[0]->type == GGML_TYPE_I32) {
                     ggml_compute_forward_visible_mask(params, tensor);
                 } else {
                     iqk_mask_topk(tensor, params->ith, params->nth);
