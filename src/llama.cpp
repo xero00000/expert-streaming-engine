@@ -1979,9 +1979,13 @@ static void llama_init_qwen4exp_ple(llama_context & ctx) {
     config.head_offsets      = hparams.qwen4exp_ple_head_offsets;
     ctx.qwen4exp_ple_sequences = std::make_unique<qwen4exp_ple_sequence_state>(config);
     const auto & ple = model.qwen4exp_ple_source;
-    const uint64_t expected_row_size = hparams.qwen4exp_embd_per_layer_input > 0 &&
-            hparams.qwen4exp_embd_per_layer_input % 32 == 0
-        ? ggml_row_size(GGML_TYPE_IQ4_NL, hparams.qwen4exp_embd_per_layer_input)
+    const int64_t ple_blck_size = qwen4exp_ple_type_supported(ple.row_type)
+        ? ggml_blck_size(ple.row_type)
+        : 0;
+    const uint64_t expected_row_size = ple_blck_size > 0 &&
+            hparams.qwen4exp_embd_per_layer_input > 0 &&
+            hparams.qwen4exp_embd_per_layer_input % ple_blck_size == 0
+        ? ggml_row_size(ple.row_type, hparams.qwen4exp_embd_per_layer_input)
         : 0;
     if (!ple.valid || ple.path.empty() || expected_row_size == 0 ||
             ple.row_size != expected_row_size || ple.row_count == 0 ||
@@ -7895,10 +7899,80 @@ static bool llm_load_tensors(
     }
 
     use_mmap_buffer = cth->create_tensors();
+    // Auto-detect over-RAM host-offloaded models (e.g., BF16 35B or 100B+ MoEs):
+    // when host weights exceed available RAM headroom, keep zero-copy OS mmap instead
+    // of attempting a pinned CUDA_Host allocation that would OOM or trigger swap storms.
+    bool over_ram_mmap = false;
+    const bool mmap_disabled = !ml.use_mmap; // --no-mmap / -rtr
+    if (!use_mmap_buffer && !mmap_disabled) {
+        uint64_t host_weight_bytes = 0;
+        for (const auto & it : ctx_map) {
+            if (it.first == llama_default_buffer_type_cpu(true) || it.first == ggml_backend_cpu_buffer_type()) {
+                for (ggml_tensor * t = ggml_get_first_tensor(it.second); t != nullptr; t = ggml_get_next_tensor(it.second, t)) {
+                    host_weight_bytes += (uint64_t) ggml_nbytes(t);
+                }
+            }
+        }
+        uint64_t avail_ram = 0;
+        uint64_t total_ram = 0;
+#if defined(_WIN32)
+        MEMORYSTATUSEX mst = {};
+        mst.dwLength = sizeof(mst);
+        if (GlobalMemoryStatusEx(&mst)) {
+            avail_ram = (uint64_t) mst.ullAvailPhys;
+            total_ram = (uint64_t) mst.ullTotalPhys;
+        }
+#elif defined(__linux__)
+        if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+            uint64_t mem_total_kb = 0, mem_avail_kb = 0, mem_free_kb = 0, cached_kb = 0;
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long val = 0;
+                if (std::sscanf(line, "MemTotal: %llu kB", &val) == 1) mem_total_kb = (uint64_t) val;
+                else if (std::sscanf(line, "MemAvailable: %llu kB", &val) == 1) mem_avail_kb = (uint64_t) val;
+                else if (std::sscanf(line, "MemFree: %llu kB", &val) == 1) mem_free_kb = (uint64_t) val;
+                else if (std::sscanf(line, "Cached: %llu kB", &val) == 1) cached_kb = (uint64_t) val;
+            }
+            std::fclose(f);
+            total_ram = mem_total_kb * 1024ULL;
+            avail_ram = (mem_avail_kb > 0 ? mem_avail_kb : (mem_free_kb + cached_kb)) * 1024ULL;
+        }
+#elif defined(__APPLE__)
+        vm_statistics64_data_t vmstat;
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        vm_size_t page_size = 0;
+        if (host_page_size(mach_host_self(), &page_size) == KERN_SUCCESS &&
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vmstat, &count) == KERN_SUCCESS) {
+            avail_ram = (uint64_t) (vmstat.free_count + vmstat.inactive_count) * (uint64_t) page_size;
+            total_ram = (uint64_t) (vmstat.free_count + vmstat.active_count + vmstat.inactive_count + vmstat.wire_count) * (uint64_t) page_size;
+        }
+#endif
+        // Reserve max(4 GiB, 25% of total RAM) unpinned headroom (capped at 1/3 total on small hosts)
+        // so large pinned CUDA_Host allocations cannot starve OS page cache or trigger systemd-oomd.
+        uint64_t ram_reserve = 4096ULL * 1024ULL * 1024ULL;
+        if (total_ram > 0) {
+            const uint64_t floor_res = std::min<uint64_t>(4096ULL * 1024ULL * 1024ULL, total_ram / 3ULL);
+            ram_reserve = std::max<uint64_t>(floor_res, total_ram / 4ULL);
+        }
+        if (const char * env_res = std::getenv("ESE_EXPERT_GPU_CACHE_RAM_RESERVE_MIB")) {
+            const long long mib = std::atoll(env_res);
+            if (mib >= 0) ram_reserve = (uint64_t) mib * 1024ULL * 1024ULL;
+        }
+        const bool force_over_ram = std::getenv("ESE_MMAP_OVER_RAM") != nullptr &&
+                                    std::strcmp(std::getenv("ESE_MMAP_OVER_RAM"), "1") == 0;
+        if (force_over_ram || (avail_ram > 0 && host_weight_bytes > 0 && host_weight_bytes + ram_reserve > avail_ram)) {
+            use_mmap_buffer = true;
+            over_ram_mmap   = true;
+            LLAMA_LOG_INFO("%s: host-offloaded weights (%.2f GiB) exceed available RAM headroom (%.2f GiB avail - %.2f GiB reserve); using zero-copy mmap instead of pinned CUDA_Host allocation\n",
+                    __func__,
+                    host_weight_bytes / (1024.0 * 1024.0 * 1024.0),
+                    avail_ram / (1024.0 * 1024.0 * 1024.0),
+                    ram_reserve / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
     // Keep file mappings for deferred tables when the mmap path is off; what
     // aliases vs copies is decided per tensor at load (dense copies under --no-mmap).
     bool keep_ple_mapping = false;
-    const bool mmap_disabled = !ml.use_mmap; // --no-mmap / -rtr
     if (ml.defer_ple && !ml.ple_tensor_index.empty() && (!use_mmap_buffer || mmap_disabled)) {
         keep_ple_mapping = true;
         ml.use_mmap = true;
@@ -7962,7 +8036,8 @@ static bool llm_load_tensors(
 #endif
 
     // --dry-run skips MAP_POPULATE/WILLNEED — tensor data is never read.
-    ml.init_mappings(!defer_expert_mmap && !defer_ple_mmap && !dry_run
+    // Over-RAM mmap models also skip eager bulk prefetch to avoid thrashing OS page cache.
+    ml.init_mappings(!defer_expert_mmap && !defer_ple_mmap && !dry_run && !over_ram_mmap
 #if defined(_WIN32)
         && !win_skip_bulk_prefetch
 #elif defined(GGML_USE_CUDA)
@@ -8023,12 +8098,12 @@ static bool llm_load_tensors(
 #ifdef GGML_USE_CUDA
                 // Pin only resident ranges: cudaHostRegister promises residency, which
                 // cold file pages break; unpinned ranges transparently use copies.
-                if (n_layer >= n_gpu_layers && !defer_ple_mmap && !ml.ple_range_overlaps(idx, first, last)) {
+                if (n_layer >= n_gpu_layers && !defer_ple_mmap && !over_ram_mmap && !ml.ple_range_overlaps(idx, first, last)) {
                     ggml_backend_cuda_register_host_buffer(
                         ggml_backend_buffer_get_base(buf),
                         ggml_backend_buffer_get_size(buf));
                 } else if (n_layer >= n_gpu_layers) {
-                    LLAMA_LOG_DEBUG("%s: skipped CUDA host pinning for file %u (defer-ple residency: unpinned ranges copy instead)\n",
+                    LLAMA_LOG_DEBUG("%s: skipped CUDA host pinning for file %u (defer-ple/over-ram residency: unpinned ranges copy instead)\n",
                             __func__, idx);
                 }
 #endif
@@ -8950,18 +9025,19 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             lctx.qwen4exp_ple_logical_rows += rows.size();
             lctx.qwen4exp_ple_logical_bytes += uint64_t(rows.size()) * lctx.model.qwen4exp_ple_source.row_size;
             const auto wait_started = std::chrono::steady_clock::now();
+            const ggml_type ple_row_type = lctx.model.qwen4exp_ple_source.row_type;
             if (lctx.qwen4exp_ple_row_store) {
                 if (!lctx.qwen4exp_ple_row_store->read_direct_mmap(
                         rows.data(), rows.size(),
-                        static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values)) {
+                        static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values, ple_row_type)) {
                     auto staged = lctx.qwen4exp_ple_row_store->submit(owner, rows).get();
                     staged.dequantize(
-                        static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
+                        static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values, ple_row_type);
                 }
             } else {
                 auto staged = lctx.qwen4exp_ple_store->submit(owner, rows).get();
                 staged.dequantize(
-                    static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values);
+                    static_cast<float *>(lctx.inp_qwen4exp_ple->data), expected_values, ple_row_type);
             }
             const uint64_t wait_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - wait_started).count());
@@ -11101,8 +11177,8 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
         }
 
         // Single-token decode needs far less compute/pool VRAM than ub=256..512 prefill:
-        // keep 384 MiB safety floor (or user reserve) + 512 MiB decode compute, CUDA Graph,
-        // and speculative journal headroom. VMM resizes in-place with zero D2D copy headroom!
+        // keep 384 MiB safety floor (or user reserve) + 256 MiB decode compute/CUDA Graph
+        // headroom when VMM resizes in-place (512 MiB for non-VMM D2D copy headroom).
         const size_t base_floor = std::max<size_t>(
                 (size_t) lctx.cparams.expert_vram_reserve_bytes,
                 384ULL * 1024ULL * 1024ULL);
@@ -11110,7 +11186,7 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
             ? std::max<size_t>(
                 base_floor + 512ULL * 1024ULL * 1024ULL,
                 max_layer_base_bytes + 512ULL * 1024ULL * 1024ULL)
-            : (base_floor + 512ULL * 1024ULL * 1024ULL);
+            : (base_floor + 256ULL * 1024ULL * 1024ULL);
         const size_t extra_vram = free_b > decode_reserve ? (free_b - decode_reserve) : 0u;
         const size_t cap_rem = (size_t) lctx.cparams.expert_vram_cache_bytes > cur_dev_weight_bytes
                 ? ((size_t) lctx.cparams.expert_vram_cache_bytes - cur_dev_weight_bytes) : 0u;
@@ -11119,6 +11195,29 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
             continue;
         }
 
+        // Compute exact physical VRAM cost for `slots` on a layer (accounting for 2 MiB VMM
+        // chunk granularity so free slack slots inside already-mapped VMM pages cost 0 bytes!).
+        auto layer_phys_bytes = [](const llama_context::gpu_expert_layer_tensors & lt, uint32_t slots) -> size_t {
+            if (slots == 0u) return 0u;
+            if (lt.vmm_slabs[0] == nullptr) {
+                return (size_t) slots * lt.bytes_per_slot;
+            }
+            constexpr size_t gran = 2ULL * 1024ULL * 1024ULL;
+            auto up2m = [&](size_t b) -> size_t { return ((b + gran - 1u) / gran) * gran; };
+            if (lt.orig_up_gate != nullptr) {
+                return up2m((size_t) slots * lt.orig_up_gate->nb[2]) +
+                       up2m((size_t) slots * lt.orig_down->nb[2]);
+            }
+            return up2m((size_t) slots * lt.orig_up->nb[2]) +
+                   up2m((size_t) slots * lt.orig_gate->nb[2]) +
+                   up2m((size_t) slots * lt.orig_down->nb[2]);
+        };
+        auto layer_next_delta = [&](const llama_context::gpu_expert_layer_tensors & lt, uint32_t cur_slots) -> size_t {
+            const size_t b0 = layer_phys_bytes(lt, cur_slots);
+            const size_t b1 = layer_phys_bytes(lt, cur_slots + 1u);
+            return b1 > b0 ? (b1 - b0) : 0u;
+        };
+
         // Distribute 50% of reclaimed VRAM evenly (+1 round-robin) so no layer is starved,
         // and 50% weighted by observed per-layer routing pressure (misses + prefill tail).
         std::vector<uint32_t> targets(layers_d.size());
@@ -11126,7 +11225,12 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
         uint64_t total_pressure = 0;
         for (size_t i = 0; i < layers_d.size(); ++i) {
             const int32_t il = layers_d[i];
-            targets[i] = gec.layers[(size_t) il].n_slots;
+            const auto & lt = gec.layers[(size_t) il];
+            targets[i] = lt.n_slots;
+            // First absorb any 0-byte VMM slack slots already mapped in physical VRAM!
+            while (targets[i] < lt.n_expert && layer_next_delta(lt, targets[i]) == 0u) {
+                targets[i]++;
+            }
             uint64_t misses = 0, tail = 0;
             ggml_backend_cuda_gpu_expert_cache_get_layer_pressure(gec.handle, il, &misses, &tail);
             pressure[i] = std::max<uint64_t>(1u, misses * 16u + tail);
@@ -11139,10 +11243,16 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
             grew = false;
             for (size_t i = 0; i < layers_d.size(); ++i) {
                 const auto & lt = gec.layers[(size_t) layers_d[i]];
-                if (targets[i] < lt.n_expert && planned_extra + lt.bytes_per_slot <= base_budget) {
-                    targets[i]++;
-                    planned_extra += lt.bytes_per_slot;
-                    grew = true;
+                if (targets[i] < lt.n_expert) {
+                    const size_t delta = layer_next_delta(lt, targets[i]);
+                    if (planned_extra + delta <= base_budget) {
+                        targets[i]++;
+                        planned_extra += delta;
+                        while (targets[i] < lt.n_expert && layer_next_delta(lt, targets[i]) == 0u) {
+                            targets[i]++;
+                        }
+                        grew = true;
+                    }
                 }
             }
         }
@@ -11154,18 +11264,27 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
             double best_score = -1.0;
             for (size_t i = 0; i < layers_d.size(); ++i) {
                 const auto & lt = gec.layers[(size_t) layers_d[i]];
-                if (targets[i] < lt.n_expert && planned_extra + lt.bytes_per_slot <= usable_extra) {
-                    const double score = (double) pressure[i] / (double) (extra_slots[i] + 1u);
-                    if (score > best_score) {
-                        best_score = score;
-                        best_idx = i;
+                if (targets[i] < lt.n_expert) {
+                    const size_t delta = layer_next_delta(lt, targets[i]);
+                    if (planned_extra + delta <= usable_extra) {
+                        const double score = (double) pressure[i] / (double) (extra_slots[i] + 1u);
+                        if (score > best_score) {
+                            best_score = score;
+                            best_idx = i;
+                        }
                     }
                 }
             }
             if (best_idx < layers_d.size()) {
+                const auto & lt = gec.layers[(size_t) layers_d[best_idx]];
+                const size_t delta = layer_next_delta(lt, targets[best_idx]);
                 targets[best_idx]++;
                 extra_slots[best_idx]++;
-                planned_extra += gec.layers[(size_t) layers_d[best_idx]].bytes_per_slot;
+                planned_extra += delta;
+                while (targets[best_idx] < lt.n_expert && layer_next_delta(lt, targets[best_idx]) == 0u) {
+                    targets[best_idx]++;
+                    extra_slots[best_idx]++;
+                }
                 grew = true;
             }
         }
@@ -15135,29 +15254,54 @@ static struct llama_context * llama_init_from_model(
                             if (budget_d <= overhead_d) continue;
                             const size_t usable_d = budget_d - overhead_d;
 
-                            size_t one_slot_all = 0;
-                            uint32_t max_ne = 0;
+                            auto cand_phys_bytes = [](const ge_cand & c, uint32_t slots) -> size_t {
+                                if (slots == 0u) return 0u;
+                                constexpr size_t gran = 2ULL * 1024ULL * 1024ULL;
+                                auto up2m = [&](size_t b) -> size_t { return ((b + gran - 1u) / gran) * gran; };
+                                if (c.fused_up_gate) {
+                                    return up2m((size_t) slots * c.up_gate->nb[2]) +
+                                           up2m((size_t) slots * c.down->nb[2]);
+                                }
+                                return up2m((size_t) slots * c.up->nb[2]) +
+                                       up2m((size_t) slots * c.gate->nb[2]) +
+                                       up2m((size_t) slots * c.down->nb[2]);
+                            };
+                            auto cand_next_delta = [&](const ge_cand & c, uint32_t cur_slots) -> size_t {
+                                const size_t b0 = cand_phys_bytes(c, cur_slots);
+                                const size_t b1 = cand_phys_bytes(c, cur_slots + 1u);
+                                return b1 > b0 ? (b1 - b0) : 0u;
+                            };
+
+                            size_t min_all_phys = 0;
                             for (const auto & c : dcands) {
-                                one_slot_all += c.bytes_per_slot;
-                                max_ne = std::max(max_ne, c.n_expert);
+                                min_all_phys += cand_phys_bytes(c, std::min(c.n_expert, k_used));
                             }
 
-                            if (one_slot_all > 0 && usable_d / one_slot_all >= (size_t) k_used) {
-                                const uint32_t base_slots = (uint32_t) std::min<size_t>(max_ne, usable_d / one_slot_all);
+                            if (min_all_phys > 0 && min_all_phys <= usable_d) {
                                 size_t used_bytes = 0;
                                 for (auto & c : dcands) {
-                                    c.n_slots = std::min(c.n_expert, base_slots);
-                                    used_bytes += (size_t) c.n_slots * c.bytes_per_slot;
+                                    c.n_slots = std::min(c.n_expert, k_used);
+                                    used_bytes += cand_phys_bytes(c, c.n_slots);
+                                    while (c.n_slots < c.n_expert && cand_next_delta(c, c.n_slots) == 0u) {
+                                        c.n_slots++;
+                                    }
                                 }
-                                // Distribute remaining VRAM budget (+1 slot per layer) without waste.
+                                // Distribute remaining VRAM budget (+1 slot per layer) using exact
+                                // VMM-aligned physical deltas and claiming all 0-byte slack slots.
                                 bool grew = true;
                                 while (grew) {
                                     grew = false;
                                     for (auto & c : dcands) {
-                                        if (c.n_slots < c.n_expert && used_bytes + c.bytes_per_slot <= usable_d) {
-                                            c.n_slots++;
-                                            used_bytes += c.bytes_per_slot;
-                                            grew = true;
+                                        if (c.n_slots < c.n_expert) {
+                                            const size_t delta = cand_next_delta(c, c.n_slots);
+                                            if (used_bytes + delta <= usable_d) {
+                                                c.n_slots++;
+                                                used_bytes += delta;
+                                                while (c.n_slots < c.n_expert && cand_next_delta(c, c.n_slots) == 0u) {
+                                                    c.n_slots++;
+                                                }
+                                                grew = true;
+                                            }
                                         }
                                     }
                                 }
@@ -15168,9 +15312,13 @@ static struct llama_context * llama_init_from_model(
                                 // Extreme tight VRAM: cover as many layers as fit with k_used slots each.
                                 size_t used_bytes = 0;
                                 for (auto & c : dcands) {
-                                    const size_t need = (size_t) k_used * c.bytes_per_slot;
+                                    const uint32_t s = std::min(c.n_expert, k_used);
+                                    const size_t need = cand_phys_bytes(c, s);
                                     if (used_bytes + need <= usable_d) {
-                                        c.n_slots = k_used;
+                                        c.n_slots = s;
+                                        while (c.n_slots < c.n_expert && cand_next_delta(c, c.n_slots) == 0u) {
+                                            c.n_slots++;
+                                        }
                                         used_bytes += need;
                                         selected.push_back(c);
                                     }
@@ -15469,7 +15617,19 @@ static struct llama_context * llama_init_from_model(
         }
     }
 
-    if (params.only_active_experts) {
+    bool skip_legacy_active_experts = false;
+    if (ctx->gpu_expert_cache.active && ctx->gpu_expert_cache.n_active_layers > 0) {
+        size_t total_host_moe_layers = 0;
+        for (size_t il = 0; il < model->layers.size(); ++il) {
+            ggml_tensor * w_down = model->layers[il].ffn_down_exps;
+            if (w_down != nullptr && w_down->buffer != nullptr && ggml_backend_buffer_is_host(w_down->buffer)) {
+                total_host_moe_layers++;
+            }
+        }
+        skip_legacy_active_experts = (total_host_moe_layers > 0 &&
+                ctx->gpu_expert_cache.n_active_layers >= total_host_moe_layers);
+    }
+    if (params.only_active_experts && !skip_legacy_active_experts) {
         LLAMA_LOG_INFO("%s: enabling only_active_experts scheduling\n", __func__);
         ggml_backend_sched_set_only_active_experts(ctx->sched, true);
     }

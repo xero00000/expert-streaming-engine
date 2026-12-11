@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-qwen4exp-ple.h"
 #include "ggml.h"
 
 
@@ -2118,9 +2119,13 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
     const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight");
     const ggml_tensor * ple_meta = ml.require_tensor_meta(ple_name.c_str());
     const auto & ple_weight = ml.require_weight(ple_name.c_str());
-    if (ple_meta->type != GGML_TYPE_IQ4_NL || ple_meta->ne[0] <= 0 || ple_meta->ne[0] % 32 != 0 ||
+    const int64_t ple_blck_size = qwen4exp_ple_type_supported(ple_meta->type)
+        ? ggml_blck_size(ple_meta->type)
+        : 0;
+    if (ple_blck_size <= 0 || ple_meta->ne[0] <= 0 || ple_meta->ne[0] % ple_blck_size != 0 ||
             ple_meta->ne[0] != hparams.qwen4exp_embd_per_layer_input || ple_meta->ne[1] <= 0) {
-        throw std::runtime_error("qwen4exp PLE tensor must be IQ4_NL matching qwen4exp_embd_per_layer_input");
+        throw std::runtime_error(
+            "qwen4exp PLE tensor must have a supported row type matching qwen4exp_embd_per_layer_input");
     }
     const uint64_t ple_row_size = ggml_row_size(ple_meta->type, ple_meta->ne[0]);
     const uint64_t ple_bytes = ggml_nbytes(ple_meta);
@@ -2138,6 +2143,7 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
         ple_row_size,
         uint64_t(ple_meta->ne[1]),
         ple_file.get_path(),
+        ple_meta->type,
     };
     (void) create_tensor(
         ctx_input, ple_name,

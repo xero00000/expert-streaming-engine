@@ -4,9 +4,9 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ---
 
-## 1. Current Flagship Benchmarks (v1.4.0)
+## 1. Current Flagship Benchmarks (v1.5.0)
 
-> **New in `v1.4.0`:** Incremental `kp_l` + `kr_tail_l` block-key cache (`-1.87 GiB` VRAM at 1M, flat `521.5 MiB` compute VRAM), fused Ampere Tensor Core `ggml_indexer_topk` QSA + early-exit radix Top-K, and an `O(1)` incremental identity KV layout fast path — sustaining **flat `>1,000 tok/s` prefill from 60K through 509K** (`1,016.47 tok/s` / `8.34 min` PP and **`76.38 tok/s` TG** at 509K) and cutting **1M (`1,007,088` tok, `-ub 512`) prefill to `20.35–20.54 min` (`817.19–824.80 tok/s`, `4.47×–4.51×` vs `v1.0`)** while lifting **1M decode `+64.5%` to `48.18 tok/s`** (`4,250` slots / `88.7%` hit) on a single 10 GB RTX 3080. See **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
+> **New in `v1.5.0`:** Native `BF16` & `F16` GPU MoE decode + Tensor Core prefill streaming, automatic OOM-safe 3-tier Over-RAM Bounce-Buffer streaming (`51–96 MiB` pinned RAM), sparse active-expert prefill filtering, VMM-slack slot packing, legacy active-expert VRAM leak elimination, and multi-type `Qwen4Exp` PLE streaming — lifting single-RTX-3080 `Qwen4-35B IQ3_XXS` to **`116.72 tok/s` at 4K** (`97.6%` of 3-GPU All-VRAM, `5,705` slots) and **`1,192.00 tok/s` PP / `99.63 tok/s` TG at 60K** (`5,699` slots, `92.7%` hit), running **`56 GiB Q8_0`** at up to **`542.34 PP / 47.35 TG`** (`2.26×` CPU MoE; **`352.25 PP / 22.94 TG`** warm using only `51 MiB` pinned RAM) and **`388.80 PP / 40.51 TG`** at 60K (100% NIAH PASS), and running full **`106 GiB` unquantized `BF16`** end-to-end on a single 10 GB RTX 3080. See **[`v1.5.0` release notes](releases/v1.5.0.md)**, **[`v1.4.0` release notes](releases/v1.4.0.md)**, **[`v1.3.0` release notes](releases/v1.3.0.md)**, **[`v1.2.0` release notes](releases/v1.2.0.md)**, **[`v1.1.0` release notes](releases/v1.1.0.md)**, and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)**.
 
 ### Reference Test Rig
 - **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
@@ -18,15 +18,25 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`-streamed Engram table; 40 layers, 256 experts, top-8 active). Needle `EMERALD-9472-FALCON` placed at 50% prompt depth (up to **503,544 tokens deep** at 1M). For comparison, 3-GPU 26 GB All-VRAM runs 4K at **119.58 tok/s**. All 60K–1M rows match `-n 64` decode (`-n 128` at 4K; steady-state TG excludes the one-time `40–134 ms` post-prefill VRAM resize).
 
-| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v1.0.0 (TG · PP / TTFT) | **ESE v1.4.0 (TG · PP / TTFT)** | Expanded Slots / Hit | FlashKV Red. | NIAH |
+| Prompt Context (Allocated) | KV Type | Stock `ik_llama` `-cmoe` | ESE v1.0.0 (TG · PP / TTFT) | **ESE v1.4.0–v1.5.0 (TG · PP / TTFT)** | Expanded Slots / Hit | FlashKV Red. | NIAH |
 | --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **4K** (`-c 4096`, `-n 128`) | `f16` | OOM (`-ngl 999`) | 109.92 / 113.9 steady | **111.03 tok/s** *(non-sparse `q4_0` stream: `73.47 TG` · `913.89 PP`)* | 5,197 / 92.5% | Resident | — |
-| **60K** (`59,368` / `-c 65536`) | `q4_0` | 40.39 tok/s (`f16`) | 91.21 TG · 999.14 PP (`f16`) | **95.75 TG · 1,028.11 tok/s PP** (`57.7 s`) | 3,627 / 85.4% (`108 MiB` KV) | 12,995× | **PASS** |
+| **4K** (`-c 4096`, `-n 128`) | `f16` | OOM (`-ngl 999`) | 109.92 / 113.9 steady | **116.72 tok/s** *(v1.5.0; `605 ms` TTFT)* | **5,705 / 92.9%** | Resident | — |
+| **60K** (`59,368` / `-c 65536`) | `q4_0` | 40.39 tok/s (`f16`) | 91.21 TG · 999.14 PP (`f16`) | **99.63 TG · 1,192.00 tok/s PP** (`49.8 s`, v1.5.0 `8 GiB` cap; `4 GiB`: `1,038.39 PP`) | **5,699 / 92.7%** (`108 MiB` KV) | 12,995× | **PASS** |
 | **60K** (`59,368` / `-c 65536`, `-ub 1024`) | `q4_0` | — | 87.94 TG · 1,476.27 PP (`40.2 s`) | *(v1.0 `-ub 1024` reference)* | 5,159 / 90.9% | 15,491× | **PASS** |
-| **120K** (`118,648` / `-c 131072`) | `q4_0` | 37.09 tok/s (`f16`) | 82.09 TG · 807.09 PP (`f16`) | **89.49 TG · 1,022.30 tok/s PP** (`116.1 s`) | 3,627 / 84.9% (`148 MiB` KV) | 52,509× | **PASS** |
-| **250K** (`254,488` / `-c 262144`) | `q4_0` | OOM (`f16`) | 66.72 TG · 682.22 PP (`6.2 min`) | **84.78 TG · 1,003.65 tok/s PP** (`253.6 s`) | 3,627 / 85.8% (`228 MiB` KV) | 29,390× | **PASS** |
-| **509K** (`508,888` / `-c 524288`, `-ub 512`) | `q4_0` | 27.75 tok/s | 44.53 TG · 407.96 PP (`20.8 min`) | **76.38 TG · 1,016.47 tok/s PP** (`8.34 min`) | **4,894 / 90.7%** (`388 MiB` KV) | 63,819× | **PASS** |
-| **1M** (`1,007,088` / `-c 1048576`, `-ub 512`) | `q4_0` | OOM (`q4_0`) | 26.16 TG · 182.88 PP (`91.8 min`) | **48.18 TG · 817.19–824.80 tok/s PP** (`20.35–20.54 min`) | **4,250 / 88.7%** (`708 MiB` KV) | **101,421×** | **PASS** |
+| **120K** (`118,648` / `-c 131072`) | `q4_0` | 37.09 tok/s (`f16`) | 82.09 TG · 807.09 PP (`f16`) | **89.49 TG · 1,022.30 tok/s PP** (`116.1 s`, v1.4.0) | 3,627 / 84.9% (`148 MiB` KV) | 52,509× | **PASS** |
+| **250K** (`254,488` / `-c 262144`) | `q4_0` | OOM (`f16`) | 66.72 TG · 682.22 PP (`6.2 min`) | **84.78 TG · 1,003.65 tok/s PP** (`253.6 s`, v1.4.0) | 3,627 / 85.8% (`228 MiB` KV) | 29,390× | **PASS** |
+| **509K** (`508,888` / `-c 524288`, `-ub 512`) | `q4_0` | 27.75 tok/s | 44.53 TG · 407.96 PP (`20.8 min`) | **76.38 TG · 1,016.47 tok/s PP** (`8.34 min`, v1.4.0) | **4,894 / 90.7%** (`388 MiB` KV) | 63,819× | **PASS** |
+| **1M** (`1,007,088` / `-c 1048576`, `-ub 512`) | `q4_0` | OOM (`q4_0`) | 26.16 TG · 182.88 PP (`91.8 min`) | **48.18 TG · 817.19–824.80 tok/s PP** (`20.35–20.54 min`, v1.4.0) | **4,250 / 88.7%** (`708 MiB` KV) | **101,421×** | **PASS** |
+
+### High-Precision `Q8_0` (`56 GiB`) & Unquantized `BF16` (`106 GiB`) on Single 10 GB RTX 3080 (`v1.5.0`)
+
+| Quant & Mode (`Qwen4-35B-A3B`, `q4_0` KV) | Pinned RAM | Context | PP (`tok/s`) | TG (`tok/s`) | Slots / Hit | Notes |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| `Q8_0` CPU MoE (`-ot exps=CPU`, `-ub 512`, `-n 64`) | `32.4 GiB` | 4K (`3,370` tok) | `448.93` | `20.97` | — | 16C/32T CPU baseline |
+| `Q8_0` ESE UVA-pinned (`-ub 1024`, `-n 128`) | `32.4 GiB` | 4K (`3,370` tok) | **`542.34`** | **`47.35`** | `1,728` (`76.7%`) | `1.21×` PP · `2.26×` TG vs CPU MoE |
+| `Q8_0` ESE Auto-Safe Bounce (Warm RAM, `-ub 1024`, **0 flags**) | **`51.0 MiB`** | 4K (`3,370` tok) | **`352.25`** | **`22.94`** | **`1,864`** (`76.4%`) | `650×` less pinned RAM, `1.09×` CPU MoE |
+| `Q8_0` ESE UVA-pinned + FlashKV Sparse (`-ub 512`, `-n 64`) | `32.4 GiB` | **60K** (`59,368` tok) | **`388.80`** | **`40.51`** | `1,715` (`68.9%`) | **100% NIAH PASS**, `14,899×` KV red. |
+| `BF16` (`106 GiB`) Auto-Safe Bounce (Cold 4 TB HDD, **0 flags**) | **`96.0 MiB`** | Short (`33` tok) | `0.07` | `0.25` | `592` (`53.3%`) | HDD-bound over-RAM proof; `3.12×` less prefill I/O |
 
 ### 32K RULER Long-Context Quality Validation (`Qwen4-35B-A3B`, Single RTX 3080)
 
@@ -64,7 +74,7 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 
 *\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
+Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.5.0](releases/v1.5.0.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
 ---
 

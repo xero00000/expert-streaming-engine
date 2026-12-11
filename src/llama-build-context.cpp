@@ -65,9 +65,10 @@ llm_build_context::llm_build_context(
         n_embd_v_gqa     (hparams.n_embd_v_gqa()),
         n_expert         (hparams.n_expert),
         // A hybrid decode graph has a bounded top-k partition and must reserve
-        // the same shape it will execute. The legacy warmup still exercises
-        // every expert when hybrid execution is disabled.
-        n_expert_used    (warmup && cparams.expert_hybrid_gpu_experts == 0
+        // the same shape it will execute. Likewise, GPU expert streaming manages
+        // its own VRAM slots on demand and must not force a 256-expert CPU scan
+        // during warmup (which would fault 60+ GiB from disk on over-RAM models).
+        n_expert_used    (warmup && cparams.expert_hybrid_gpu_experts == 0 && !lctx.gpu_expert_cache.active
                           ? hparams.n_expert : hparams.n_expert_used),
         freq_base        (cparams.rope_freq_base),
         freq_scale       (cparams.rope_freq_scale),

@@ -9,8 +9,10 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -380,6 +382,45 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "PLE dequantizer accepted invalid row geometry\n");
         return 1;
     }
+
+    // Verify generalized multi-type PLE row decoding (Q8_0, BF16, F16, F32).
+    const ggml_type extra_types[] = {
+        GGML_TYPE_Q8_0,
+        GGML_TYPE_BF16,
+        GGML_TYPE_F16,
+        GGML_TYPE_F32,
+    };
+    const float extra_tols[] = { 2e-2f, 2e-2f, 5e-3f, 0.0f };
+    for (size_t ti = 0; ti < 4; ++ti) {
+        const ggml_type t = extra_types[ti];
+        if (!qwen4exp_ple_type_supported(t)) {
+            std::fprintf(stderr, "PLE type %s unexpectedly unsupported\n", ggml_type_name(t));
+            return 1;
+        }
+        const size_t row_bytes = ggml_row_size(t, int64_t(values.size()));
+        std::vector<uint8_t> encoded(row_bytes);
+        if (t == GGML_TYPE_F32) {
+            std::memcpy(encoded.data(), values.data(), row_bytes);
+        } else {
+            const ggml_type_traits_t traits = ggml_internal_get_type_traits(t);
+            traits.from_float(values.data(), encoded.data(), int64_t(values.size()));
+        }
+        std::vector<float> decoded(values.size(), 0.0f);
+        qwen4exp_ple_dequantize_row(t, encoded.data(), encoded.size(), decoded.data(), decoded.size());
+        for (size_t idx = 0; idx < values.size(); ++idx) {
+            const float diff = std::fabs(decoded[idx] - values[idx]);
+            if (diff > extra_tols[ti]) {
+                std::fprintf(stderr, "PLE %s dequant mismatch at %zu: actual %.9g expected %.9g (diff %.9g)\n",
+                    ggml_type_name(t), idx, double(decoded[idx]), double(values[idx]), double(diff));
+                return 1;
+            }
+        }
+    }
+    if (qwen4exp_ple_type_supported(GGML_TYPE_COUNT)) {
+        std::fprintf(stderr, "PLE accepted invalid GGML_TYPE_COUNT\n");
+        return 1;
+    }
+
     llama_backend_free();
     return 0;
 }

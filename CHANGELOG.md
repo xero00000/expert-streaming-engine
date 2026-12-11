@@ -6,6 +6,52 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-11
+
+### Added
+
+- **Native `BF16` & `F16` GPU MoE Expert Streaming (Decode + Tensor Core Prefill)**
+  (`ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`, `tests/test-gpu-expert-cache.cpp`):
+  - Adds zero-sync 128-bit vectorized `gpu_expert_mul_mat_vec_fp16_bf16_id_kernel` and fused
+    `gpu_expert_fused_up_gate_fp16_bf16_id_kernel` (`SILU`/`GELU`/`SWIGLU_OAI`, CUDA-Graph-safe)
+    for native `BF16`/`F16` decode inside the GPU-resident SLRU expert cache.
+  - Adds native `BF16` (`sm_80+`) and `F16` (`sm_70+`) Tensor Core `cublasGemmEx`
+    (`CUBLAS_COMPUTE_32F`) prefill streaming inside `ggml_cuda_gpu_expert_prefill_stream_fused`,
+    verified with `0.0` decode `max_abs_diff` unit parity in both UVA and Over-RAM Bounce modes.
+- **Automatic OOM-Safe 3-Tier Over-RAM Bounce-Buffer GPU Expert Streaming**
+  (`src/llama.cpp`, `ggml/src/ggml-cuda/expert-cache-gpu.cuh`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`,
+  `ggml/src/ggml-cuda.cu`):
+  - Reserves `max(4 GiB, 25% of total RAM)` unpinned host headroom by default (overrideable via
+    `ESE_EXPERT_GPU_CACHE_RAM_RESERVE_MIB`) and automatically keeps zero-copy OS `mmap` + a
+    `51–96 MiB` double-buffered pinned bounce buffer with a 6-thread striped `bounce_copy_pool`
+    and component-pipelined H2D DMA when model experts exceed safe pinned RAM headroom.
+  - Enables `Q8_0` (`56 GiB`) on a 10 GB RTX 3080 + 46 GiB desktop using only **`51 MiB` pinned
+    RAM** (`352.25 tok/s` PP / `22.94 tok/s` TG warm page cache; `542.34 PP` / `47.35 TG` at 4K
+    and `388.80 PP` / `40.51 TG` with 100% NIAH PASS at 60K in UVA-pinned mode) and runs full
+    unquantized **`106 GiB` `BF16` `Qwen4-35B-A3B`** end-to-end with zero OOM or swap growth.
+- **Sparse Active-Expert Prefill Filtering, VMM-Slack Slot Packing & Legacy-Cache Leak Fix**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `src/llama.cpp`, `src/llama-build-context.cpp`,
+  `ggml/src/ggml-backend.cpp`):
+  - Marks active routed experts (`< 2 µs`) on short prompts and over-RAM models to stream only
+    active experts (`3.1×–4.8×` less prefill DMA; `605 ms` 17-token TTFT on `IQ3_XXS`).
+  - Charges exact 2 MiB CUDA VMM physical deltas, claims 0-byte VMM slack slots first, lowers
+    VMM decode reserve from `896` to `640 MiB`, skips the 256-expert CPU warmup scan when GPU
+    expert streaming is active, and fixes `ggml_backend_sched_set_expert_cache_capacity(0, ...)`
+    to clear `active_expert_cache_slots = 0` (eliminating `115–402 MiB` legacy warmup VRAM leaks).
+  - Lifts single-RTX-3080 `Qwen4-35B IQ3_XXS` to **`116.72 tok/s` at 4K** (`+5.1%` vs `v1.4.0`,
+    `97.6%` of 3-GPU All-VRAM, `5,705` slots) and **`1,192.00 tok/s` PP / `99.63 tok/s` TG at 60K**
+    (`5,699` slots, `92.7%` hit, 100% NIAH PASS).
+- **Multi-Type `Qwen4Exp` PLE/Engram Loader & `Qwen4Moe` GGUF Conversion**
+  (`src/llama-model.h`, `src/llama-qwen4exp-ple*.{h,cpp}`, `src/llama-load-tensors.cpp`,
+  `tests/test-qwen4exp-ple.cpp`, `convert_hf_to_gguf.py`):
+  - Supports `Q8_0`, `BF16`, `F16`, `F32`, and all single-row ggml types in deferred `io_uring`
+    PLE streaming (`fast_cache` limit `1024 B`, `384 B` stack buffer) and adds `Qwen4Moe` HF→GGUF
+    conversion with fused 3D expert splitting.
+- **Incremental GitHub Release Build Caching** (`.github/workflows/release.yml`):
+  - Adds `fetch-depth: 0`, `Ninja`, `ccache` (Linux CUDA), prefix `restore-keys`, and
+    `prepare-restored-build.py` across `native-regressions`, `linux-studio`, and the Windows CPU
+    fallback build while preserving full signed installer generation.
+
 ## [1.4.0] - 2026-12-11
 
 ### Added

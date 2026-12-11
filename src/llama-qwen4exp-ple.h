@@ -18,6 +18,15 @@ struct qwen4exp_ple_hash_config {
     std::array<uint64_t, 16> head_offsets = {};
 };
 
+bool qwen4exp_ple_type_supported(ggml_type type);
+
+void qwen4exp_ple_dequantize_row(
+    ggml_type type,
+    const uint8_t * row,
+    size_t row_size,
+    float * output,
+    size_t output_count);
+
 void qwen4exp_ple_dequantize_iq4_nl(
     const uint8_t * row,
     size_t row_size,

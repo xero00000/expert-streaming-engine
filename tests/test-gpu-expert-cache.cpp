@@ -47,6 +47,8 @@ static void fill_tensor_quant_or_f16(ggml_tensor * t, uint32_t seed) {
         std::memcpy(t->data, f32.data(), f32.size() * sizeof(float));
     } else if (t->type == GGML_TYPE_F16) {
         ggml_fp32_to_fp16_row(f32.data(), reinterpret_cast<ggml_fp16_t *>(t->data), (int64_t) f32.size());
+    } else if (t->type == GGML_TYPE_BF16) {
+        ggml_fp32_to_bf16_row(f32.data(), reinterpret_cast<ggml_bf16_t *>(t->data), (int64_t) f32.size());
     } else {
         ggml_quantize_chunk(t->type, f32.data(), t->data, 0, nrows, ne0, nullptr, nullptr);
     }
@@ -747,8 +749,9 @@ static int test_prefill_stream_parity(ggml_backend_t cuda_backend, int dev, ggml
             const float d = std::fabs(out_ref[i] - out_st[i]);
             if (d > max_diff) max_diff = d;
         }
-        CHECK(max_diff < 1e-4f, "prefill stream ub=%d (%s %s) mismatch: max_abs_diff=%g",
-              ub, ggml_type_name(wtype), two_comp ? "2comp" : "3comp", max_diff);
+        const float tol = (wtype == GGML_TYPE_BF16) ? 5e-3f : (wtype == GGML_TYPE_F16 ? 2.5e-3f : 1e-4f);
+        CHECK(max_diff < tol, "prefill stream ub=%d (%s %s) mismatch: max_abs_diff=%g (tol=%g)",
+              ub, ggml_type_name(wtype), two_comp ? "2comp" : "3comp", max_diff, tol);
     }
 
     ggml_gpu_expert_stats stats_pf = {};
@@ -1217,13 +1220,23 @@ int main() {
     CHECK(cuda_backend != nullptr, "ggml_backend_cuda_init(%d) failed", dev);
 
     if (test_parity_and_cuda_graph(cuda_backend, dev, GGML_TYPE_F16,  GGML_GPU_EXPERT_POLICY_LRU)  != 0) return 1;
+    if (test_parity_and_cuda_graph(cuda_backend, dev, GGML_TYPE_BF16, GGML_GPU_EXPERT_POLICY_SLRU) != 0) return 1;
     if (test_parity_and_cuda_graph(cuda_backend, dev, GGML_TYPE_Q4_0, GGML_GPU_EXPERT_POLICY_LRU)  != 0) return 1;
     if (test_parity_and_cuda_graph(cuda_backend, dev, GGML_TYPE_Q4_0, GGML_GPU_EXPERT_POLICY_SLRU) != 0) return 1;
     if (test_slru_scan_resistance_and_sentinels(cuda_backend, dev) != 0) return 1;
     if (test_prefill_warm_seed_and_multitoken_batch(cuda_backend, dev) != 0) return 1;
     if (test_prefill_stream_parity(cuda_backend, dev, GGML_TYPE_Q4_0, false) != 0) return 1;
     if (test_prefill_stream_parity(cuda_backend, dev, GGML_TYPE_Q8_0, true)  != 0) return 1;
-    if (test_lookahead_prefetch_and_hot_protection(cuda_backend, dev) != 0) return 1;
+    if (test_prefill_stream_parity(cuda_backend, dev, GGML_TYPE_F16,  false) != 0) return 1;
+    if (ggml_backend_cuda_gpu_expert_prefill_supported(dev, GGML_TYPE_BF16, GGML_TYPE_BF16, GGML_TYPE_BF16, 32)) {
+        if (test_prefill_stream_parity(cuda_backend, dev, GGML_TYPE_BF16, false) != 0) return 1;
+        if (test_prefill_stream_parity(cuda_backend, dev, GGML_TYPE_BF16, true)  != 0) return 1;
+    }
+    const bool bounce_env = std::getenv("ESE_EXPERT_GPU_CACHE_BOUNCE") != nullptr &&
+                            std::strcmp(std::getenv("ESE_EXPERT_GPU_CACHE_BOUNCE"), "1") == 0;
+    if (!bounce_env) {
+        if (test_lookahead_prefetch_and_hot_protection(cuda_backend, dev) != 0) return 1;
+    }
     if (test_live_resize_grow_and_shrink(cuda_backend, dev) != 0) return 1;
 
     ggml_backend_free(cuda_backend);

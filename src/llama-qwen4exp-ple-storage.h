@@ -227,7 +227,7 @@ public:
     public:
         size_t size() const { return rows_.size(); }
         const bounded_block_cache::lease & row(size_t index) const { return rows_.at(index); }
-        void dequantize(float * output, size_t output_count) const;
+        void dequantize(float * output, size_t output_count, ggml_type row_type = GGML_TYPE_IQ4_NL) const;
 
     private:
         friend class ticket;
@@ -268,9 +268,9 @@ public:
     ticket submit(uint64_t owner, const std::vector<uint64_t> & global_rows);
     ticket submit(uint64_t owner, const uint64_t * global_rows, size_t count);
     // Synchronous zero-overhead fast path when backed by an OS mmap source:
-    // reads exact row spans directly from the mapping and dequantizes IQ4_NL
+    // reads exact row spans directly from the mapping and dequantizes row_type
     // into output without 4 KiB page amplification, worker wakeups, or futures.
-    bool read_direct_mmap(const uint64_t * global_rows, size_t count, float * output, size_t output_count);
+    bool read_direct_mmap(const uint64_t * global_rows, size_t count, float * output, size_t output_count, ggml_type row_type = GGML_TYPE_IQ4_NL);
     size_t cancel_owner(uint64_t owner);
     row_store_stats stats() const;
     // Bounds tracked ticket/control, vector and registry requests for this provider.
@@ -294,7 +294,7 @@ public:
     public:
         size_t size() const { return rows_.size(); }
         void copy_quantized(size_t index, uint8_t * output, size_t output_size) const;
-        void dequantize(float * output, size_t output_count) const;
+        void dequantize(float * output, size_t output_count, ggml_type row_type = GGML_TYPE_IQ4_NL) const;
 
     private:
         friend class ticket;
@@ -350,7 +350,7 @@ public:
     class staged_batch {
     public:
         size_t size() const { return rows_.size(); }
-        void dequantize(float * output, size_t output_count) const;
+        void dequantize(float * output, size_t output_count, ggml_type row_type = GGML_TYPE_IQ4_NL) const;
 
     private:
         friend class ticket;

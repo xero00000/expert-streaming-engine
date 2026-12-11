@@ -5328,6 +5328,183 @@ static inline bool prepare_row_mappigs(ggml_backend_cuda_context& ctx, int64_t n
     return is_ser;
 }
 
+static __device__ __forceinline__ float2 ese_unpack_half2_bf16_or_f16(uint32_t pair, bool is_bf16) {
+    if (is_bf16) {
+        return make_float2(
+            __uint_as_float((pair & 0xFFFFu) << 16),
+            __uint_as_float(pair & 0xFFFF0000u));
+    }
+    const __half2 h = *reinterpret_cast<const __half2 *>(&pair);
+    return __half22float2(h);
+}
+
+// Fast zero-sync vectorized BF16/F16 MUL_MAT_ID decode kernel (n_tokens <= 8, 100% CUDA Graph safe).
+// Eliminates host-sync prepare_row_mappigs() and per-expert cuBLAS launch loops during decode.
+template <bool IS_BF16>
+__global__ static void gpu_expert_mul_mat_vec_fp16_bf16_id_kernel(
+        const char    * __restrict__ src0_base,
+        size_t          nb01,
+        size_t          nb02,
+        const char    * __restrict__ src1_base,
+        size_t          nb11,
+        size_t          nb12,
+        int64_t         ne11,
+        const int32_t * __restrict__ ids_base,
+        size_t          ids_s1,
+        char          * __restrict__ dst_base,
+        size_t          dst_nb1,
+        size_t          dst_nb2,
+        int32_t         ne00,
+        int32_t         ne01,
+        int32_t         ne02) {
+    const int32_t row   = (int32_t) (blockIdx.x * blockDim.y + threadIdx.y);
+    const int32_t i_id  = (int32_t) blockIdx.y;
+    const int32_t i_tok = (int32_t) blockIdx.z;
+    if (row >= ne01) {
+        return;
+    }
+
+    const int32_t expert = ids_base[(size_t) i_tok * ids_s1 + (size_t) i_id];
+    float * out_ptr = reinterpret_cast<float *>(dst_base + (size_t) i_tok * dst_nb2 + (size_t) i_id * dst_nb1) + row;
+    if (expert < 0 || expert >= ne02) {
+        if (threadIdx.x == 0) {
+            *out_ptr = 0.0f;
+        }
+        return;
+    }
+
+    const uint4  * w_vec = reinterpret_cast<const uint4 *>(
+            src0_base + (size_t) expert * nb02 + (size_t) row * nb01);
+    const int32_t x_slot = (ne11 > 1) ? i_id : 0;
+    const float4 * x_vec = reinterpret_cast<const float4 *>(
+            src1_base + (size_t) i_tok * nb12 + (size_t) x_slot * nb11);
+
+    const int32_t n8 = ne00 >> 3;
+    float acc = 0.0f;
+    for (int32_t k = (int32_t) threadIdx.x; k < n8; k += WARP_SIZE) {
+        const uint4  wv = w_vec[k];
+        const float4 x0 = x_vec[2 * k];
+        const float4 x1 = x_vec[2 * k + 1];
+        const float2 w0 = ese_unpack_half2_bf16_or_f16(wv.x, IS_BF16);
+        const float2 w1 = ese_unpack_half2_bf16_or_f16(wv.y, IS_BF16);
+        const float2 w2 = ese_unpack_half2_bf16_or_f16(wv.z, IS_BF16);
+        const float2 w3 = ese_unpack_half2_bf16_or_f16(wv.w, IS_BF16);
+        acc = fmaf(w0.x, x0.x, acc);
+        acc = fmaf(w0.y, x0.y, acc);
+        acc = fmaf(w1.x, x0.z, acc);
+        acc = fmaf(w1.y, x0.w, acc);
+        acc = fmaf(w2.x, x1.x, acc);
+        acc = fmaf(w2.y, x1.y, acc);
+        acc = fmaf(w3.x, x1.z, acc);
+        acc = fmaf(w3.y, x1.w, acc);
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (threadIdx.x == 0) {
+        *out_ptr = acc;
+    }
+}
+
+// Fast zero-sync vectorized fused BF16/F16 up+gate+activation decode kernel (n_tokens <= 8).
+// Reads src1 once per token and evaluates both up and gate rows before applying SILU/GELU/SWIGLU_OAI.
+template <bool IS_BF16, int UNARY_KIND>
+__global__ static void gpu_expert_fused_up_gate_fp16_bf16_id_kernel(
+        const char    * __restrict__ up_base,
+        const char    * __restrict__ gate_base,
+        size_t          nb01,
+        size_t          nb02,
+        const char    * __restrict__ src1_base,
+        size_t          nb12,
+        const int32_t * __restrict__ ids_base,
+        size_t          ids_s1,
+        char          * __restrict__ dst_base,
+        size_t          dst_nb1,
+        size_t          dst_nb2,
+        int32_t         ne00,
+        int32_t         n_ff,
+        int32_t         ne02,
+        float           limit) {
+    const int32_t row   = (int32_t) (blockIdx.x * blockDim.y + threadIdx.y);
+    const int32_t i_id  = (int32_t) blockIdx.y;
+    const int32_t i_tok = (int32_t) blockIdx.z;
+    if (row >= n_ff) {
+        return;
+    }
+
+    const int32_t expert = ids_base[(size_t) i_tok * ids_s1 + (size_t) i_id];
+    float * out_ptr = reinterpret_cast<float *>(dst_base + (size_t) i_tok * dst_nb2 + (size_t) i_id * dst_nb1) + row;
+    if (expert < 0 || expert >= ne02) {
+        if (threadIdx.x == 0) {
+            *out_ptr = 0.0f;
+        }
+        return;
+    }
+
+    const size_t row_off = (size_t) expert * nb02 + (size_t) row * nb01;
+    const uint4  * wu_vec = reinterpret_cast<const uint4 *>(up_base   + row_off);
+    const uint4  * wg_vec = reinterpret_cast<const uint4 *>(gate_base + row_off);
+    const float4 * x_vec  = reinterpret_cast<const float4 *>(src1_base + (size_t) i_tok * nb12);
+
+    const int32_t n8 = ne00 >> 3;
+    float acc_u = 0.0f;
+    float acc_g = 0.0f;
+    for (int32_t k = (int32_t) threadIdx.x; k < n8; k += WARP_SIZE) {
+        const float4 x0 = x_vec[2 * k];
+        const float4 x1 = x_vec[2 * k + 1];
+
+        const uint4  uv = wu_vec[k];
+        const float2 u0 = ese_unpack_half2_bf16_or_f16(uv.x, IS_BF16);
+        const float2 u1 = ese_unpack_half2_bf16_or_f16(uv.y, IS_BF16);
+        const float2 u2 = ese_unpack_half2_bf16_or_f16(uv.z, IS_BF16);
+        const float2 u3 = ese_unpack_half2_bf16_or_f16(uv.w, IS_BF16);
+        acc_u = fmaf(u0.x, x0.x, acc_u);
+        acc_u = fmaf(u0.y, x0.y, acc_u);
+        acc_u = fmaf(u1.x, x0.z, acc_u);
+        acc_u = fmaf(u1.y, x0.w, acc_u);
+        acc_u = fmaf(u2.x, x1.x, acc_u);
+        acc_u = fmaf(u2.y, x1.y, acc_u);
+        acc_u = fmaf(u3.x, x1.z, acc_u);
+        acc_u = fmaf(u3.y, x1.w, acc_u);
+
+        const uint4  gv = wg_vec[k];
+        const float2 g0 = ese_unpack_half2_bf16_or_f16(gv.x, IS_BF16);
+        const float2 g1 = ese_unpack_half2_bf16_or_f16(gv.y, IS_BF16);
+        const float2 g2 = ese_unpack_half2_bf16_or_f16(gv.z, IS_BF16);
+        const float2 g3 = ese_unpack_half2_bf16_or_f16(gv.w, IS_BF16);
+        acc_g = fmaf(g0.x, x0.x, acc_g);
+        acc_g = fmaf(g0.y, x0.y, acc_g);
+        acc_g = fmaf(g1.x, x0.z, acc_g);
+        acc_g = fmaf(g1.y, x0.w, acc_g);
+        acc_g = fmaf(g2.x, x1.x, acc_g);
+        acc_g = fmaf(g2.y, x1.y, acc_g);
+        acc_g = fmaf(g3.x, x1.z, acc_g);
+        acc_g = fmaf(g3.y, x1.w, acc_g);
+    }
+
+    acc_u = warp_reduce_sum(acc_u);
+    acc_g = warp_reduce_sum(acc_g);
+    if (threadIdx.x == 0) {
+        constexpr float GELU_COEF_A    = 0.044715f;
+        constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+        float out = 0.0f;
+        if constexpr (UNARY_KIND == 0) { // SILU
+            if (limit >= 1e-6f) {
+                const float g = fminf(acc_g / (1.0f + expf(-acc_g)), limit);
+                out = fmaxf(-limit, fminf(limit, acc_u)) * g;
+            } else {
+                out = acc_g * acc_u / (1.0f + expf(-acc_g));
+            }
+        } else if constexpr (UNARY_KIND == 1) { // GELU
+            out = 0.5f * acc_g * acc_u * (1.0f + tanhf(SQRT_2_OVER_PI * acc_g * (1.0f + GELU_COEF_A * acc_g * acc_g)));
+        } else { // SWIGLU_OAI (alpha=1.702, limit=7.0)
+            const float g = fminf(acc_g, 7.0f);
+            const float u = fmaxf(-7.0f, fminf(7.0f, acc_u));
+            out = (g / (1.0f + expf(-1.702f * g))) * (u + 1.0f);
+        }
+        *out_ptr = out;
+    }
+}
+
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * next) {
     // Legacy paired projection kernels quantize their activations. A following
     // explicit request must execute through its own precision dispatch.
@@ -5357,6 +5534,83 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return false;
     }
     if ((src0->type == GGML_TYPE_F8_E4M3_KS || src0->type == GGML_TYPE_F8_E4M3_B128) && ggml_cuda_mul_mat_id_f8(ctx, dst)) return false;
+
+    // Fast zero-sync BF16/F16 MUL_MAT_ID decode path (n_tokens <= 8, CUDA Graph safe).
+    if ((src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+        src1->ne[2] >= 1 && src1->ne[2] <= 8 && src1->ne[3] == 1 &&
+        (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
+        (src0->ne[0] % 8) == 0 &&
+        src0->nb[0] == sizeof(uint16_t) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        ((reinterpret_cast<uintptr_t>(src0->data) & 15u) == 0) &&
+        ((src0->nb[1] & 15u) == 0) && ((src0->nb[2] & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src1->data) & 15u) == 0) &&
+        ((src1->nb[1] & 15u) == 0) && ((src1->nb[2] & 15u) == 0) &&
+        ggml_backend_buffer_is_cuda(src0->buffer) &&
+        ggml_backend_buffer_is_cuda(src1->buffer) &&
+        ggml_backend_buffer_is_cuda(ids->buffer) &&
+        ggml_backend_buffer_is_cuda(dst->buffer)) {
+        const int device_id = ctx.device;
+        auto * src0_ctx = (ggml_backend_cuda_buffer_context *) src0->buffer->context;
+        auto * src1_ctx = (ggml_backend_cuda_buffer_context *) src1->buffer->context;
+        auto * ids_ctx  = (ggml_backend_cuda_buffer_context *) ids->buffer->context;
+        auto * dst_ctx  = (ggml_backend_cuda_buffer_context *) dst->buffer->context;
+        if (src0_ctx->device == device_id && src1_ctx->device == device_id &&
+            ids_ctx->device == device_id && dst_ctx->device == device_id) {
+            cudaStream_t stream = ctx.stream(device_id, 0);
+            const dim3 block(WARP_SIZE, 4);
+            const dim3 grid((unsigned int) ((src0->ne[1] + 3) / 4), (unsigned int) ids->ne[0], (unsigned int) src1->ne[2]);
+            const size_t ids_s1 = ids->nb[1] / sizeof(int32_t);
+            const bool is_bf16 = (src0->type == GGML_TYPE_BF16);
+            if (is_bf16) {
+                gpu_expert_mul_mat_vec_fp16_bf16_id_kernel<true><<<grid, block, 0, stream>>>(
+                        (const char *) src0->data, src0->nb[1], src0->nb[2],
+                        (const char *) src1->data, src1->nb[1], src1->nb[2], src1->ne[1],
+                        (const int32_t *) ids->data, ids_s1,
+                        (char *) dst->data, dst->nb[1], dst->nb[2],
+                        (int32_t) src0->ne[0], (int32_t) src0->ne[1], (int32_t) src0->ne[2]);
+            } else {
+                gpu_expert_mul_mat_vec_fp16_bf16_id_kernel<false><<<grid, block, 0, stream>>>(
+                        (const char *) src0->data, src0->nb[1], src0->nb[2],
+                        (const char *) src1->data, src1->nb[1], src1->nb[2], src1->ne[1],
+                        (const int32_t *) ids->data, ids_s1,
+                        (char *) dst->data, dst->nb[1], dst->nb[2],
+                        (int32_t) src0->ne[0], (int32_t) src0->ne[1], (int32_t) src0->ne[2]);
+            }
+            CUDA_CHECK(cudaGetLastError());
+
+            if (next && next->op == GGML_OP_MUL_MAT_ID && next->src[0]->type == src0->type &&
+                src1 == next->src[1] && ids == next->src[2] && ggml_are_same_shape(src0, next->src[0]) &&
+                ((reinterpret_cast<uintptr_t>(next->src[0]->data) & 15u) == 0) &&
+                ((next->src[0]->nb[1] & 15u) == 0) && ((next->src[0]->nb[2] & 15u) == 0) &&
+                ggml_backend_buffer_is_cuda(next->src[0]->buffer) &&
+                ggml_backend_buffer_is_cuda(next->buffer)) {
+                auto * next_src0_ctx = (ggml_backend_cuda_buffer_context *) next->src[0]->buffer->context;
+                auto * next_dst_ctx  = (ggml_backend_cuda_buffer_context *) next->buffer->context;
+                if (next_src0_ctx->device == device_id && next_dst_ctx->device == device_id) {
+                    if (is_bf16) {
+                        gpu_expert_mul_mat_vec_fp16_bf16_id_kernel<true><<<grid, block, 0, stream>>>(
+                                (const char *) next->src[0]->data, next->src[0]->nb[1], next->src[0]->nb[2],
+                                (const char *) src1->data, src1->nb[1], src1->nb[2], src1->ne[1],
+                                (const int32_t *) ids->data, ids_s1,
+                                (char *) next->data, next->nb[1], next->nb[2],
+                                (int32_t) next->src[0]->ne[0], (int32_t) next->src[0]->ne[1], (int32_t) next->src[0]->ne[2]);
+                    } else {
+                        gpu_expert_mul_mat_vec_fp16_bf16_id_kernel<false><<<grid, block, 0, stream>>>(
+                                (const char *) next->src[0]->data, next->src[0]->nb[1], next->src[0]->nb[2],
+                                (const char *) src1->data, src1->nb[1], src1->nb[2], src1->ne[1],
+                                (const int32_t *) ids->data, ids_s1,
+                                (char *) next->data, next->nb[1], next->nb[2],
+                                (int32_t) next->src[0]->ne[0], (int32_t) next->src[0]->ne[1], (int32_t) next->src[0]->ne[2]);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
 
     if (src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && src1->ne[3] == 1 &&
         (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
@@ -5633,6 +5887,81 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
     if (f8) {
         const int last = ggml_cuda_moe_up_gate_f8(ctx, dst, graph, i, next, hada);
         if (last >= 0) return last;
+    }
+
+    // Fast zero-sync fused BF16/F16 up+gate+activation decode path (n_tokens <= 8, CUDA Graph safe).
+    if ((src0_1->type == GGML_TYPE_BF16 || src0_1->type == GGML_TYPE_F16) &&
+        (!src0_2 || (src0_2->type == src0_1->type && src0_2->nb[1] == src0_1->nb[1] && src0_2->nb[2] == src0_1->nb[2])) &&
+        !dst->src[4] && !dst->src[5] &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+        src1->ne[1] == 1 && src1->ne[2] >= 1 && src1->ne[2] <= 8 && src1->ne[3] == 1 &&
+        (src0_1->ne[0] % 8) == 0 &&
+        src0_1->nb[0] == sizeof(uint16_t) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        ((reinterpret_cast<uintptr_t>(src0_1->data) & 15u) == 0) &&
+        (!src0_2 || ((reinterpret_cast<uintptr_t>(src0_2->data) & 15u) == 0)) &&
+        ((src0_1->nb[1] & 15u) == 0) && ((src0_1->nb[2] & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src1->data) & 15u) == 0) &&
+        ((src1->nb[2] & 15u) == 0) &&
+        ggml_backend_buffer_is_cuda(src0_1->buffer) &&
+        (!src0_2 || ggml_backend_buffer_is_cuda(src0_2->buffer)) &&
+        ggml_backend_buffer_is_cuda(src1->buffer) &&
+        ggml_backend_buffer_is_cuda(ids->buffer) &&
+        ggml_backend_buffer_is_cuda(dst->buffer)) {
+        const auto unary_op = (ggml_unary_op) dst->op_params[0];
+        if (unary_op == GGML_UNARY_OP_SILU || unary_op == GGML_UNARY_OP_GELU || unary_op == GGML_UNARY_OP_SWIGLU_OAI) {
+            const int device_id = ctx.device;
+            auto * src0_1_ctx = (ggml_backend_cuda_buffer_context *) src0_1->buffer->context;
+            auto * src0_2_ctx = src0_2 ? (ggml_backend_cuda_buffer_context *) src0_2->buffer->context : nullptr;
+            auto * src1_ctx   = (ggml_backend_cuda_buffer_context *) src1->buffer->context;
+            auto * ids_ctx    = (ggml_backend_cuda_buffer_context *) ids->buffer->context;
+            auto * dst_ctx    = (ggml_backend_cuda_buffer_context *) dst->buffer->context;
+            if (src0_1_ctx->device == device_id && (!src0_2_ctx || src0_2_ctx->device == device_id) &&
+                src1_ctx->device == device_id && ids_ctx->device == device_id && dst_ctx->device == device_id) {
+                cudaStream_t stream = ctx.stream(device_id, 0);
+                const int32_t n_ff = (int32_t) dst->ne[0];
+                const char * up_base   = src0_2
+                    ? (const char *) src0_1->data
+                    : ((const char *) src0_1->data + (size_t) n_ff * src0_1->nb[1]);
+                const char * gate_base = src0_2
+                    ? (const char *) src0_2->data
+                    : (const char *) src0_1->data;
+                const float limit = *(const float *) (dst->op_params + 1);
+                const dim3 block(WARP_SIZE, 4);
+                const dim3 grid((unsigned int) ((n_ff + 3) / 4), (unsigned int) ids->ne[0], (unsigned int) src1->ne[2]);
+                const size_t ids_s1 = ids->nb[1] / sizeof(int32_t);
+                const bool is_bf16 = (src0_1->type == GGML_TYPE_BF16);
+                auto launch_ug = [&](auto bf_tag) {
+                    constexpr bool BF = decltype(bf_tag)::value;
+                    if (unary_op == GGML_UNARY_OP_SILU) {
+                        gpu_expert_fused_up_gate_fp16_bf16_id_kernel<BF, 0><<<grid, block, 0, stream>>>(
+                                up_base, gate_base, src0_1->nb[1], src0_1->nb[2],
+                                (const char *) src1->data, src1->nb[2],
+                                (const int32_t *) ids->data, ids_s1,
+                                (char *) dst->data, dst->nb[1], dst->nb[2],
+                                (int32_t) src0_1->ne[0], n_ff, (int32_t) src0_1->ne[2], limit);
+                    } else if (unary_op == GGML_UNARY_OP_GELU) {
+                        gpu_expert_fused_up_gate_fp16_bf16_id_kernel<BF, 1><<<grid, block, 0, stream>>>(
+                                up_base, gate_base, src0_1->nb[1], src0_1->nb[2],
+                                (const char *) src1->data, src1->nb[2],
+                                (const int32_t *) ids->data, ids_s1,
+                                (char *) dst->data, dst->nb[1], dst->nb[2],
+                                (int32_t) src0_1->ne[0], n_ff, (int32_t) src0_1->ne[2], limit);
+                    } else {
+                        gpu_expert_fused_up_gate_fp16_bf16_id_kernel<BF, 2><<<grid, block, 0, stream>>>(
+                                up_base, gate_base, src0_1->nb[1], src0_1->nb[2],
+                                (const char *) src1->data, src1->nb[2],
+                                (const int32_t *) ids->data, ids_s1,
+                                (char *) dst->data, dst->nb[1], dst->nb[2],
+                                (int32_t) src0_1->ne[0], n_ff, (int32_t) src0_1->ne[2], limit);
+                    }
+                };
+                if (is_bf16) launch_ug(std::true_type{});
+                else         launch_ug(std::false_type{});
+                CUDA_CHECK(cudaGetLastError());
+                return i;
+            }
+        }
     }
 
     if (src1->ne[1] == 1 && src1->ne[2] <= 8 && src1->ne[3] == 1 &&
@@ -9192,8 +9521,9 @@ static void ggml_cuda_gpu_expert_ensure_sync_resources(ggml_backend_cuda_context
 }
 
 struct ggml_cuda_gpu_expert_split_info {
-    size_t n_steps          = 0;
-    bool   has_prefill_step = false;
+    size_t n_steps                 = 0;
+    bool   has_prefill_step        = false;
+    bool   needs_disable_cuda_graph = false;
 };
 
 static ggml_cuda_gpu_expert_split_info ggml_cuda_inspect_split_gpu_expert_steps(
@@ -9217,7 +9547,11 @@ static ggml_cuda_gpu_expert_split_info ggml_cuda_inspect_split_gpu_expert_steps(
         if (anchor != nullptr && cgraph->nodes[i] == anchor) {
             if (step.mode != GGML_GPU_EXPERT_STEP_DECODE &&
                 step.mode != GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD) {
-                info.has_prefill_step = true;
+                info.has_prefill_step         = true;
+                info.needs_disable_cuda_graph = true;
+            }
+            if (step.cache != nullptr && !ggml_cuda_gpu_expert_cache_is_graph_safe(step.cache)) {
+                info.needs_disable_cuda_graph = true;
             }
             idx++;
             info.n_steps++;
@@ -9695,7 +10029,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     // and prefill expert-seeding splits, while KEEPING CUDA Graphs ENABLED for Phase 6 pure
     // GPU-resident sparse decode and GPU-resident expert decode splits!
     bool use_cuda_graph = !disable_cuda_graphs_due_to_env && cuda_ctx->use_cuda_graph &&
-                          !fk_split.needs_disable_cuda_graph && !ge_split.has_prefill_step;
+                          !fk_split.needs_disable_cuda_graph && !ge_split.needs_disable_cuda_graph;
 
     ggml_cuda_graph * graph = nullptr;
     if (use_cuda_graph) {

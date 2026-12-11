@@ -4,9 +4,15 @@
 #include "common.cuh"
 #include "ggml-gpu-expert-cache.h"
 
+// Returns true iff the GPU expert cache executes purely on GPU without host sync
+// (UVA zero-copy mode) and is therefore safe to capture inside CUDA Graphs.
+// Over-RAM bounce-buffer mode returns false so CUDA Graphs are cleanly bypassed.
+bool ggml_cuda_gpu_expert_cache_is_graph_safe(
+        const struct ggml_cuda_gpu_expert_cache * cache);
+
 // Execute GPU-resident expert cache lookup, LRU/SLRU eviction, ID remapping,
-// and vectorized 128-bit UVA miss gather on compute_stream right before the
-// layer's first MoE matmul node. 100% CUDA Graph capturable, zero host sync.
+// and vectorized 128-bit UVA miss gather (or pinned bounce-buffer H2D gather
+// in over-RAM mode) on compute_stream right before the layer's first MoE matmul node.
 void ggml_cuda_gpu_expert_prepare(
         const ggml_gpu_expert_step & step,
         cudaStream_t compute_stream);

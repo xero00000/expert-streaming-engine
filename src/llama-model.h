@@ -575,6 +575,7 @@ struct qwen4exp_ple_source_info {
     uint64_t row_size = 0;
     uint64_t row_count = 0;
     std::string path;
+    ggml_type row_type = GGML_TYPE_IQ4_NL;
 };
 
 struct rpc_device {

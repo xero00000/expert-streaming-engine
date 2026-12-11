@@ -4,11 +4,25 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
 
-void qwen4exp_ple_dequantize_iq4_nl(
+bool qwen4exp_ple_type_supported(ggml_type type) {
+    if (type < 0 || type >= GGML_TYPE_COUNT) {
+        return false;
+    }
+    const ggml_type_traits_t traits = ggml_internal_get_type_traits(type);
+    if (traits.blck_size <= 0 || traits.type_size == 0 ||
+            traits.blck_size_interleave != 0 || traits.nrows > 1 || traits.row_meta_size != 0) {
+        return false;
+    }
+    return type == GGML_TYPE_F32 || traits.to_float != nullptr;
+}
+
+void qwen4exp_ple_dequantize_row(
+        ggml_type type,
         const uint8_t * row,
         size_t row_size,
         float * output,
@@ -16,12 +30,28 @@ void qwen4exp_ple_dequantize_iq4_nl(
     if (row == nullptr || output == nullptr) {
         throw std::invalid_argument("qwen4exp PLE dequantization buffers must be non-null");
     }
-    if (output_count == 0 || output_count % 32 != 0 ||
-            ggml_row_size(GGML_TYPE_IQ4_NL, output_count) != row_size) {
-        throw std::invalid_argument("qwen4exp PLE IQ4_NL row geometry is invalid");
+    if (!qwen4exp_ple_type_supported(type)) {
+        throw std::invalid_argument("qwen4exp PLE tensor type is unsupported");
     }
-    dequantize_row_iq4_nl(
-        reinterpret_cast<const block_iq4_nl *>(row), output, int64_t(output_count));
+    const int64_t blck_size = ggml_blck_size(type);
+    if (output_count == 0 || blck_size <= 0 || (output_count % size_t(blck_size)) != 0 ||
+            ggml_row_size(type, int64_t(output_count)) != row_size) {
+        throw std::invalid_argument("qwen4exp PLE row geometry is invalid");
+    }
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(output, row, output_count * sizeof(float));
+        return;
+    }
+    const ggml_type_traits_t traits = ggml_internal_get_type_traits(type);
+    traits.to_float(row, output, int64_t(output_count));
+}
+
+void qwen4exp_ple_dequantize_iq4_nl(
+        const uint8_t * row,
+        size_t row_size,
+        float * output,
+        size_t output_count) {
+    qwen4exp_ple_dequantize_row(GGML_TYPE_IQ4_NL, row, row_size, output, output_count);
 }
 
 void qwen4exp_ple_dequantize_iq4_nl_backend(

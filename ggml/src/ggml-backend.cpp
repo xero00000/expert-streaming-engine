@@ -1936,6 +1936,8 @@ void ggml_backend_sched_set_expert_cache_capacity(
         // Marks the path enabled; the exact slot count is derived from each
         // tensor's checked expert stride before allocation.
         sched->active_expert_cache_slots = 64;
+    } else if (!getenv("LLAMA_EXPERT_GPU_CACHE_SLOTS")) {
+        sched->active_expert_cache_slots = 0;
     }
 }
 

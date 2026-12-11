@@ -464,7 +464,8 @@ class Model:
                         )
                     )
                     or (not name.endswith(".weight") and not (
-                        self.model_arch == gguf.MODEL_ARCH.DFLASH2 and new_name.endswith(".weight")
+                        self.model_arch in (gguf.MODEL_ARCH.DFLASH2, gguf.MODEL_ARCH.QWEN4EXP)
+                        and new_name.endswith(".weight")
                     ))
                 ):
                     data_qtype = gguf.GGMLQuantizationType.F32
@@ -2989,7 +2990,7 @@ class Qwen3_5TextModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35
 
 
-@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@Model.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM", "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
 class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
 
@@ -3009,6 +3010,18 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
                     t = t.to(torch.int64)
                 return [int(x) for x in t.tolist()]
         raise ValueError(f"PLE constant {suffix!r} missing from the checkpoint")
+
+    def set_vocab(self):
+        compat = self.dir_model / "tokenizer-compat"
+        if not (self.dir_model / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+            orig = self.dir_model
+            self.dir_model = compat
+            try:
+                super().set_vocab()
+            finally:
+                self.dir_model = orig
+        else:
+            super().set_vocab()
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -3094,6 +3107,18 @@ class Qwen4ExpTextModel(_LinearAttentionVReorderBase):
 
         if name.endswith(".ple.conv1d.weight"):
             yield (self.map_tensor_name(name), data_torch.squeeze())
+            return
+
+        if name.endswith("mlp.experts.gate_up_proj"):
+            assert bid is not None
+            n_ff_exp = self.hparams["moe_intermediate_size"]
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_EXP, bid), data_torch[:, :n_ff_exp, :])
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_UP_EXP,   bid), data_torch[:, n_ff_exp:,  :])
+            return
+
+        if name.endswith("mlp.experts.down_proj"):
+            assert bid is not None
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.FFN_DOWN_EXP, bid), data_torch)
             return
 
         for new_name, data in super().modify_tensors(data_torch, name, bid):

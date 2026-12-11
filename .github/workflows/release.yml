@@ -15,10 +15,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
 
       - name: Install template reference dependency
         run: python -m pip install "Jinja2==3.1.6"
@@ -28,9 +33,25 @@ jobs:
           python -m unittest discover -s tests -p test_release_assets.py -v
           python -m unittest discover -s tests -p test_cuda_linux_setup.py -v
 
+      - name: Restore native regression build cache
+        id: native-checks-cache
+        uses: actions/cache@v4
+        with:
+          path: build-release-checks
+          key: ese-linux-native-checks-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'ggml/**', 'include/**', 'src/**', 'common/**', 'tests/**', 'examples/**', 'vendor/**', '.github/scripts/prepare-restored-build.py') }}
+          restore-keys: |
+            ese-linux-native-checks-v1-
+
+      - name: Prepare restored native regression build
+        if: steps.native-checks-cache.outputs.cache-hit != 'true'
+        env:
+          PREVIOUS_HEAD: ${{ github.event.before }}
+        run: python3 .github/scripts/prepare-restored-build.py --build-root build-release-checks --fallback-base "$PREVIOUS_HEAD"
+
       - name: Configure native regression build
+        if: steps.native-checks-cache.outputs.cache-hit != 'true'
         run: >-
-          cmake -S . -B build-release-checks
+          cmake -S . -B build-release-checks -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DGGML_CUDA=OFF
           -DGGML_NATIVE=OFF
@@ -38,7 +59,10 @@ jobs:
           -DLLAMA_BUILD_SERVER=ON
 
       - name: Build complete registered targets
-        run: cmake --build build-release-checks --parallel 2
+        if: steps.native-checks-cache.outputs.cache-hit != 'true'
+        run: |
+          cmake --build build-release-checks --parallel 4
+          python3 .github/scripts/prepare-restored-build.py --build-root build-release-checks --record
 
       - name: Require the complete native suite to pass
         run: ctest --test-dir build-release-checks --output-on-failure
@@ -60,10 +84,19 @@ jobs:
       CC: gcc-12
       CXX: g++-12
       CUDAHOSTCXX: g++-12
+      CCACHE_DIR: ${{ runner.temp }}/ese-ccache-${{ matrix.variant }}
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
+      CCACHE_BASEDIR: ${{ github.workspace }}
       ESE_RUNTIME_BUILD_DIR: ${{ github.workspace }}/build-release-runtime
       ESE_PACKAGE_VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Restored build markers must resolve before ancestry checks.
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -79,7 +112,7 @@ jobs:
       - name: Install Linux desktop build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install -y
-          gcc-12 g++-12 ninja-build
+          gcc-12 g++-12 ninja-build ccache
           libwebkit2gtk-4.1-dev
           libayatana-appindicator3-dev
           librsvg2-dev
@@ -121,7 +154,7 @@ jobs:
       - name: Capture Linux native build cache key
         id: linux-native-key
         env:
-          ESE_LINUX_CACHE_KEY: ese-linux-${{ matrix.variant }}-cuda12.8-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'ggml/**', 'include/**', 'src/**', 'common/**', 'examples/CMakeLists.txt', 'examples/server/**', 'vendor/**', '.github/scripts/setup-cuda-linux.py', '.github/scripts/cuda-linux-12.8.lock.json') }}
+          ESE_LINUX_CACHE_KEY: ese-linux-${{ matrix.variant }}-cuda12.8-v2-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'ggml/**', 'include/**', 'src/**', 'common/**', 'examples/CMakeLists.txt', 'examples/server/**', 'vendor/**', '.github/scripts/setup-cuda-linux.py', '.github/scripts/cuda-linux-12.8.lock.json', '.github/scripts/prepare-restored-build.py') }}
         run: echo "key=$ESE_LINUX_CACHE_KEY" >> "$GITHUB_OUTPUT"
 
       - name: Restore Linux native build cache
@@ -130,6 +163,23 @@ jobs:
         with:
           path: build-release-runtime
           key: ${{ steps.linux-native-key.outputs.key }}
+          restore-keys: |
+            ese-linux-${{ matrix.variant }}-cuda12.8-v2-
+
+      - name: Restore Linux ccache
+        if: steps.linux-native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ese-ccache-${{ matrix.variant }}
+          key: ese-linux-ccache-${{ matrix.variant }}-cuda12.8-v1-${{ github.sha }}
+          restore-keys: |
+            ese-linux-ccache-${{ matrix.variant }}-cuda12.8-v1-
+
+      - name: Prepare restored Linux runtime build
+        if: steps.linux-native-cache.outputs.cache-hit != 'true'
+        env:
+          PREVIOUS_HEAD: ${{ github.event.before }}
+        run: python3 .github/scripts/prepare-restored-build.py --build-root "$ESE_RUNTIME_BUILD_DIR" --fallback-base "$PREVIOUS_HEAD"
 
       - name: Build bundled ESE runtime
         if: steps.linux-native-cache.outputs.cache-hit != 'true'
@@ -139,15 +189,20 @@ jobs:
           cuda_args=()
           if [ "$ESE_PACKAGE_VARIANT" = cuda ]; then
             cuda_args+=("-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;86-virtual")
+            cuda_args+=("-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache")
           fi
           cmake -S . -B "$ESE_RUNTIME_BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DGGML_CUDA="$CUDA_ENABLED" \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON "${cuda_args[@]}"
           if [ "$ESE_PACKAGE_VARIANT" = cuda ]; then
             grep -q '^NCCL_LIBRARIES:FILEPATH=.*libnccl' "$ESE_RUNTIME_BUILD_DIR/CMakeCache.txt"
           fi
           cmake --build "$ESE_RUNTIME_BUILD_DIR" --target llama-server --parallel 3
+          python3 .github/scripts/prepare-restored-build.py --build-root "$ESE_RUNTIME_BUILD_DIR" --record
+          ccache -s || true
 
       - name: Save Linux native build cache
         if: steps.linux-native-cache.outputs.cache-hit != 'true'
@@ -238,12 +293,21 @@ jobs:
           restore-keys: |
             ese-windows-cuda-v3-${{ runner.os }}-cuda12.8-
 
+      - name: Restore Windows CPU runtime build
+        id: windows-cpu-cache
+        uses: actions/cache@v4
+        with:
+          path: build-package-cpu
+          key: ese-windows-cpu-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'ggml/**', 'include/**', 'src/**', 'common/**', 'examples/CMakeLists.txt', 'examples/server/**', 'vendor/**', '.github/scripts/prepare-restored-build.py') }}
+          restore-keys: |
+            ese-windows-cpu-v1-${{ runner.os }}-
+
       - name: Install CUDA toolkit
         shell: pwsh
         run: .\.github\scripts\setup-cuda-windows.ps1
 
       - name: Install Ninja
-        if: steps.windows-cuda-cache.outputs.cache-hit != 'true'
+        if: steps.windows-cuda-cache.outputs.cache-hit != 'true' || steps.windows-cpu-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: choco install ninja -y
 
@@ -253,6 +317,13 @@ jobs:
         env:
           PREVIOUS_HEAD: ${{ github.event.before }}
         run: python .\.github\scripts\prepare-restored-build.py --build-root .\build-package --fallback-base "$env:PREVIOUS_HEAD"
+
+      - name: Prepare restored Windows CPU build
+        if: steps.windows-cpu-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          PREVIOUS_HEAD: ${{ github.event.before }}
+        run: python .\.github\scripts\prepare-restored-build.py --build-root .\build-package-cpu --fallback-base "$env:PREVIOUS_HEAD"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -268,12 +339,14 @@ jobs:
           python .github\scripts\prepare-restored-build.py --build-root build-package --record || exit /b 1
 
       - name: Build separate driver-independent Windows CPU runtime
+        if: steps.windows-cpu-cache.outputs.cache-hit != 'true'
         working-directory: .
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
-          cmake -S . -B build-package-cpu -G "Visual Studio 17 2022" -A x64 -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON || exit /b 1
-          cmake --build build-package-cpu --config Release --target llama-server --parallel 2 || exit /b 1
+          cmake -S . -B build-package-cpu -G "Ninja Multi-Config" -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON || exit /b 1
+          cmake --build build-package-cpu --config Release --target llama-server -j 4 || exit /b 1
+          python .github\scripts\prepare-restored-build.py --build-root build-package-cpu --record || exit /b 1
 
       - name: Build standalone Windows ESE launcher
         shell: pwsh
