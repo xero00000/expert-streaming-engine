@@ -9977,6 +9977,17 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
         }
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
+            if (cuda_ctx->flash_kv_state != nullptr) {
+                auto * ge_s = cuda_ctx->flash_kv_state;
+                if (ge_s->ge_step_forked && ge_s->ge_gather_done != nullptr) {
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ge_s->ge_gather_done, 0));
+                    ge_s->ge_step_forked = false;
+                }
+                if (ge_s->ge_pf_forked && ge_s->ge_pf_done != nullptr) {
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ge_s->ge_pf_done, 0));
+                    ge_s->ge_pf_forked = false;
+                }
+            }
             if (graph->graph != nullptr) {
                 CUDA_CHECK(cudaGraphDestroy(graph->graph));
                 graph->graph = nullptr;

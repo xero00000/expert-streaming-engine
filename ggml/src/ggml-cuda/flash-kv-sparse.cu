@@ -321,8 +321,15 @@ struct flash_kv_sparse_gpu_layer {
     int32_t *  d_cache_initialized = nullptr; // [1]
     uint32_t * d_step_counter      = nullptr; // [1]
 
-    // Stats: [0]=steps, [1]=pages_possible, [2]=pages_selected, [3]=cache_hits, [4]=cache_misses
-    unsigned long long * d_stats   = nullptr; // [5]
+    // Stats: [0]=steps, [1]=pages_possible, [2]=pages_selected, [3]=cache_hits, [4]=cache_misses,
+    //        [5]=p2p_hits, [6]=p2p_bytes
+    unsigned long long * d_stats   = nullptr; // [7]
+
+    // Optional Cross-GPU P2P FlashKV overflow pool (NVLink / PCIe-P2P VRAM->VRAM miss gather)
+    int32_t  peer_device  = -1;
+    uint32_t peer_n_pages = 0;
+    void *   peer_k       = nullptr;
+    void *   peer_v       = nullptr;
 
     // Host-side pending invalidation state (consumed on next upload_pass_args)
     bool     host_force_cold           = true;
@@ -771,6 +778,9 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
         const char * __restrict__ vram_v,
         char * __restrict__ dev_host_v,
         size_t v_row_bytes,
+        char * __restrict__ peer_k,
+        char * __restrict__ peer_v,
+        uint32_t peer_n_rows,
         const float * __restrict__ k_cur_f32,
         bool k_is_f16,
         int8_t * __restrict__ d_k_mid_q8,
@@ -817,18 +827,33 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
         }
     }
 
-    // 1) Mirror newly written K and V rows from compact VRAM open slot -> UVA host KV.
+    // 1) Mirror newly written K and V rows from compact VRAM open slot -> UVA host KV
+    //    (and to Cross-GPU P2P overflow slab when within [0 .. peer_n_rows)).
     if (vram_k != nullptr && dev_host_k != nullptr && k_row_bytes > 0) {
         copy_bytes_block(
                 dev_host_k + (size_t) write_row * k_row_bytes,
                 vram_k + (size_t) compact_store * k_row_bytes,
                 (size_t) n_commit_rows * k_row_bytes);
+        if (peer_k != nullptr && write_row < peer_n_rows) {
+            const uint32_t pr = min(n_commit_rows, peer_n_rows - write_row);
+            copy_bytes_block(
+                    peer_k + (size_t) write_row * k_row_bytes,
+                    vram_k + (size_t) compact_store * k_row_bytes,
+                    (size_t) pr * k_row_bytes);
+        }
     }
     if (vram_v != nullptr && dev_host_v != nullptr && v_row_bytes > 0) {
         copy_bytes_block(
                 dev_host_v + (size_t) write_row * v_row_bytes,
                 vram_v + (size_t) compact_store * v_row_bytes,
                 (size_t) n_commit_rows * v_row_bytes);
+        if (peer_v != nullptr && write_row < peer_n_rows) {
+            const uint32_t pr = min(n_commit_rows, peer_n_rows - write_row);
+            copy_bytes_block(
+                    peer_v + (size_t) write_row * v_row_bytes,
+                    vram_v + (size_t) compact_store * v_row_bytes,
+                    (size_t) pr * v_row_bytes);
+        }
     }
 
     // 2) Update GPU-resident exact FP32 open-page bounds + seal Q8 descriptor for cur_page.
@@ -3630,6 +3655,10 @@ __global__ void flash_kv_sparse_gather_misses_uva_kernel(
         const char * __restrict__ src_v,
         char * __restrict__ dst_v,
         size_t v_row_bytes,
+        const char * __restrict__ peer_k,
+        const char * __restrict__ peer_v,
+        uint32_t peer_n_pages,
+        unsigned long long * __restrict__ d_stats,
         const int32_t * __restrict__ d_miss_src_page,
         const int32_t * __restrict__ d_miss_dst_slot,
         const int32_t * __restrict__ d_miss_n_rows,
@@ -3641,22 +3670,33 @@ __global__ void flash_kv_sparse_gather_misses_uva_kernel(
     }
 
     for (int32_t m = (int32_t) blockIdx.x; m < n; m += (int32_t) gridDim.x) {
-        const size_t src_row0 = (size_t) d_miss_src_page[m] * page_tokens;
-        const size_t dst_row0 = (size_t) d_miss_dst_slot[m] * page_tokens;
-        const size_t n_rows   = (size_t) d_miss_n_rows[m];
+        const uint32_t src_page = (uint32_t) d_miss_src_page[m];
+        const size_t   src_row0 = (size_t) src_page * page_tokens;
+        const size_t   dst_row0 = (size_t) d_miss_dst_slot[m] * page_tokens;
+        const size_t   n_rows   = (size_t) d_miss_n_rows[m];
         if (n_rows == 0) {
             continue;
         }
-        if (src_k != nullptr && dst_k != nullptr && k_row_bytes > 0) {
+        const bool use_peer_k = (peer_k != nullptr && src_page < peer_n_pages);
+        const bool use_peer_v = (peer_v != nullptr && src_page < peer_n_pages);
+        if ((use_peer_k || use_peer_v) && threadIdx.x == 0 && d_stats != nullptr) {
+            atomicAdd(&d_stats[5], 1ULL);
+            const uint64_t pb = (use_peer_k ? (uint64_t) n_rows * k_row_bytes : 0ULL) +
+                                (use_peer_v ? (uint64_t) n_rows * v_row_bytes : 0ULL);
+            atomicAdd(&d_stats[6], (unsigned long long) pb);
+        }
+        const char * eff_src_k = use_peer_k ? peer_k : src_k;
+        const char * eff_src_v = use_peer_v ? peer_v : src_v;
+        if (eff_src_k != nullptr && dst_k != nullptr && k_row_bytes > 0) {
             copy_bytes_block(
                     dst_k + dst_row0 * k_row_bytes,
-                    src_k + src_row0 * k_row_bytes,
+                    eff_src_k + src_row0 * k_row_bytes,
                     n_rows * k_row_bytes);
         }
-        if (src_v != nullptr && dst_v != nullptr && v_row_bytes > 0) {
+        if (eff_src_v != nullptr && dst_v != nullptr && v_row_bytes > 0) {
             copy_bytes_block(
                     dst_v + dst_row0 * v_row_bytes,
-                    src_v + src_row0 * v_row_bytes,
+                    eff_src_v + src_row0 * v_row_bytes,
                     n_rows * v_row_bytes);
         }
     }
@@ -3906,7 +3946,7 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
             !alloc_zero(&ly.d_n_misses, sizeof(int32_t)) ||
             !alloc_zero(&ly.d_cache_initialized, sizeof(int32_t)) ||
             !alloc_zero(&ly.d_step_counter, sizeof(uint32_t)) ||
-            !alloc_zero(&ly.d_stats, 5u * sizeof(unsigned long long))) {
+            !alloc_zero(&ly.d_stats, 7u * sizeof(unsigned long long))) {
             cache->layers.push_back(ly);
             ok = false;
             break;
@@ -4103,9 +4143,67 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
     }
     CUDA_CHECK(cudaMemset(ly->d_open_page_id, 0xff, sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(ly->d_cache_initialized, 0, sizeof(int32_t)));
+    if (ly->peer_n_pages > 0u && ly->peer_k != nullptr && cnt > 0u) {
+        const uint32_t p_pages = std::min<uint32_t>(cnt, ly->peer_n_pages);
+        const size_t   p_rows  = (size_t) p_pages * ly->desc.page_tokens;
+        if (ly->desc.host_k != nullptr && ly->desc.k_row_bytes > 0u) {
+            (void) cudaSetDevice(ly->peer_device);
+            CUDA_CHECK(cudaMemcpy(ly->peer_k, ly->desc.host_k, p_rows * ly->desc.k_row_bytes, cudaMemcpyHostToDevice));
+            if (ly->peer_v != nullptr && ly->desc.host_v != nullptr && ly->desc.v_row_bytes > 0u) {
+                CUDA_CHECK(cudaMemcpy(ly->peer_v, ly->desc.host_v, p_rows * ly->desc.v_row_bytes, cudaMemcpyHostToDevice));
+            }
+            (void) cudaSetDevice(ly->desc.device);
+        }
+    }
     ly->host_force_cold           = true;
     ly->host_invalidate_from_page = 0xffffffffu;
     (void) cudaSetDevice(prev_dev);
+}
+
+GGML_CALL bool ggml_backend_cuda_flash_kv_sparse_set_peer_pool(
+        struct ggml_cuda_flash_kv_sparse_cache * cache,
+        int32_t layer_idx,
+        int32_t peer_device,
+        void * peer_vram_k,
+        void * peer_vram_v,
+        uint32_t peer_n_pages) {
+    auto * ly = find_layer(cache, layer_idx);
+    if (!ly) return false;
+    if (peer_n_pages == 0u || peer_vram_k == nullptr) {
+        ly->peer_device  = -1;
+        ly->peer_n_pages = 0u;
+        ly->peer_k       = nullptr;
+        ly->peer_v       = nullptr;
+        return true;
+    }
+    if (peer_device != ly->desc.device) {
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, ly->desc.device, peer_device) != cudaSuccess || can == 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        int prev_dev = -1;
+        (void) cudaGetDevice(&prev_dev);
+        (void) cudaSetDevice(ly->desc.device);
+        cudaError_t err = cudaDeviceEnablePeerAccess(peer_device, 0);
+        if (err == cudaErrorPeerAccessAlreadyEnabled) {
+            (void) cudaGetLastError();
+            err = cudaSuccess;
+        } else if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        if (prev_dev >= 0 && prev_dev != ly->desc.device) {
+            (void) cudaSetDevice(prev_dev);
+        }
+        if (err != cudaSuccess) {
+            return false;
+        }
+    }
+    ly->peer_device  = peer_device;
+    ly->peer_n_pages = std::min<uint32_t>(peer_n_pages, ly->desc.n_pages);
+    ly->peer_k       = peer_vram_k;
+    ly->peer_v       = peer_vram_v;
+    return true;
 }
 
 GGML_CALL void ggml_backend_cuda_flash_kv_sparse_get_stats(
@@ -4121,13 +4219,19 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_get_stats(
     (void) cudaGetDevice(&prev_dev);
     for (const auto & ly : cache->layers) {
         (void) cudaSetDevice(ly.desc.device);
-        unsigned long long s[5] = {};
+        unsigned long long s[7] = {};
         if (cudaMemcpy(s, ly.d_stats, sizeof(s), cudaMemcpyDeviceToHost) == cudaSuccess) {
             out_stats->steps          += s[0];
             out_stats->pages_possible += s[1];
             out_stats->pages_selected += s[2];
             out_stats->cache_hits     += s[3];
             out_stats->cache_misses   += s[4];
+            out_stats->p2p_hits       += s[5];
+            out_stats->p2p_bytes      += s[6];
+        }
+        if (ly.peer_n_pages > 0u && ly.peer_k != nullptr) {
+            out_stats->p2p_vram_bytes += (uint64_t) ly.peer_n_pages * ly.desc.page_tokens *
+                (ly.desc.k_row_bytes + (ly.peer_v != nullptr ? ly.desc.v_row_bytes : 0u));
         }
     }
     (void) cudaSetDevice(prev_dev);
@@ -4279,6 +4383,32 @@ void ggml_cuda_flash_kv_sparse_update_desc_prefill(
                     ly->desc.head_dim_k, ly->d_pad, ly->n_blks);
         }
     }
+    if (ly->peer_n_pages > 0u && ly->peer_k != nullptr) {
+        const uint32_t peer_max_rows = ly->peer_n_pages * ptoks;
+        if (row_start < peer_max_rows) {
+            const uint32_t copy_rows = std::min<uint32_t>(n_tokens, peer_max_rows - row_start);
+            if (copy_rows > 0u && step.stage_k != nullptr && ly->desc.k_row_bytes > 0u) {
+                char * pk_dst = static_cast<char *>(ly->peer_k) + (size_t) row_start * ly->desc.k_row_bytes;
+                const char * sk_src = static_cast<const char *>(step.stage_k) + (size_t) row_start * ly->desc.k_row_bytes;
+                const size_t kb = (size_t) copy_rows * ly->desc.k_row_bytes;
+                if (ly->peer_device == ly->desc.device) {
+                    CUDA_CHECK(cudaMemcpyAsync(pk_dst, sk_src, kb, cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyPeerAsync(pk_dst, ly->peer_device, sk_src, ly->desc.device, kb, stream));
+                }
+            }
+            if (copy_rows > 0u && ly->peer_v != nullptr && step.stage_v != nullptr && ly->desc.v_row_bytes > 0u) {
+                char * pv_dst = static_cast<char *>(ly->peer_v) + (size_t) row_start * ly->desc.v_row_bytes;
+                const char * sv_src = static_cast<const char *>(step.stage_v) + (size_t) row_start * ly->desc.v_row_bytes;
+                const size_t vb = (size_t) copy_rows * ly->desc.v_row_bytes;
+                if (ly->peer_device == ly->desc.device) {
+                    CUDA_CHECK(cudaMemcpyAsync(pv_dst, sv_src, vb, cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyPeerAsync(pv_dst, ly->peer_device, sv_src, ly->desc.device, vb, stream));
+                }
+            }
+        }
+    }
     ly->host_force_cold           = true;
     ly->host_invalidate_from_page = 0xffffffffu;
 }
@@ -4342,6 +4472,10 @@ void ggml_cuda_flash_kv_sparse_prefill_seed(
             static_cast<const char *>(step.stage_v),
             static_cast<char *>(ly->desc.vram_v),
             ly->desc.v_row_bytes,
+            nullptr,
+            nullptr,
+            0u,
+            nullptr,
             ly->d_miss_src_page,
             ly->d_miss_dst_slot,
             ly->d_miss_n_rows,
@@ -4377,6 +4511,9 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
             static_cast<const char *>(ly->desc.vram_v),
             static_cast<char *>(ly->dev_host_v),
             ly->desc.v_row_bytes,
+            static_cast<char *>(ly->peer_k),
+            static_cast<char *>(ly->peer_v),
+            ly->peer_n_pages * ly->desc.page_tokens,
             k_cur_f32,
             k_is_f16,
             ly->d_k_mid_q8,
@@ -4417,6 +4554,10 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
     const char * src_v      = static_cast<const char *>(ly->dev_host_v);
     char *       dst_v      = static_cast<char *>(ly->desc.vram_v);
     size_t       v_rb       = ly->desc.v_row_bytes;
+    const char * peer_k     = static_cast<const char *>(ly->peer_k);
+    const char * peer_v     = static_cast<const char *>(ly->peer_v);
+    uint32_t     peer_np    = ly->peer_n_pages;
+    unsigned long long * p_stats = ly->d_stats;
     const int32_t * p_src   = ly->d_miss_src_page;
     const int32_t * p_dst   = ly->d_miss_dst_slot;
     const int32_t * p_rows  = ly->d_miss_n_rows;
@@ -4431,6 +4572,10 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
             (void *) &src_v,
             (void *) &dst_v,
             (void *) &v_rb,
+            (void *) &peer_k,
+            (void *) &peer_v,
+            (void *) &peer_np,
+            (void *) &p_stats,
             (void *) &p_src,
             (void *) &p_dst,
             (void *) &p_rows,
@@ -4453,6 +4598,10 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
             src_v,
             dst_v,
             v_rb,
+            peer_k,
+            peer_v,
+            peer_np,
+            p_stats,
             p_src,
             p_dst,
             p_rows,

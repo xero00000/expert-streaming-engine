@@ -4,16 +4,15 @@ All measurements below are actual runs on recorded hardware and quantizations. T
 
 ---
 
-## 1. Current Flagship Benchmarks (v1.9.0)
+## 1. Current Flagship Benchmarks (v2.0.0)
 
-> **New in `v1.9.0`:**
-> - **Short-Context FlashKV GPU-Resident Identity Pool + Budget-Aware Multi-GPU Split:** `100.0%` KV hit (`0` misses) at `<=4K` (`115.39 TG` / `793.69 PP` on single RTX 3080, `+598 MiB` reclaimed) with seamless `4,095 -> 4,096` live boundary crossing (`109.17 TG`), plus **`1.96×`** (`55.56 -> 109.12 TG` on 2-GPU `0,2`) and **`2.76×`** (`30.92 -> 85.28 TG` on 3-GPU `0,1,2`) under capped multi-GPU budgets (`1/1` CUDA Graph on every GPU).
-> - **Parallel Multi-Sequence MoE + FlashKV Serving (`llama-server -np 2..4`):** Single RTX 3080 scales `Qwen4-35B` to **`186.11 tok/s` agg TG (`1.52×`, `4/4` CUDA Graphs)** with VRAM KV and **`146.05 tok/s` (`1.23×`, `100%` `-np 2 == -np 4` exact)** with FlashKV, and scales `Gemma-4-26B` `f16` FlashKV to **`166.90 tok/s` agg TG (`1.89×` e2e / `1.79×` TG)**.
-> - **Graduated `TurboKV` (`turbo4_0` `3.88×` & `turbo3_tcq` `4.92×` KV compression):** Full CUDA Graph indirection + FlashKV Sparse + Qwen4Exp QSA + Gemma-4 support; **`100.0%` 32K RULER (`7/7`)**, **`100%` 60K/120K NIAH** (`91.52`/`90.59` & `87.08`/`82.64 tok/s` on `Qwen4-35B`, `1/1` CUDA Graph), and **`+0.07%–0.31%` PPL delta** vs dense `f16`.
-> - **Over-RAM Direct `io_uring O_DIRECT` Bounce + Async Bounce Lookahead:** Zero-flag `56 GiB Q8_0` Auto-Safe Bounce reaches **`485.28 PP / 23.86 TG` (`+20.9%` PP / `+28.2%` TG)** with `63.8 MiB` pinned RAM; direct `io_uring O_DIRECT` streams `66.65 GiB` (`47,262` aligned reads, `+10.5%` cold PP, `0` OS page cache) on SATA SSD and `168.64–182.88 PP / 16.66–16.78 TG` (`100%` parity across `COOP_TASKRUN` & `SQPOLL`) on NVMe SSD.
-> - **Hybrid Two-Stage `SAM` Speculative Cascades (`SAM -> MTP / DFlash / DSpark / Draft`):** `Qwen3.8-27B` `SAM -> MTP` reaches **`98.09 tok/s` (`3.13×`, `+50.4%` vs `MTP`, `100%` exact parity)** on code refactoring and **`54.12 tok/s` (`1.71×`, `+74.2%` vs `SAM`)** on novel prose in live `llama-server`.
+> **New in `v2.0.0`:**
+> - **True 3-Tier Expert Hierarchy (`--expert-l2-ram-mib`) & 16 GB RAM PC Low-Memory Diet:** Runs `56 GiB Qwen4-35B Q8_0` in **`3.15 GiB` Peak Host RSS** (`17.8×` < file, L2 off) or **`10.21 GiB`** (`6 GiB` L2, `-30.1%` disk I/O), and cuts cold SATA I/O **`2.88×`** (`+26.4%` TG) in Auto 3-Tier (`65.2%` L2 hit). Runs `25.5 GiB Qwen4-35B` @ 120K `turbo3_tcq` in **`7.87 GiB` (`4 GiB` L2, `471.67 PP / 36.33 TG`)**, **`9.86 GiB` (`6 GiB` L2, `96.3%` L2, `824.65 PP / 39.50 TG`)**, or **`14.55–15.07 GiB` (`968.49 PP / 93.92 TG`, `68.05 tok/s` over 1.1K stream)**, and `Gemma-4-26B` @ 60K `turbo3_tcq` in **`11.14 GiB` (`8 GiB` L2, `97.5%` L2, `100%` KV)** or **`15.98 GiB` (`957.92 PP / 51.16 TG`, `+72.0%` vs `f16`)** — all **100% NIAH PASS** on a single 10 GB RTX 3080.
+> - **Live Zero-Copy Radix CoW Prefix Sharing & Interleaved Chunked Prefill (`-np 4`):** On `Gemma-4-26B`, `--radix-prefix-sharing` cuts an 8K simultaneous cold burst **`3.74×`** (`35.94 s -> 9.62 s`), lowers avg TTFT **`2.47×`** (`18,517 -> 7,498 ms`), and shrinks KV **`3.86×`** (`32,457 -> 8,403` cells, `1.42 GiB` saved zero-copy, `23,880` tok skipped); `--chunked-prefill-tokens 256` cuts worst-case decode freeze under an 8K prefill bomb **`4.34×`** (`2,594.0 -> 598.3 ms` max ITL) and accelerates median decode ITL **`1.94×`**.
+> - **Elastic Unified CUDA VMM (`--auto-vram`) & TurboKV 2.0 at 1M Context:** Single-flag `--auto-vram` reaches **`128.49 tok/s` (`4.84×` vs Stock `-cmoe` `26.53`, `13.25 GiB` RSS)** on single-GPU `Gemma-4-26B` 4K, **`651.68 PP / 65.36 TG` (`13.88 GiB` RSS)** on `Qwen4-35B` 60K, and **`984.34 PP / 108.75 TG` (`14.17 GiB` RSS, `98.9%` L1, `100%` KV)** on multi-GPU `Gemma-4` 60K. `TurboKV 2.0` (`turbo3_tcq`) reaches **1M (`1,044,368` tokens) at `719.74 PP / 53.65 TG` (`+11.4%` vs `v1.9` `q4_0` `48.18`) in `4.06 GiB` KV (`4.92×` < `f16`, 100% NIAH PASS)**.
+> - **Universal Speculative 2.0 (`DFlash2`, `SAM -> MTP`, Workspace `SAM`) & Day-1 `Qwen4-Air`:** `DFlash2` hits **`2.00×`** (`Qwen3.8-27B` `28.42 -> 56.83`) and **`1.90×`** (`OrcaCyber-Nano` `30.72 -> 58.27`, `100%` parity); `Qwen4-35B` `per-step SAM -> MTP` hits **`149.85 tok/s` (`+19.8%`)** on prose; `-np 4` Workspace-Prewarmed Shared `SAM` (`--spec-sam-corpus`, `1.04M` tok indexed in `798 ms`) boosts `Qwen4-35B` **`+68%` per-slot (`36.2 -> 61.4 tok/s`, `98.6%` accept)** and `Gemma-4-26B` up to **`85.1 tok/s`/slot**.
 >
-> See **[`v1.9.0` release notes](releases/v1.9.0.md)** and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)** for full details.
+> See **[`v2.0.0` release notes](releases/v2.0.0.md)** and **[`docs/paper/ese_paper.md`](paper/ese_paper.md)** for full details.
 
 ### Reference Test Rig
 - **CPU / RAM:** AMD Ryzen 9 5950X (16C/32T), 46 GiB DDR4
@@ -32,7 +31,8 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 | **120K** (`118,648` / `-c 131072`) | `q4_0` | 37.09 tok/s (`f16`) | 82.09 TG · 807.09 PP (`f16`) | **101.79 TG · 1,170.99 tok/s PP** (`101.3 s`) | **5,600 / 92.5%** (`99.7%` KV) | 18,044× | **PASS** |
 | **250K** (`254,488` / `-c 262144`) | `q4_0` | OOM (`f16`) | 66.72 TG · 682.22 PP (`6.2 min`) | **88.58 TG · 1,126.50 tok/s PP** (`3.77 min`) | **5,450 / 91.7%** (`99.6%` KV) | 31,028× | **PASS** |
 | **509K** (`508,888` / `-c 524288`, `-ub 512`) | `q4_0` | 27.75 tok/s | 44.53 TG · 407.96 PP (`20.8 min`) | **85.22 TG (`-n 256`)\* · 1,011.00–1,018.30 tok/s PP** (`8.33–8.39 min`) | **5,165 / 92.9%** (`99.8%` KV) | **110,979×** | **PASS** |
-| **1M** (`1,007,088` / `-c 1048576`, `-ub 512`) | `q4_0` | OOM (`q4_0`) | 26.16 TG · 182.88 PP (`91.8 min`) | **61.49 TG · 831.81 tok/s PP** (`20.18 min`) | **4,579 / 88.6%** (`99.4%` KV) | 86,021× | **PASS** |
+| **1M (`q4_0`)** (`1,007,088` / `-c 1048576`, `-ub 512`) | `q4_0` | OOM (`q4_0`) | 26.16 TG · 182.88 PP (`91.8 min`) | **61.49 TG · 831.81 tok/s PP** (`20.18 min`) | **4,579 / 88.6%** (`99.4%` KV) | 86,021× | **PASS** |
+| **1M (`TurboKV 2.0`)** (`1,044,368` / `-c 1048576`, `-ub 512`) | **`turbo3_tcq`** | OOM | *(N/A)* | **53.65 TG** (`+11.4%` vs `v1.9` `q4_0`) · **719.74 PP** | **`4.06 GiB` KV** (`8.31 GiB` VRAM, `19.39 GiB` RSS) | `4.92×` KV | **PASS** |
 
 *\*509K TG (`85.22 tok/s`, `~103.5 tok/s` steady-state on tokens 65–256) was measured at `-n 256`; a short `-n 64` run recorded `1,018.30 PP` / `55.67 TG` due to a one-time cold-miss + graph-capture ramp in the 64-token window (`v1.4.0` `-n 64` reference: `76.38 TG` / `1,016.47 PP`).*
 
@@ -109,7 +109,7 @@ Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`14 GiB` weights + `11.5 GiB` `io_uring`
 
 *\*Gemma-4 ESE rows include `--swa-compress`. FlashKV 3-tier `io_uring O_DIRECT` NVMe prefix cache (`--flash-kv-dir`) restores warm prompts at up to **1,680 MiB/s** (**8.7×–49.4× faster TTFT**, 100% bit-exact).*
 
-Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v1.9.0](releases/v1.9.0.md), [v1.8.0](releases/v1.8.0.md), [v1.7.0](releases/v1.7.0.md), [v1.6.0](releases/v1.6.0.md), [v1.5.0](releases/v1.5.0.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
+Full per-release logs and isolated microbenchmarks are in [the Technical Paper](paper/ese_paper.md), [v2.0.0](releases/v2.0.0.md), [v1.9.0](releases/v1.9.0.md), [v1.8.0](releases/v1.8.0.md), [v1.7.0](releases/v1.7.0.md), [v1.6.0](releases/v1.6.0.md), [v1.5.0](releases/v1.5.0.md), [v1.4.0](releases/v1.4.0.md), [v1.3.0](releases/v1.3.0.md), [v1.2.0](releases/v1.2.0.md), [v1.1.0](releases/v1.1.0.md), [v1.0.0](releases/v1.0.0.md), [v0.9.0](releases/v0.9.0.md), [v0.8.0](releases/v0.8.0.md), [v0.7.0](releases/v0.7.0.md), [v0.6.0](releases/v0.6.0.md), and [v0.5.0](releases/v0.5.0.md).
 
 ---
 

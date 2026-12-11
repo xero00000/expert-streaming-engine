@@ -125,6 +125,13 @@ llm_arch llm_arch_from_string(const std::string & name) {
     if (name == "dflash") {
         return LLM_ARCH_DFLASH_DRAFT;
     }
+    // Accept both the canonical "qwen4exp" GGUF architecture spelling (Qwen4-35B) and
+    // standard Qwen4 / Qwen4-Air naming variants so Day-1 Qwen4-Air GGUFs load directly
+    // with their own metadata key prefix via llama-model-loader.cpp.
+    if (name == "qwen4" || name == "qwen4moe" || name == "qwen4_moe" ||
+            name == "qwen4air" || name == "qwen4_air") {
+        return LLM_ARCH_QWEN4EXP;
+    }
 
     for (const auto & kv : LLM_ARCH_NAMES) { // NOLINT
         if (kv.second == name) {

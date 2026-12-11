@@ -119,6 +119,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     int32_t target_window_ring_write_pos = 0;
     int32_t target_window_ring_filled = 0;
     uint64_t target_window_version = 0;
+    uint64_t applied_window_version = 0;
     int32_t target_window_keep_rows = 0;
     int32_t target_window_append_rows = 0;
     bool target_window_replace = false;
@@ -304,6 +305,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         rebuild_decode_time_us = 0;
         generated_tokens = 0;
         target_window_ring_wraps = 0;
+        applied_window_version = 0;
     }
 
     void draft(
@@ -393,6 +395,9 @@ struct common_speculative_state_dflash : public common_speculative_state {
             batch.n_tokens = 0;
             return;
         }
+        applied_window_version = target_window_version;
+        target_window_append_features.clear();
+        target_window_append_rows = 0;
         const int32_t selector_top_k = llama_get_dflash_draft_lattice_top_k(ctx_dft);
         if (selector_top_k > 0) {
             const int32_t n_positions = llama_get_dflash_draft_lattice_n_positions(ctx_dft);
@@ -684,8 +689,14 @@ static bool dflash_append_target_features(
         std::copy(state.target_window_pos.end() - keep_old_rows, state.target_window_pos.end(), next_window_pos.begin());
     }
 
-    state.target_window_append_features.assign(new_rows.begin(), new_rows.end());
-    dflash_ring_append_rows(state, state.target_window_append_features.data(), n_rows);
+    const bool can_coalesce_pending =
+            !state.target_window_replace &&
+            state.applied_window_version != 0 &&
+            state.target_window_version != state.applied_window_version &&
+            state.target_window_append_rows > 0 &&
+            state.target_window_append_features.size() == (size_t) state.target_window_append_rows * row_width;
+
+    dflash_ring_append_rows(state, new_rows.data(), n_rows);
     std::copy(new_positions.begin(), new_positions.end(), next_window_pos.begin() + keep_old_rows);
 
     state.target_window_pos.swap(next_window_pos);
@@ -693,7 +704,25 @@ static bool dflash_append_target_features(
     state.target_window_rows = keep_old_rows + n_rows;
     state.target_window_ring_filled = state.target_window_rows;
     state.last_target_pos = state.target_window_pos.empty() ? -1 : state.target_window_pos.back();
-    dflash_record_window_update(state, keep_old_rows, n_rows, false);
+    if (can_coalesce_pending) {
+        const int32_t merged_append = state.target_window_append_rows + n_rows;
+        if (merged_append < state.cross_ctx) {
+            state.target_window_append_features.insert(
+                    state.target_window_append_features.end(),
+                    new_rows.begin(),
+                    new_rows.end());
+            const int32_t merged_keep = std::min<int32_t>(
+                    state.target_window_keep_rows,
+                    state.cross_ctx - merged_append);
+            dflash_record_window_update(state, merged_keep, merged_append, false);
+        } else {
+            state.target_window_append_features.clear();
+            dflash_record_window_update(state, 0, state.target_window_rows, true);
+        }
+    } else {
+        state.target_window_append_features.assign(new_rows.begin(), new_rows.end());
+        dflash_record_window_update(state, keep_old_rows, n_rows, false);
+    }
     return true;
 }
 
@@ -709,6 +738,7 @@ static void dflash_clear_target_features(common_speculative_state_dflash & state
     state.target_window_append_rows = 0;
     state.target_window_replace = false;
     state.target_window_materialized = false;
+    state.applied_window_version = 0;
     state.last_target_pos = -1;
     state.rebuild_count = 0;
     state.rebuild_rows = 0;

@@ -1,4 +1,87 @@
-export type View = "models" | "chat" | "hub" | "apps" | "sweeper" | "settings";
+export type View = "models" | "chat" | "telemetry" | "hub" | "apps" | "sweeper" | "settings";
+
+export interface EseTelemetrySlot {
+  id: number;
+  state: number;
+  n_past: number;
+  n_prompt_tokens: number;
+  n_prompt_cached: number;
+  radix_shared_tokens: number;
+  n_decoded: number;
+  tps: number;
+  spec_accept_ratio: number;
+}
+
+export interface EseTelemetrySnapshot {
+  process: {
+    rss_bytes: number;
+    peak_rss_bytes: number;
+    vram_used_bytes: number;
+    vram_total_bytes: number;
+    pinned_host_bytes: number;
+  };
+  experts: {
+    active: boolean;
+    layers: number;
+    l1_slots: number;
+    l1_vram_bytes: number;
+    l1_hits: number;
+    l1_misses: number;
+    l1_hit_ratio: number;
+    l2_capacity_bytes: number;
+    l2_slots: number;
+    l2_hits: number;
+    l2_misses: number;
+    l2_hit_ratio: number;
+    l3_dio_bytes: number;
+    l3_dio_reads: number;
+    p2p_hits: number;
+    p2p_bytes: number;
+    auto_vram_active?: boolean;
+    vmm_grow_count?: number;
+    vmm_shrink_count?: number;
+    vmm_reclaimed_bytes?: number;
+  };
+  flash_kv: {
+    stream_active: boolean;
+    sparse_active: boolean;
+    host_bytes: number;
+    vram_bytes: number;
+    sparse_hits: number;
+    sparse_misses: number;
+    sparse_hit_ratio: number;
+    pcie_reduction: number;
+    nvme_read_bytes: number;
+    nvme_write_bytes: number;
+    p2p_hits?: number;
+    p2p_bytes?: number;
+    p2p_vram_bytes?: number;
+  };
+  radix: {
+    enabled: boolean;
+    occupied_cells: number;
+    logical_refs: number;
+    shared_cells: number;
+    saved_cells: number;
+    saved_bytes: number;
+    cow_hits: number;
+    cow_tokens_saved: number;
+    chunked_prefill_tokens: number;
+    chunked_prefill_interleaves: number;
+  };
+  throughput: {
+    prompt_tps: number;
+    decode_tps: number;
+    prompt_tokens: number;
+    predicted_tokens: number;
+  };
+  counts: {
+    idle: number;
+    processing: number;
+    deferred: number;
+  };
+  slots: EseTelemetrySlot[];
+}
 
 export interface ChatStatus {
   active: boolean;

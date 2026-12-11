@@ -3174,8 +3174,14 @@ bool create_tensors_helper::create_dflash_tensors(const LLM_TN & tn) {
     model.output_mtp = model.output;
     if (is_standard_dflash) {
         model.dflash_fc = create_tensor(ctx_output, "fc.weight", {(int64_t) hparams.dflash_n_target_features, n_embd}, 0);
-        model.dflash_aux_norm = create_tensor(ctx_output, "enc.aux_norm.weight", {n_embd, (int64_t) hparams.dflash_n_target_layers}, 0);
-        model.dflash_hidden_norm = create_tensor(ctx_output, "enc.output_norm.weight", {n_embd}, 0);
+        model.dflash_aux_norm = create_tensor(ctx_output, "enc.aux_norm.weight", {n_embd, (int64_t) hparams.dflash_n_target_layers}, llama_model_loader::TENSOR_NOT_REQUIRED);
+        model.dflash_hidden_norm = create_tensor(ctx_output, "enc.output_norm.weight", {n_embd}, llama_model_loader::TENSOR_NOT_REQUIRED);
+        if (model.dflash_hidden_norm == nullptr) {
+            model.dflash_hidden_norm = create_tensor(ctx_output, "hidden_norm.weight", {n_embd}, llama_model_loader::TENSOR_NOT_REQUIRED);
+        }
+        if (model.dflash_hidden_norm == nullptr) {
+            model.dflash_hidden_norm = create_tensor(ctx_output, tn(LLM_TENSOR_DFLASH_HIDDEN_NORM, "weight"), {n_embd}, 0);
+        }
     } else {
         model.dflash_fc = create_tensor(ctx_output, tn(LLM_TENSOR_DFLASH_FC, "weight"), {(int64_t) hparams.dflash_n_target_features, n_embd}, 0);
         model.dflash_hidden_norm = create_tensor(ctx_output, tn(LLM_TENSOR_DFLASH_HIDDEN_NORM, "weight"), {n_embd}, 0);
@@ -3219,7 +3225,7 @@ bool create_tensors_helper::create_dflash_tensors(const LLM_TN & tn) {
             if (gate_meta != nullptr && gate_meta->ne[1] == n_embd_head_v * n_head) {
                 gate_width = n_embd_head_v * n_head;
             }
-            layer.wqkv_gate = create_tensor(ctx_split, gate_name, {n_embd, gate_width}, 0);
+            layer.wqkv_gate = create_tensor(ctx_split, gate_name, {n_embd, gate_width}, llama_model_loader::TENSOR_NOT_REQUIRED);
         }
 
         layer.attn_q_norm = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);

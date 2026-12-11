@@ -1,0 +1,288 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Activity, Cpu, Database, Gauge, HardDrive, Layers, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import type { EseTelemetrySnapshot } from "../types";
+
+interface MissionControlPaneProps {
+  native: boolean;
+  initialUrl?: string;
+  modelLabel?: string;
+}
+
+function fmtGib(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.00 GiB";
+  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+}
+
+function fmtMib(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 MiB";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+}
+
+function fmtPct(ratio: number): string {
+  if (!Number.isFinite(ratio) || ratio <= 0) return "0.0%";
+  return `${(Math.min(1, ratio) * 100).toFixed(1)}%`;
+}
+
+function fmtClock(ms: number): string {
+  const totalSec = Math.max(0, ms) / 1000;
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.floor(totalSec % 60);
+  const centis = Math.floor((totalSec - Math.floor(totalSec)) * 100);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(centis).padStart(2, "0")}`;
+}
+
+export function MissionControlPane({ native, initialUrl, modelLabel }: MissionControlPaneProps) {
+  const [endpointUrl, setEndpointUrl] = useState<string>(initialUrl || "http://127.0.0.1:8080/v1/ese/telemetry");
+  const [telemetry, setTelemetry] = useState<EseTelemetrySnapshot | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const startRef = useRef<number>(performance.now());
+  const [liveTps, setLiveTps] = useState<number>(0);
+  const lastSampleRef = useRef<{ t: number; toks: number } | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setElapsedMs(performance.now() - startRef.current);
+    }, 50);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      try {
+        let data: EseTelemetrySnapshot | null = null;
+        if (native && !initialUrl) {
+          data = await invoke<EseTelemetrySnapshot | null>("get_ese_telemetry");
+        } else {
+          const resp = await fetch(endpointUrl, { cache: "no-store" });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          data = (await resp.json()) as EseTelemetrySnapshot;
+        }
+        if (!active) return;
+        if (data) {
+          setTelemetry(data);
+          setConnected(true);
+          setError(null);
+          const now = performance.now();
+          const curToks = data.throughput?.predicted_tokens ?? 0;
+          const prev = lastSampleRef.current;
+          if (prev && now > prev.t && curToks >= prev.toks) {
+            const dt = (now - prev.t) / 1000;
+            const inst = (curToks - prev.toks) / dt;
+            if (curToks > prev.toks) {
+              setLiveTps(inst);
+            } else if (data.counts?.processing === 0) {
+              setLiveTps(data.throughput?.decode_tps ?? 0);
+            }
+          } else {
+            setLiveTps(data.throughput?.decode_tps ?? 0);
+          }
+          lastSampleRef.current = { t: now, toks: curToks };
+        } else {
+          setConnected(false);
+        }
+      } catch (e) {
+        if (!active) return;
+        setConnected(false);
+        setError(e instanceof Error ? e.message : "Waiting for ESE server");
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 350);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [native, initialUrl, endpointUrl]);
+
+  const peakRss = telemetry?.process.peak_rss_bytes ?? 0;
+  const curRss = telemetry?.process.rss_bytes ?? 0;
+  const vramUsed = telemetry?.process.vram_used_bytes ?? 0;
+  const vramTotal = telemetry?.process.vram_total_bytes ?? 0;
+  const fits16GbPc = peakRss > 0 && peakRss <= 16 * 1024 ** 3;
+  const aggSlotTps = (telemetry?.slots ?? []).reduce((acc, s) => acc + (s.state > 0 ? s.tps : 0), 0);
+  const shownTps = aggSlotTps > 0 ? aggSlotTps : liveTps > 0 ? liveTps : (telemetry?.throughput.decode_tps ?? 0);
+
+  return (
+    <div className="mc-layout">
+      <div className="mc-header-bar">
+        <div className="mc-title-group">
+          <span className={`mc-live-pill ${connected ? "online" : "offline"}`}>
+            <i />
+            {connected ? "LIVE TELEMETRY" : "STANDBY"}
+          </span>
+          <strong>{modelLabel || "ESE v2.0.0 Mission Control"}</strong>
+          {fits16GbPc && (
+            <span className="mc-diet-badge">
+              <ShieldCheck size={13} />
+              16 GB PC FIT · {fmtGib(peakRss)} PEAK RSS
+            </span>
+          )}
+          {telemetry?.experts.auto_vram_active && (
+            <span className="mc-vmm-badge">
+              <Zap size={12} />
+              AUTO-VRAM VMM ({telemetry.experts.vmm_grow_count ?? 0}↑ / {telemetry.experts.vmm_shrink_count ?? 0}↓)
+            </span>
+          )}
+        </div>
+        <div className="mc-right-controls">
+          <span className="mc-clock" aria-label="Wall clock stopwatch">{fmtClock(elapsedMs)}</span>
+          {(!native || initialUrl) && (
+            <input
+              className="mc-url-input"
+              value={endpointUrl}
+              onChange={(e) => setEndpointUrl(e.target.value)}
+              aria-label="ESE telemetry endpoint URL"
+            />
+          )}
+        </div>
+      </div>
+
+      <section className="mc-hero-grid">
+        <article className="mc-hero-card accent-emerald">
+          <small><Gauge size={13} /> LIVE THROUGHPUT</small>
+          <strong>{shownTps.toFixed(1)} <span>tok/s</span></strong>
+          <p>
+            Prefill {(telemetry?.throughput.prompt_tps ?? 0).toFixed(0)} tok/s ·{" "}
+            {(telemetry?.throughput.predicted_tokens ?? 0).toLocaleString()} generated
+          </p>
+        </article>
+        <article className="mc-hero-card accent-sky">
+          <small><Cpu size={13} /> GPU VRAM</small>
+          <strong>{fmtGib(vramUsed)}</strong>
+          <p>
+            of {vramTotal > 0 ? fmtGib(vramTotal) : "—"} ·{" "}
+            {vramTotal > 0 ? `${((vramUsed / vramTotal) * 100).toFixed(0)}% utilized` : "CUDA inactive"}
+          </p>
+        </article>
+        <article className="mc-hero-card accent-amber">
+          <small><HardDrive size={13} /> MEMORY DIET (HOST RSS)</small>
+          <strong>{fmtGib(peakRss)} <span>peak</span></strong>
+          <p>
+            Current {fmtGib(curRss)} · Pinned {fmtMib(telemetry?.process.pinned_host_bytes ?? 0)}
+          </p>
+        </article>
+        <article className="mc-hero-card accent-violet">
+          <small><Layers size={13} /> RADIX CoW SAVED</small>
+          <strong>{fmtMib(telemetry?.radix.saved_bytes ?? 0)}</strong>
+          <p>
+            {(telemetry?.radix.cow_tokens_saved ?? 0).toLocaleString()} tokens skipped ·{" "}
+            {(telemetry?.radix.shared_cells ?? 0).toLocaleString()} shared cells
+          </p>
+        </article>
+      </section>
+
+      <div className="mc-two-col">
+        <section className="panel mc-panel">
+          <div className="panel-heading">
+            <div>
+              <h2>3-Tier Expert Hierarchy</h2>
+              <p>VRAM L1 → Bounded Pinned RAM L2 → io_uring O_DIRECT NVMe L3</p>
+            </div>
+            <span className="version-badge">
+              {telemetry?.experts.active ? `${telemetry.experts.layers} MoE layers` : "Standby"}
+            </span>
+          </div>
+          <div className="mc-tier-list">
+            <div className="mc-tier-row">
+              <div className="mc-tier-head">
+                <strong>Tier 1 · GPU VRAM L1 (Zero-Sync SLRU)</strong>
+                <span>{fmtPct(telemetry?.experts.l1_hit_ratio ?? 0)} hit</span>
+              </div>
+              <div className="mc-bar"><span className="bar-emerald" style={{ width: `${Math.min(100, (telemetry?.experts.l1_hit_ratio ?? 0) * 100)}%` }} /></div>
+              <small>
+                {(telemetry?.experts.l1_slots ?? 0).toLocaleString()} slots · {fmtMib(telemetry?.experts.l1_vram_bytes ?? 0)} ·{" "}
+                {(telemetry?.experts.l1_hits ?? 0).toLocaleString()} hits / {(telemetry?.experts.l1_misses ?? 0).toLocaleString()} misses
+              </small>
+            </div>
+            <div className="mc-tier-row">
+              <div className="mc-tier-head">
+                <strong>Tier 2 · Bounded Pinned RAM L2 (23.4 GB/s DMA)</strong>
+                <span>{fmtPct(telemetry?.experts.l2_hit_ratio ?? 0)} hit</span>
+              </div>
+              <div className="mc-bar"><span className="bar-sky" style={{ width: `${Math.min(100, (telemetry?.experts.l2_hit_ratio ?? 0) * 100)}%` }} /></div>
+              <small>
+                {(telemetry?.experts.l2_slots ?? 0).toLocaleString()} slots · {fmtMib(telemetry?.experts.l2_capacity_bytes ?? 0)} cap ·{" "}
+                {(telemetry?.experts.l2_hits ?? 0).toLocaleString()} hits / {(telemetry?.experts.l2_misses ?? 0).toLocaleString()} misses
+              </small>
+            </div>
+            <div className="mc-tier-row">
+              <div className="mc-tier-head">
+                <strong>Tier 3 · NVMe L3 (io_uring O_DIRECT) &amp; Cross-GPU P2P</strong>
+                <span>{fmtMib(telemetry?.experts.l3_dio_bytes ?? 0)}</span>
+              </div>
+              <small>
+                {(telemetry?.experts.l3_dio_reads ?? 0).toLocaleString()} direct reads · P2P hits {(telemetry?.experts.p2p_hits ?? 0).toLocaleString()} ({fmtMib(telemetry?.experts.p2p_bytes ?? 0)})
+              </small>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel mc-panel">
+          <div className="panel-heading">
+            <div>
+              <h2>FlashKV Sparse &amp; Radix Prefix Fabric</h2>
+              <p>Phase 6C GPU-resident sparse KV + live CoW prefix sharing + chunked prefill</p>
+            </div>
+            <span className="version-badge">
+              {telemetry?.flash_kv.sparse_active ? `${(telemetry.flash_kv.pcie_reduction ?? 1).toFixed(1)}× PCIe red.` : telemetry?.flash_kv.stream_active ? "Streaming" : "Resident KV"}
+            </span>
+          </div>
+          <div className="mc-tier-list">
+            <div className="mc-tier-row">
+              <div className="mc-tier-head">
+                <strong>FlashKV Sparse Page Hit Rate</strong>
+                <span>{fmtPct(telemetry?.flash_kv.sparse_hit_ratio ?? 0)}</span>
+              </div>
+              <div className="mc-bar"><span className="bar-violet" style={{ width: `${Math.min(100, (telemetry?.flash_kv.sparse_hit_ratio ?? 0) * 100)}%` }} /></div>
+              <small>
+                Host KV {fmtMib(telemetry?.flash_kv.host_bytes ?? 0)} · VRAM Pool {fmtMib(telemetry?.flash_kv.vram_bytes ?? 0)} · P2P KV {fmtMib(telemetry?.flash_kv.p2p_bytes ?? 0)}
+              </small>
+            </div>
+            <div className="mc-kv-stats-grid">
+              <div><dt>Radix CoW Hits</dt><dd>{(telemetry?.radix.cow_hits ?? 0).toLocaleString()}</dd></div>
+              <div><dt>Shared KV Cells</dt><dd>{(telemetry?.radix.shared_cells ?? 0).toLocaleString()} / {(telemetry?.radix.occupied_cells ?? 0).toLocaleString()}</dd></div>
+              <div><dt>Chunked Interleaves</dt><dd>{(telemetry?.radix.chunked_prefill_interleaves ?? 0).toLocaleString()}</dd></div>
+              <div><dt>Active / Deferred</dt><dd>{telemetry?.counts.processing ?? 0} active · {telemetry?.counts.deferred ?? 0} queued</dd></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section className="panel mc-panel">
+        <div className="panel-heading">
+          <div>
+            <h2><Activity size={14} /> Concurrent Multi-Session Monitor (-np {telemetry?.slots.length ?? 0})</h2>
+            <p>Live per-slot context, Radix shared-prefix attachment, SAM speculative acceptance, and decode speed</p>
+          </div>
+          {!connected && error && <span className="mc-err-tag"><RefreshCw size={11} className="spin" /> {error}</span>}
+        </div>
+        <div className="mc-slots-grid">
+          {(telemetry?.slots ?? []).length > 0 ? (
+            telemetry!.slots.map((s) => (
+              <article key={s.id} className={`mc-slot-card ${s.state > 0 ? "active" : "idle"}`}>
+                <div className="mc-slot-top">
+                  <strong><Database size={12} /> Slot {s.id}</strong>
+                  <span className={`mc-slot-pill ${s.state > 0 ? "busy" : "idle"}`}>{s.state > 0 ? "STREAMING" : "IDLE"}</span>
+                </div>
+                <div className="mc-slot-tps">{s.tps > 0 ? `${s.tps.toFixed(1)} tok/s` : "—"}</div>
+                <div className="mc-slot-meta">
+                  <span>Ctx: <b>{s.n_past.toLocaleString()}</b></span>
+                  <span>Decoded: <b>{s.n_decoded.toLocaleString()}</b></span>
+                  <span>Radix CoW: <b>{s.radix_shared_tokens.toLocaleString()}</b></span>
+                  <span>SAM Accept: <b>{s.spec_accept_ratio > 0 ? fmtPct(s.spec_accept_ratio) : "—"}</b></span>
+                </div>
+              </article>
+            ))
+          ) : (
+            <div className="mc-empty">Start a model from Models (or connect a live llama-server endpoint) to view real-time Mission Control telemetry.</div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -119,6 +119,8 @@ struct server_slot {
 
     server_prompt server_cached_prompt;
     size_t flash_kv_saved_pages = 0;
+    int32_t radix_shared_tokens = 0;
+    int32_t radix_break_target = 0;
 
     void prompt_save(server_prompt_cache& prompt_cache) const;
 
@@ -237,6 +239,10 @@ struct server_metrics {
     uint64_t n_tokens_predicted = 0;
     uint64_t t_tokens_generation = 0;
 
+    uint64_t radix_cow_hits = 0;
+    uint64_t radix_cow_tokens_saved = 0;
+    uint64_t chunked_prefill_interleaves = 0;
+
     void init();
 
     void on_prompt_eval(const server_slot& slot);
@@ -299,6 +305,7 @@ struct server_context {
     float slot_prompt_similarity = 0.0f;
     int32_t cache_ram_n_min = 0;
     float cache_ram_similarity = 0.5f;
+    int32_t interleave_decode_streak = 0;
 
     ~server_context();
 
@@ -405,6 +412,9 @@ struct server_context {
     void context_shift();
 
     void add_sampled_tokens();
+
+    bool try_radix_cow_attach(server_slot & slot);
+    bool check_radix_leader_defer(server_slot & slot);
 
     void batch_pending_prompt(const int32_t n_ubatch, const int32_t n_batch,  int32_t & batch_type);
 

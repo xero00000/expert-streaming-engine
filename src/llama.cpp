@@ -65,6 +65,15 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
 #endif
 
 void llama_set_mtp_target_context(struct llama_context * ctx, struct llama_context * target_ctx);
@@ -5371,6 +5380,11 @@ static void llama_kv_cache_seq_cp(
             cache.cells[i].seq_id.insert(seq_id_dst);
         }
     }
+#ifdef GGML_USE_CUDA
+    if (cache.stream.gpu_sparse) {
+        ggml_backend_cuda_flash_kv_sparse_invalidate_vram(cache.stream.gpu_sparse, -1);
+    }
+#endif
 }
 
 static void llama_kv_cache_seq_keep(struct llama_kv_cache & cache, llama_seq_id seq_id) {
@@ -8316,11 +8330,12 @@ static bool llm_load_tensors(
         }
         const bool force_over_ram = std::getenv("ESE_MMAP_OVER_RAM") != nullptr &&
                                     std::strcmp(std::getenv("ESE_MMAP_OVER_RAM"), "1") == 0;
-        if (force_over_ram || (avail_ram > 0 && host_weight_bytes > 0 && host_weight_bytes + ram_reserve > avail_ram)) {
+        if (force_over_ram || ml.defer_experts || (avail_ram > 0 && host_weight_bytes > 0 && host_weight_bytes + ram_reserve > avail_ram)) {
             use_mmap_buffer = true;
             over_ram_mmap   = true;
-            LLAMA_LOG_INFO("%s: host-offloaded weights (%.2f GiB) exceed available RAM headroom (%.2f GiB avail - %.2f GiB reserve); using zero-copy mmap instead of pinned CUDA_Host allocation\n",
+            LLAMA_LOG_INFO("%s: %s (%.2f GiB host weights, %.2f GiB avail - %.2f GiB reserve); using zero-copy mmap instead of pinned CUDA_Host allocation\n",
                     __func__,
+                    ml.defer_experts ? "deferred/bounded expert streaming enabled" : "host-offloaded weights exceed available RAM headroom",
                     host_weight_bytes / (1024.0 * 1024.0 * 1024.0),
                     avail_ram / (1024.0 * 1024.0 * 1024.0),
                     ram_reserve / (1024.0 * 1024.0 * 1024.0));
@@ -11742,6 +11757,10 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
     }
 
     gec.decode_reclaimed = true;
+    gec.vmm_grow_count++;
+    if (gec.vram_weight_bytes > old_weight_bytes) {
+        gec.vmm_reclaimed_bytes += (gec.vram_weight_bytes - old_weight_bytes);
+    }
     (void) llama_refresh_compute_budgets(lctx);
 
     const double elapsed_ms = (double) (ggml_time_us() - t0_us) / 1000.0;
@@ -11809,6 +11828,7 @@ static bool llama_gpu_expert_cache_restore_for_prefill(llama_context & lctx) {
         }
     }
     gec.decode_reclaimed = false;
+    gec.vmm_shrink_count++;
     (void) llama_refresh_compute_budgets(lctx);
 
     const double elapsed_ms = (double) (ggml_time_us() - t0_us) / 1000.0;
@@ -13557,8 +13577,9 @@ static bool get_can_shift(const struct llama_context & lctx) {
     bool no_shift = !llama_model_supports_ctx_shift(&lctx.model);
     no_shift = no_shift || lctx.model.is_mla_model();
     no_shift = no_shift || lctx.model.hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE;
-    // build_k_shift views n_ctx rows per layer, but a compacted or NVMe-streamed layer cannot run GPU K-shift directly
+    // build_k_shift views n_ctx rows per layer, but a compacted, NVMe-streamed, or rotated TurboKV layer cannot run GPU K-shift directly
     no_shift = no_shift || lctx.kv_self.any_compacted() || lctx.kv_self.has_nvme_streamed_layers();
+    no_shift = no_shift || lctx.kv_self.type_k == GGML_TYPE_TURBO4_0 || lctx.kv_self.type_k == GGML_TYPE_TURBO3_TCQ;
     return !no_shift;
 }
 
@@ -13641,6 +13662,11 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
 
     // reserve a worst case graph again
     if (need_reserve) {
+#ifdef GGML_USE_CUDA
+        if (lctx.gpu_expert_cache.active && lctx.gpu_expert_cache.decode_reclaimed) {
+            (void) llama_gpu_expert_cache_restore_for_prefill(lctx);
+        }
+#endif
         llama_expert_policy_scope reserve_policy(lctx, lctx.cparams.mtp_op_type == MTP_OP_DRAFT_GEN);
         // TODO: extract to a function
         // build worst-case graph
@@ -14052,6 +14078,8 @@ struct llama_context_params llama_context_default_params() {
         /*.flash_kv_swap_dir           =*/ nullptr,
         /*.flash_kv_top_k_pages        =*/ 0,
         /*.flash_kv_sparse_page_tokens =*/ 16,
+        /*.expert_l2_ram_bytes         =*/ -1,
+        /*.auto_vram                   =*/ false,
     };
 
     return result;
@@ -14678,6 +14706,8 @@ static struct llama_context * llama_init_from_model(
     cparams.worst_graph_tokens = params.worst_case_tokens;
     cparams.expert_vram_cache_bytes = params.expert_vram_cache_bytes;
     cparams.expert_vram_reserve_bytes = params.expert_vram_reserve_bytes;
+    cparams.expert_l2_ram_bytes = params.expert_l2_ram_bytes;
+    cparams.auto_vram = params.auto_vram;
     cparams.expert_prefill_staging_bytes = params.expert_prefill_staging_bytes;
     cparams.expert_cache_min_observations = params.expert_cache_min_observations;
     cparams.expert_hybrid_gpu_experts = params.expert_hybrid_gpu_experts;
@@ -15151,6 +15181,82 @@ static struct llama_context * llama_init_from_model(
                 cparams.dsa = false;
             }
         }
+
+#ifdef GGML_USE_CUDA
+        // ESE v2.0.0 Pillar 3A: Elastic Unified CUDA VMM Fabric (--auto-vram).
+        // Automatically probes free VRAM per GPU after dense weights and arbitrates
+        // FlashKV Live Streaming + Phase 6B Sparse + Uncapped Elastic VMM Expert Cache.
+        if (cparams.auto_vram && cparams.offload_kqv && cparams.mtp_op_type == MTP_OP_NONE) {
+            if (hparams.n_swa > 0 && model->supports_swa_compress() && !cparams.swa_compress &&
+                cparams.n_seq_max == 1 && kv_size > hparams.n_swa * 2u) {
+                cparams.swa_compress = true;
+                LLAMA_LOG_INFO("%s: auto-vram: enabling --swa-compress for sliding-window model (n_swa=%u, n_ctx=%u)\n",
+                        __func__, hparams.n_swa, kv_size);
+            }
+            const int n_cuda_dev = ggml_backend_cuda_get_device_count();
+            if (n_cuda_dev > 0) {
+                bool has_host_moe = false;
+                for (size_t il = 0; il < model->layers.size(); ++il) {
+                    ggml_tensor * wd = model->layers[il].ffn_down_exps;
+                    if (wd != nullptr && wd->buffer != nullptr && ggml_backend_buffer_is_host(wd->buffer)) {
+                        has_host_moe = true;
+                        break;
+                    }
+                }
+                if (cparams.flash_kv_vram_mib == 0) {
+                    std::vector<size_t> proj_kv_dev((size_t) n_cuda_dev, 0u);
+                    for (int il = 0; il < (int) hparams.n_layer; ++il) {
+                        if (llama_is_recurrent_layer(hparams, il) || !hparams.has_kv(il) || hparams.n_head_kv(il) == 0) {
+                            continue;
+                        }
+                        int dev = -1;
+                        for (int d = 0; d < n_cuda_dev; ++d) {
+                            if (model->buft_layer[il].buft == ggml_backend_cuda_buffer_type(d)) {
+                                dev = d;
+                                break;
+                            }
+                        }
+                        if (dev < 0) continue;
+                        const uint32_t nhkv = hparams.n_head_kv(il);
+                        const uint32_t dk   = llama_kv_head_dim_for_type(type_k, hparams.n_embd_head_k(il));
+                        const uint32_t dv   = llama_kv_head_dim_for_type(type_v, hparams.n_embd_head_v(il));
+                        const size_t rows_l = (hparams.n_swa > 0 && hparams.swa_layers[il] && cparams.swa_compress)
+                            ? std::min<size_t>((size_t) kv_size, (size_t) hparams.n_swa + 256u)
+                            : (size_t) kv_size;
+                        proj_kv_dev[(size_t) dev] += (ggml_row_size(type_k, dk) + ggml_row_size(type_v, dv)) * (size_t) nhkv * rows_l;
+                    }
+                    bool need_stream = false;
+                    size_t max_proj = 0, min_free = SIZE_MAX;
+                    for (int d = 0; d < n_cuda_dev; ++d) {
+                        if (proj_kv_dev[(size_t) d] == 0) continue;
+                        size_t free_b = 0, total_b = 0;
+                        ggml_backend_cuda_get_device_memory(d, &free_b, &total_b);
+                        max_proj = std::max(max_proj, proj_kv_dev[(size_t) d]);
+                        min_free = std::min(min_free, free_b);
+                        const size_t threshold = has_host_moe ? (free_b / 4u) : ((free_b * 3u) / 10u);
+                        if (proj_kv_dev[(size_t) d] > threshold ||
+                            proj_kv_dev[(size_t) d] + (1536ULL << 20) > free_b) {
+                            need_stream = true;
+                        }
+                    }
+                    if (need_stream) {
+                        cparams.flash_kv_vram_mib = 1;
+                        if (cparams.flash_kv_top_k_pages == 0 && kv_size >= 8192u) {
+                            cparams.flash_kv_top_k_pages = 256u;
+                        }
+                        LLAMA_LOG_INFO("%s: auto-vram: projected KV (%.1f MiB) vs free VRAM (%.1f MiB) -> activating FlashKV Live Streaming%s\n",
+                                __func__, max_proj / (1024.0 * 1024.0),
+                                min_free == SIZE_MAX ? 0.0 : min_free / (1024.0 * 1024.0),
+                                cparams.flash_kv_top_k_pages > 0 ? " + Phase 6B Sparse (top_k=256)" : "");
+                    }
+                }
+                if (has_host_moe && cparams.expert_vram_cache_bytes == 0) {
+                    cparams.expert_vram_cache_bytes = 256ULL * 1024ULL * 1024ULL * 1024ULL;
+                    LLAMA_LOG_INFO("%s: auto-vram: Elastic Unified CUDA VMM Fabric active (uncapped per-GPU expert cache + live VMM grow/shrink)\n", __func__);
+                }
+            }
+        }
+#endif
 
         if (!llama_kv_cache_init(ctx->kv_self, ctx, type_k, type_v, params.idx_type_k, kv_size, cparams.offload_kqv,
                     params.type_k_first, params.type_k_last, params.type_v_first, params.type_v_last,
@@ -16028,8 +16134,9 @@ static struct llama_context * llama_init_from_model(
                             const uint32_t min_hot_obs = std::max<uint32_t>(2u, cparams.expert_cache_min_observations);
 
                             ggml_cuda_gpu_expert_cache * ge_handle = alloc_ok
-                                    ? ggml_backend_cuda_gpu_expert_cache_create(
-                                            descs.data(), (int) descs.size(), ge_policy, min_hot_obs)
+                                    ? ggml_backend_cuda_gpu_expert_cache_create_v2(
+                                            descs.data(), (int) descs.size(), ge_policy, min_hot_obs,
+                                            cparams.expert_l2_ram_bytes)
                                     : nullptr;
                             if (ge_handle != nullptr) {
                                 gec.handle           = ge_handle;
@@ -16214,8 +16321,13 @@ static struct llama_context * llama_init_from_model(
 
                                 ggml_gpu_expert_stats st = {};
                                 ggml_backend_cuda_gpu_expert_cache_get_stats(ge_handle, &st);
+                                char l2_info[96] = "";
+                                if (st.l2_ram_capacity_bytes > 0) {
+                                    std::snprintf(l2_info, sizeof(l2_info), ", l2_ram=%.1f MiB [%u slots]",
+                                            st.l2_ram_capacity_bytes / (1024.0 * 1024.0), st.l2_ram_slots_total);
+                                }
                                 LLAMA_LOG_INFO(
-                                        "%s: GPU-resident zero-sync expert cache active (policy=%s, layers=%u/%zu, slots=%u [%u-%u/layer], vram=%.1f MiB + %.2f MiB meta, uva_pinned=%.1f MiB, fused_mmad=%d)\n",
+                                        "%s: GPU-resident zero-sync expert cache active (policy=%s, layers=%u/%zu, slots=%u [%u-%u/layer], vram=%.1f MiB + %.2f MiB meta, pinned_host=%.1f MiB%s, fused_mmad=%d)\n",
                                         __func__,
                                         ge_policy == GGML_GPU_EXPERT_POLICY_SLRU ? "slru" : "lru",
                                         gec.n_active_layers, total_host_moe_layers,
@@ -16223,6 +16335,7 @@ static struct llama_context * llama_init_from_model(
                                         gec.vram_weight_bytes / (1024.0 * 1024.0),
                                         st.vram_meta_bytes / (1024.0 * 1024.0),
                                         st.pinned_host_bytes / (1024.0 * 1024.0),
+                                        l2_info,
                                         (int) cparams.fused_mmad);
                                 if (sel_by_dev.size() > 1) {
                                     for (const auto & kv_d : sel_by_dev) {
@@ -16270,6 +16383,90 @@ static struct llama_context * llama_init_from_model(
                                 gec.layers.clear();
                                 gec.vram_weight_bytes = 0;
                                 gec.active = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ESE v2.0.0 Pillar 3B: Cross-GPU P2P FlashKV Overflow Pool.
+            // On multi-GPU rigs, if a peer-accessible donor GPU has spare VRAM after weights,
+            // KV, and expert caches, mirror hot logical KV pages [0 .. peer_n_pages) into peer
+            // VRAM so Phase 6B sparse misses gather VRAM->VRAM inside CUDA Graphs!
+            {
+                const char * kv_p2p_env = std::getenv("ESE_FLASH_KV_P2P");
+                const bool kv_p2p_disabled = kv_p2p_env != nullptr &&
+                    (std::strcmp(kv_p2p_env, "0") == 0 || std::strcmp(kv_p2p_env, "off") == 0);
+                const int n_cuda_dev = ggml_backend_cuda_get_device_count();
+                auto & kv = ctx->kv_self;
+                if (!kv_p2p_disabled && n_cuda_dev > 1 && kv.stream.gpu_sparse != nullptr && kv.stream.sparse != nullptr) {
+                    const uint32_t ptoks = kv.stream.sparse->page_tokens();
+                    std::map<int, std::vector<int32_t>> sp_layers_by_dev;
+                    for (int il = 0; il < (int) kv.k_l.size(); ++il) {
+                        if (kv.has_gpu_sparse(il) && kv.is_streamed(il) && !kv.is_nvme_streamed(il) &&
+                            kv.stream.layer_device[(size_t) il] >= 0) {
+                            const uint32_t n_pages = (kv.rows(il) + ptoks - 1u) / ptoks;
+                            if (n_pages > kv.stream.sparse_pool_pages) {
+                                sp_layers_by_dev[kv.stream.layer_device[(size_t) il]].push_back(il);
+                            }
+                        }
+                    }
+                    const size_t donor_reserve = std::max<size_t>(
+                            (size_t) cparams.expert_vram_reserve_bytes,
+                            512ULL * 1024ULL * 1024ULL) + 256ULL * 1024ULL * 1024ULL;
+                    for (int donor = 0; donor < n_cuda_dev && !sp_layers_by_dev.empty(); ++donor) {
+                        size_t d_free = 0, d_total = 0;
+                        ggml_backend_cuda_get_device_memory(donor, &d_free, &d_total);
+                        if (d_free <= donor_reserve + 128ULL * 1024ULL * 1024ULL) {
+                            continue;
+                        }
+                        size_t donor_budget = d_free - donor_reserve;
+                        for (auto & kv_d : sp_layers_by_dev) {
+                            const int dst_dev = kv_d.first;
+                            if (dst_dev == donor || !ggml_backend_cuda_gpu_expert_can_peer(dst_dev, donor)) {
+                                continue;
+                            }
+                            const auto & llist = kv_d.second;
+                            size_t per_page_sum = 0;
+                            uint32_t min_total_pages = UINT32_MAX;
+                            for (int32_t il : llist) {
+                                const size_t krb = kv.k_l[(size_t) il] ? (size_t) kv.k_l[(size_t) il]->nb[1] : 0u;
+                                const size_t vrb = (il < (int32_t) kv.v_l.size() && kv.v_l[(size_t) il]) ? (size_t) kv.v_l[(size_t) il]->nb[1] : 0u;
+                                per_page_sum += (size_t) ptoks * (krb + vrb);
+                                min_total_pages = std::min<uint32_t>(min_total_pages, (kv.rows(il) + ptoks - 1u) / ptoks);
+                            }
+                            if (per_page_sum == 0 || min_total_pages == 0) continue;
+                            const uint32_t peer_pages = (uint32_t) std::min<uint64_t>(min_total_pages, donor_budget / per_page_sum);
+                            if (peer_pages < 64u) continue;
+                            const size_t total_peer_bytes = (size_t) peer_pages * per_page_sum;
+                            ggml_backend_buffer_t pbuf = ggml_backend_buft_alloc_buffer(
+                                    ggml_backend_cuda_buffer_type(donor), total_peer_bytes + llist.size() * 512u);
+                            if (!pbuf) continue;
+                            uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pbuf));
+                            size_t off = 0;
+                            uint32_t attached = 0;
+                            for (int32_t il : llist) {
+                                const size_t krb = kv.k_l[(size_t) il] ? (size_t) kv.k_l[(size_t) il]->nb[1] : 0u;
+                                const size_t vrb = (il < (int32_t) kv.v_l.size() && kv.v_l[(size_t) il]) ? (size_t) kv.v_l[(size_t) il]->nb[1] : 0u;
+                                off = (off + 255u) & ~size_t(255u);
+                                void * pk = krb > 0 ? (void *) (base + off) : nullptr;
+                                off += (size_t) peer_pages * ptoks * krb;
+                                off = (off + 255u) & ~size_t(255u);
+                                void * pv = vrb > 0 ? (void *) (base + off) : nullptr;
+                                off += (size_t) peer_pages * ptoks * vrb;
+                                if (ggml_backend_cuda_flash_kv_sparse_set_peer_pool(
+                                        kv.stream.gpu_sparse, il, donor, pk, pv, peer_pages)) {
+                                    attached++;
+                                }
+                            }
+                            if (attached > 0) {
+                                kv.bufs.push_back(pbuf);
+                                donor_budget = donor_budget > total_peer_bytes ? (donor_budget - total_peer_bytes) : 0u;
+                                LLAMA_LOG_INFO("%s: Cross-GPU P2P FlashKV overflow pool active: CUDA%d -> CUDA%d (%u layers, %u peer pages [%u tok/layer], %.1f MiB peer VRAM)\n",
+                                        __func__, donor, dst_dev, attached, peer_pages, peer_pages * ptoks,
+                                        total_peer_bytes / (1024.0 * 1024.0));
+                            } else {
+                                ggml_backend_buffer_free(pbuf);
                             }
                         }
                     }
@@ -16415,16 +16612,23 @@ void llama_free(struct llama_context * ctx) {
             const bool lfu_on = !(no_lfu_env != nullptr && std::strcmp(no_lfu_env, "1") == 0);
             const char * policy_name = est.policy == GGML_GPU_EXPERT_POLICY_SLRU
                 ? (lfu_on ? "lfu-slru" : "slru") : "lru";
-            char p2p_buf[160] = "";
-            if (est.p2p_hits > 0 && est.direct_io_bytes > 0) {
-                std::snprintf(p2p_buf, sizeof(p2p_buf), ", p2p_hits=%" PRIu64 " [%.1f MiB], direct_io=%.1f MiB [%" PRIu64 " reads]",
-                        est.p2p_hits, est.p2p_bytes / (1024.0 * 1024.0),
-                        est.direct_io_bytes / (1024.0 * 1024.0), est.direct_io_reads);
-            } else if (est.p2p_hits > 0) {
-                std::snprintf(p2p_buf, sizeof(p2p_buf), ", p2p_hits=%" PRIu64 " [%.1f MiB]",
+            char p2p_buf[320] = "";
+            size_t p2p_pos = 0;
+            if (est.p2p_hits > 0) {
+                p2p_pos += (size_t) std::snprintf(p2p_buf + p2p_pos, sizeof(p2p_buf) - p2p_pos,
+                        ", p2p_hits=%" PRIu64 " [%.1f MiB]",
                         est.p2p_hits, est.p2p_bytes / (1024.0 * 1024.0));
-            } else if (est.direct_io_bytes > 0) {
-                std::snprintf(p2p_buf, sizeof(p2p_buf), ", direct_io=%.1f MiB [%" PRIu64 " reads]",
+            }
+            if (est.l2_ram_capacity_bytes > 0 || est.l2_ram_hits > 0 || est.l2_ram_misses > 0) {
+                const uint64_t l2_tot = est.l2_ram_hits + est.l2_ram_misses;
+                const double l2_pct = l2_tot > 0 ? (100.0 * (double) est.l2_ram_hits / (double) l2_tot) : 0.0;
+                p2p_pos += (size_t) std::snprintf(p2p_buf + p2p_pos, sizeof(p2p_buf) - p2p_pos,
+                        ", l2_ram_hits=%" PRIu64 "/%" PRIu64 " [%.1f%%, %.1f MiB]",
+                        est.l2_ram_hits, l2_tot, l2_pct, est.l2_ram_hit_bytes / (1024.0 * 1024.0));
+            }
+            if (est.direct_io_bytes > 0) {
+                p2p_pos += (size_t) std::snprintf(p2p_buf + p2p_pos, sizeof(p2p_buf) - p2p_pos,
+                        ", direct_io=%.1f MiB [%" PRIu64 " reads]",
                         est.direct_io_bytes / (1024.0 * 1024.0), est.direct_io_reads);
             }
             if (est.prefetch_issued > 0) {
@@ -16468,9 +16672,12 @@ void llama_free(struct llama_context * ctx) {
             const double eff_pcie_red = gst.cache_misses > 0
                 ? (double) gst.pages_possible / (double) gst.cache_misses : (double) gst.pages_possible;
             LLAMA_LOG_INFO("%s: FlashKV GPU-resident sparse stats: steps=%" PRIu64 " pages=%" PRIu64 "/%" PRIu64
-                    " hits=%" PRIu64 " misses=%" PRIu64 " (hit_rate=%.1f%%, avg_misses=%.2f pages/step, %.1fx effective PCIe reduction)\n",
+                    " hits=%" PRIu64 " misses=%" PRIu64 " (hit_rate=%.1f%%, avg_misses=%.2f pages/step, %.1fx effective PCIe reduction%s)\n",
                     __func__, gst.steps, gst.pages_selected, gst.pages_possible,
-                    gst.cache_hits, gst.cache_misses, hit_pct, avg_misses, eff_pcie_red);
+                    gst.cache_hits, gst.cache_misses, hit_pct, avg_misses, eff_pcie_red,
+                    gst.p2p_hits > 0
+                        ? format(", p2p_hits=%" PRIu64 " [%.1f MiB]", gst.p2p_hits, gst.p2p_bytes / (1024.0 * 1024.0)).c_str()
+                        : "");
         }
     }
 #endif
@@ -16501,6 +16708,21 @@ void llama_free(struct llama_context * ctx) {
                     (double) sst.score_us / (double) sst.sparse_steps,
                     sst.update_us / 1000.0);
         }
+    }
+    if (ctx && (ctx->gpu_expert_cache.active || ctx->kv_self.stream.active)) {
+        llama_ese_telemetry tel = {};
+        llama_get_ese_telemetry(ctx, &tel);
+        LLAMA_LOG_INFO("%s: ESE Memory Diet: Peak Host RSS=%.2f GiB (current=%.2f GiB), Pinned RAM=%.2f GiB, GPU VRAM=%.2f/%.2f GiB%s\n",
+                __func__,
+                tel.peak_rss_bytes / (1024.0 * 1024.0 * 1024.0),
+                tel.rss_bytes / (1024.0 * 1024.0 * 1024.0),
+                tel.pinned_host_bytes / (1024.0 * 1024.0 * 1024.0),
+                tel.vram_used_bytes / (1024.0 * 1024.0 * 1024.0),
+                tel.vram_total_bytes / (1024.0 * 1024.0 * 1024.0),
+                tel.kv_radix_saved_cells > 0
+                    ? format(", Radix CoW saved=%" PRIu64 " cells [%.1f MiB]",
+                             tel.kv_radix_saved_cells, tel.kv_radix_saved_bytes / (1024.0 * 1024.0)).c_str()
+                    : "");
     }
     delete ctx;
 }
@@ -20125,6 +20347,172 @@ uint32_t llama_flash_kv_stream_layer_count(const struct llama_context * ctx) {
 
 uint64_t llama_flash_kv_stream_vram_bytes(const struct llama_context * ctx) {
     return ctx ? ctx->kv_self.stream.staging_vram_bytes : 0u;
+}
+
+static void llama_query_process_rss_bytes(uint64_t & out_rss, uint64_t & out_peak) {
+    out_rss = 0;
+    out_peak = 0;
+#if defined(__linux__)
+    FILE * f = std::fopen("/proc/self/status", "r");
+    if (f) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "VmRSS: %llu kB", &kb) == 1) {
+                out_rss = (uint64_t) kb * 1024ULL;
+            } else if (std::sscanf(line, "VmHWM: %llu kB", &kb) == 1) {
+                out_peak = (uint64_t) kb * 1024ULL;
+            }
+        }
+        std::fclose(f);
+    }
+#elif defined(_WIN32)
+    typedef BOOL (WINAPI * pfn_k32_pmi)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    if (k32) {
+        auto fn = reinterpret_cast<pfn_k32_pmi>(GetProcAddress(k32, "K32GetProcessMemoryInfo"));
+        PROCESS_MEMORY_COUNTERS pmc = {};
+        if (fn && fn(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            out_rss  = (uint64_t) pmc.WorkingSetSize;
+            out_peak = (uint64_t) pmc.PeakWorkingSetSize;
+        }
+    }
+#elif defined(__APPLE__)
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t) &info, &count) == KERN_SUCCESS) {
+        out_rss  = (uint64_t) info.resident_size;
+        out_peak = (uint64_t) info.resident_size_max;
+    }
+#endif
+    if (out_peak < out_rss) {
+        out_peak = out_rss;
+    }
+}
+
+void llama_get_ese_telemetry(const struct llama_context * ctx, struct llama_ese_telemetry * out) {
+    if (!out) {
+        return;
+    }
+    std::memset(out, 0, sizeof(*out));
+    llama_query_process_rss_bytes(out->rss_bytes, out->peak_rss_bytes);
+    if (!ctx) {
+        return;
+    }
+
+#ifdef GGML_USE_CUDA
+    {
+        for (size_t i = 0; i < ctx->backends.size(); ++i) {
+            if (ggml_backend_is_cuda(ctx->backends[i])) {
+                const int d = ggml_backend_cuda_get_device(ctx->backends[i]);
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_cuda_get_device_memory(d, &free_b, &total_b);
+                if (total_b >= free_b) {
+                    out->vram_used_bytes  += (uint64_t) (total_b - free_b);
+                    out->vram_total_bytes += (uint64_t) total_b;
+                }
+            }
+        }
+    }
+
+    if (ctx->gpu_expert_cache.active && ctx->gpu_expert_cache.handle) {
+        ggml_gpu_expert_stats est = {};
+        ggml_backend_cuda_gpu_expert_cache_get_stats(ctx->gpu_expert_cache.handle, &est);
+        out->expert_cache_active      = true;
+        out->expert_layers            = ctx->gpu_expert_cache.n_active_layers;
+        out->expert_l1_slots          = ctx->gpu_expert_cache.total_slots;
+        out->expert_l1_vram_bytes     = ctx->gpu_expert_cache.vram_weight_bytes + est.vram_meta_bytes;
+        out->expert_l1_hits           = est.hits;
+        out->expert_l1_misses         = est.misses;
+        out->expert_l2_capacity_bytes = est.l2_ram_capacity_bytes;
+        out->expert_l2_slots          = est.l2_ram_slots_total;
+        out->expert_l2_hits           = est.l2_ram_hits;
+        out->expert_l2_misses         = est.l2_ram_misses;
+        out->expert_l3_dio_bytes      = est.direct_io_bytes;
+        out->expert_l3_dio_reads      = est.direct_io_reads;
+        out->expert_p2p_hits          = est.p2p_hits;
+        out->expert_p2p_bytes         = est.p2p_bytes;
+        out->pinned_host_bytes       += est.pinned_host_bytes;
+    }
+
+    if (ctx->kv_self.stream.gpu_sparse) {
+        ggml_cuda_flash_kv_sparse_stats gst = {};
+        ggml_backend_cuda_flash_kv_sparse_get_stats(ctx->kv_self.stream.gpu_sparse, &gst);
+        out->flash_kv_sparse_active  = true;
+        out->flash_kv_sparse_hits    = gst.cache_hits;
+        out->flash_kv_sparse_misses  = gst.cache_misses;
+        out->flash_kv_pages_selected = gst.pages_selected;
+        out->flash_kv_pages_possible = gst.pages_possible;
+        out->flash_kv_p2p_hits       = gst.p2p_hits;
+        out->flash_kv_p2p_bytes      = gst.p2p_bytes;
+        out->flash_kv_p2p_vram_bytes = gst.p2p_vram_bytes;
+    }
+#endif
+    out->auto_vram_active    = ctx->cparams.auto_vram;
+    out->vmm_grow_count      = ctx->gpu_expert_cache.vmm_grow_count;
+    out->vmm_shrink_count    = ctx->gpu_expert_cache.vmm_shrink_count;
+    out->vmm_reclaimed_bytes = ctx->gpu_expert_cache.vmm_reclaimed_bytes;
+
+    if (ctx->kv_self.stream.active) {
+        out->flash_kv_stream_active = true;
+        out->flash_kv_vram_bytes    = ctx->kv_self.stream.staging_vram_bytes;
+        uint64_t host_kv_bytes = 0;
+        for (size_t il = 0; il < ctx->kv_self.k_l.size(); ++il) {
+            if (ctx->kv_self.is_streamed((int) il) && !ctx->kv_self.is_nvme_streamed((int) il)) {
+                if (ctx->kv_self.k_l[il]) host_kv_bytes += (uint64_t) ggml_nbytes(ctx->kv_self.k_l[il]);
+                if (il < ctx->kv_self.v_l.size() && ctx->kv_self.v_l[il]) host_kv_bytes += (uint64_t) ggml_nbytes(ctx->kv_self.v_l[il]);
+            }
+        }
+        out->flash_kv_host_bytes    = host_kv_bytes;
+        out->pinned_host_bytes     += host_kv_bytes;
+    }
+    if (ctx->kv_self.stream.nvme) {
+        const auto nst = ctx->kv_self.stream.nvme->stats();
+        out->flash_kv_nvme_read_bytes  = nst.io.read_bytes;
+        out->flash_kv_nvme_write_bytes = nst.io.write_bytes;
+    }
+    if (!out->flash_kv_sparse_active && ctx->kv_self.stream.sparse) {
+        const auto sst = ctx->kv_self.stream.sparse->stats();
+        out->flash_kv_sparse_active  = true;
+        out->flash_kv_pages_selected = sst.total_pages_selected;
+        out->flash_kv_pages_possible = sst.total_pages_possible;
+    }
+
+    // Compute live Radix CoW KV cell sharing stats & exact saved bytes.
+    const auto & kv = ctx->kv_self;
+    auto kv_rows_for = [&](size_t il) -> uint32_t {
+        return (il < kv.row_count.size() && kv.row_count[il] > 0) ? kv.row_count[il] : kv.size;
+    };
+    uint64_t bytes_per_cell = 0;
+    for (size_t il = 0; il < kv.k_l.size(); ++il) {
+        const uint32_t rows = kv_rows_for(il);
+        if (kv.k_l[il] && rows > 0) {
+            bytes_per_cell += (uint64_t) ggml_nbytes(kv.k_l[il]) / (uint64_t) rows;
+        }
+    }
+    for (size_t il = 0; il < kv.v_l.size(); ++il) {
+        const uint32_t rows = kv_rows_for(il);
+        if (kv.v_l[il] && rows > 0) {
+            bytes_per_cell += (uint64_t) ggml_nbytes(kv.v_l[il]) / (uint64_t) rows;
+        }
+    }
+    for (size_t il = 0; il < kv.kr_l.size(); ++il) {
+        const uint32_t rows = kv_rows_for(il);
+        if (kv.kr_l[il] && rows > 0) {
+            bytes_per_cell += (uint64_t) ggml_nbytes(kv.kr_l[il]) / (uint64_t) rows;
+        }
+    }
+    for (const auto & cell : kv.cells) {
+        if (cell.is_empty()) continue;
+        const uint64_t refs = (uint64_t) cell.seq_id.size();
+        out->kv_occupied_cells++;
+        out->kv_logical_refs += refs;
+        if (refs > 1u) {
+            out->kv_shared_cells++;
+            out->kv_radix_saved_cells += (refs - 1u);
+        }
+    }
+    out->kv_radix_saved_bytes = out->kv_radix_saved_cells * bytes_per_cell;
 }
 
 uint32_t llama_flash_kv_nvme_layer_count(const struct llama_context * ctx) {

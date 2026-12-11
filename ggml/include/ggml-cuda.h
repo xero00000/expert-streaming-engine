@@ -130,6 +130,17 @@ GGML_API GGML_CALL void ggml_backend_cuda_flash_kv_sparse_get_stats(
         const struct ggml_cuda_flash_kv_sparse_cache * cache,
         struct ggml_cuda_flash_kv_sparse_stats * out_stats);
 
+// ESE v2.0.0 Pillar 3B: Cross-GPU P2P FlashKV overflow page pool (NVLink / PCIe-P2P).
+// Mirrors logical pages [0 .. peer_n_pages) into peer GPU VRAM so sparse misses gather
+// VRAM->VRAM directly inside CUDA Graphs with zero host sync.
+GGML_API GGML_CALL bool ggml_backend_cuda_flash_kv_sparse_set_peer_pool(
+        struct ggml_cuda_flash_kv_sparse_cache * cache,
+        int32_t layer_idx,
+        int32_t peer_device,
+        void * peer_vram_k,
+        void * peer_vram_v,
+        uint32_t peer_n_pages);
+
 #ifdef  __cplusplus
 }
 #endif

@@ -188,7 +188,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '--binary-file', '--cache-ram', '--cache-ram-n-min', '--cache-ram-similarity', '--cache-type-k-first',
     '--cache-type-k-last', '--cache-type-v-first', '--cache-type-v-last', '--cfg-negative-prompt', '--cfg-negative-prompt-file',
     '--cfg-scale', '--chat-template', '--chat-template-file', '--chat-template-kwargs', '--chunk',
-    '--chunk-separator', '--chunk-size', '--chunks', '--context-file', '--context-shift',
+    '--chunk-separator', '--chunk-size', '--chunked-prefill-tokens', '--chunks', '--context-file', '--context-shift',
     '--control-vector', '--control-vector-layer-range', '--control-vector-scaled', '--ctx-checkpoints', '--ctx-checkpoints-eviction',
     '--ctx-checkpoints-interval', '--ctx-checkpoints-tolerance', '--ctx-size', '--ctx-size-draft', '--cuda-params',
     '--defrag-thold', '--device', '--device-draft', '--draft', '--draft-max',
@@ -197,7 +197,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '--dry-penalty-last-n', '--dry-sequence-breaker', '--dsa-top-k', '--dynatemp-exp', '--dynatemp-range',
     '--embd-normalize', '--embd-output-format', '--embd-separator', '--ese-ple-cache-mib', '--ese-ple-mode',
     '--ese-ple-queue-depth', '--expert-cache-min-observations', '--expert-hybrid-cpu-ns-per-expert', '--expert-hybrid-gpu-experts', '--expert-hybrid-maximum-drift-ppm',
-    '--expert-hybrid-minimum-cpu-calls', '--expert-hybrid-upload-ns-per-expert', '--expert-load-workers', '--expert-prefill-staging-mib', '--expert-ram-cache-mib',
+    '--expert-hybrid-minimum-cpu-calls', '--expert-hybrid-upload-ns-per-expert', '--expert-l2-ram-mib', '--expert-load-workers', '--expert-prefill-staging-mib', '--expert-ram-cache-mib',
     '--expert-ram-staging-mib', '--expert-storage-backend', '--expert-vram-cache-mib', '--expert-vram-reserve-mib', '--expiring-logit-bias-file',
     '--file', '--fit-margin', '--flash-attn', '--flash-kv-dir', '--flash-kv-disk-mib', '--flash-kv-host-mib',
     '--flash-kv-page-tokens', '--flash-kv-queue-depth', '--flash-kv-ram-mib', '--flash-kv-top-k-pages', '--flash-kv-vram-mib', '--frequency-penalty', '--from-chunk',
@@ -3025,7 +3025,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 1.9.0")
+    parser.add_argument("--version", action="version", version="ese 2.0.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

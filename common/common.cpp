@@ -1208,10 +1208,10 @@ static void common_speculative_stage_apply_kv(
         }
         return;
     }
-    if (key == "suffix_corpus") {
+    if (key == "suffix_corpus" || key == "workspace") {
         stage.suffix_corpus = value_raw;
         if (stage.suffix_corpus.empty()) {
-            throw std::invalid_argument("speculative stage suffix_corpus must not be empty");
+            throw std::invalid_argument("speculative stage " + key + " must not be empty");
         }
         return;
     }
@@ -2657,6 +2657,50 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--expert-l2-ram-mib") {
+        CHECK_ARG;
+        const int64_t value = std::stoll(argv[i]);
+        if (value < -1) {
+            fprintf(stderr, "error: --expert-l2-ram-mib must be >= -1 (-1=auto, 0=off, >0=MiB cap)\n");
+            invalid_param = true;
+        } else {
+            params.expert_l2_ram_mib = value;
+            if (value > 0) {
+                // Strict bounded L2 RAM mode (e.g., 16 GB PC budget): defer mmap residency of
+                // experts and PLE tables so Linux page cache / CUDA_Host pinning cannot exceed budget.
+                params.defer_experts = true;
+                params.defer_ple = true;
+                params.warmup = false;
+                if (params.qwen4exp_ple_mode == "auto") {
+                    params.qwen4exp_ple_mode = "async";
+                }
+            }
+        }
+        return true;
+    }
+    if (arg == "--auto-vram") {
+        params.auto_vram = true;
+        return true;
+    }
+    if (arg == "--radix-prefix-sharing") {
+        params.radix_prefix_sharing = true;
+        return true;
+    }
+    if (arg == "--no-radix-prefix-sharing") {
+        params.radix_prefix_sharing = false;
+        return true;
+    }
+    if (arg == "--chunked-prefill-tokens") {
+        CHECK_ARG;
+        const int32_t value = std::stoi(argv[i]);
+        if (value < -1) {
+            fprintf(stderr, "error: --chunked-prefill-tokens must be >= -1 (0=auto, -1=off, >0=chunk size)\n");
+            invalid_param = true;
+        } else {
+            params.chunked_prefill_tokens = value;
+        }
+        return true;
+    }
     if (arg == "--expert-prefill-staging-mib") {
         CHECK_ARG;
         params.expert_prefill_staging_mib = std::stoll(argv[i]);
@@ -3985,6 +4029,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --ese-ple-queue-depth N", "Qwen4Exp PLE maximum source batch width, 1-64 (default: 32)"});
     options.push_back({ "*",           "       --expert-vram-cache-mib N", "per-device adaptive GPU expert-cache bound in MiB (default: disabled)"});
     options.push_back({ "*",           "       --expert-vram-reserve-mib N", "VRAM that the expert cache must leave unallocated per device"});
+    options.push_back({ "*",           "       --expert-l2-ram-mib N", "3-tier expert hierarchy bounded pinned RAM L2 budget in MiB (-1=auto, 0=off, >0=strict L2 cap + O_DIRECT NVMe L3)"});
+    options.push_back({ "*",           "       --auto-vram", "Elastic Unified CUDA VMM Fabric: auto-arbitrate VRAM across Expert Cache, FlashKV, and Prefill Scratch"});
+    options.push_back({ "server",      "       --[no-]radix-prefix-sharing", "zero-copy CoW shared KV prefix across -np slots with burst leader coalescing (default: enabled)"});
+    options.push_back({ "server",      "       --chunked-prefill-tokens N", "interleaved chunked prefill size when decoding slots are active (0=auto 256, -1=off, >0=tokens)"});
     options.push_back({ "*",           "       --expert-prefill-staging-mib N", "separate two-lane whole-layer prefill staging total per device (default: native-policy auto; 0 disables)"});
     options.push_back({ "*",           "       --expert-cache-min-observations N", "minimum routes before GPU-cache admission (default: 2)"});
     options.push_back({ "*",           "       --expert-hybrid-gpu-experts N", "decode top-k positions assigned to the GPU branch (default: disabled)"});
@@ -4066,12 +4114,13 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                               "  --recurrent-ckpt-mode remains as a deprecated alias" });
     options.push_back({ "*", "--spec-type SPEC[:k=v,...]",      "canonical speculative stage entry; repeat for a supported two-stage chain.\n"
                                                               "types: none, draft, dflash, dspark, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix (alias: sam)\n"
-                                                              "canonical keys: n_max,n_min,p_min,heads,ngram_size_n,ngram_size_m,ngram_min_hits,suffix_min_match_len,suffix_max_depth,suffix_corpus\n"
+                                                              "canonical keys: n_max,n_min,p_min,heads,ngram_size_n,ngram_size_m,ngram_min_hits,suffix_min_match_len,suffix_max_depth,suffix_corpus (alias: workspace)\n"
                                                               "MTP heads: heads=1 is the default; heads>1 and heads=0 (all model heads) are experimental\n"
                                                               "for comma-bearing string values, quote the value inside the stage payload for normal shell use\n"
                                                               "if argv is passed directly without shell unescaping, the parser also accepts escaped commas as \\,\n"
                                                               "examples: --spec-type mtp:n_max=1,p_min=0.0\n"
                                                               "          --model-draft draft.gguf --spec-type dflash:n_max=4\n"
+                                                              "          --spec-type sam:n_max=6,n_min=2,workspace=/path/to/repo\n"
                                                               "          --spec-type sam:n_max=6,n_min=2 --spec-type mtp:n_max=1,p_min=0.0\n"
                                                               "          --model-draft draft.gguf --spec-type sam:n_max=6,n_min=2 --spec-type dflash:n_max=8\n"
                                                               "          --spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0\n"
@@ -5563,6 +5612,10 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.flash_kv_swap_dir = params.flash_kv_dir.empty() ? nullptr : params.flash_kv_dir.c_str();
     cparams.flash_kv_top_k_pages = params.flash_kv_top_k_pages;
     cparams.flash_kv_sparse_page_tokens = params.flash_kv_sparse_page_tokens;
+    cparams.expert_l2_ram_bytes = params.expert_l2_ram_mib >= 0
+        ? (int64_t) (uint64_t(params.expert_l2_ram_mib) * expert_mib)
+        : -1;
+    cparams.auto_vram = params.auto_vram;
     cparams.mtp               = params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
     cparams.mtp_op_type      = MTP_OP_NONE;
 
@@ -6615,6 +6668,10 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "expert_sidecar_only: %s # default: false\n", params.expert_sidecar_only ? "true" : "false");
     fprintf(stream, "expert_vram_cache_mib: %lld # default: 0 (disabled)\n", (long long) params.expert_vram_cache_mib);
     fprintf(stream, "expert_vram_reserve_mib: %lld # default: 0\n", (long long) params.expert_vram_reserve_mib);
+    fprintf(stream, "expert_l2_ram_mib: %lld # default: -1 (auto)\n", (long long) params.expert_l2_ram_mib);
+    fprintf(stream, "auto_vram: %s # default: false\n", params.auto_vram ? "true" : "false");
+    fprintf(stream, "radix_prefix_sharing: %s # default: true\n", params.radix_prefix_sharing ? "true" : "false");
+    fprintf(stream, "chunked_prefill_tokens: %d # default: 0 (auto)\n", params.chunked_prefill_tokens);
     fprintf(stream, "expert_prefill_staging_mib: %lld # default: -1 (native-policy auto)\n", (long long) params.expert_prefill_staging_mib);
     fprintf(stream, "memory_policy: %s # default: legacy tuning\n", params.memory_policy.c_str());
     fprintf(stream, "max_ram_bytes: %llu # default: detected/unlimited\n", (unsigned long long) params.max_ram_bytes);

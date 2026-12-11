@@ -18,6 +18,8 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <unordered_map>
@@ -1000,7 +1002,7 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
 
 struct common_speculative_state_suffix : public common_speculative_state {
     common_suffix_tree tree;
-    common_suffix_tree corpus_tree;
+    std::shared_ptr<const common_suffix_tree> corpus_tree;
     bool has_corpus = false;
     size_t cache_size   = 0;
 
@@ -1011,6 +1013,53 @@ struct common_speculative_state_suffix : public common_speculative_state {
     float  base_p_min    = 0.1f;
     float  eff_p_min     = 0.1f;
 
+    static std::shared_ptr<const common_suffix_tree> load_shared_corpus(
+            int max_depth,
+            const std::string & corpus_path,
+            const llama_model * model) {
+        // Share immutable pre-warmed corpus / workspace SAMs across parallel server slots (-np 2..8).
+        struct cache_entry {
+            const llama_model * model;
+            int max_depth;
+            std::string path;
+            std::weak_ptr<const common_suffix_tree> tree;
+        };
+        static std::mutex cache_mu;
+        static std::vector<cache_entry> cache;
+
+        {
+            std::lock_guard<std::mutex> lock(cache_mu);
+            for (auto it = cache.begin(); it != cache.end(); ) {
+                auto sp = it->tree.lock();
+                if (!sp) {
+                    it = cache.erase(it);
+                    continue;
+                }
+                if (it->model == model && it->max_depth == max_depth && it->path == corpus_path) {
+                    return sp;
+                }
+                ++it;
+            }
+        }
+
+        auto built = std::make_shared<common_suffix_tree>(max_depth);
+        std::function<std::vector<llama_token>(const std::string &)> tokenize_fn;
+        if (model) {
+            tokenize_fn = [model](const std::string & text) -> std::vector<llama_token> {
+                return common_tokenize(model, text, false, true);
+            };
+        }
+        if (!built->load_corpus(corpus_path, tokenize_fn)) {
+            return nullptr;
+        }
+        std::shared_ptr<const common_suffix_tree> shared = std::move(built);
+        {
+            std::lock_guard<std::mutex> lock(cache_mu);
+            cache.push_back({ model, max_depth, corpus_path, shared });
+        }
+        return shared;
+    }
+
     common_speculative_state_suffix(
             enum common_speculative_type type,
             int max_depth,
@@ -1018,16 +1067,10 @@ struct common_speculative_state_suffix : public common_speculative_state {
             const llama_model * model)
         : common_speculative_state(type)
         , tree(max_depth)
-        , corpus_tree(max_depth)
     {
         if (!corpus_path.empty()) {
-            std::function<std::vector<llama_token>(const std::string &)> tokenize_fn;
-            if (model) {
-                tokenize_fn = [model](const std::string & text) -> std::vector<llama_token> {
-                    return common_tokenize(model, text, false, true);
-                };
-            }
-            has_corpus = corpus_tree.load_corpus(corpus_path, tokenize_fn);
+            corpus_tree = load_shared_corpus(max_depth, corpus_path, model);
+            has_corpus = corpus_tree != nullptr;
         }
     }
 
@@ -1084,8 +1127,8 @@ struct common_speculative_state_suffix : public common_speculative_state {
             1,
             min_match_len);
 
-        if (has_corpus) {
-            auto corpus_result = corpus_tree.speculate(
+        if (has_corpus && corpus_tree) {
+            auto corpus_result = corpus_tree->speculate(
                 context.data(), (int)context.size(),
                 params.n_max,
                 eff_p_min,

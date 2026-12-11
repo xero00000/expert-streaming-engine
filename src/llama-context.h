@@ -1167,6 +1167,9 @@ struct llama_context {
         uint32_t                              base_total_slots       = 0;
         bool                                  active                 = false;
         bool                                  decode_reclaimed       = false;
+        uint64_t                              vmm_grow_count         = 0;
+        uint64_t                              vmm_shrink_count       = 0;
+        uint64_t                              vmm_reclaimed_bytes    = 0;
     } gpu_expert_cache;
     std::vector<ggml_gpu_expert_step> gpu_expert_steps;
     const struct ggml_cgraph *        gpu_expert_graph = nullptr;

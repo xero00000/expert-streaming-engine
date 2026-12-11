@@ -78,8 +78,13 @@ test("parseFlashKvSettings recovers gracefully from corrupt or partial JSON", ()
       sparseTopKPages: null,
       kvType: "auto",
       specMode: "off",
+      samWorkspaceDir: "",
+      autoVram: false,
       expertVramCacheMode: "auto",
       expertVramCacheMib: 4096,
+      expertL2RamMib: null,
+      radixPrefixSharing: true,
+      chunkedPrefillTokens: null,
       prefixDir: "/nvme/kv",
       ramMib: null,
       diskMib: null,
@@ -193,5 +198,36 @@ test("TurboKV precision and SAM self-speculative modes emit expected launcher fl
   assert.deepEqual(
     parseFlashKvSettings(JSON.stringify({ kvType: "turbo4_qjl", specMode: "invalid" })),
     DEFAULT_FLASH_KV_SETTINGS,
+  );
+});
+
+test("v2.0.0 auto-vram, 3-tier L2 RAM cap, workspace SAM, Radix CoW, and chunked prefill flags", () => {
+  assert.deepEqual(
+    buildFlashKvArgs({
+      ...DEFAULT_FLASH_KV_SETTINGS,
+      autoVram: true,
+      expertL2RamMib: 6144,
+      specMode: "sam",
+      samWorkspaceDir: "/src/repo",
+      radixPrefixSharing: false,
+      chunkedPrefillTokens: 256,
+    }),
+    [
+      "--spec-type", "sam:n_max=6,n_min=2,workspace=/src/repo",
+      "--auto-vram",
+      "--expert-l2-ram-mib", "6144",
+      "--no-radix-prefix-sharing",
+      "--chunked-prefill-tokens", "256",
+    ],
+  );
+  assert.equal(
+    summarizeFlashKv({
+      ...DEFAULT_FLASH_KV_SETTINGS,
+      autoVram: true,
+      expertL2RamMib: 6144,
+      specMode: "sam",
+      samWorkspaceDir: "/src/repo",
+    }),
+    "FlashKV: Auto overflow · Workspace SAM · Auto-VRAM VMM · L2 RAM 6144 MiB",
   );
 });

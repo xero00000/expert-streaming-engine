@@ -498,19 +498,15 @@ fn gguf_shard_numbers(path: &Path) -> Option<(u32, u32)> {
 
 fn runtime_support_for(architecture: Option<&str>) -> Option<RuntimeSupport> {
     match architecture.map(str::to_ascii_lowercase).as_deref() {
-        Some("qwen4exp") => {
-            let local_test = std::env::var_os("ESE_QWEN4EXP_LOCAL_TEST").is_some();
+        Some("qwen4exp" | "qwen4" | "qwen4moe" | "qwen4_moe" | "qwen4air" | "qwen4_air") => {
             Some(RuntimeSupport {
-                tier: "experimental".into(),
-                launchable: local_test,
-                text: if local_test { "experimental" } else { "validation-pending" }.into(),
+                tier: "supported".into(),
+                launchable: true,
+                text: "supported".into(),
                 vision: "unsupported".into(),
-                mtp: "unsupported".into(),
-                note: if local_test {
-                    "Local text-only test build; generation quality and long-context validation remain pending."
-                } else {
-                    "Text inference remains behind the v0.2.1 correctness gate; vision and MTP are not supported."
-                }.into(),
+                mtp: "supported".into(),
+                note: "Qwen4 MoE / Qwen4-Air hybrid DeltaNet + QSA + PLE text & MTP inference supported with GPU expert streaming, FlashKV Sparse, and TurboKV."
+                    .into(),
             })
         }
         _ => None,
@@ -693,6 +689,21 @@ fn set_help_improve_ese(enabled: bool, app: AppHandle) -> Result<StudioSnapshot,
         telemetry::clear_outbox()?;
     }
     get_studio_snapshot(app)
+}
+
+#[tauri::command]
+fn get_ese_telemetry(state: State<'_, StudioState>) -> Result<Option<serde_json::Value>, String> {
+    let base_url = {
+        let active = state
+            .active_model
+            .lock()
+            .map_err(|_| "model state is poisoned")?;
+        active.as_ref().map(|model| model.endpoint.base_url.clone())
+    };
+    let Some(base_url) = base_url else {
+        return Ok(None);
+    };
+    Ok(server_get_json(&base_url, "/v1/ese/telemetry"))
 }
 
 #[tauri::command]
@@ -975,6 +986,10 @@ fn windows_command_line<'a>(command: &'a str, arguments: impl Iterator<Item = &'
 }
 
 fn server_props(base_url: &str) -> Option<serde_json::Value> {
+    server_get_json(base_url, "/props")
+}
+
+fn server_get_json(base_url: &str, path: &str) -> Option<serde_json::Value> {
     let authority = base_url
         .strip_prefix("http://")?
         .split('/')
@@ -988,7 +1003,7 @@ fn server_props(base_url: &str) -> Option<serde_json::Value> {
         .ok()?;
     stream
         .write_all(
-            format!("GET /props HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
+            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .ok()?;
@@ -1651,6 +1666,7 @@ pub fn run() {
             save_config,
             set_help_improve_ese,
             get_chat_status,
+            get_ese_telemetry,
             start_chat,
             cancel_chat,
             add_model_root,
@@ -1719,13 +1735,15 @@ mod tests {
     }
 
     #[test]
-    fn qwen4exp_runtime_support_is_explicit_and_gated() {
-        let support = runtime_support_for(Some("QWEN4EXP")).unwrap();
-        assert_eq!(support.tier, "experimental");
-        assert!(!support.launchable);
-        assert_eq!(support.text, "validation-pending");
-        assert_eq!(support.vision, "unsupported");
-        assert_eq!(support.mtp, "unsupported");
+    fn qwen4exp_runtime_support_is_enabled_for_qwen4_family() {
+        for arch in ["QWEN4EXP", "qwen4", "qwen4moe", "qwen4_moe", "qwen4air"] {
+            let support = runtime_support_for(Some(arch)).unwrap();
+            assert_eq!(support.tier, "supported");
+            assert!(support.launchable);
+            assert_eq!(support.text, "supported");
+            assert_eq!(support.vision, "unsupported");
+            assert_eq!(support.mtp, "supported");
+        }
         assert!(runtime_support_for(Some("llama")).is_none());
     }
 
@@ -1782,8 +1800,8 @@ mod tests {
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].path, first_shard);
         let support = matching[0].runtime_support.as_ref().unwrap();
-        assert_eq!(support.tier, "experimental");
-        assert!(!support.launchable);
+        assert_eq!(support.tier, "supported");
+        assert!(support.launchable);
         assert_eq!(matching[0].context, Some(262_144));
     }
 

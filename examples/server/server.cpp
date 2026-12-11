@@ -1656,6 +1656,22 @@ int main(int argc, char ** argv) {
             }}}
         };
 
+        if (data.contains("ese")) {
+            const auto & ese = data.at("ese");
+            auto & gauges = all_metrics_def["gauge"];
+            gauges.push_back({{"name", "ese_rss_bytes"}, {"help", "Process resident host RAM in bytes."}, {"value", ese.at("process").at("rss_bytes")}});
+            gauges.push_back({{"name", "ese_peak_rss_bytes"}, {"help", "Process peak host RSS (VmHWM) in bytes."}, {"value", ese.at("process").at("peak_rss_bytes")}});
+            gauges.push_back({{"name", "ese_vram_used_bytes"}, {"help", "Active GPU VRAM used in bytes."}, {"value", ese.at("process").at("vram_used_bytes")}});
+            gauges.push_back({{"name", "ese_pinned_host_bytes"}, {"help", "Pinned host RAM allocated by ESE in bytes."}, {"value", ese.at("process").at("pinned_host_bytes")}});
+            gauges.push_back({{"name", "ese_expert_l1_hit_ratio"}, {"help", "GPU VRAM L1 expert cache hit ratio."}, {"value", ese.at("experts").at("l1_hit_ratio")}});
+            gauges.push_back({{"name", "ese_expert_l2_hit_ratio"}, {"help", "Bounded Pinned RAM L2 expert cache hit ratio."}, {"value", ese.at("experts").at("l2_hit_ratio")}});
+            gauges.push_back({{"name", "ese_expert_l3_dio_bytes"}, {"help", "NVMe L3 io_uring O_DIRECT bytes streamed."}, {"value", ese.at("experts").at("l3_dio_bytes")}});
+            gauges.push_back({{"name", "ese_flash_kv_sparse_hit_ratio"}, {"help", "FlashKV sparse page cache hit ratio."}, {"value", ese.at("flash_kv").at("sparse_hit_ratio")}});
+            gauges.push_back({{"name", "ese_radix_shared_cells"}, {"help", "Live Radix CoW shared physical KV cells."}, {"value", ese.at("radix").at("shared_cells")}});
+            gauges.push_back({{"name", "ese_radix_saved_bytes"}, {"help", "KV memory bytes saved via live Radix CoW sharing."}, {"value", ese.at("radix").at("saved_bytes")}});
+            gauges.push_back({{"name", "ese_radix_cow_tokens_saved"}, {"help", "Cumulative prompt tokens skipped via Radix CoW."}, {"value", ese.at("radix").at("cow_tokens_saved")}});
+        }
+
         const std::string plan_json = ctx_server.resource_plan_json();
         if (!plan_json.empty()) {
             const json resource_plan = json::parse(plan_json);
@@ -1710,6 +1726,66 @@ int main(int argc, char ** argv) {
 
         res.set_content(prometheus.str(), "text/plain; version=0.0.4");
         res.status = 200; // HTTP OK
+    };
+
+    const auto handle_ese_telemetry = [&](const httplib::Request &, httplib::Response & res) {
+        server_task task;
+        task.id = ctx_server.queue_tasks.get_new_id();
+        task.id_multi  = -1;
+        task.id_target = -1;
+        task.type = SERVER_TASK_TYPE_METRICS;
+        task.metrics_memory = false;
+        task.data.push_back({{"reset_bucket", false}});
+
+        ctx_server.queue_results.add_waiting_task_id(task.id);
+        ctx_server.queue_tasks.post(std::move(task));
+
+        server_task_result result = ctx_server.queue_results.recv(task.id);
+        ctx_server.queue_results.remove_waiting_task_id(task.id);
+        if (result.error) {
+            res_err(res, result.data);
+            return;
+        }
+        const json & data = result.data;
+        const uint64_t n_pp = data.value("n_prompt_tokens_processed_total", uint64_t(0));
+        const uint64_t t_pp = data.value("t_prompt_processing_total", uint64_t(0));
+        const uint64_t n_tg = data.value("n_tokens_predicted_total", uint64_t(0));
+        const uint64_t t_tg = data.value("t_tokens_generation_total", uint64_t(0));
+        json payload = data.contains("ese") ? data.at("ese") : json::object();
+        payload["throughput"] = {
+            {"prompt_tps",       t_pp > 0 ? (1.e3 * double(n_pp) / double(t_pp)) : 0.0},
+            {"decode_tps",       t_tg > 0 ? (1.e3 * double(n_tg) / double(t_tg)) : 0.0},
+            {"prompt_tokens",    n_pp},
+            {"predicted_tokens", n_tg},
+        };
+        payload["counts"] = {
+            {"idle",       data.value("idle", 0)},
+            {"processing", data.value("processing", 0)},
+            {"deferred",   data.value("deferred", 0)},
+        };
+        json slot_summary = json::array();
+        if (data.contains("slots") && data.at("slots").is_array()) {
+            for (const auto & s : data.at("slots")) {
+                const uint64_t n_dec = s.contains("next_token") ? s.at("next_token").value("n_decoded", uint64_t(0)) : 0;
+                const double t_gen   = s.value("t_token_generation", 0.0);
+                const uint64_t d_tot = s.value("n_draft_total", uint64_t(0));
+                const uint64_t d_acc = s.value("n_draft_accepted", uint64_t(0));
+                slot_summary.push_back({
+                    {"id",                  s.value("id", 0)},
+                    {"state",               s.value("state", 0)},
+                    {"n_past",              s.value("n_past", 0)},
+                    {"n_prompt_tokens",     s.value("n_prompt_tokens", 0)},
+                    {"n_prompt_cached",     s.value("n_prompt_tokens_cache", 0)},
+                    {"radix_shared_tokens", s.value("radix_shared_tokens", 0)},
+                    {"n_decoded",           n_dec},
+                    {"tps",                 t_gen > 0.0 ? (1.e3 * double(n_dec) / t_gen) : 0.0},
+                    {"spec_accept_ratio",   d_tot > 0 ? (double(d_acc) / double(d_tot)) : 0.0},
+                });
+            }
+        }
+        payload["slots"] = std::move(slot_summary);
+        res.set_content(payload.dump(), "application/json; charset=utf-8");
+        res.status = 200;
     };
 
     const auto handle_memory = [&](const httplib::Request &, httplib::Response & res) {
@@ -3074,6 +3150,8 @@ int main(int argc, char ** argv) {
     svr->Get ("/props",               handle_props);
     svr->Get("/v1/props",             handle_props_simple);
     svr->Get("/v1/ese/resources",     handle_ese_resources);
+    svr->Get("/v1/ese/telemetry",     handle_ese_telemetry);
+    svr->Get("/ese/telemetry",        handle_ese_telemetry);
     svr->Post("/v1/ese/resources/rebalance", handle_ese_rebalance);
     svr->Get ("/v1/models",           handle_models);
     svr->Get ("/models",              handle_models);

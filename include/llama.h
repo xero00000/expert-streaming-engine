@@ -635,6 +635,15 @@ extern "C" {
         uint32_t flash_kv_top_k_pages;
         // Tokens per sparse KV page for Phase 5B (0 = default 32).
         uint32_t flash_kv_sparse_page_tokens;
+        // ESE v2.0.0: Bounded pinned RAM L2 budget in bytes for the 3-tier
+        // VRAM L1 -> Pinned RAM L2 -> io_uring O_DIRECT NVMe L3 expert hierarchy.
+        // -1 = auto (UVA when experts fit in RAM; bounded pinned L2 when over-RAM),
+        //  0 = disable L2 RAM cache, >0 = enforce strict N-byte bounded pinned L2.
+        int64_t expert_l2_ram_bytes;
+        // ESE v2.0.0 Pillar 3: Elastic Unified CUDA VMM Memory Fabric.
+        // Automatically arbitrates VRAM across Expert Cache <-> FlashKV <-> Prefill Scratch
+        // without manual --expert-vram-cache-mib / --flash-kv-stream sizing.
+        bool auto_vram;
     };
 
     enum llama_expert_hybrid_guard_status {
@@ -2223,6 +2232,57 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
             const char * fname_inp,
             const char * fname_out,
             const llama_model_quantize_params * params);
+
+    // ESE v2.0.0 unified live telemetry (3-tier experts, FlashKV, Radix CoW, Memory Diet)
+    struct llama_ese_telemetry {
+        uint64_t rss_bytes;
+        uint64_t peak_rss_bytes;
+        uint64_t vram_used_bytes;
+        uint64_t vram_total_bytes;
+        uint64_t pinned_host_bytes;
+
+        bool     expert_cache_active;
+        uint32_t expert_layers;
+        uint32_t expert_l1_slots;
+        uint64_t expert_l1_vram_bytes;
+        uint64_t expert_l1_hits;
+        uint64_t expert_l1_misses;
+        uint64_t expert_l2_capacity_bytes;
+        uint32_t expert_l2_slots;
+        uint64_t expert_l2_hits;
+        uint64_t expert_l2_misses;
+        uint64_t expert_l3_dio_bytes;
+        uint64_t expert_l3_dio_reads;
+        uint64_t expert_p2p_hits;
+        uint64_t expert_p2p_bytes;
+
+        bool     flash_kv_stream_active;
+        bool     flash_kv_sparse_active;
+        uint64_t flash_kv_host_bytes;
+        uint64_t flash_kv_vram_bytes;
+        uint64_t flash_kv_sparse_hits;
+        uint64_t flash_kv_sparse_misses;
+        uint64_t flash_kv_pages_selected;
+        uint64_t flash_kv_pages_possible;
+        uint64_t flash_kv_nvme_read_bytes;
+        uint64_t flash_kv_nvme_write_bytes;
+        uint64_t flash_kv_p2p_hits;
+        uint64_t flash_kv_p2p_bytes;
+        uint64_t flash_kv_p2p_vram_bytes;
+
+        bool     auto_vram_active;
+        uint64_t vmm_grow_count;
+        uint64_t vmm_shrink_count;
+        uint64_t vmm_reclaimed_bytes;
+
+        uint64_t kv_occupied_cells;
+        uint64_t kv_logical_refs;
+        uint64_t kv_shared_cells;
+        uint64_t kv_radix_saved_cells;
+        uint64_t kv_radix_saved_bytes;
+    };
+
+    LLAMA_API void llama_get_ese_telemetry(const struct llama_context * ctx, struct llama_ese_telemetry * out);
 
 #ifdef __cplusplus
 }

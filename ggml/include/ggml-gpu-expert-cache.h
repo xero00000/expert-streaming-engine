@@ -89,6 +89,11 @@ struct ggml_gpu_expert_stats {
     uint64_t p2p_bytes;
     uint64_t direct_io_reads;
     uint64_t direct_io_bytes;
+    uint64_t l2_ram_hits;
+    uint64_t l2_ram_hit_bytes;
+    uint64_t l2_ram_misses;
+    uint64_t l2_ram_capacity_bytes;
+    uint32_t l2_ram_slots_total;
     uint32_t n_layers;
     uint32_t policy;
 };
@@ -113,6 +118,19 @@ GGML_API GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_exp
         int n_layers,
         uint32_t policy,
         uint32_t min_hot_obs);
+
+// Extended constructor supporting an explicit Bounded Pinned RAM L2 budget (bytes):
+//   - l2_ram_budget_bytes <  0 : auto (full UVA pinning when model fits host RAM;
+//                                      auto bounded pinned L2 + io_uring O_DIRECT when over-RAM)
+//   - l2_ram_budget_bytes == 0 : disable L2 RAM tier (pure UVA or bounce-only)
+//   - l2_ram_budget_bytes >  0 : enforce bounded pinned L2 RAM tier capped to this many bytes
+//                                (activating io_uring O_DIRECT backing on Linux for low-RAM PCs)
+GGML_API GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache_create_v2(
+        const struct ggml_gpu_expert_layer_desc * layers,
+        int n_layers,
+        uint32_t policy,
+        uint32_t min_hot_obs,
+        int64_t l2_ram_budget_bytes);
 
 GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_destroy(
         struct ggml_cuda_gpu_expert_cache * cache);

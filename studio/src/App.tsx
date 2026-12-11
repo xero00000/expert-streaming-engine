@@ -7,6 +7,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronUp, CloudDownload, Download, Gauge, HardDrive, Heart, Library, MessageSquare, Play, Plus, RefreshCw, RotateCcw, Search, Send, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareTerminal, StopCircle, Trash2, User, X } from "lucide-react";
 import { TerminalPane } from "./components/TerminalPane";
+import { MissionControlPane } from "./components/MissionControlPane";
 import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
 import { privacySafeError } from "./privacy";
 import { checkPackageUpdate, manualUpdateInstructions } from "./update-policy";
@@ -34,6 +35,7 @@ const demoSnapshot: StudioSnapshot = {
 const nav: Array<{ id: View; label: string; icon: typeof Library }> = [
   { id: "models", label: "Models", icon: Library },
   { id: "chat", label: "Chat", icon: MessageSquare },
+  { id: "telemetry", label: "Mission Control", icon: Activity },
   { id: "hub", label: "Model hub", icon: CloudDownload },
   { id: "apps", label: "Apps", icon: AppWindow },
   { id: "sweeper", label: "Config sweeper", icon: Gauge },
@@ -110,7 +112,7 @@ const familyOrder = [
 ];
 
 function modelFamily(model: ModelProfile) {
-  if (model.architecture?.toLowerCase() === "qwen4exp") return "Qwen 3.8 · Flash Next";
+  if (["qwen4exp", "qwen4", "qwen4moe", "qwen4_moe", "qwen4air", "qwen4_air"].includes(model.architecture?.toLowerCase() ?? "")) return "Qwen 4";
   const name = model.name.toLowerCase();
   const compact = name.replace(/[^a-z0-9]+/g, "");
   if (compact.includes("agentworld")) return "AgentWorld";
@@ -170,7 +172,16 @@ function EmptyState({ title, detail }: { title: string; detail: string }) {
 }
 
 function App() {
-  const [view, setView] = useState<View>("models");
+  const urlParams = useMemo(() => new URLSearchParams(globalThis.location?.search ?? ""), []);
+  const initialView = ((): View => {
+    const requested = urlParams.get("view");
+    return requested === "telemetry" || requested === "chat" || requested === "models" || requested === "hub" || requested === "apps" || requested === "sweeper" || requested === "settings"
+      ? requested
+      : "models";
+  })();
+  const telemetryOverrideUrl = urlParams.get("telemetry") || undefined;
+  const telemetryModelLabel = urlParams.get("label") || undefined;
+  const [view, setView] = useState<View>(initialView);
   const [snapshot, setSnapshot] = useState<StudioSnapshot>(demoSnapshot);
   const [native, setNative] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -221,7 +232,7 @@ function App() {
   const [chatDraft, setChatDraft] = useState("");
   const [chatRunning, setChatRunning] = useState(false);
   const [chatRequestId, setChatRequestId] = useState<string>();
-  const [appVersion, setAppVersion] = useState("1.9.0");
+  const [appVersion, setAppVersion] = useState("2.0.0");
   const [pendingUpdate, setPendingUpdate] = useState<Update>();
   const [updateState, setUpdateState] = useState<UpdateState>("idle");
   const [updateDetail, setUpdateDetail] = useState("Check GitHub Releases for a signed ESE Studio and runtime update.");
@@ -661,7 +672,7 @@ function App() {
 
       <main className={`workspace ${terminalOpen ? "with-terminal" : ""}`} style={terminalOpen ? { gridTemplateRows: `auto minmax(100px, 1fr) ${clampTerminalHeight(terminalHeight)}px` } : undefined}>
         <header className="topbar">
-          <div><h1>{view === "models" ? "Models" : view === "chat" ? "Chat" : view === "hub" ? "Hugging Face models" : view === "apps" ? "Apps" : view === "sweeper" ? "Config sweeper" : "Settings"}</h1><p>{view === "models" ? "Discover, configure, and start local GGUF models." : view === "chat" ? "Talk directly to the active local model." : view === "hub" ? "Find GGUF models and choose a hardware-matched quantization." : view === "apps" ? "Launch terminal apps without leaving your workspace." : view === "sweeper" ? "Find the fastest stable configuration at your target context." : "Portable configuration and discovery."}</p></div>
+          <div><h1>{view === "models" ? "Models" : view === "chat" ? "Chat" : view === "telemetry" ? "Mission Control" : view === "hub" ? "Hugging Face models" : view === "apps" ? "Apps" : view === "sweeper" ? "Config sweeper" : "Settings"}</h1><p>{view === "models" ? "Discover, configure, and start local GGUF models." : view === "chat" ? "Talk directly to the active local model." : view === "telemetry" ? "Live 3-tier VRAM / Pinned-RAM / NVMe telemetry, Radix CoW prefix sharing, and multi-session monitor." : view === "hub" ? "Find GGUF models and choose a hardware-matched quantization." : view === "apps" ? "Launch terminal apps without leaving your workspace." : view === "sweeper" ? "Find the fastest stable configuration at your target context." : "Portable configuration and discovery."}</p></div>
           <div className="top-actions"><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh" title="Refresh"><RefreshCw size={16} className={loading ? "spin" : ""} /></button>{view === "models" && <button className="primary" onClick={() => setView("settings")}><Plus size={15} />Add model folder</button>}</div>
         </header>
 
@@ -676,6 +687,8 @@ function App() {
             </div>
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void sendChat(chatDraft); }}><textarea value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendChat(chatDraft); } }} placeholder={chatStatus.ready ? "Message your local model" : chatStatus.active ? "Waiting for the model to become ready" : "Start a model to enable chat"} aria-label="Chat message" rows={2} disabled={!chatStatus.ready || chatRunning} /><div><small>Enter to send · Shift+Enter for a new line</small>{chatRunning ? <button type="button" className="chat-stop" onClick={() => void stopChat()}><StopCircle size={15} />Stop</button> : <button type="submit" className="primary" disabled={!chatStatus.ready || !chatDraft.trim()}><Send size={15} />Send</button>}</div></form>
           </div>}
+
+          {view === "telemetry" && <MissionControlPane native={native} initialUrl={telemetryOverrideUrl} modelLabel={telemetryModelLabel || chatStatus.modelId} />}
 
           {view === "hub" && <div className="hub-layout">
             <section className="panel hub-search-panel">
@@ -763,11 +776,22 @@ function App() {
                 </div>
                 {flashKv.expertVramCacheMode === "custom" && <label className="field"><span>Expert VRAM cache cap (MiB)</span><input type="number" min="64" step="256" value={flashKv.expertVramCacheMib} onChange={(event) => setFlashKv((current) => ({ ...current, expertVramCacheMib: Math.max(64, Math.round(Number(event.target.value) || 64)) }))} aria-label="Expert VRAM cache cap in MiB" /></label>}
                 <div className="advanced-fields">
-                  <label className="field"><span>Live host RAM cap (MiB, NVMe spill)</span><input type="number" min="256" step="256" disabled={!flashKv.prefixDir.trim() || flashKv.streamMode === "off"} value={flashKv.hostBudgetMib ?? ""} onChange={(event) => setFlashKv((current) => ({ ...current, hostBudgetMib: event.target.value === "" ? null : Math.max(1, Math.round(Number(event.target.value) || 256)) }))} placeholder="Auto" aria-label="FlashKV live host RAM cap in MiB" /></label>
-                  <label className="field"><span>NVMe pool &amp; swap folder (optional)</span><input value={flashKv.prefixDir} onChange={(event) => setFlashKv((current) => ({ ...current, prefixDir: event.target.value }))} placeholder={snapshot.platform === "windows" ? "D:\\ese-flash-kv" : "/path/to/flash-kv-pool"} aria-label="FlashKV prefix cache folder" /></label>
+                  <label className="field"><span>Elastic Unified VMM (--auto-vram)</span><select value={flashKv.autoVram ? "on" : "off"} onChange={(event) => setFlashKv((current) => ({ ...current, autoVram: event.target.value === "on" }))} aria-label="Elastic Unified CUDA VMM Fabric"><option value="off">Off (manual or planner flags)</option><option value="on">On — auto-arbitrate Expert VRAM + FlashKV + Prefill</option></select></label>
+                  <label className="field"><span>3-Tier Expert L2 RAM cap (MiB, 16 GB PC)</span><input type="number" min="0" step="512" value={flashKv.expertL2RamMib ?? ""} onChange={(event) => setFlashKv((current) => ({ ...current, expertL2RamMib: event.target.value === "" ? null : Math.max(0, Math.round(Number(event.target.value) || 0)) }))} placeholder="Auto (0 = off, 6144 = 16 GB PC)" aria-label="3-Tier Expert L2 Pinned RAM cap in MiB" /></label>
                 </div>
                 <div className="advanced-fields">
+                  <label className="field"><span>Workspace SAM directory (optional)</span><input disabled={flashKv.specMode !== "sam"} value={flashKv.samWorkspaceDir} onChange={(event) => setFlashKv((current) => ({ ...current, samWorkspaceDir: event.target.value }))} placeholder={snapshot.platform === "windows" ? "C:\\src\\my-repo" : "/path/to/repo"} aria-label="Workspace SAM pre-warming directory" /></label>
+                  <label className="field"><span>Interleaved chunked prefill (tokens)</span><input type="number" min="32" step="64" value={flashKv.chunkedPrefillTokens ?? ""} onChange={(event) => setFlashKv((current) => ({ ...current, chunkedPrefillTokens: event.target.value === "" ? null : Math.max(32, Math.round(Number(event.target.value) || 256)) }))} placeholder="Auto (256 when -np > 1)" aria-label="Interleaved chunked prefill tokens" /></label>
+                </div>
+                <div className="advanced-fields">
+                  <label className="field"><span>Radix CoW prefix sharing (-np 2..8)</span><select value={flashKv.radixPrefixSharing ? "on" : "off"} onChange={(event) => setFlashKv((current) => ({ ...current, radixPrefixSharing: event.target.value === "on" }))} aria-label="Radix CoW prefix sharing"><option value="on">On — zero-copy shared KV + burst coalescing</option><option value="off">Off (--no-radix-prefix-sharing)</option></select></label>
+                  <label className="field"><span>Live host RAM cap (MiB, NVMe spill)</span><input type="number" min="256" step="256" disabled={!flashKv.prefixDir.trim() || flashKv.streamMode === "off"} value={flashKv.hostBudgetMib ?? ""} onChange={(event) => setFlashKv((current) => ({ ...current, hostBudgetMib: event.target.value === "" ? null : Math.max(1, Math.round(Number(event.target.value) || 256)) }))} placeholder="Auto" aria-label="FlashKV live host RAM cap in MiB" /></label>
+                </div>
+                <div className="advanced-fields">
+                  <label className="field"><span>NVMe pool &amp; swap folder (optional)</span><input value={flashKv.prefixDir} onChange={(event) => setFlashKv((current) => ({ ...current, prefixDir: event.target.value }))} placeholder={snapshot.platform === "windows" ? "D:\\ese-flash-kv" : "/path/to/flash-kv-pool"} aria-label="FlashKV prefix cache folder" /></label>
                   <label className="field"><span>Warm RAM pool (MiB)</span><input type="number" min="0" step="256" disabled={!flashKv.prefixDir.trim()} value={flashKv.ramMib ?? ""} onChange={(event) => setFlashKv((current) => ({ ...current, ramMib: event.target.value === "" ? null : Math.max(0, Math.round(Number(event.target.value) || 0)) }))} placeholder="2048" aria-label="FlashKV warm RAM pool in MiB" /></label>
+                </div>
+                <div className="advanced-fields">
                   <label className="field"><span>NVMe disk pool (MiB)</span><input type="number" min="256" step="1024" disabled={!flashKv.prefixDir.trim()} value={flashKv.diskMib ?? ""} onChange={(event) => setFlashKv((current) => ({ ...current, diskMib: event.target.value === "" ? null : Math.max(1, Math.round(Number(event.target.value) || 256)) }))} placeholder="16384" aria-label="FlashKV NVMe disk pool in MiB" /></label>
                 </div>
                 <div className="config-path"><small>Launcher flags</small><code>{buildFlashKvArgs(flashKv).join(" ") || "auto (streams automatically only if estimated KV exceeds VRAM headroom)"}</code></div>

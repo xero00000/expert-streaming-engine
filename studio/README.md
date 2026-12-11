@@ -13,7 +13,8 @@ This foundation includes:
 - user-configurable CLI app profiles with persistent embedded PTY terminals;
 - configurable 1/2/4-session concurrent serving for both dense and GPU-cached MoE + FlashKV models, with total
   context divided visibly across independent local clients;
-- FlashKV Phase 6C settings including `TurboKV` (`turbo4_0` / `turbo3_tcq`) KV precision and zero-VRAM `SAM` self-speculative drafting;
+- a live **Mission Control Telemetry HUD** polling `/v1/ese/telemetry` with real-time 3-tier L1/L2/L3 expert gauges, Radix CoW zero-copy KV savings, `-np` slot activity, and a `16 GB PC FIT` Peak Host RSS badge;
+- FlashKV Phase 6C & `v2.0.0` controls including `--auto-vram` Elastic VMM, `--expert-l2-ram-mib` 3-tier RAM cap, `--radix-prefix-sharing`, `--chunked-prefill-tokens`, `TurboKV` (`turbo4_0` / `turbo3_tcq`) KV precision, and Workspace-Prewarmed `SAM` (`--spec-sam-corpus`);
 - Quick, Standard, and Exhaustive measured sweeps (including `turbo4_0` KV and `SAM` speculation) with a safe 90% context promotion default;
 - an advanced concurrency objective that verifies simultaneous slot occupancy
   and ranks aggregate throughput before saving a session count;
@@ -29,10 +30,10 @@ Sweep previews only describe the search matrix and never count as evidence. A ve
 
 Concurrent 1/2/4-session serving supports both dense resident plans and GPU-resident MoE + FlashKV plans (`-np 2..4`, verified for multi-sequence output parity). Disk-deferred `stream` plans continue to use one session safely.
 
-Qwen4Exp models are discovered with an **Experimental** badge and
-**Validation gated** availability. Normal builds disable their text inference,
-and Studio prevents launching them. Their vision and MTP capabilities are
-unsupported.
+Qwen 4 family models (`qwen4exp`, `qwen4`, `qwen4moe`, and Day-1 `qwen4air`) are
+first-class supported architectures in ESE Studio 2.0 (labeled **Qwen 4**), with
+direct launch support for text inference, TurboKV, FlashKV Sparse, and `SAM` /
+`MTP` speculative decoding.
 
 Before a measured sweep starts, Studio stops its managed model and checks for
 unmanaged `llama-server` instances and external CUDA processes using at least
@@ -59,7 +60,7 @@ are recognized rather than overwritten. Use `HF_TOKEN` or
 
 The AppImage, DEB and RPM packages contain both Studio and ESE, with separate
 CPU and CUDA variants. New users can follow the [first conversation guide](../docs/START_HERE.md).
-The v1.9.0 candidate AppImage signatures and local installation/recovery checks
+The v2.0.0 candidate AppImage signatures and local installation/recovery checks
 were verified before publication. AppImage and Windows NSIS packages use signed
 automatic updates; DEB/RPM use their package manager. See the
 [installation guide](../docs/install.md) for exact filenames and verification limits.

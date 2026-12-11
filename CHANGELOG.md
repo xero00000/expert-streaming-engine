@@ -6,6 +6,42 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-11
+
+### Added
+
+- **True 3-Tier Expert Hierarchy (`VRAM L1 -> Bounded Pinned RAM L2 -> io_uring O_DIRECT NVMe L3`) & 16 GB RAM PC Low-Memory Diet**
+  (`common/common.cpp`, `src/llama.cpp`, `ggml/include/ggml-gpu-expert-cache.h`, `ggml/src/ggml-cuda/expert-cache-gpu.{cuh,cu}`, `include/llama.h`, `examples/server/server.cpp`):
+  - Adds `--expert-l2-ram-mib N` (`-1` auto, `0` off, `>0` strict MiB cap), automatically enabling `--defer-experts`, `--defer-ple`, async Engram streaming, zero `CUDA_Host` buffer duplication, and direct `O_DIRECT` L3 storage reads.
+  - Adds unified `llama_get_ese_telemetry()`, CLI `ESE Memory Diet` exit summary, live HTTP `GET /v1/ese/telemetry`, and Prometheus `/metrics` gauges (`Peak Host RSS / VmHWM`, pinned RAM, GPU VRAM, L1/L2/L3 hit rates, FlashKV, and Radix CoW savings).
+  - Runs `56 GiB Qwen4-35B Q8_0` on a single 10 GB RTX 3080 in **`3.15 GiB` Peak Host RSS** (`17.8×` smaller than file, L2 off) or **`10.21 GiB`** (`6 GiB` L2, `30.1%` hit, `-30.1%` disk reads); auto 3-tier hits **`65.2%` L2 (`36.22 GiB` saved, `2.88×` less disk I/O, `+26.4%` cold SATA TG)**.
+  - Runs `25.5 GiB Qwen4-35B` @ 120K `turbo3_tcq` in **`7.87 GiB` (`4 GiB` L2, `93.3%` L1 / `88.2%` L2, `471.67 PP / 36.33 TG`)**, **`9.86 GiB` (`6 GiB` L2, `96.3%` L2, `3.4×` less NVMe I/O, `824.65 PP / 39.50 TG`)**, or **`14.55–15.07 GiB` (`968.49 PP / 93.92 TG`, `68.05 tok/s` over 1.1K stream)**, all **100% NIAH PASS**; `Gemma-4-26B` @ 60K `turbo3_tcq` fits in **`11.14 GiB` (`8 GiB` L2, `97.5%` L2, `100%` KV)** or **`15.98 GiB` (`957.92 PP / 51.16 TG`, `+72.0%` vs `f16`)**.
+- **Live Zero-Copy Radix CoW Prefix Sharing & Interleaved Chunked Prefill (`llama-server -np 2..4`)**
+  (`examples/server/server-context.{h,cpp}`, `src/llama.cpp`):
+  - Adds `--[no-]radix-prefix-sharing` with simultaneous cold-burst Leader Coalescing, zero-copy `llama_kv_cache_seq_cp` CoW attach (`0.02–0.08 ms`), and automatic FlashKV GPU-sparse cache invalidation on CoW attach, plus `--chunked-prefill-tokens N` to interleave live decode tokens between prefill chunks.
+  - On `Gemma-4-26B` (`-np 4`, single 10 GB RTX 3080): cuts an 8K simultaneous cold burst **`3.74×`** (`35.94 s -> 9.62 s`), lowers avg TTFT **`2.47×`** (`18,517 -> 7,498 ms`), cuts KV memory **`3.86×`** (`32,457 -> 8,403` cells, `1,453.5 MiB` saved zero-copy, `23,880` prefill tokens skipped), and reduces worst-case decode freeze under an 8K unshared prefill bomb **`4.34×`** (`2,594.0 -> 598.3 ms` max ITL; `1.94×` faster median ITL).
+- **Elastic Unified CUDA VMM Fabric (`--auto-vram`) & Cross-GPU P2P FlashKV**
+  (`src/llama.cpp`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`, `ggml/src/ggml-cuda/flash-kv-sparse.cu`):
+  - Single-flag `--auto-vram` auto-sizes GPU expert caches, auto-enables `--swa-compress` on single-sequence SWA models, activates FlashKV Live/Sparse on overflow, pools Cross-GPU P2P FlashKV VRAM, and grows/shrinks slabs live via CUDA VMM (`0` PCIe bytes).
+  - Delivers **`128.49 tok/s` (`4.84×` vs Stock `-cmoe` `26.53`, `13.25 GiB` RSS, `+402 MiB` VMM grow)** on single-GPU `Gemma-4-26B` 4K, **`651.68 PP / 65.36 TG` (`13.88 GiB` RSS, `+270 MiB` VMM grow)** on single-GPU `Qwen4-35B` 60K, and **`984.34 PP / 108.75 TG` (`14.17 GiB` RSS, `98.9%` L1, `100%` KV, `+734 MiB` VMM grow)** on multi-GPU `Gemma-4-26B` 60K.
+- **TurboKV 2.0 (`turbo3_tcq` 1M Context Proof)**
+  (`src/llama.cpp`, `ggml/src/ggml-cuda/turbo-kv.cu`):
+  - Scales `turbo3_tcq` (`4.92×` KV compression) to **1M context (`1,044,368` tokens)** on a single 10 GB RTX 3080 at **`719.74 PP / 53.65 TG` (`+11.4%` vs `v1.9.0` `q4_0` `48.18`)** in **`4,160 MiB` (`4.06 GiB`) KV**, `8.31 GiB` VRAM, `19.39 GiB` Peak RSS, **100% NIAH PASS**, while disallowing unsafe in-place RoPE shifts (`get_can_shift()`) on TurboKV types and restoring prefill caches cleanly before `need_reserve`.
+- **Universal Speculative Decoding 2.0 (`DFlash2`, `Qwen4-35B SAM -> MTP`, Workspace-Prewarmed Shared `SAM`)**
+  (`common/speculative.{h,cpp}`, `examples/server/server-context.cpp`):
+  - Adds `DFlash` v1/v2 support (**`2.00×`** on `Qwen3.8-27B` `28.42 -> 56.83 tok/s`; **`1.90×`** on `OrcaCyber-Nano` `30.72 -> 58.27 tok/s`, `100%` exact parity; `1.57×` on novel prose), `Qwen4-35B` single-GPU `per-step SAM -> MTP` (**`+19.8%`** prose `125.04 -> 149.85 tok/s`; code `112.82 -> 131.57 tok/s`), and **Workspace-Prewarmed Shared `SAM` (`--spec-sam-corpus`)** indexed once (`167` files, `1.04M` tok in `798 ms`) and shared across `-np 4` (`Qwen4-35B` **`+68%` per-slot `36.2 -> 61.4 tok/s`**, `Gemma-4-26B` up to **`85.1 tok/s` per-slot**, `98.6%` accept).
+- **ESE Studio 2.0 Mission Control HUD, Day-1 `Qwen4-Air` Readiness & 1× Real-Time Launch Videos**
+  (`src/llama-arch.cpp`, `src/llama-hparams.cpp`, `studio/src/MissionControlPane.tsx`, `studio/src/App.tsx`, `studio/src-tauri/src/lib.rs`, `docs/media/*.mp4`, `docs/images/ese-studio-mission-control.jpg`):
+  - Ships ESE Studio 2.0 Mission Control HUD polling `/v1/ese/telemetry` (3-tier L1/L2/L3 gauges, Radix CoW & `-np` slot monitor, `16 GB PC FIT` Peak RSS badge, and Settings controls).
+  - Adds Day-1 `Qwen4-Air` support (`qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4air`, `qwen4_air` architecture aliases + dynamic QSA `compress_ratios`) and un-gates the entire Qwen 4 family in ESE Studio (`"Qwen 4"`, `launchable: true`).
+  - Ships three 1× real-time `< 5 MB` H.264 launch demo videos in `docs/media/`.
+
+### Fixed
+
+- Fixed duplicate `Access-Control-Allow-Origin` response header on `/v1/ese/telemetry` that caused browser CORS rejections when Studio polled a live `llama-server`.
+- Fixed `kv_radix_saved_bytes` telemetry accounting for 1D KV tensors (`ne[1] == 1`) by dividing by `kv.row_count[il]` / `kv.size`.
+- Added safety stream join for forked GPU expert gather streams before `cudaStreamEndCapture` in `ggml/src/ggml-cuda.cu`.
+
 ## [1.9.0] - 2026-12-11
 
 ### Added

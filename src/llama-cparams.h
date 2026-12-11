@@ -83,6 +83,8 @@ struct llama_cparams {
     std::string flash_kv_swap_dir;
     uint32_t flash_kv_top_k_pages = 0;
     uint32_t flash_kv_sparse_page_tokens = 16;
+    int64_t  expert_l2_ram_bytes = -1;
+    bool     auto_vram = false;
 
     enum ggml_type reduce_type;
     enum ggml_type graph_attn_precision;

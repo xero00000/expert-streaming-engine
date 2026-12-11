@@ -505,6 +505,10 @@ struct gpt_params {
     int32_t qwen4exp_ple_queue_depth = 32;
     int64_t expert_vram_cache_mib = 0; // explicit per-device capacity; 0 disables
     int64_t expert_vram_reserve_mib = 0;
+    int64_t expert_l2_ram_mib = -1; // -1 = auto, 0 = disable L2 RAM tier, >0 = strict bounded pinned L2 MiB
+    bool    auto_vram = false;      // Elastic Unified CUDA VMM Fabric (auto Expert Cache + FlashKV arbitration)
+    bool    radix_prefix_sharing = true; // zero-copy CoW shared KV prefix across -np slots
+    int32_t chunked_prefill_tokens = 0;  // 0 = auto (256 when -np>1 & decoding), -1 = off, >0 = explicit chunk tokens
     int64_t expert_prefill_staging_mib = -1; // -1 = native-policy auto, 0 disables, otherwise two-lane total
     int64_t transient_vram_budget_mib = 0; // shared transient-module capacity; 0 disables
     int64_t transient_vram_reserve_mib = 0;

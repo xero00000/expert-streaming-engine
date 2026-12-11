@@ -11,15 +11,20 @@ For maximum long-context and single-GPU MoE performance, you can also invoke `ll
 
 ---
 
-## 1. GPU-Resident Zero-Sync MoE Expert Streaming (Recommended for MoE on 8–16 GB GPUs)
+## 1. Elastic Unified CUDA VMM (`--auto-vram`) & True 3-Tier Expert Streaming (Recommended for 8–16 GB GPUs & 16 GB PCs)
 
-When an MoE model's dense layers fit in VRAM but its routed experts exceed VRAM (for example a 26B–35B MoE on an 8–10 GB GPU, or a 70B–120B MoE on 16–24 GB), enable the GPU-resident expert cache with `-cmoe` (or `-ot exps=CPU`) plus `--expert-vram-cache-mib`:
+For zero-tuning single-GPU or multi-GPU MoE serving, pass **`--auto-vram`** alongside `-ngl 999 -cmoe -fa on` — ESE automatically probes available VRAM, sizes per-layer expert caches, enables `--swa-compress` on sliding-window models, engages FlashKV Live/Sparse on overflow, and grows/shrinks VRAM slabs live via CUDA VMM (`0` PCIe bytes). On **16 GB RAM PCs**, add **`--expert-l2-ram-mib N`** (e.g. `4096` or `6144`) to enforce a strict L2 pinned-RAM cap backed by `io_uring O_DIRECT` NVMe L3 with zero `CUDA_Host` duplication:
 
 ```bash
-llama-cli -m moe-model.gguf \
-  -ngl 999 -cmoe -fa on \
-  --expert-vram-cache-mib 8192 \
-  -c 4096 -b 512 -ub 512 -t 16
+# Zero-tuning Elastic VMM (--auto-vram): 4.84x vs Stock on single 10 GB RTX 3080 (Gemma-4-26B)
+llama-server -m gemma-4-26B-A4B.gguf \
+  -ngl 999 -cmoe -fa on --auto-vram -c 65536
+
+# 16 GB RAM PC 3-Tier Diet (L1 VRAM + 6 GiB L2 Pinned RAM + O_DIRECT NVMe L3, 9.86 GiB Peak RSS)
+llama-cli -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe -fa on --expert-vram-cache-mib 6144 --expert-l2-ram-mib 6144 \
+  --flash-kv-stream --flash-kv-sparse -ctk turbo3_tcq -ctv turbo3_tcq \
+  -c 131072 -b 512 -ub 512 -t 16
 ```
 
 Key behaviors:
@@ -75,6 +80,11 @@ llama-cli -m gemma-4-26B-A4B.gguf \
 
 | Flag | Purpose |
 | --- | --- |
+| `--auto-vram` | Elastic Unified CUDA VMM: auto-sizes GPU expert caches, auto-enables `--swa-compress`, engages FlashKV on overflow, and dynamically grows/shrinks slabs (`0` PCIe) |
+| `--expert-l2-ram-mib N` | True 3-tier L2 bounded pinned RAM cap in MiB (`-1` auto, `0` off, `>0` strict cap enabling `--defer-experts`, `--defer-ple`, async Engram & `O_DIRECT` L3) |
+| `--[no-]radix-prefix-sharing` | Live zero-copy Radix CoW KV prefix sharing with simultaneous cold-burst Leader Coalescing (`llama-server -np 2..4`) |
+| `--chunked-prefill-tokens N` | Interleave live decode tokens between prompt chunks of `N` tokens to prevent prefill head-of-line freezes (`llama-server -np 2..4`) |
+| `--spec-sam-corpus PATH` | Pre-index a workspace directory once per server into a shared lock-free `SAM` automaton across `-np 1..4` slots |
 | `--flash-kv-stream` | Stream all eligible full-attention KV layers via CUDA ping-pong staging (shorthand for `--flash-kv-vram-mib 1`) |
 | `--flash-kv-vram-mib N` | Explicit live KV VRAM budget in MiB (`0` = disabled, `1` = stream all eligible layers) |
 | `--flash-kv-sparse` | Enable Phase 6C GPU-resident sparse KV page cache + short-context identity pool (default Top-128 pages = 2,048 active tokens/layer) |

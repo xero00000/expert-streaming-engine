@@ -10,8 +10,13 @@ export interface FlashKvSettings {
   sparseTopKPages: number | null;
   kvType: KvCacheType;
   specMode: SelfSpecMode;
+  samWorkspaceDir: string;
+  autoVram: boolean;
   expertVramCacheMode: ExpertVramCacheMode;
   expertVramCacheMib: number;
+  expertL2RamMib: number | null;
+  radixPrefixSharing: boolean;
+  chunkedPrefillTokens: number | null;
   prefixDir: string;
   ramMib: number | null;
   diskMib: number | null;
@@ -26,8 +31,13 @@ export const DEFAULT_FLASH_KV_SETTINGS: FlashKvSettings = {
   sparseTopKPages: null,
   kvType: "auto",
   specMode: "off",
+  samWorkspaceDir: "",
+  autoVram: false,
   expertVramCacheMode: "auto",
   expertVramCacheMib: 4096,
+  expertL2RamMib: null,
+  radixPrefixSharing: true,
+  chunkedPrefillTokens: null,
   prefixDir: "",
   ramMib: 2048,
   diskMib: 16384,
@@ -86,8 +96,13 @@ export function sanitizeFlashKvSettings(raw: Partial<FlashKvSettings> | null | u
     sparseTopKPages: raw.sparseTopKPages === undefined ? DEFAULT_FLASH_KV_SETTINGS.sparseTopKPages : normalizeOptionalInt(raw.sparseTopKPages, 4),
     kvType: normalizeKvCacheType(raw.kvType),
     specMode: normalizeSelfSpecMode(raw.specMode),
+    samWorkspaceDir: typeof raw.samWorkspaceDir === "string" ? raw.samWorkspaceDir.trim() : "",
+    autoVram: typeof raw.autoVram === "boolean" ? raw.autoVram : DEFAULT_FLASH_KV_SETTINGS.autoVram,
     expertVramCacheMode: normalizeExpertCacheMode(raw.expertVramCacheMode),
     expertVramCacheMib: normalizePositiveInt(raw.expertVramCacheMib, DEFAULT_FLASH_KV_SETTINGS.expertVramCacheMib, 64),
+    expertL2RamMib: raw.expertL2RamMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.expertL2RamMib : normalizeOptionalInt(raw.expertL2RamMib, 0),
+    radixPrefixSharing: typeof raw.radixPrefixSharing === "boolean" ? raw.radixPrefixSharing : DEFAULT_FLASH_KV_SETTINGS.radixPrefixSharing,
+    chunkedPrefillTokens: raw.chunkedPrefillTokens === undefined ? DEFAULT_FLASH_KV_SETTINGS.chunkedPrefillTokens : normalizeOptionalInt(raw.chunkedPrefillTokens, 32),
     prefixDir: typeof raw.prefixDir === "string" ? raw.prefixDir.trim() : "",
     ramMib: raw.ramMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.ramMib : normalizeOptionalInt(raw.ramMib, 0),
     diskMib: raw.diskMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.diskMib : normalizeOptionalInt(raw.diskMib, 1),
@@ -125,13 +140,32 @@ export function buildFlashKvArgs(settings: FlashKvSettings): string[] {
   }
 
   if (clean.specMode === "sam") {
-    args.push("--spec-type", "sam:n_max=6,n_min=2");
+    const samSpec = clean.samWorkspaceDir
+      ? `sam:n_max=6,n_min=2,workspace=${clean.samWorkspaceDir}`
+      : "sam:n_max=6,n_min=2";
+    args.push("--spec-type", samSpec);
+  }
+
+  if (clean.autoVram) {
+    args.push("--auto-vram");
   }
 
   if (clean.expertVramCacheMode === "custom") {
     args.push("--expert-vram-cache", `${clean.expertVramCacheMib}MiB`);
   } else if (clean.expertVramCacheMode === "off") {
     args.push("--expert-vram-cache", "0");
+  }
+
+  if (clean.expertL2RamMib !== null) {
+    args.push("--expert-l2-ram-mib", String(clean.expertL2RamMib));
+  }
+
+  if (!clean.radixPrefixSharing) {
+    args.push("--no-radix-prefix-sharing");
+  }
+
+  if (clean.chunkedPrefillTokens !== null) {
+    args.push("--chunked-prefill-tokens", String(clean.chunkedPrefillTokens));
   }
 
   if (clean.prefixDir) {
@@ -167,12 +201,24 @@ export function summarizeFlashKv(settings: FlashKvSettings): string {
     parts.push(`Sparse Top-${clean.sparseTopKPages}`);
   }
   if (clean.specMode === "sam") {
-    parts.push("SAM Spec");
+    parts.push(clean.samWorkspaceDir ? "Workspace SAM" : "SAM Spec");
+  }
+  if (clean.autoVram) {
+    parts.push("Auto-VRAM VMM");
   }
   if (clean.expertVramCacheMode === "custom") {
     parts.push(`Expert VRAM ${clean.expertVramCacheMib} MiB`);
   } else if (clean.expertVramCacheMode === "off") {
     parts.push("Expert VRAM off");
+  }
+  if (clean.expertL2RamMib !== null) {
+    parts.push(`L2 RAM ${clean.expertL2RamMib} MiB`);
+  }
+  if (!clean.radixPrefixSharing) {
+    parts.push("Radix CoW off");
+  }
+  if (clean.chunkedPrefillTokens !== null) {
+    parts.push(`Chunked PP ${clean.chunkedPrefillTokens}`);
   }
   if (clean.prefixDir) {
     if (clean.hostBudgetMib !== null && clean.streamMode !== "off") {

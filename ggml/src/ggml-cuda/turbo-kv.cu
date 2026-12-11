@@ -234,19 +234,22 @@ template<> __device__ __forceinline__ size_t turbo_block_bytes<11>() { return GG
 template<> __device__ __forceinline__ size_t turbo_block_bytes<12>() { return GGML_TURBO2_TCQ_BLOCK_BYTES; }
 template<> __device__ __forceinline__ size_t turbo_block_bytes<13>() { return GGML_TURBO3_TCQ_BLOCK_BYTES; }
 
-// Unpack 4 consecutive rotated elements [lane*4 .. lane*4+3] from a 128-element Turbo block
-// using shared-memory codebook `s_cb` (zero __constant__ cache serialization!).
+// Unpack 4 consecutive rotated elements [lane*4 .. lane*4+3] from a 128-element Turbo block.
+// - Fixed-rate Turbo2/3/4 use warp register shuffle (__shfl_sync) for zero shared-memory bank conflicts.
+// - TCQ formats (11/12/13) pack all 4 overlapping sliding-window states into 1 minimal 2- or 3-byte read
+//   (instead of 8 unaligned byte loads) and look up the shared-memory codebook `s_cb`.
 template<int format>
-static __device__ __forceinline__ void turbo_unpack_4_cb(const void * block, int lane, const float * __restrict__ s_cb, float out[4]) {
+static __device__ __forceinline__ void turbo_unpack_4_cb_fast(
+        const void * block, int lane, float cb_reg, const float * __restrict__ s_cb, float out[4]) {
     const float sc = turbo_scale<format>(block);
     if constexpr (format == 4) {
         const auto * b = static_cast<const ggml_turbo4_block *>(block);
         const uint8_t p0 = b->qs[lane * 2 + 0];
         const uint8_t p1 = b->qs[lane * 2 + 1];
-        out[0] = s_cb[p0 & 0x0f] * sc;
-        out[1] = s_cb[p0 >> 4]   * sc;
-        out[2] = s_cb[p1 & 0x0f] * sc;
-        out[3] = s_cb[p1 >> 4]   * sc;
+        out[0] = __shfl_sync(0xffffffffu, cb_reg, p0 & 0x0f) * sc;
+        out[1] = __shfl_sync(0xffffffffu, cb_reg, p0 >> 4)   * sc;
+        out[2] = __shfl_sync(0xffffffffu, cb_reg, p1 & 0x0f) * sc;
+        out[3] = __shfl_sync(0xffffffffu, cb_reg, p1 >> 4)   * sc;
     } else if constexpr (format == 8) {
         const auto * b = static_cast<const ggml_turbo8_block *>(block);
         const uint8_t * q = b->qs + lane * 4;
@@ -258,27 +261,58 @@ static __device__ __forceinline__ void turbo_unpack_4_cb(const void * block, int
         const auto * b = static_cast<const ggml_turbo2_block *>(block);
         const auto & sub = b->subblocks[lane >> 3];
         const uint8_t p = sub.qs[lane & 7];
-        out[0] = s_cb[(p >> 0) & 3] * sc;
-        out[1] = s_cb[(p >> 2) & 3] * sc;
-        out[2] = s_cb[(p >> 4) & 3] * sc;
-        out[3] = s_cb[(p >> 6) & 3] * sc;
+        out[0] = __shfl_sync(0xffffffffu, cb_reg, (p >> 0) & 3) * sc;
+        out[1] = __shfl_sync(0xffffffffu, cb_reg, (p >> 2) & 3) * sc;
+        out[2] = __shfl_sync(0xffffffffu, cb_reg, (p >> 4) & 3) * sc;
+        out[3] = __shfl_sync(0xffffffffu, cb_reg, (p >> 6) & 3) * sc;
     } else if constexpr (format == 3) {
         const auto * b = static_cast<const ggml_turbo3_block *>(block);
         const auto & sub = b->subblocks[lane >> 3];
         const int local4 = lane & 7;
         const uint8_t lo = sub.qs[local4];
         const uint8_t hi = (sub.high[local4 >> 1] >> ((local4 & 1) * 4)) & 0x0f;
-        out[0] = s_cb[((lo >> 0) & 3) | (((hi >> 0) & 1) << 2)] * sc;
-        out[1] = s_cb[((lo >> 2) & 3) | (((hi >> 1) & 1) << 2)] * sc;
-        out[2] = s_cb[((lo >> 4) & 3) | (((hi >> 2) & 1) << 2)] * sc;
-        out[3] = s_cb[((lo >> 6) & 3) | (((hi >> 3) & 1) << 2)] * sc;
+        out[0] = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 0) & 3) | (((hi >> 0) & 1) << 2)) * sc;
+        out[1] = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 2) & 3) | (((hi >> 1) & 1) << 2)) * sc;
+        out[2] = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 4) & 3) | (((hi >> 2) & 1) << 2)) * sc;
+        out[3] = __shfl_sync(0xffffffffu, cb_reg, ((lo >> 6) & 3) | (((hi >> 3) & 1) << 2)) * sc;
+    } else if constexpr (format == 13) {
+        // K=3, L=9: 4 consecutive states span 18 bits starting at bit (lane * 12), shift in {0, 4} -> 3 bytes.
+        const uint8_t * qs = static_cast<const ggml_turbo3_tcq_block *>(block)->qs;
+        const int b0 = (lane * 12) >> 3;
+        const int sh = (lane * 12) & 7;
+        const uint32_t w = (uint32_t(qs[b0]) | (uint32_t(qs[b0 + 1]) << 8) | (uint32_t(qs[b0 + 2]) << 16)) >> sh;
+        out[0] = s_cb[(w     ) & 0x1ffu] * sc;
+        out[1] = s_cb[(w >> 3) & 0x1ffu] * sc;
+        out[2] = s_cb[(w >> 6) & 0x1ffu] * sc;
+        out[3] = s_cb[(w >> 9) & 0x1ffu] * sc;
+    } else if constexpr (format == 12) {
+        // K=2, L=8: 4 consecutive states span 14 bits starting at byte `lane`, shift=0 -> 2 bytes.
+        const uint8_t * qs = static_cast<const ggml_turbo2_tcq_block *>(block)->qs;
+        const uint32_t w = uint32_t(qs[lane]) | (uint32_t(qs[lane + 1]) << 8);
+        out[0] = s_cb[(w     ) & 0xffu] * sc;
+        out[1] = s_cb[(w >> 2) & 0xffu] * sc;
+        out[2] = s_cb[(w >> 4) & 0xffu] * sc;
+        out[3] = s_cb[(w >> 6) & 0xffu] * sc;
     } else {
-        const int e0 = lane * 4;
-        out[0] = s_cb[turbo_index<format>(block, e0 + 0)] * sc;
-        out[1] = s_cb[turbo_index<format>(block, e0 + 1)] * sc;
-        out[2] = s_cb[turbo_index<format>(block, e0 + 2)] * sc;
-        out[3] = s_cb[turbo_index<format>(block, e0 + 3)] * sc;
+        // format == 11 (K=1, L=8): 4 consecutive states span 11 bits at bit (lane * 4), shift in {0, 4} -> 2 bytes.
+        const uint8_t * qs = static_cast<const ggml_turbo1_tcq_block *>(block)->qs;
+        const int b0 = lane >> 1;
+        const int sh = (lane & 1) << 2;
+        const uint32_t w = (uint32_t(qs[b0]) | (uint32_t(qs[b0 + 1]) << 8)) >> sh;
+        out[0] = s_cb[(w     ) & 0xffu] * sc;
+        out[1] = s_cb[(w >> 1) & 0xffu] * sc;
+        out[2] = s_cb[(w >> 2) & 0xffu] * sc;
+        out[3] = s_cb[(w >> 3) & 0xffu] * sc;
     }
+}
+
+template<int format>
+static __device__ __forceinline__ void turbo_unpack_4_cb(const void * block, int lane, const float * __restrict__ s_cb, float out[4]) {
+    float cb_reg = 0.0f;
+    if constexpr (format == 2 || format == 3 || format == 4) {
+        cb_reg = s_cb[lane & (turbo_codebook_size<format>() - 1)];
+    }
+    turbo_unpack_4_cb_fast<format>(block, lane, cb_reg, s_cb, out);
 }
 
 static __device__ __forceinline__ void turbo_unpack_4_rt_cb(int format, const void * block, int lane, const float * __restrict__ s_cb, float out[4]) {
@@ -591,8 +625,14 @@ static __global__ void k_turbo_set_rows(
     }
 }
 
+// High-throughput low_states-thread TCQ quantizer:
+//   - Launches ONLY `low_states = 1 << (L - K)` threads (64 for Turbo2/3 TCQ, 128 for Turbo1 TCQ),
+//     eliminating 8x redundant Viterbi min-reductions and reducing barrier synchronization from 16 warps to 2 warps.
+//   - Parallel final argmin (exact deterministic tie-break), parallel byte-per-thread bitstream packing,
+//     and parallel reconstructed norm computation (zero serial 512/384/128 loops on thread 0!).
 template<int format, int K, int L, typename Block, typename index_t>
-static __global__ void k_turbo_tcq_set_rows(
+static __global__ void __launch_bounds__(1 << (L - K))
+k_turbo_tcq_set_rows(
         const float * __restrict__ src0,
         const index_t * __restrict__ src1,
         void * __restrict__ dst,
@@ -603,12 +643,14 @@ static __global__ void k_turbo_tcq_set_rows(
         int64_t nb1, int64_t nb2, int64_t nb3,
         char ** cdst_indirect,
         int graph_cpynode_index) {
-    constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
-    constexpr int states = 1 << L;
+    constexpr int qk         = GGML_TURBO_KV_BLOCK_ELEMENTS;
+    constexpr int states     = 1 << L;
     constexpr int low_states = 1 << (L - K);
-    constexpr int outputs = 1 << K;
-    constexpr int low_mask = low_states - 1;
-    const int64_t block_index = blockIdx.x;
+    constexpr int outputs    = 1 << K;
+    constexpr int low_mask   = low_states - 1;
+    constexpr int n_warps    = low_states / 32;
+
+    const int64_t block_index  = blockIdx.x;
     const int64_t total_blocks = ne00 * ne01 * ne02 * ne03 / qk;
     if (block_index >= total_blocks) return;
 
@@ -630,99 +672,177 @@ static __global__ void k_turbo_tcq_set_rows(
     auto * dst_block = reinterpret_cast<Block *>(
         dst_row_ptr + (i00 / qk) * turbo_block_bytes<format>());
 
-    __shared__ float values[qk];
-    __shared__ float cost_buf[2][states];
-    __shared__ uint8_t predecessor[qk * low_states];
-    __shared__ uint8_t symbols[qk];
-    __shared__ float warp_sq[4];
-    __shared__ float source_norm;
+    __shared__ float    values[qk];
+    __shared__ float    cost_buf[2][states];
+    __shared__ uint8_t  predecessor[qk * low_states];
+    __shared__ uint8_t  symbols[qk];
+    __shared__ uint16_t state_seq[qk];
+    __shared__ float    warp_red[n_warps];
+    __shared__ int      warp_idx[n_warps];
+    __shared__ float    source_norm;
+    __shared__ int      s_init_state;
 
-    const int state_id = threadIdx.x;
-    if (state_id < qk) {
-        const float v = src_block[state_id] * d_turbo_tcq_signs1[state_id];
-        values[state_id] = v;
-        const float wsq = warp_reduce_sum(v * v);
-        if ((state_id & 31) == 0) warp_sq[state_id >> 5] = wsq;
+    const int tid     = threadIdx.x; // 0..low_states-1 (64 or 128)
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int i = tid; i < qk; i += low_states) {
+        const float v = src_block[i] * d_turbo_tcq_signs1[i];
+        values[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    const float wsq = warp_reduce_sum(sq);
+    if (lane == 0) warp_red[warp_id] = wsq;
+    __syncthreads();
+
+    if (tid == 0) {
+        float total_sq = 0.0f;
+#pragma unroll
+        for (int w = 0; w < n_warps; ++w) total_sq += warp_red[w];
+        source_norm = sqrtf(total_sq);
     }
     __syncthreads();
 
-    if (state_id == 0) {
-        source_norm = sqrtf(warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3]);
-    }
-    __syncthreads();
-    if (state_id < qk) {
-        values[state_id] *= source_norm > 1.0e-10f ? 1.0f / source_norm : 0.0f;
+    const float inv_norm = source_norm > 1.0e-10f ? (1.0f / source_norm) : 0.0f;
+#pragma unroll
+    for (int i = tid; i < qk; i += low_states) {
+        values[i] *= inv_norm;
     }
     __syncthreads();
 
-    turbo_fwht_128(values, state_id);
-    if (state_id < qk) {
-        values[state_id] *= 0.08838834764831845f * d_turbo_tcq_signs2[state_id];
+    // 7-step O(D log D) FWHT: threads 0..63 are 100% utilized on every butterfly stage!
+    turbo_fwht_128(values, tid);
+#pragma unroll
+    for (int i = tid; i < qk; i += low_states) {
+        values[i] *= 0.08838834764831845f * d_turbo_tcq_signs2[i];
     }
-    if (state_id < states) cost_buf[0][state_id] = 0.0f;
+
+    // Preload this thread's `outputs` centroids into registers and zero cost_buf[0].
+    float my_cb[outputs];
+#pragma unroll
+    for (int out = 0; out < outputs; ++out) {
+        const int st = (out << (L - K)) | tid;
+        my_cb[out] = turbo_centroid<format>(st);
+        cost_buf[0][st] = 0.0f;
+    }
     __syncthreads();
 
-    // Ping-pong Viterbi DP cuts __syncthreads() in half (128 instead of 256) and removes copy loop.
-    const float my_centroid = state_id < states ? turbo_centroid<format>(state_id) : 0.0f;
+    // Ping-pong Viterbi DP: each `low` group computes its min ONCE and updates all `outputs` next states.
+    const int pred_base = tid << K;
     for (int t = 0; t < qk; ++t) {
         const float * cur_c = cost_buf[t & 1];
         float * nxt_c = cost_buf[(t & 1) ^ 1];
-        if (state_id < states) {
-            const int low = state_id & low_mask;
-            const int predecessor_base = low << K;
-            float best = cur_c[predecessor_base];
-            uint8_t best_output = 0;
+        float best = cur_c[pred_base];
+        uint8_t best_output = 0;
 #pragma unroll
-            for (int candidate = 1; candidate < outputs; ++candidate) {
-                const float candidate_cost = cur_c[predecessor_base | candidate];
-                if (candidate_cost < best) {
-                    best = candidate_cost;
-                    best_output = static_cast<uint8_t>(candidate);
-                }
+        for (int cand = 1; cand < outputs; ++cand) {
+            const float cc = cur_c[pred_base | cand];
+            if (cc < best) {
+                best = cc;
+                best_output = static_cast<uint8_t>(cand);
             }
-            if (state_id < low_states) predecessor[t * low_states + state_id] = best_output;
-            const float delta = values[t] - my_centroid;
-            nxt_c[state_id] = best + delta * delta;
+        }
+        predecessor[t * low_states + tid] = best_output;
+        const float vt = values[t];
+#pragma unroll
+        for (int out = 0; out < outputs; ++out) {
+            const float d = vt - my_cb[out];
+            nxt_c[(out << (L - K)) | tid] = fmaf(d, d, best);
         }
         __syncthreads();
     }
 
+    // Parallel deterministic argmin across all `states` (exact tie-break: smallest state index wins).
     const float * final_cost = cost_buf[qk & 1];
-    if (state_id == 0) {
-        int state = 0;
-        for (int candidate = 1; candidate < states; ++candidate) {
-            if (final_cost[candidate] < final_cost[state]) state = candidate;
+    float local_best = final_cost[tid];
+    int   local_st   = tid;
+#pragma unroll
+    for (int out = 1; out < outputs; ++out) {
+        const int   st = (out << (L - K)) | tid;
+        const float c  = final_cost[st];
+        if (c < local_best || (c == local_best && st < local_st)) {
+            local_best = c;
+            local_st   = st;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float oc = __shfl_xor_sync(0xffffffffu, local_best, off);
+        const int   os = __shfl_xor_sync(0xffffffffu, local_st,   off);
+        if (oc < local_best || (oc == local_best && os < local_st)) {
+            local_best = oc;
+            local_st   = os;
+        }
+    }
+    if (lane == 0) {
+        warp_red[warp_id] = local_best;
+        warp_idx[warp_id] = local_st;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float best_c = warp_red[0];
+        int   state  = warp_idx[0];
+#pragma unroll
+        for (int w = 1; w < n_warps; ++w) {
+            if (warp_red[w] < best_c || (warp_red[w] == best_c && warp_idx[w] < state)) {
+                best_c = warp_red[w];
+                state  = warp_idx[w];
+            }
         }
         for (int t = qk - 1; t >= 0; --t) {
-            symbols[t] = static_cast<uint8_t>(state >> (L - K));
+            state_seq[t] = static_cast<uint16_t>(state);
+            symbols[t]   = static_cast<uint8_t>(state >> (L - K));
             const int low = state & low_mask;
             state = (low << K) | predecessor[t * low_states + low];
         }
-        const int initial_state = state;
-
-        for (size_t i = 0; i < sizeof(dst_block->qs); ++i) dst_block->qs[i] = 0;
-        auto write_bits = [&](int position, uint32_t value, int count) {
-            for (int bit = 0; bit < count; ++bit) {
-                if ((value >> bit) & 1u) {
-                    dst_block->qs[(position + bit) >> 3] |= static_cast<uint8_t>(1u << ((position + bit) & 7));
-                }
-            }
-        };
-        write_bits(0, static_cast<uint32_t>(initial_state >> K), L - K);
-        int bit_position = L - K;
-        for (int t = 0; t < qk; ++t) {
-            write_bits(bit_position, symbols[t], K);
-            bit_position += K;
-        }
+        s_init_state = state;
         dst_block->padding = 0;
+    }
+    __syncthreads();
 
-        float reconstructed_norm_sq = 0.0f;
-        for (int t = 0; t < qk; ++t) {
-            const float value = turbo_centroid<format>(turbo_tcq_state<K, L>(dst_block->qs, t));
-            reconstructed_norm_sq += value * value;
+    // Parallel byte-per-thread bitstream packing (17, 33, or 49 bytes — all <= low_states!).
+    constexpr int prefix_bits = L - K;
+    constexpr int total_bits  = prefix_bits + qk * K;
+    if (tid < static_cast<int>(sizeof(dst_block->qs))) {
+        const uint32_t init_prefix = static_cast<uint32_t>(s_init_state >> K);
+        uint8_t byte_val = 0;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const int p = tid * 8 + b;
+            uint32_t bit = 0;
+            if (p < prefix_bits) {
+                bit = (init_prefix >> p) & 1u;
+            } else if (p < total_bits) {
+                const int rel = p - prefix_bits;
+                const int sym = rel / K;
+                const int sb  = rel - sym * K;
+                bit = (static_cast<uint32_t>(symbols[sym]) >> sb) & 1u;
+            }
+            byte_val |= static_cast<uint8_t>(bit << b);
         }
-        const float reconstructed_norm = sqrtf(reconstructed_norm_sq);
-        const float scale = reconstructed_norm > 1.0e-10f ? source_norm / reconstructed_norm : source_norm;
+        dst_block->qs[tid] = byte_val;
+    }
+
+    // Parallel reconstructed norm calculation directly from `state_seq[t]`.
+    float rsq = 0.0f;
+#pragma unroll
+    for (int t = tid; t < qk; t += low_states) {
+        const float rv = turbo_centroid<format>(state_seq[t]);
+        rsq = fmaf(rv, rv, rsq);
+    }
+    const float wrsq = warp_reduce_sum(rsq);
+    if (lane == 0) warp_red[warp_id] = wrsq;
+    __syncthreads();
+
+    if (tid == 0) {
+        float total_rsq = 0.0f;
+#pragma unroll
+        for (int w = 0; w < n_warps; ++w) total_rsq += warp_red[w];
+        const float rnorm = sqrtf(total_rsq);
+        const float scale = rnorm > 1.0e-10f ? (source_norm / rnorm) : source_norm;
         dst_block->scale = __half_as_ushort(__float2half_rn(scale));
     }
 }
@@ -865,10 +985,10 @@ static void launch_tcq_set_rows(
         cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
-    constexpr int states = 1 << L;
+    constexpr int low_states = 1 << (L - K);
     const int64_t total_blocks = ne00 * ne01 * ne02 * ne03 / qk;
     if (total_blocks == 0) return;
-    k_turbo_tcq_set_rows<format, K, L, Block, index_t><<<static_cast<int>(total_blocks), states, 0, stream>>>(
+    k_turbo_tcq_set_rows<format, K, L, Block, index_t><<<static_cast<int>(total_blocks), low_states, 0, stream>>>(
         static_cast<const float *>(src0->data), static_cast<const index_t *>(src1->data), dst->data,
         ne00, ne01, ne02, ne03, ne11, ne12,
         nb01 / sizeof(float), nb02 / sizeof(float), nb03 / sizeof(float),
@@ -942,7 +1062,7 @@ static void launch_quantize(
             cdst_indirect, graph_cpynode_index);
     } else if constexpr (format == 11) {
         k_turbo_tcq_set_rows<11, 1, 8, ggml_turbo1_tcq_block, int32_t>
-            <<<static_cast<int>(total_blocks), 1 << 8, 0, stream>>>(
+            <<<static_cast<int>(total_blocks), 1 << (8 - 1), 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
                 src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
@@ -950,7 +1070,7 @@ static void launch_quantize(
                 cdst_indirect, graph_cpynode_index);
     } else if constexpr (format == 12) {
         k_turbo_tcq_set_rows<12, 2, 8, ggml_turbo2_tcq_block, int32_t>
-            <<<static_cast<int>(total_blocks), 1 << 8, 0, stream>>>(
+            <<<static_cast<int>(total_blocks), 1 << (8 - 2), 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
                 src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
@@ -958,7 +1078,7 @@ static void launch_quantize(
                 cdst_indirect, graph_cpynode_index);
     } else {
         k_turbo_tcq_set_rows<13, 3, 9, ggml_turbo3_tcq_block, int32_t>
-            <<<static_cast<int>(total_blocks), 1 << 9, 0, stream>>>(
+            <<<static_cast<int>(total_blocks), 1 << (9 - 3), 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
                 src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
@@ -1279,6 +1399,7 @@ k_turbo_flash_attn_d128(
         const char * __restrict__ v_data,
         const char * __restrict__ mask_data,
         const float * __restrict__ sinks,
+        const char * __restrict__ kv_idx_data,
         float * __restrict__ dst,
         float * __restrict__ partial_v,   // [n_q_heads_total * n_splits * 128] when n_splits > 1
         float2 * __restrict__ partial_ml, // [n_q_heads_total * n_splits] (m, l) when n_splits > 1
@@ -1305,6 +1426,12 @@ k_turbo_flash_attn_d128(
         int32_t ne33,
         size_t nb31,
         size_t nb33,
+        int32_t n_idx,
+        int32_t idx_ne2,
+        int32_t idx_ne3,
+        size_t idx_nb1,
+        size_t idx_nb2,
+        size_t idx_nb3,
         int32_t n_splits) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS; // 128
     constexpr int N_WARPS = 4;
@@ -1355,14 +1482,26 @@ k_turbo_flash_attn_d128(
         slope[g]    = turbo_alibi_slope(static_cast<uint32_t>(head), max_bias, m0, m1, n_head_log2);
     }
 
+    float cb_k_reg = 0.0f;
+    float cb_v_reg = 0.0f;
+    if constexpr (format_k == 2 || format_k == 3 || format_k == 4) {
+        cb_k_reg = s_cb_k[lane & (turbo_codebook_size<format_k>() - 1)];
+    }
+    if constexpr (format_v == 2 || format_v == 3 || format_v == 4) {
+        cb_v_reg = s_cb_v[lane & (turbo_codebook_size<format_v>() - 1)];
+    }
+
     const char * k_head = k_data + sequence * nb13 + kv_head * nb12;
     const char * v_head = v_data + sequence * nb23 + kv_head * nb22;
     const half * mask   = mask_data ? reinterpret_cast<const half *>(
         mask_data + (sequence % ne33) * nb33 + query * nb31) : nullptr;
+    const int32_t * idx_row = kv_idx_data ? reinterpret_cast<const int32_t *>(
+        kv_idx_data + (sequence % idx_ne3) * idx_nb3 + (kv_head % idx_ne2) * idx_nb2 + query * idx_nb1) : nullptr;
 
-    const int keys_per_split = (ne11 + n_splits - 1) / n_splits;
+    const int n_total_keys   = idx_row ? n_idx : ne11;
+    const int keys_per_split = (n_total_keys + n_splits - 1) / n_splits;
     const int k_begin = split_idx * keys_per_split;
-    const int k_end   = min(ne11, k_begin + keys_per_split);
+    const int k_end   = min(n_total_keys, k_begin + keys_per_split);
 
     float m[G_MAX], l[G_MAX], v_acc[G_MAX][4];
 #pragma unroll
@@ -1373,15 +1512,19 @@ k_turbo_flash_attn_d128(
     }
 
     // Step 2: Zero-barrier warp-independent KV scan (4 keys in flight simultaneously).
-    for (int key = k_begin + warp_id; key < k_end; key += N_WARPS) {
+    for (int iter = k_begin + warp_id; iter < k_end; iter += N_WARPS) {
+        const int key = idx_row ? idx_row[iter] : iter;
+        if (key < 0 || key >= ne11) {
+            continue;
+        }
         const float m_raw = mask ? __half2float(mask[key]) : 0.0f;
         if (mask && isinf(m_raw) && m_raw < 0.0f) {
             continue; // warp-uniform instant skip for masked/padded keys!
         }
 
         float kv[4], vv[4];
-        turbo_unpack_4_cb<format_k>(k_head + key * nb11, lane, s_cb_k, kv);
-        turbo_unpack_4_cb<format_v>(v_head + key * nb21, lane, s_cb_v, vv);
+        turbo_unpack_4_cb_fast<format_k>(k_head + key * nb11, lane, cb_k_reg, s_cb_k, kv);
+        turbo_unpack_4_cb_fast<format_v>(v_head + key * nb21, lane, cb_v_reg, s_cb_v, vv);
 
         for (int g = 0; g < g_cnt; ++g) {
             float dot = fmaf(q_reg[g][0], kv[0],
@@ -1396,8 +1539,8 @@ k_turbo_flash_attn_d128(
             }
 
             const float new_max = fmaxf(m[g], score);
-            const float rescale = (l[g] > 0.0f) ? expf(m[g] - new_max) : 0.0f;
-            const float weight  = expf(score - new_max);
+            const float rescale = (l[g] > 0.0f) ? __expf(m[g] - new_max) : 0.0f;
+            const float weight  = __expf(score - new_max);
             m[g] = new_max;
             l[g] = fmaf(l[g], rescale, weight);
             v_acc[g][0] = fmaf(v_acc[g][0], rescale, vv[0] * weight);
@@ -1461,8 +1604,9 @@ k_turbo_flash_attn_d128(
     }
 }
 
-// Multi-block head-dimension kernel for D = 256 (N_BLK=2, G_MAX=2) and D = 384/512 (N_BLK=4, G_MAX=1).
-// Compile-time N_BLK & G_MAX let nvcc keep q_reg and v_acc 100% in registers with zero local-memory spills!
+// Multi-block head-dimension kernel for D = 256 (N_BLK=2, G_MAX=4) and D = 384/512 (N_BLK=4, G_MAX=4).
+// Uses compact half2 Q registers for N_BLK=4 so G_MAX=4 fits cleanly in registers (4x fewer KV loads
+// on Gemma-4 D=512 global layers and 2x fewer on Qwen4-35B/Gemma-4 D=256 layers!) with direct sparse kv_idx.
 template<int format_k_t, int format_v_t, int N_BLK_MAX, int G_MAX>
 static __global__ void __launch_bounds__(128)
 k_turbo_flash_attn_multi(
@@ -1471,6 +1615,7 @@ k_turbo_flash_attn_multi(
         const char * __restrict__ v_data,
         const char * __restrict__ mask_data,
         const float * __restrict__ sinks,
+        const char * __restrict__ kv_idx_data,
         float * __restrict__ dst,
         float * __restrict__ partial_v,
         float2 * __restrict__ partial_ml,
@@ -1500,6 +1645,12 @@ k_turbo_flash_attn_multi(
         int32_t ne33,
         size_t nb31,
         size_t nb33,
+        int32_t n_idx,
+        int32_t idx_ne2,
+        int32_t idx_ne3,
+        size_t idx_nb1,
+        size_t idx_nb2,
+        size_t idx_nb3,
         int32_t n_splits) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS; // 128
     constexpr int N_WARPS = 4;
@@ -1547,7 +1698,10 @@ k_turbo_flash_attn_multi(
     else                           turbo_load_codebook_rt(fv, s_cb_v, tid, qk);
 
     // Step 1: Pre-rotate Q sub-block by sub-block for g_cnt query heads and cache in registers.
-    float q_reg[G_MAX][N_BLK_MAX * 4];
+    // Pack into half2 for N_BLK_MAX > 2 so G_MAX=4 fits in registers with zero spills.
+    constexpr bool pack_q_h2 = (N_BLK_MAX > 2);
+    half2 q_reg_h2[G_MAX][pack_q_h2 ? (N_BLK_MAX * 2) : 1];
+    float q_reg_f[G_MAX][pack_q_h2 ? 1 : (N_BLK_MAX * 4)];
     float slope[G_MAX];
 #pragma unroll
     for (int g = 0; g < G_MAX; ++g) {
@@ -1562,10 +1716,15 @@ k_turbo_flash_attn_multi(
                     __syncthreads();
                     if (is_tcq_k) turbo_rotate_forward_128<true>(s_buf, s_rot, tid);
                     else          turbo_rotate_forward_128<false>(s_buf, s_rot, tid);
-                    q_reg[g][b * 4 + 0] = s_rot[lane * 4 + 0];
-                    q_reg[g][b * 4 + 1] = s_rot[lane * 4 + 1];
-                    q_reg[g][b * 4 + 2] = s_rot[lane * 4 + 2];
-                    q_reg[g][b * 4 + 3] = s_rot[lane * 4 + 3];
+                    if constexpr (pack_q_h2) {
+                        q_reg_h2[g][b * 2 + 0] = __floats2half2_rn(s_rot[lane * 4 + 0], s_rot[lane * 4 + 1]);
+                        q_reg_h2[g][b * 2 + 1] = __floats2half2_rn(s_rot[lane * 4 + 2], s_rot[lane * 4 + 3]);
+                    } else {
+                        q_reg_f[g][b * 4 + 0] = s_rot[lane * 4 + 0];
+                        q_reg_f[g][b * 4 + 1] = s_rot[lane * 4 + 1];
+                        q_reg_f[g][b * 4 + 2] = s_rot[lane * 4 + 2];
+                        q_reg_f[g][b * 4 + 3] = s_rot[lane * 4 + 3];
+                    }
                     __syncthreads();
                 }
             }
@@ -1573,14 +1732,26 @@ k_turbo_flash_attn_multi(
         }
     }
 
+    float cb_k_reg = 0.0f;
+    float cb_v_reg = 0.0f;
+    if constexpr (format_k_t == 2 || format_k_t == 3 || format_k_t == 4) {
+        cb_k_reg = s_cb_k[lane & (turbo_codebook_size<format_k_t>() - 1)];
+    }
+    if constexpr (format_v_t == 2 || format_v_t == 3 || format_v_t == 4) {
+        cb_v_reg = s_cb_v[lane & (turbo_codebook_size<format_v_t>() - 1)];
+    }
+
     const char * k_head = k_data + sequence * nb13 + kv_head * nb12;
     const char * v_head = v_data + sequence * nb23 + kv_head * nb22;
     const half * mask   = mask_data ? reinterpret_cast<const half *>(
         mask_data + (sequence % ne33) * nb33 + query * nb31) : nullptr;
+    const int32_t * idx_row = kv_idx_data ? reinterpret_cast<const int32_t *>(
+        kv_idx_data + (sequence % idx_ne3) * idx_nb3 + (kv_head % idx_ne2) * idx_nb2 + query * idx_nb1) : nullptr;
 
-    const int keys_per_split = (ne11 + n_splits - 1) / n_splits;
+    const int n_total_keys   = idx_row ? n_idx : ne11;
+    const int keys_per_split = (n_total_keys + n_splits - 1) / n_splits;
     const int k_begin = split_idx * keys_per_split;
-    const int k_end   = min(ne11, k_begin + keys_per_split);
+    const int k_end   = min(n_total_keys, k_begin + keys_per_split);
 
     float m[G_MAX], l[G_MAX], v_acc[G_MAX][N_BLK_MAX * 4];
 #pragma unroll
@@ -1592,7 +1763,9 @@ k_turbo_flash_attn_multi(
     }
 
     // Step 2: Zero-barrier warp-independent KV scan sharing every K/V unpack across g_cnt heads.
-    for (int key = k_begin + warp_id; key < k_end; key += N_WARPS) {
+    for (int iter = k_begin + warp_id; iter < k_end; iter += N_WARPS) {
+        const int key = idx_row ? idx_row[iter] : iter;
+        if (key < 0 || key >= ne11) continue;
         const float m_raw = mask ? __half2float(mask[key]) : 0.0f;
         if (mask && isinf(m_raw) && m_raw < 0.0f) continue;
 
@@ -1605,15 +1778,24 @@ k_turbo_flash_attn_multi(
         for (int b = 0; b < N_BLK_MAX; ++b) {
             if (b < n_blk) {
                 float kv[4];
-                if constexpr (format_k_t != 0) turbo_unpack_4_cb<format_k_t>(k_row + b * k_blk_bytes, lane, s_cb_k, kv);
+                if constexpr (format_k_t != 0) turbo_unpack_4_cb_fast<format_k_t>(k_row + b * k_blk_bytes, lane, cb_k_reg, s_cb_k, kv);
                 else                           turbo_unpack_4_rt_cb(fk, k_row + b * k_blk_bytes, lane, s_cb_k, kv);
 #pragma unroll
                 for (int g = 0; g < G_MAX; ++g) {
                     if (g < g_cnt) {
-                        dot[g] = fmaf(q_reg[g][b * 4 + 0], kv[0],
-                                 fmaf(q_reg[g][b * 4 + 1], kv[1],
-                                 fmaf(q_reg[g][b * 4 + 2], kv[2],
-                                 fmaf(q_reg[g][b * 4 + 3], kv[3], dot[g]))));
+                        if constexpr (pack_q_h2) {
+                            const float2 q01 = __half22float2(q_reg_h2[g][b * 2 + 0]);
+                            const float2 q23 = __half22float2(q_reg_h2[g][b * 2 + 1]);
+                            dot[g] = fmaf(q01.x, kv[0],
+                                     fmaf(q01.y, kv[1],
+                                     fmaf(q23.x, kv[2],
+                                     fmaf(q23.y, kv[3], dot[g]))));
+                        } else {
+                            dot[g] = fmaf(q_reg_f[g][b * 4 + 0], kv[0],
+                                     fmaf(q_reg_f[g][b * 4 + 1], kv[1],
+                                     fmaf(q_reg_f[g][b * 4 + 2], kv[2],
+                                     fmaf(q_reg_f[g][b * 4 + 3], kv[3], dot[g]))));
+                        }
                     }
                 }
             }
@@ -1628,8 +1810,8 @@ k_turbo_flash_attn_multi(
                 if (mask) score += slope[g] * m_raw;
 
                 const float new_max = fmaxf(m[g], score);
-                rescale[g] = (l[g] > 0.0f) ? expf(m[g] - new_max) : 0.0f;
-                weight[g]  = expf(score - new_max);
+                rescale[g] = (l[g] > 0.0f) ? __expf(m[g] - new_max) : 0.0f;
+                weight[g]  = __expf(score - new_max);
                 m[g] = new_max;
                 l[g] = fmaf(l[g], rescale[g], weight[g]);
             }
@@ -1640,7 +1822,7 @@ k_turbo_flash_attn_multi(
         for (int b = 0; b < N_BLK_MAX; ++b) {
             if (b < n_blk) {
                 float vv[4];
-                if constexpr (format_v_t != 0) turbo_unpack_4_cb<format_v_t>(v_row + b * v_blk_bytes, lane, s_cb_v, vv);
+                if constexpr (format_v_t != 0) turbo_unpack_4_cb_fast<format_v_t>(v_row + b * v_blk_bytes, lane, cb_v_reg, s_cb_v, vv);
                 else                           turbo_unpack_4_rt_cb(fv, v_row + b * v_blk_bytes, lane, s_cb_v, vv);
 #pragma unroll
                 for (int g = 0; g < G_MAX; ++g) {
@@ -2275,6 +2457,7 @@ static bool turbo_mma_prefill_supported(const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < CC_TURING) return false;
     const ggml_tensor * q = dst->src[0];
+    if (dst->src[5] != nullptr) return false; // sparse kv_idx uses direct O(n_idx) kernel (zero full-context scan!)
     if ((q->ne[0] != 128 && q->ne[0] != 256) || q->ne[1] <= 16) return false;
 
     // If native zero-scratch FA is explicitly required (e.g. unit tests) OR if full-context F16
@@ -2306,12 +2489,15 @@ bool ggml_cuda_turbo_kv_fattn_is_supported(const ggml_tensor * dst) {
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    const bool batch_ok = (q->ne[1] <= 16) || turbo_mma_prefill_supported(dst);
+    const ggml_tensor * kv_idx = dst->src[5];
+    const bool kv_idx_ok = (!kv_idx) || (kv_idx->type == GGML_TYPE_I32 && kv_idx->ne[1] >= q->ne[1]);
+    const bool sparse_direct = (kv_idx != nullptr) && (mask == nullptr);
+    const bool batch_ok = (q->ne[1] <= 16) || sparse_direct || turbo_mma_prefill_supported(dst);
     return q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         q->ne[0] >= GGML_TURBO_KV_BLOCK_ELEMENTS &&
         q->ne[0] <= 4 * GGML_TURBO_KV_BLOCK_ELEMENTS &&
         q->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS == 0 &&
-        batch_ok &&
+        batch_ok && kv_idx_ok &&
         k->ne[0] == q->ne[0] &&
         v->ne[0] == q->ne[0] &&
         turbo_format_for_type(k->type) != 0 && turbo_format_for_type(v->type) != 0 &&
@@ -2345,12 +2531,14 @@ static void launch_turbo_flash_attn_d128(
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kv_idx = dst->src[5];
 
     const int gqa_ratio = int(q->ne[2] / k->ne[2]);
     const int n_groups_per_kv = (gqa_ratio + 3) / 4;
     const int groups_y = int(k->ne[2] * n_groups_per_kv * q->ne[3]);
     const int n_base_ctas = int(q->ne[1]) * groups_y;
-    const int n_splits = turbo_choose_splits(n_base_ctas, int(k->ne[1]));
+    const int n_iter_keys = kv_idx ? int(kv_idx->ne[0]) : int(k->ne[1]);
+    const int n_splits = turbo_choose_splits(n_base_ctas, n_iter_keys);
 
     ggml_cuda_pool_alloc<float>  partial_v(ctx.pool());
     ggml_cuda_pool_alloc<float2> partial_ml(ctx.pool());
@@ -2367,6 +2555,7 @@ static void launch_turbo_flash_attn_d128(
         static_cast<const char *>(v->data),
         mask ? static_cast<const char *>(mask->data) : nullptr,
         sinks ? static_cast<const float *>(sinks->data) : nullptr,
+        kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
         static_cast<float *>(dst->data),
         n_splits > 1 ? partial_v.get() : nullptr,
         n_splits > 1 ? partial_ml.get() : nullptr,
@@ -2375,6 +2564,12 @@ static void launch_turbo_flash_attn_d128(
         int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
         v->nb[1], v->nb[2], v->nb[3],
         mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+        kv_idx ? int32_t(kv_idx->ne[0]) : 0,
+        kv_idx ? int32_t(kv_idx->ne[2]) : 1,
+        kv_idx ? int32_t(kv_idx->ne[3]) : 1,
+        kv_idx ? kv_idx->nb[1] : 0,
+        kv_idx ? kv_idx->nb[2] : 0,
+        kv_idx ? kv_idx->nb[3] : 0,
         n_splits);
     CUDA_CHECK(cudaGetLastError());
 
@@ -2426,14 +2621,16 @@ static void launch_turbo_flash_attn_multi_impl(
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kv_idx = dst->src[5];
 
     const int n_blk = int(q->ne[0] / GGML_TURBO_KV_BLOCK_ELEMENTS);
     const int gqa_ratio = int(q->ne[2] / k->ne[2]);
-    const int g_max = (n_blk == 2) ? 2 : 1;
+    const int g_max = 4;
     const int n_groups_per_kv = (gqa_ratio + g_max - 1) / g_max;
     const int groups_y = int(k->ne[2] * n_groups_per_kv * q->ne[3]);
     const int n_base_ctas = int(q->ne[1]) * groups_y;
-    const int n_splits = turbo_choose_splits(n_base_ctas, int(k->ne[1]));
+    const int n_iter_keys = kv_idx ? int(kv_idx->ne[0]) : int(k->ne[1]);
+    const int n_splits = turbo_choose_splits(n_base_ctas, n_iter_keys);
 
     ggml_cuda_pool_alloc<float>  partial_v(ctx.pool());
     ggml_cuda_pool_alloc<float2> partial_ml(ctx.pool());
@@ -2445,12 +2642,13 @@ static void launch_turbo_flash_attn_multi_impl(
 
     const dim3 blocks(int(q->ne[1]), groups_y, n_splits);
     if (n_blk == 2) {
-        k_turbo_flash_attn_multi<format_k_t, format_v_t, 2, 2><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+        k_turbo_flash_attn_multi<format_k_t, format_v_t, 2, 4><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
             static_cast<const char *>(q->data),
             static_cast<const char *>(k->data),
             static_cast<const char *>(v->data),
             mask ? static_cast<const char *>(mask->data) : nullptr,
             sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
             static_cast<float *>(dst->data),
             n_splits > 1 ? partial_v.get() : nullptr,
             n_splits > 1 ? partial_ml.get() : nullptr,
@@ -2460,14 +2658,21 @@ static void launch_turbo_flash_attn_multi_impl(
             int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
             v->nb[1], v->nb[2], v->nb[3],
             mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            kv_idx ? int32_t(kv_idx->ne[0]) : 0,
+            kv_idx ? int32_t(kv_idx->ne[2]) : 1,
+            kv_idx ? int32_t(kv_idx->ne[3]) : 1,
+            kv_idx ? kv_idx->nb[1] : 0,
+            kv_idx ? kv_idx->nb[2] : 0,
+            kv_idx ? kv_idx->nb[3] : 0,
             n_splits);
     } else {
-        k_turbo_flash_attn_multi<format_k_t, format_v_t, 4, 1><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+        k_turbo_flash_attn_multi<format_k_t, format_v_t, 4, 4><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
             static_cast<const char *>(q->data),
             static_cast<const char *>(k->data),
             static_cast<const char *>(v->data),
             mask ? static_cast<const char *>(mask->data) : nullptr,
             sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
             static_cast<float *>(dst->data),
             n_splits > 1 ? partial_v.get() : nullptr,
             n_splits > 1 ? partial_ml.get() : nullptr,
@@ -2477,6 +2682,12 @@ static void launch_turbo_flash_attn_multi_impl(
             int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
             v->nb[1], v->nb[2], v->nb[3],
             mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            kv_idx ? int32_t(kv_idx->ne[0]) : 0,
+            kv_idx ? int32_t(kv_idx->ne[2]) : 1,
+            kv_idx ? int32_t(kv_idx->ne[3]) : 1,
+            kv_idx ? kv_idx->nb[1] : 0,
+            kv_idx ? kv_idx->nb[2] : 0,
+            kv_idx ? kv_idx->nb[3] : 0,
             n_splits);
     }
     CUDA_CHECK(cudaGetLastError());

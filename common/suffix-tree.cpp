@@ -2,9 +2,12 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
 
@@ -410,6 +413,45 @@ static double suffix_elapsed_ms(const std::chrono::steady_clock::time_point & st
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 }
 
+static bool suffix_workspace_skip_dir(const std::string & name) {
+    if (name.empty()) {
+        return true;
+    }
+    if (name[0] == '.') {
+        return true;
+    }
+    if (name == "node_modules" || name == "target" || name == "__pycache__" ||
+            name == "dist" || name == "vendor" || name == "third_party" ||
+            name == "build" || name.rfind("build_", 0) == 0 || name.rfind("build-", 0) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool suffix_workspace_allowed_file(const std::filesystem::path & p) {
+    const std::string fname = p.filename().string();
+    if (fname == "CMakeLists.txt" || fname == "Makefile" || fname == "Dockerfile" || fname == "Cargo.toml") {
+        return true;
+    }
+    std::string ext = p.extension().string();
+    for (char & ch : ext) {
+        ch = (char) std::tolower((unsigned char) ch);
+    }
+    static const char * k_exts[] = {
+        ".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".h", ".hh", ".hpp", ".hxx",
+        ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".java",
+        ".kt", ".cs", ".rb", ".php", ".swift", ".scala", ".lua", ".sh", ".bash",
+        ".ps1", ".sql", ".json", ".toml", ".yaml", ".yml", ".md", ".txt", ".cmake",
+        ".html", ".css", ".scss", ".xml", ".proto", ".ini", ".cfg"
+    };
+    for (const char * k : k_exts) {
+        if (ext == k) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool common_suffix_tree::load_corpus(
@@ -417,6 +459,92 @@ bool common_suffix_tree::load_corpus(
         std::function<std::vector<llama_token>(const std::string &)> tokenize_fn) {
 
     const auto load_started = std::chrono::steady_clock::now();
+
+    // Directory workspace mode: recursively pre-warm the SAM from source/config/doc files.
+    {
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec) && !ec) {
+            if (!tokenize_fn) {
+                LOG_ERR("%s: workspace corpus directory requires a tokenizer (path: '%s')\n",
+                        __func__, path.c_str());
+                return false;
+            }
+            size_t max_bytes = 4u * 1024u * 1024u; // default 4 MiB workspace cap
+            if (const char * env_mib = std::getenv("ESE_SAM_WORKSPACE_MAX_MIB")) {
+                const long v = std::strtol(env_mib, nullptr, 10);
+                if (v > 0 && v <= 64) {
+                    max_bytes = (size_t) v * 1024u * 1024u;
+                }
+            }
+            constexpr size_t k_max_single_file = 256u * 1024u;
+
+            std::vector<std::filesystem::path> files;
+            std::filesystem::recursive_directory_iterator it(
+                    path, std::filesystem::directory_options::skip_permission_denied, ec);
+            std::filesystem::recursive_directory_iterator end;
+            while (!ec && it != end) {
+                const auto & entry = *it;
+                std::error_code entry_ec;
+                if (entry.is_directory(entry_ec) && !entry_ec) {
+                    if (suffix_workspace_skip_dir(entry.path().filename().string())) {
+                        it.disable_recursion_pending();
+                    }
+                } else if (entry.is_regular_file(entry_ec) && !entry_ec) {
+                    if (suffix_workspace_allowed_file(entry.path())) {
+                        const auto sz = entry.file_size(entry_ec);
+                        if (!entry_ec && sz > 0 && sz <= k_max_single_file) {
+                            files.push_back(entry.path());
+                        }
+                    }
+                }
+                it.increment(ec);
+            }
+            std::sort(files.begin(), files.end());
+
+            size_t ingested_files = 0;
+            size_t ingested_bytes = 0;
+            size_t total_tokens = 0;
+            for (const auto & fp : files) {
+                if (ingested_bytes >= max_bytes) {
+                    break;
+                }
+                std::ifstream ifs(fp, std::ios::binary);
+                if (!ifs.is_open()) {
+                    continue;
+                }
+                std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (content.empty() || content.find('\0') != std::string::npos) {
+                    continue;
+                }
+                if (ingested_bytes + content.size() > max_bytes) {
+                    content.resize(max_bytes - ingested_bytes);
+                }
+                auto tokens = tokenize_fn(content);
+                if (tokens.empty()) {
+                    continue;
+                }
+                const size_t projected_tokens = total_tokens + tokens.size();
+                if (!suffix_corpus_check_limit(path, projected_tokens)) {
+                    break;
+                }
+                extend(tokens.data(), (int) tokens.size());
+                total_tokens = projected_tokens;
+                ingested_bytes += content.size();
+                ++ingested_files;
+            }
+
+            if (total_tokens == 0) {
+                LOG_WRN("%s: no text tokens extracted from workspace directory '%s'\n",
+                        __func__, path.c_str());
+                clear();
+                return false;
+            }
+            LOG_INF("load_corpus: done loading suffix SAM workspace '%s' - %zu files (%.2f MiB), %zu tokens (%zu states) in %.1f ms\n",
+                    path.c_str(), ingested_files, (double) ingested_bytes / (1024.0 * 1024.0),
+                    total_tokens, _states.size(), suffix_elapsed_ms(load_started));
+            return true;
+        }
+    }
 
     bool is_json = path.size() >= 5 &&
                    path.compare(path.size() - 5, 5, ".json") == 0;

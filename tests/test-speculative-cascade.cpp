@@ -3,6 +3,8 @@
 
 #include <cassert>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -164,6 +166,19 @@ static void test_chain_validation() {
         assert(common_speculative_stage_chain_to_str(gp.speculative) == "suffix -> mtp");
     }
 
+    // 4. Workspace-Prewarmed SAM alias (workspace=/path/to/repo)
+    {
+        gpt_params gp;
+        const bool ok = parse_args({
+            "test-speculative-cascade",
+            "--spec-type", "sam:n_max=6,n_min=2,workspace=/tmp/ese_test_workspace",
+        }, gp);
+        assert(ok);
+        assert(gp.speculative.type == COMMON_SPECULATIVE_TYPE_SUFFIX);
+        assert(gp.speculative.suffix_corpus == "/tmp/ese_test_workspace");
+        assert(gp.speculative.n_max == 6 && gp.speculative.n_min == 2);
+    }
+
     std::cout << "PASS: speculative cascade chain validation & CLI parsing\n";
 }
 
@@ -195,8 +210,70 @@ static void test_sam_stage1_hit_and_fallback() {
     std::cout << "PASS: SAM Stage-1 match & clean fallback handoff\n";
 }
 
+static void test_sam_workspace_directory_prewarm() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "ese_test_sam_workspace_dir";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "src", ec);
+    fs::create_directories(root / ".git", ec);
+    fs::create_directories(root / "build", ec);
+
+    {
+        std::ofstream f(root / "src" / "engine.cpp");
+        f << "ggml_cuda_gpu_expert_cache_stream_token_alpha_beta\n";
+    }
+    {
+        std::ofstream f(root / ".git" / "config");
+        f << "secret_git_only_token_never_ingested\n";
+    }
+    {
+        std::ofstream f(root / "build" / "generated.cpp");
+        f << "ignored_build_dir_token_never_ingested\n";
+    }
+    {
+        std::ofstream f(root / "src" / "binary.cpp", std::ios::binary);
+        const char raw[] = { 'b', 'i', 'n', '\0', 's', 'k', 'i', 'p', 'p', 'e', 'd' };
+        f.write(raw, sizeof(raw));
+    }
+
+    // Simple byte-level tokenizer for deterministic unit testing
+    auto byte_tokenize = [](const std::string & s) -> std::vector<llama_token> {
+        std::vector<llama_token> out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            out.push_back((llama_token) c + 100);
+        }
+        return out;
+    };
+
+    common_suffix_tree sam(64);
+    assert(sam.load_corpus(root.string(), byte_tokenize));
+    assert(sam.token_count() > 20);
+
+    // Turn-1 query matching prefix of src/engine.cpp should speculate the remainder immediately!
+    const auto q_ok = byte_tokenize("ggml_cuda_gpu_expert_");
+    const auto d_ok = sam.speculate(q_ok.data(), (int) q_ok.size(), /*max_spec=*/8, /*min_prob=*/0.1f, /*min_count=*/1, /*min_match_len=*/5);
+    const auto expected = byte_tokenize("cache_st");
+    assert(d_ok.size() >= expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        assert(d_ok[i] == expected[i]);
+    }
+
+    // Content inside .git/, build/, or NUL-containing binary file must NOT be ingested
+    const auto q_git = byte_tokenize("secret_git_only_");
+    assert(sam.speculate(q_git.data(), (int) q_git.size(), 6, 0.1f, 1, 5).empty());
+
+    const auto q_bld = byte_tokenize("ignored_build_dir_");
+    assert(sam.speculate(q_bld.data(), (int) q_bld.size(), 6, 0.1f, 1, 5).empty());
+
+    fs::remove_all(root, ec);
+    std::cout << "PASS: Workspace-prewarmed SAM recursive ingestion & Turn-1 drafting\n";
+}
+
 int main() {
     test_chain_validation();
     test_sam_stage1_hit_and_fallback();
+    test_sam_workspace_directory_prewarm();
     return 0;
 }

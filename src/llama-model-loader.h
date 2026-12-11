@@ -168,9 +168,13 @@ struct llama_model_loader {
     enum llm_arch get_arch() const {
         if (!arch_resolved) {
             resolved_arch = llm_kv.arch;
-            if (resolved_arch == LLM_ARCH_DFLASH &&
+            if ((resolved_arch == LLM_ARCH_DFLASH || resolved_arch == LLM_ARCH_DFLASH_DRAFT) &&
                     get_tensor_meta("selector_hidden.weight") != nullptr) {
                 resolved_arch = LLM_ARCH_DFLASH2;
+            } else if (resolved_arch == LLM_ARCH_DFLASH_DRAFT &&
+                    (get_tensor_meta("blk.0.attn_q_a.weight") != nullptr ||
+                     get_tensor_meta("blk.0.hc_attn_base.weight") != nullptr)) {
+                resolved_arch = LLM_ARCH_DFLASH;
             }
             if (resolved_arch == LLM_ARCH_GLM5NEXT_DASHED) {
                 resolved_arch = LLM_ARCH_GLM5NEXT;

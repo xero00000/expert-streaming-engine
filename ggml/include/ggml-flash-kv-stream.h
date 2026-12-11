@@ -39,6 +39,9 @@ struct ggml_cuda_flash_kv_sparse_stats {
     uint64_t cache_misses;
     uint64_t descriptor_vram_bytes;
     uint64_t cache_vram_bytes;
+    uint64_t p2p_hits;
+    uint64_t p2p_bytes;
+    uint64_t p2p_vram_bytes;
 };
 
 // One byte span to copy from host KV -> VRAM staging during sparse Top-K streaming (Phase 5B).

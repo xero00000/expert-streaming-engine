@@ -205,6 +205,131 @@ void check_flash_attention(
     ggml_free(context);
 }
 
+void check_sparse_kv_idx_attention(
+        int device,
+        ggml_type type_kv,
+        ggml_turbo_kv_format format_kv,
+        const char * name,
+        int64_t width,
+        int64_t key_rows,
+        int64_t n_idx,
+        int64_t query_heads,
+        int64_t query_rows) {
+    const float scale = 1.0f / std::sqrt(float(width));
+    const std::vector<float> keys = make_attention_values(width, key_rows, 0.3f);
+    const std::vector<float> values = make_attention_values(width, key_rows, 1.3f);
+    std::vector<float> queries(width * query_rows * query_heads);
+    for (int64_t h = 0; h < query_heads; ++h) {
+        const auto hq = make_attention_values(width, query_rows, -0.5f + 0.4f * h);
+        std::copy(hq.begin(), hq.end(), queries.begin() + h * width * query_rows);
+    }
+
+    // Build sparse kv_idx [n_idx, query_rows, 1, 1] with unique indices + -1 padding
+    std::vector<int32_t> kv_idx_host(n_idx * query_rows, -1);
+    for (int64_t q = 0; q < query_rows; ++q) {
+        const int64_t valid_cnt = n_idx - 19; // leave 19 -1 padding entries
+        for (int64_t j = 0; j < valid_cnt; ++j) {
+            kv_idx_host[q * n_idx + j] = int32_t((j * 7 + q * 13) % key_rows);
+        }
+        // ensure uniqueness per row
+        std::sort(kv_idx_host.begin() + q * n_idx, kv_idx_host.begin() + q * n_idx + valid_cnt);
+        auto it = std::unique(kv_idx_host.begin() + q * n_idx, kv_idx_host.begin() + q * n_idx + valid_cnt);
+        std::fill(it, kv_idx_host.begin() + (q + 1) * n_idx, -1);
+    }
+
+    std::vector<uint8_t> encoded_keys(ggml_turbo_kv_encoded_size(format_kv, keys.size()));
+    std::vector<uint8_t> encoded_values(ggml_turbo_kv_encoded_size(format_kv, values.size()));
+    require(ggml_turbo_kv_quantize_reference(format_kv, keys.data(), keys.size(), encoded_keys.data(), encoded_keys.size()) == GGML_TURBO_KV_STATUS_OK,
+            std::string(name) + ": encode keys");
+    require(ggml_turbo_kv_quantize_reference(format_kv, values.data(), values.size(), encoded_values.data(), encoded_values.size()) == GGML_TURBO_KV_STATUS_OK,
+            std::string(name) + ": encode values");
+
+    std::vector<float> decoded_keys(keys.size());
+    std::vector<float> decoded_values(values.size());
+    require(ggml_turbo_kv_dequantize_reference(format_kv, encoded_keys.data(), encoded_keys.size(), decoded_keys.data(), decoded_keys.size()) == GGML_TURBO_KV_STATUS_OK,
+            std::string(name) + ": decode keys");
+    require(ggml_turbo_kv_dequantize_reference(format_kv, encoded_values.data(), encoded_values.size(), decoded_values.data(), decoded_values.size()) == GGML_TURBO_KV_STATUS_OK,
+            std::string(name) + ": decode values");
+
+    // Exact CPU reference over ONLY the kv_idx selected keys
+    std::vector<float> expected(width * query_rows * query_heads, 0.0f);
+    std::vector<float> logits(n_idx);
+    for (int64_t h = 0; h < query_heads; ++h) {
+        for (int64_t q = 0; q < query_rows; ++q) {
+            const float * q_row = queries.data() + (h * query_rows + q) * width;
+            float max_l = -INFINITY;
+            for (int64_t j = 0; j < n_idx; ++j) {
+                const int32_t k = kv_idx_host[q * n_idx + j];
+                if (k < 0) {
+                    logits[j] = -INFINITY;
+                    continue;
+                }
+                float dot = 0.0f;
+                for (int64_t d = 0; d < width; ++d) {
+                    dot += q_row[d] * decoded_keys[k * width + d];
+                }
+                logits[j] = dot * scale;
+                max_l = std::max(max_l, logits[j]);
+            }
+            float denom = 0.0f;
+            std::vector<float> acc(width, 0.0f);
+            for (int64_t j = 0; j < n_idx; ++j) {
+                const int32_t k = kv_idx_host[q * n_idx + j];
+                if (k < 0) continue;
+                const float w = std::exp(logits[j] - max_l);
+                denom += w;
+                for (int64_t d = 0; d < width; ++d) {
+                    acc[d] += w * decoded_values[k * width + d];
+                }
+            }
+            for (int64_t d = 0; d < width; ++d) {
+                expected[(q * query_heads + h) * width + d] = denom > 0.0f ? acc[d] / denom : 0.0f;
+            }
+        }
+    }
+
+    ggml_init_params params = { 8 * 1024 * 1024, nullptr, true };
+    ggml_context * context = ggml_init(params);
+    require(context != nullptr, std::string(name) + ": sparse ctx");
+    ggml_tensor * q = ggml_new_tensor_4d(context, GGML_TYPE_F32, width, query_rows, query_heads, 1);
+    ggml_tensor * k = ggml_new_tensor_4d(context, type_kv, width, key_rows, 1, 1);
+    ggml_tensor * v = ggml_new_tensor_4d(context, type_kv, width, key_rows, 1, 1);
+    ggml_tensor * kv_idx = ggml_new_tensor_4d(context, GGML_TYPE_I32, n_idx, query_rows, 1, 1);
+    ggml_tensor * attn = ggml_flash_attn_ext(context, q, k, v, nullptr, scale, 0.0f, 0.0f);
+    attn->src[5] = kv_idx;
+
+    ggml_backend_t backend = ggml_backend_cuda_init(device, nullptr, nullptr);
+    require(backend != nullptr, std::string(name) + ": backend");
+    require(ggml_backend_supports_op(backend, attn), std::string(name) + ": CUDA sparse TurboKV support");
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
+    require(buffer != nullptr, std::string(name) + ": alloc");
+    ggml_backend_tensor_set(q, queries.data(), 0, queries.size() * sizeof(float));
+    ggml_backend_tensor_set(k, encoded_keys.data(), 0, encoded_keys.size());
+    ggml_backend_tensor_set(v, encoded_values.data(), 0, encoded_values.size());
+    ggml_backend_tensor_set(kv_idx, kv_idx_host.data(), 0, kv_idx_host.size() * sizeof(int32_t));
+
+    ggml_cgraph * graph = ggml_new_graph(context);
+    ggml_build_forward_expand(graph, attn);
+    require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, std::string(name) + ": compute");
+    ggml_backend_synchronize(backend);
+
+    std::vector<float> actual(expected.size());
+    ggml_backend_tensor_get(attn, actual.data(), 0, actual.size() * sizeof(float));
+    float max_error = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        require(std::isfinite(actual[i]), std::string(name) + ": finite");
+        max_error = std::max(max_error, std::fabs(actual[i] - expected[i]));
+    }
+    require(max_error <= 1.0e-3f, std::string(name) + ": sparse kv_idx attention matches exact CPU reference");
+    std::cout << name << " sparse_kv_idx device=" << device
+              << " head_width=" << width << " q=" << query_rows
+              << " kv=" << key_rows << " n_idx=" << n_idx << " max_error=" << max_error << "\n";
+
+    ggml_backend_buffer_free(buffer);
+    ggml_backend_free(backend);
+    ggml_free(context);
+}
+
 void check_format(
         int device,
         ggml_type type,
@@ -404,6 +529,16 @@ int main() {
                 GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
                 GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
                 "turbo3_tcq-d512-splitk", 512, 1024, 4);
+        // Direct sparse kv_idx (QSA / dst->src[5]) decode & prefill cases (zero dense mask!)
+        check_sparse_kv_idx_attention(device,
+                GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,
+                "turbo4_0-d256-sparse-idx-decode", 256, 2048, 256, 8, 1);
+        check_sparse_kv_idx_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-d256-sparse-idx-decode", 256, 2048, 256, 8, 1);
+        check_sparse_kv_idx_attention(device,
+                GGML_TYPE_TURBO3_TCQ, GGML_TURBO_KV_FORMAT_TURBO3_TCQ,
+                "turbo3_tcq-d256-sparse-idx-prefill", 256, 2048, 256, 8, 32);
         // Native zero-scratch Tensor-Core WMMA prefill cases (q > 16, causal mask + softcap, D=128 & D=256)
         check_flash_attention(device,
                 GGML_TYPE_TURBO4_0, GGML_TURBO_KV_FORMAT_TURBO4,

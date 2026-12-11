@@ -11,26 +11,27 @@ ESE achieves this by moving **both** hot working sets (routed MoE experts and sp
 ## High-Level Data Plane
 
 ```text
-NVMe SSD (GGUF shards + FlashKV 4 KiB O_DIRECT NOCOW prefix/swap pool)
-   │  io_uring O_DIRECT / SQPOLL / pread / mmap (Direct-IO Over-RAM experts / Engram / KV swap)
+NVMe SSD (L3: GGUF shards + FlashKV 4 KiB O_DIRECT NOCOW prefix/swap pool)
+   │  io_uring O_DIRECT / SQPOLL / pread (3-tier expert fills, async Engram PLE, KV swap)
    ▼
-Pinned System RAM (UVA-mapped host experts or 28–96 MiB Over-RAM Bounce + full KV history)
+Pinned System RAM (L2: --expert-l2-ram-mib bounded pinned expert cache or UVA + full KV history)
    │  Line-rate PCIe DMA (Copy Engine prefill / 8-CTA UVA + P2P gather / async bounce lookahead)
    ▼
-GPU VRAM (per device, all decode ops inside whole-model CUDA Graphs — including -np 2..4):
+GPU VRAM (L1: per device, all decode ops inside whole-model CUDA Graphs — including -np 2..4):
    ├── Dense weights, routers, norms, embeddings (resident)
    ├── GPU-Resident MoE Expert Cache (per-layer compact slab [ne0, ne1, S_l])
    │     • 1-warp GPU LFU-SLRU resolve + remap_ids (0 CPU sync, n_tokens = 1..16)
    │     • Overlapped UVA + Cross-GPU P2P miss gather concurrent with Shared/Dense FFN
    │     • Budget- & PCIe-bandwidth-aware heterogeneous multi-GPU layer split
    │     • Double-buffered GPU-streamed prefill (Top-R residents + ping-pong DMA)
-   │     • Post-prefill VMM-slack-packed idle VRAM reclamation (rolling D2D expansion)
-   └── ESE FlashKV Phase 6C Sparse KV Cache (per full-attention layer, f16 / q4_0 / TurboKV)
-         • Short-context GPU-resident identity pool (100% hit, 0 misses <=4K, live boundary transition)
+   │     • Elastic Unified CUDA VMM (--auto-vram: auto SWA compress + live grow/shrink, 0 PCIe)
+   └── ESE FlashKV Phase 6C + TurboKV 2.0 + Radix CoW (per full-attention layer)
+         • Short-context GPU-resident identity pool (100% hit, 0 misses <=4K, live transition)
+         • Live Zero-Copy Radix CoW Prefix Sharing (--radix-prefix-sharing) + Chunked Prefill
          • Compact Q8 descriptors (-48.4% VRAM) + 2-level hierarchical super-pages (>128K)
          • 1-pass histogram Top-K + parallel bitonic LRU + multi-sequence (seq_id, page) tags
          • Native zero-mask FlashAttention + incremental kp_l + fused Tensor Core QSA
-         • Production TurboKV (turbo4_0 3.88x / turbo3_tcq 4.92x) with CUDA Graph indirection
+         • TurboKV 2.0 (turbo4_0 3.88x / turbo3_tcq 4.92x up to 1M context in 4.06 GiB KV)
 ```
 
 ---
@@ -108,7 +109,7 @@ All four policies enforce explicit capacities and per-device safety reserves (`-
 - **Bounded memory:** Every cache has an explicit capacity and per-device VRAM safety reserve.
 - **Zero silent fallback:** Unsupported flags or missing hardware requirements fail closed with explicit diagnostics; accelerated paths log active status and telemetry.
 - **Lossless parity:** All expert caching, prefill streaming, UVA gathers, mask skipping, and VRAM reclamation preserve bit-exact (`max_abs_diff = 0.0` in CUDA unit tests) outputs against full-VRAM references.
-- **Observable telemetry:** Hit rates (separating raw hits from speculative prefetch hits), evictions, DMA bytes, FlashKV page hits, and effective PCIe reduction are reported in structured logs, `/props`, and `/metrics`.
+- **Observable telemetry:** Hit rates (separating raw hits, L2 RAM hits, and speculative prefetch hits), evictions, DMA bytes, FlashKV page hits, Radix CoW zero-copy savings, and Peak Host RSS (`VmHWM`) are reported in structured logs (`ESE Memory Diet`), `/v1/ese/telemetry`, `/props`, `/metrics`, and ESE Studio 2.0 Mission Control HUD.
 
 ---
 

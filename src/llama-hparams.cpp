@@ -843,14 +843,29 @@ void llm_load_hparams(
                 std::vector<uint32_t> ratios;
                 ml.get_arr(ml.llm_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS), ratios);
                 const uint32_t n_trunk = hparams.n_layer - hparams.nextn_predict_layers;
+                uint32_t qsa_ratio_seen = 0;
                 for (uint32_t layer = 0; layer < hparams.n_layer; ++layer) {
-                    const uint32_t expected = layer >= n_trunk
-                        ? 4
-                        : ((layer + 1) % hparams.qwen4exp_full_attention_interval == 0 ? 4 : 0);
-                    if (ratios[layer] != expected) {
-                        throw std::runtime_error(format(
-                            "Qwen4Exp layer %u has compress_ratio=%u, expected %u",
-                            layer, ratios[layer], expected));
+                    const bool expect_full = (layer >= n_trunk) ||
+                        ((layer + 1) % hparams.qwen4exp_full_attention_interval == 0);
+                    if (!expect_full) {
+                        if (ratios[layer] != 0) {
+                            throw std::runtime_error(format(
+                                "Qwen4Exp layer %u has compress_ratio=%u, expected 0",
+                                layer, ratios[layer]));
+                        }
+                    } else {
+                        if (ratios[layer] == 0) {
+                            throw std::runtime_error(format(
+                                "Qwen4Exp layer %u has compress_ratio=0, expected positive QSA ratio",
+                                layer));
+                        }
+                        if (qsa_ratio_seen == 0) {
+                            qsa_ratio_seen = ratios[layer];
+                        } else if (ratios[layer] != qsa_ratio_seen) {
+                            throw std::runtime_error(format(
+                                "Qwen4Exp layer %u has compress_ratio=%u, expected %u",
+                                layer, ratios[layer], qsa_ratio_seen));
+                        }
                     }
                     hparams.qwen4exp_compress_ratios[layer] = ratios[layer];
                     hparams.recurrent_layer_arr[layer] = ratios[layer] == 0;
@@ -1373,17 +1388,22 @@ void llm_load_hparams(
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 if (ml.get_arch_name() == "dflash") {
-                    // Standard Poolside DFlash GGUF. Its target_layers refer to
-                    // layer inputs, and n_layer denotes the pre-final-norm state.
-                    // IK captures post-layer l_out tensors, so subtract one.
+                    // Poolside DFlash GGUF uses "dflash.target_layers" (layer inputs; subtract 1
+                    // for IK's post-layer capture path), while Z-Lab / Qwen3.6 DFlash v1 GGUFs use
+                    // "dflash.target_layer_ids" (0-based post-layer indices) and "dflash.mask_token_id".
                     ml.get_key("dflash.block_size", hparams.dflash_block_size, false);
-                    ml.get_key("tokenizer.ggml.mask_token_id", hparams.dflash_mask_token_id, false);
-                    load_dflash_target_layer_ids(ml, "dflash.target_layers", hparams, true);
-                    for (uint32_t i = 0; i < hparams.dflash_n_target_layers; ++i) {
-                        if (hparams.dflash_target_layer_ids[i] == 0) {
-                            throw std::runtime_error("dflash: target layer 0 cannot be represented by IK's post-layer capture path");
+                    if (!ml.get_key("tokenizer.ggml.mask_token_id", hparams.dflash_mask_token_id, false)) {
+                        ml.get_key("dflash.mask_token_id", hparams.dflash_mask_token_id, false);
+                    }
+                    if (load_dflash_target_layer_ids(ml, "dflash.target_layers", hparams, false)) {
+                        for (uint32_t i = 0; i < hparams.dflash_n_target_layers; ++i) {
+                            if (hparams.dflash_target_layer_ids[i] == 0) {
+                                throw std::runtime_error("dflash: target layer 0 cannot be represented by IK's post-layer capture path");
+                            }
+                            --hparams.dflash_target_layer_ids[i];
                         }
-                        --hparams.dflash_target_layer_ids[i];
+                    } else {
+                        load_dflash_target_layer_ids(ml, "dflash.target_layer_ids", hparams, true);
                     }
                     hparams.dflash_n_target_features = hparams.n_embd * hparams.dflash_n_target_layers;
                     hparams.dflash_backbone_rotary_base = hparams.rope_freq_base_train;

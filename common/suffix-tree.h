@@ -37,8 +37,8 @@ public:
             int   min_match_count = 1,
             int   min_match_len   = 5) const;
 
-    // Load an offline corpus to pre-warm the automaton before any request.
-    // Supported formats (.json or .bin)
+    // Load an offline corpus or workspace directory to pre-warm the automaton before any request.
+    // Supported formats: .json, .bin, or a source workspace directory (recursive walk)
     bool load_corpus(
             const std::string & path,
             std::function<std::vector<llama_token>(const std::string &)> tokenize_fn = {});
