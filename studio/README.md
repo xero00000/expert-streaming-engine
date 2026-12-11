@@ -11,9 +11,10 @@ This foundation includes:
   revision-pinned resumable downloads with speed and ETA;
 - available models in the primary view and missing manual profiles in a collapsed **Unavailable profiles** section;
 - user-configurable CLI app profiles with persistent embedded PTY terminals;
-- configurable 1/2/4-session serving for dense resident models, with total
+- configurable 1/2/4-session concurrent serving for both dense and GPU-cached MoE + FlashKV models, with total
   context divided visibly across independent local clients;
-- Quick, Standard, and Exhaustive measured sweeps with a safe 90% context promotion default;
+- FlashKV Phase 6C settings including `TurboKV` (`turbo4_0` / `turbo3_tcq`) KV precision and zero-VRAM `SAM` self-speculative drafting;
+- Quick, Standard, and Exhaustive measured sweeps (including `turbo4_0` KV and `SAM` speculation) with a safe 90% context promotion default;
 - an advanced concurrency objective that verifies simultaneous slot occupancy
   and ranks aggregate throughput before saving a session count;
 - per-trial checkpoints, cancellation/resume, exclusive-GPU safety, and active-model restoration;
@@ -26,9 +27,7 @@ This foundation includes:
 
 Sweep previews only describe the search matrix and never count as evidence. A verified result is shown only after Studio has launched the real ESE-planned `llama-server`, passed its health check, and measured completion throughput. Interrupted matching sweeps resume from their last per-trial checkpoint.
 
-Concurrent serving currently requires a dense resident plan. ESE refuses
-parallel MoE, hybrid, cache, and stream plans until their multi-sequence output
-parity gate passes; those modes continue to use one session safely.
+Concurrent 1/2/4-session serving supports both dense resident plans and GPU-resident MoE + FlashKV plans (`-np 2..4`, verified for multi-sequence output parity). Disk-deferred `stream` plans continue to use one session safely.
 
 Qwen4Exp models are discovered with an **Experimental** badge and
 **Validation gated** availability. Normal builds disable their text inference,
@@ -60,7 +59,7 @@ are recognized rather than overwritten. Use `HF_TOKEN` or
 
 The AppImage, DEB and RPM packages contain both Studio and ESE, with separate
 CPU and CUDA variants. New users can follow the [first conversation guide](../docs/START_HERE.md).
-The v1.8.0 candidate AppImage signatures and local installation/recovery checks
+The v1.9.0 candidate AppImage signatures and local installation/recovery checks
 were verified before publication. AppImage and Windows NSIS packages use signed
 automatic updates; DEB/RPM use their package manager. See the
 [installation guide](../docs/install.md) for exact filenames and verification limits.

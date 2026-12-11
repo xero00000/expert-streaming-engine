@@ -1178,9 +1178,12 @@ ggml_cgraph * llm_build_context::build_gemma4() {
             // logits and top-k FIRST and pass cur_mlp (Dense FFN) as overlap_tensor so the
             // entire Dense FFN runs on compute_stream CONCURRENTLY with the forked PCIe UVA
             // expert miss gather inside 1 single CUDA Graph!
-            const bool overlap_gemma4_moe = lctx.gpu_expert_cache.active && n_tokens == 1 &&
+            const bool overlap_gemma4_moe = lctx.gpu_expert_cache.active &&
+                    n_rows >= 1 && n_rows <= GGML_GPU_EXPERT_MAX_BATCH &&
                     (size_t) il < lctx.gpu_expert_cache.layers.size() &&
-                    lctx.gpu_expert_cache.layers[(size_t) il].device >= 0;
+                    lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
+                    (int64_t) n_rows * n_expert_used <= (int64_t) lctx.gpu_expert_cache.layers[(size_t) il].n_slots &&
+                    (int64_t) n_rows * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK;
 
             ggml_tensor * cur_mlp = nullptr;
             ggml_tensor * cur_moe = nullptr;

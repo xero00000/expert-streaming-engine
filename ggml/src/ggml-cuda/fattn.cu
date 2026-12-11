@@ -206,7 +206,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_pool_alloc<half> idx_mask(ctx.pool());
     ggml_tensor idx_dst, Mi;
     if (dst->src[5]) {
-        if (ggml_cuda_flash_attn_ext_mma_new_sparse(ctx, dst)) {
+        const bool is_turbo_kv = is_turbo_kv_type(K->type) || is_turbo_kv_type(V->type);
+        if (!is_turbo_kv && ggml_cuda_flash_attn_ext_mma_new_sparse(ctx, dst)) {
             return;
         }
         if (!mask) {
@@ -228,7 +229,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             mask = &Mi;
         }
         materialize_implicit_causal_if_needed();
-        if (ggml_cuda_dsa_attn_ext(ctx, dst)) {
+        if (!is_turbo_kv && ggml_cuda_dsa_attn_ext(ctx, dst)) {
             return;
         }
     }

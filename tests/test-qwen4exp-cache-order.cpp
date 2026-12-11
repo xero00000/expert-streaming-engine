@@ -109,16 +109,20 @@ static void decode(ggml_type type, const void * input, float * output, int64_t c
 
 static void validate_formats() {
     const std::vector<ggml_type> supported = {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16,
-        GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};
+        GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0,
+        GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_TCQ};
     std::string error;
     for (int index = 0; index <= GGML_TYPE_COUNT; ++index) {
         auto type = static_cast<ggml_type>(index);
         const bool listed = std::find(supported.begin(), supported.end(), type) != supported.end();
         require(qwen4exp_cache_type_supported(type) == listed, "cache format contract");
+        const bool is_turbo = type == GGML_TYPE_TURBO4_0 || type == GGML_TYPE_TURBO3_TCQ;
+        const int64_t blck = listed ? ggml_blck_size(type) : 1;
         for (int width : {-1, 0, 1, 31, 32, 63, 64, 128, 256}) for (bool value : {false, true})
             for (bool flash : {false, true}) {
                 const bool packed = listed && index != GGML_TYPE_F16 && index != GGML_TYPE_F32 && index != GGML_TYPE_BF16;
-                const bool expected = listed && width > 0 && (!packed || width % 32 == 0) && (!value || !packed || flash);
+                const bool expected = listed && width > 0 && (width % blck == 0) &&
+                    (!is_turbo || flash) && (!value || !packed || flash);
                 require(qwen4exp_validate_cache_type(type, width, value, flash, error) == expected,
                     "cache format/width/attention preflight");
                 require(expected ? error.empty() : !error.empty(), "cache preflight diagnostic");

@@ -62,7 +62,7 @@ DEFAULT_SERVER = Path("build/bin") / ("llama-server.exe" if os.name == "nt" else
 DEFAULT_HARDWARE_BENCH = Path("build/bin") / (
     "ese-hardware-bench.exe" if os.name == "nt" else "ese-hardware-bench"
 )
-KNOWN_KV_TYPES = ("auto", "f16", "q8_0", "q4_0")
+KNOWN_KV_TYPES = ("auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_tcq")
 POLICIES = ("auto", "resident", "hybrid", "cache", "stream")
 HYBRID_VERIFICATION_VERSION = 4
 HYBRID_MAX_CALIBRATION_DRIFT = 4.0
@@ -1329,6 +1329,8 @@ _KV_BYTES_PER_ELEMENT: dict[str, float] = {
     "q4_1": 20.0 / 32.0,
     "q4_0": 18.0 / 32.0,
     "iq4_nl": 18.0 / 32.0,
+    "turbo4_0": 66.0 / 128.0,
+    "turbo3_tcq": 52.0 / 128.0,
 }
 
 _FLASH_KV_INELIGIBLE_ARCHES = frozenset({
@@ -1575,12 +1577,24 @@ def build_launch_plan(
     if not 0 <= prefetch_tail <= 32:
         raise ESEError("--prefetch-tail must be between 0 and 32")
     selected_policy, reason = select_policy(model, hardware, policy)
-    if slots > 1 and (selected_policy != "resident" or model.is_moe):
-        raise ESEError(
-            "concurrent sessions currently require a dense resident model; MoE, "
-            "hybrid, cache, and stream execution are limited to one session until "
-            "their multi-sequence output parity gate passes"
-        )
+    if slots > 1:
+        single_seq_only_archs = {
+            "openpangu",
+            "deepseek41",
+            "nemotron_h",
+            "falcon_h1",
+            "inkling2_loop",
+        }
+        if model.architecture in single_seq_only_archs:
+            raise ESEError(
+                f"concurrent sessions are not supported for {model.architecture} "
+                f"(single-sequence recurrent state only; use --slots 1)"
+            )
+        if any(arg == "--swa-compress" for arg in extra_args):
+            raise ESEError(
+                "--swa-compress currently supports a single session only; "
+                "omit --swa-compress or use --slots 1"
+            )
     decode_default, batch_default = _default_threads(hardware.logical_cpus)
     threads = threads or decode_default
     batch_threads = batch_threads or batch_default
@@ -3011,7 +3025,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 1.8.0")
+    parser.add_argument("--version", action="version", version="ese 1.9.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

@@ -290,6 +290,7 @@ struct llama_mmap::impl {
 
     impl(struct llama_file * file, size_t prefetch, bool numa, [[maybe_unused]] bool use_thp) {
         size = file->size();
+        file_path = file->get_path();
         int fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
@@ -488,6 +489,7 @@ struct llama_mmap::impl {
         GGML_UNUSED(numa);
 
         size = file->size();
+        file_path = file->get_path();
 
         HANDLE hFile = (HANDLE) _get_osfhandle(file->file_id());
 
@@ -642,6 +644,7 @@ struct llama_mmap::impl {
     void * addr;
     size_t size;
     size_t mapped_page_size = 0;
+    std::string file_path;
 };
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa, bool use_thp) :
@@ -651,6 +654,7 @@ llama_mmap::~llama_mmap() = default;
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 bool llama_mmap::is_anonymous() const { return pimpl->is_anonymous(); }
+const std::string & llama_mmap::path() const { return pimpl->file_path; }
 
 void llama_mmap::dontneed_fragment(size_t first, size_t last) { pimpl->dontneed_fragment(first, last); }
 void llama_mmap::random_fragment(size_t first, size_t last) { pimpl->random_fragment(first, last); }

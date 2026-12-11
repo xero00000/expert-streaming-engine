@@ -27,6 +27,13 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include "expert-cache-gpu.cuh"
@@ -43,6 +50,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
 #define ESE_CUDA_GRAPH_CONDITIONAL 1
@@ -405,6 +414,10 @@ struct gpu_expert_layer_state {
     void               * peer_vram_data[GGML_GPU_EXPERT_MAX_COMPONENTS] = { nullptr, nullptr, nullptr };
     int32_t            * d_peer_expert_to_slot = nullptr; // [n_expert] on st.desc.device, -1 = not on peer
     std::vector<int32_t> h_peer_expert_to_slot;           // host mirror for prefill/bounce P2P copies
+
+    // Optional Direct io_uring O_DIRECT backing file index & base byte offset per component
+    int32_t              direct_file_idx[GGML_GPU_EXPERT_MAX_COMPONENTS] = { -1, -1, -1 };
+    uint64_t             direct_file_off[GGML_GPU_EXPERT_MAX_COMPONENTS] = { 0, 0, 0 };
 };
 
 static size_t query_os_page_size() {
@@ -2302,6 +2315,537 @@ static void append_striped_copy_tasks(
     }
 }
 
+constexpr size_t k_dio_align = 4096ULL;
+
+struct direct_io_req {
+    int      file_idx;
+    uint64_t aligned_off;
+    uint32_t aligned_len;
+    uint32_t min_bytes;
+    void   * aligned_buf;
+};
+
+struct bounce_h2d_span {
+    uint8_t       * vdst;
+    const uint8_t * hsrc;
+    size_t          nbytes;
+};
+
+#ifdef __linux__
+struct direct_io_uring_ctx {
+    int              ring_fd             = -1;
+    void           * sq_ring             = MAP_FAILED;
+    void           * cq_ring             = MAP_FAILED;
+    io_uring_sqe   * sqes                = nullptr;
+    size_t           sq_ring_size        = 0;
+    size_t           cq_ring_size        = 0;
+    size_t           sqes_size           = 0;
+    bool             single_ring_mapping = false;
+    bool             fixed_files_reg     = false;
+    bool             sqpoll_active       = false;
+    unsigned         ring_entries        = 0;
+
+    unsigned       * sq_head             = nullptr;
+    unsigned       * sq_tail             = nullptr;
+    unsigned       * sq_mask             = nullptr;
+    unsigned       * sq_flags            = nullptr;
+    unsigned       * sq_array            = nullptr;
+    unsigned       * cq_head             = nullptr;
+    unsigned       * cq_tail             = nullptr;
+    unsigned       * cq_mask             = nullptr;
+    io_uring_cqe   * cqes                = nullptr;
+
+    std::vector<int> fds;
+
+    bool init(const std::vector<int> & open_fds, unsigned entries = 128u) {
+        if (open_fds.empty()) {
+            return false;
+        }
+        fds = open_fds;
+        io_uring_params params = {};
+        const char * sqpoll_env = std::getenv("ESE_EXPERT_DIRECT_IO_SQPOLL");
+        const bool want_sqpoll  = sqpoll_env != nullptr && std::strcmp(sqpoll_env, "1") == 0;
+#ifdef IORING_SETUP_SQPOLL
+        if (want_sqpoll) {
+            params.flags          = IORING_SETUP_SQPOLL;
+            params.sq_thread_idle = 2000;
+            ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &params);
+            if (ring_fd >= 0) {
+                sqpoll_active = true;
+            }
+        }
+#else
+        (void) want_sqpoll;
+#endif
+#ifdef IORING_SETUP_COOP_TASKRUN
+        if (ring_fd < 0) {
+            params       = {};
+            params.flags = IORING_SETUP_COOP_TASKRUN;
+            ring_fd      = (int) ::syscall(__NR_io_uring_setup, entries, &params);
+        }
+#endif
+        if (ring_fd < 0) {
+            params  = {};
+            ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &params);
+        }
+        if (ring_fd < 0) {
+            return false;
+        }
+
+        sq_ring_size = params.sq_off.array + params.sq_entries * sizeof(unsigned);
+        cq_ring_size = params.cq_off.cqes  + params.cq_entries * sizeof(io_uring_cqe);
+        if (params.features & IORING_FEAT_SINGLE_MMAP) {
+            single_ring_mapping = true;
+            sq_ring_size = cq_ring_size = std::max(sq_ring_size, cq_ring_size);
+        }
+        sq_ring = ::mmap(nullptr, sq_ring_size, PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+        if (sq_ring == MAP_FAILED) {
+            cleanup();
+            return false;
+        }
+        if (single_ring_mapping) {
+            cq_ring = sq_ring;
+        } else {
+            cq_ring = ::mmap(nullptr, cq_ring_size, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+            if (cq_ring == MAP_FAILED) {
+                cleanup();
+                return false;
+            }
+        }
+        sqes_size = params.sq_entries * sizeof(io_uring_sqe);
+        void * sqe_map = ::mmap(nullptr, sqes_size, PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
+        if (sqe_map == MAP_FAILED) {
+            cleanup();
+            return false;
+        }
+        sqes         = static_cast<io_uring_sqe *>(sqe_map);
+        ring_entries = params.sq_entries;
+
+        auto * sq = static_cast<uint8_t *>(sq_ring);
+        auto * cq = static_cast<uint8_t *>(cq_ring);
+        sq_head  = reinterpret_cast<unsigned *>(sq + params.sq_off.head);
+        sq_tail  = reinterpret_cast<unsigned *>(sq + params.sq_off.tail);
+        sq_mask  = reinterpret_cast<unsigned *>(sq + params.sq_off.ring_mask);
+        sq_flags = reinterpret_cast<unsigned *>(sq + params.sq_off.flags);
+        sq_array = reinterpret_cast<unsigned *>(sq + params.sq_off.array);
+        cq_head  = reinterpret_cast<unsigned *>(cq + params.cq_off.head);
+        cq_tail  = reinterpret_cast<unsigned *>(cq + params.cq_off.tail);
+        cq_mask  = reinterpret_cast<unsigned *>(cq + params.cq_off.ring_mask);
+        cqes     = reinterpret_cast<io_uring_cqe *>(cq + params.cq_off.cqes);
+
+        if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES,
+                fds.data(), (unsigned) fds.size()) == 0) {
+            fixed_files_reg = true;
+        }
+        return true;
+    }
+
+    bool read_batch(const direct_io_req * reqs, size_t n_reqs) {
+        if (ring_fd < 0 || !reqs || n_reqs == 0) {
+            return n_reqs == 0;
+        }
+        const unsigned smask = *sq_mask;
+        const unsigned cmask = *cq_mask;
+        size_t pos = 0;
+        while (pos < n_reqs) {
+            const size_t chunk = std::min<size_t>(n_reqs - pos, (size_t) ring_entries);
+            unsigned tail = *sq_tail;
+            for (size_t i = 0; i < chunk; ++i) {
+                const direct_io_req & r = reqs[pos + i];
+                if (r.file_idx < 0 || (size_t) r.file_idx >= fds.size() || fds[(size_t) r.file_idx] < 0) {
+                    return false;
+                }
+                const unsigned slot = tail & smask;
+                io_uring_sqe & sqe  = sqes[slot];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode    = IORING_OP_READ;
+                sqe.flags     = fixed_files_reg ? IOSQE_FIXED_FILE : 0;
+                sqe.fd        = fixed_files_reg ? r.file_idx : fds[(size_t) r.file_idx];
+                sqe.off       = r.aligned_off;
+                sqe.addr      = (uint64_t) reinterpret_cast<uintptr_t>(r.aligned_buf);
+                sqe.len       = r.aligned_len;
+                sqe.user_data = (uint64_t) (pos + i);
+                sq_array[slot] = slot;
+                tail++;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            *sq_tail = tail;
+            if (sqpoll_active) {
+                // Full barrier required by io_uring SQPOLL spec before reading SQ_NEED_WAKEUP.
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+
+            size_t completed = 0;
+            bool ok = true;
+            unsigned to_submit = sqpoll_active ? 0u : (unsigned) chunk;
+            while (completed < chunk) {
+                unsigned chead = *cq_head;
+                unsigned ctail = *cq_tail;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (chead == ctail || to_submit > 0) {
+                    unsigned enter_flags = IORING_ENTER_GETEVENTS;
+#ifdef IORING_SQ_NEED_WAKEUP
+                    if (sqpoll_active && ((*sq_flags) & IORING_SQ_NEED_WAKEUP)) {
+                        enter_flags |= IORING_ENTER_SQ_WAKEUP;
+                    }
+#endif
+                    const unsigned min_comp = (unsigned) (chunk - completed);
+                    long ret = ::syscall(__NR_io_uring_enter, ring_fd, to_submit, min_comp,
+                            enter_flags, nullptr, 0);
+                    if (ret < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    to_submit = 0;
+                    chead = *cq_head;
+                    ctail = *cq_tail;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                }
+                while (chead != ctail) {
+                    const io_uring_cqe & cqe = cqes[chead & cmask];
+                    const size_t ridx = (size_t) cqe.user_data;
+                    if (cqe.res < 0 || ridx >= n_reqs || (uint32_t) cqe.res < reqs[ridx].min_bytes) {
+                        ok = false;
+                    }
+                    chead++;
+                    completed++;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *cq_head = chead;
+            }
+            if (!ok) {
+                return false;
+            }
+            pos += chunk;
+        }
+        return true;
+    }
+
+    void cleanup() {
+        if (sqes != nullptr) {
+            ::munmap(sqes, sqes_size);
+            sqes = nullptr;
+        }
+        if (cq_ring != MAP_FAILED && !single_ring_mapping) {
+            ::munmap(cq_ring, cq_ring_size);
+        }
+        cq_ring = MAP_FAILED;
+        if (sq_ring != MAP_FAILED) {
+            ::munmap(sq_ring, sq_ring_size);
+            sq_ring = MAP_FAILED;
+        }
+        if (ring_fd >= 0) {
+            ::close(ring_fd);
+            ring_fd = -1;
+        }
+        fixed_files_reg = false;
+        ring_entries    = 0;
+    }
+
+    ~direct_io_uring_ctx() {
+        cleanup();
+    }
+};
+#endif // __linux__
+
+struct bounce_prefetch_job {
+    const gpu_expert_layer_state * st         = nullptr;
+    cudaStream_t                   aux_stream = nullptr;
+    cudaEvent_t                    done_event = nullptr;
+    int32_t                        max_pf     = 0;
+};
+
+struct bounce_prefetch_worker {
+    uint8_t                      * h_pf_buf      = nullptr;
+    size_t                         pf_buf_bytes  = 0;
+    int32_t                      * h_pf_meta     = nullptr; // [1 + 2 * k_max_pred_k]
+    cudaEvent_t                    ev_pf_meta[GGML_CUDA_MAX_DEVICES] = {};
+    cudaEvent_t                    ev_pf_h2d[GGML_CUDA_MAX_DEVICES]  = {};
+    int                            h2d_owner_dev = -1;
+    bool                           h2d_in_flight = false;
+    std::atomic<uint64_t>        * p_dio_reads   = nullptr;
+    std::atomic<uint64_t>        * p_dio_bytes   = nullptr;
+    std::atomic<uint64_t>        * p_p2p_hits    = nullptr;
+    std::atomic<uint64_t>        * p_p2p_bytes   = nullptr;
+    bool                           direct_io_on  = false;
+#ifdef __linux__
+    std::unique_ptr<direct_io_uring_ctx> dio_ring;
+#endif
+    std::vector<direct_io_req>     dio_reqs;
+    std::vector<bounce_h2d_span>   h2d_spans;
+
+    std::thread                    worker;
+    std::mutex                     mu;
+    std::condition_variable        cv_job;
+    std::condition_variable        cv_done;
+    bounce_prefetch_job            cur_job;
+    bool                           has_job = false;
+    bool                           stop    = false;
+
+    bool init(size_t max_expert_bytes, int first_dev, bool use_dio,
+              const std::vector<int> * open_fds,
+              std::atomic<uint64_t> * dio_reads,
+              std::atomic<uint64_t> * dio_bytes,
+              std::atomic<uint64_t> * p2p_hits,
+              std::atomic<uint64_t> * p2p_bytes) {
+        p_dio_reads  = dio_reads;
+        p_dio_bytes  = dio_bytes;
+        p_p2p_hits   = p2p_hits;
+        p_p2p_bytes  = p2p_bytes;
+        direct_io_on = use_dio;
+        ggml_cuda_set_device(first_dev);
+        const size_t need_bytes = std::max<size_t>(
+                (max_expert_bytes + GGML_GPU_EXPERT_MAX_COMPONENTS * 2u * k_dio_align) * 4u,
+                8ULL << 20);
+        pf_buf_bytes = std::min<size_t>(need_bytes, 64ULL << 20);
+        if (cudaHostAlloc(&h_pf_buf, pf_buf_bytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const size_t meta_elems = 1u + 2u * (size_t) k_max_pred_k;
+        if (cudaHostAlloc(&h_pf_meta, meta_elems * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+#ifdef __linux__
+        if (use_dio && open_fds != nullptr && !open_fds->empty()) {
+            auto r = std::make_unique<direct_io_uring_ctx>();
+            if (r->init(*open_fds, 64u)) {
+                dio_ring = std::move(r);
+            }
+        }
+#else
+        (void) open_fds;
+#endif
+        worker = std::thread([this]() { run_loop(); });
+        return true;
+    }
+
+    cudaEvent_t ensure_meta_event(int dev) {
+        if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return nullptr;
+        if (ev_pf_meta[dev] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_meta[dev], cudaEventDisableTiming));
+        }
+        return ev_pf_meta[dev];
+    }
+
+    void submit(const bounce_prefetch_job & job) {
+        wait_idle();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_job = job;
+            has_job = true;
+        }
+        cv_job.notify_one();
+    }
+
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return !has_job; });
+    }
+
+    void execute_job(const bounce_prefetch_job & job) {
+        if (!job.st || !job.aux_stream || !job.done_event) {
+            return;
+        }
+        const gpu_expert_layer_state & st = *job.st;
+        const int dev = st.desc.device;
+        ggml_cuda_set_device(dev);
+
+        if (ev_pf_meta[dev] != nullptr) {
+            CUDA_CHECK(cudaEventSynchronize(ev_pf_meta[dev]));
+        }
+        const int32_t raw_n = h_pf_meta[0];
+        const int32_t n_pf  = std::max<int32_t>(0, std::min<int32_t>(raw_n, job.max_pf));
+        if (n_pf > 0) {
+            if (h2d_in_flight && h2d_owner_dev >= 0 && h2d_owner_dev < GGML_CUDA_MAX_DEVICES &&
+                ev_pf_h2d[h2d_owner_dev] != nullptr) {
+                const int prev_dev = h2d_owner_dev;
+                if (prev_dev != dev) {
+                    ggml_cuda_set_device(prev_dev);
+                }
+                CUDA_CHECK(cudaEventSynchronize(ev_pf_h2d[prev_dev]));
+                h2d_in_flight = false;
+                h2d_owner_dev = -1;
+                if (prev_dev != dev) {
+                    ggml_cuda_set_device(dev);
+                }
+            }
+            if (ev_pf_h2d[dev] == nullptr) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_h2d[dev], cudaEventDisableTiming));
+            }
+
+            const int32_t * pf_e = h_pf_meta + 1;
+            const int32_t * pf_s = h_pf_meta + 1 + k_max_pred_k;
+            const bool has_peer  = (st.peer_device >= 0 && st.peer_n_slots > 0 && !st.h_peer_expert_to_slot.empty());
+
+            int32_t host_e[k_max_pred_k];
+            int32_t host_s[k_max_pred_k];
+            int32_t host_cnt = 0;
+
+            for (int32_t m = 0; m < n_pf; ++m) {
+                const int32_t e  = pf_e[m];
+                const int32_t sl = pf_s[m];
+                if (e < 0 || e >= (int32_t) st.desc.n_expert || sl < 0 || sl >= (int32_t) st.desc.n_slots) {
+                    continue;
+                }
+                const int32_t peer_s = has_peer ? st.h_peer_expert_to_slot[(size_t) e] : -1;
+                if (peer_s >= 0 && (uint32_t) peer_s < st.peer_n_slots) {
+                    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                        const size_t sb = st.desc.slice_bytes[c];
+                        uint8_t       * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
+                        const uint8_t * psrc = reinterpret_cast<const uint8_t *>(st.peer_vram_data[c]) + (size_t) peer_s * sb;
+                        if (st.peer_device == dev) {
+                            CUDA_CHECK(cudaMemcpyAsync(vdst, psrc, sb, cudaMemcpyDeviceToDevice, job.aux_stream));
+                        } else {
+                            CUDA_CHECK(cudaMemcpyPeerAsync(vdst, dev, psrc, st.peer_device, sb, job.aux_stream));
+                        }
+                    }
+                    if (p_p2p_hits)  p_p2p_hits->fetch_add(1u, std::memory_order_relaxed);
+                    if (p_p2p_bytes) p_p2p_bytes->fetch_add(st.expert_total_bytes, std::memory_order_relaxed);
+                } else {
+                    host_e[host_cnt] = e;
+                    host_s[host_cnt] = sl;
+                    host_cnt++;
+                }
+            }
+
+            if (host_cnt > 0) {
+                bool dio_ok = false;
+#ifdef __linux__
+                if (direct_io_on && dio_ring != nullptr) {
+                    dio_reqs.clear();
+                    h2d_spans.clear();
+                    size_t buf_off = 0;
+                    bool can_dio = true;
+                    for (int32_t m = 0; m < host_cnt && can_dio; ++m) {
+                        const int32_t e  = host_e[m];
+                        const int32_t sl = host_s[m];
+                        for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                            if (st.direct_file_idx[c] < 0) {
+                                can_dio = false;
+                                break;
+                            }
+                            const size_t   sb   = st.desc.slice_bytes[c];
+                            const uint64_t foff = st.direct_file_off[c] + (uint64_t) e * (uint64_t) sb;
+                            const uint64_t aoff = foff & ~(uint64_t) (k_dio_align - 1u);
+                            const size_t   lead = (size_t) (foff - aoff);
+                            const size_t   alen = (lead + sb + k_dio_align - 1u) & ~(k_dio_align - 1u);
+                            if (buf_off + alen > pf_buf_bytes) {
+                                can_dio = false;
+                                break;
+                            }
+                            dio_reqs.push_back({
+                                st.direct_file_idx[c], aoff, (uint32_t) alen, (uint32_t) (lead + sb),
+                                h_pf_buf + buf_off
+                            });
+                            uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
+                            h2d_spans.push_back({ vdst, h_pf_buf + buf_off + lead, sb });
+                            buf_off += alen;
+                        }
+                    }
+                    if (can_dio && !dio_reqs.empty() && dio_ring->read_batch(dio_reqs.data(), dio_reqs.size())) {
+                        uint64_t bytes_sum = 0;
+                        for (const auto & sp : h2d_spans) {
+                            CUDA_CHECK(cudaMemcpyAsync(sp.vdst, sp.hsrc, sp.nbytes, cudaMemcpyHostToDevice, job.aux_stream));
+                            bytes_sum += sp.nbytes;
+                        }
+                        if (p_dio_reads) p_dio_reads->fetch_add((uint64_t) dio_reqs.size(), std::memory_order_relaxed);
+                        if (p_dio_bytes) p_dio_bytes->fetch_add(bytes_sum, std::memory_order_relaxed);
+                        dio_ok = true;
+                    }
+                }
+#endif
+                if (!dio_ok) {
+                    size_t off = 0;
+                    for (int32_t m = 0; m < host_cnt; ++m) {
+                        const int32_t e  = host_e[m];
+                        const int32_t sl = host_s[m];
+                        if (off + st.expert_total_bytes > pf_buf_bytes) {
+                            break;
+                        }
+                        for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                            const size_t sb = st.desc.slice_bytes[c];
+                            const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[c]) + (size_t) e * sb;
+                            uint8_t       * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
+                            std::memcpy(h_pf_buf + off, hsrc, sb);
+                            CUDA_CHECK(cudaMemcpyAsync(vdst, h_pf_buf + off, sb, cudaMemcpyHostToDevice, job.aux_stream));
+                            off += sb;
+                        }
+                    }
+                }
+                CUDA_CHECK(cudaEventRecord(ev_pf_h2d[dev], job.aux_stream));
+                h2d_in_flight = true;
+                h2d_owner_dev = dev;
+            }
+        }
+
+        CUDA_CHECK(cudaEventRecord(job.done_event, job.aux_stream));
+    }
+
+    void run_loop() {
+        for (;;) {
+            bounce_prefetch_job job;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_job.wait(lk, [&]() { return stop || has_job; });
+                if (stop && !has_job) {
+                    return;
+                }
+                job = cur_job;
+            }
+            execute_job(job);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                has_job = false;
+            }
+            cv_done.notify_all();
+        }
+    }
+
+    ~bounce_prefetch_worker() {
+        if (worker.joinable()) {
+            wait_idle();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_job.notify_one();
+            worker.join();
+        }
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            if (ev_pf_meta[d] != nullptr || ev_pf_h2d[d] != nullptr) {
+                ggml_cuda_set_device(d);
+                if (ev_pf_h2d[d] != nullptr) {
+                    if (h2d_in_flight && h2d_owner_dev == d) {
+                        (void) cudaEventSynchronize(ev_pf_h2d[d]);
+                        h2d_in_flight = false;
+                    }
+                    (void) cudaEventDestroy(ev_pf_h2d[d]);
+                    ev_pf_h2d[d] = nullptr;
+                }
+                if (ev_pf_meta[d] != nullptr) {
+                    (void) cudaEventDestroy(ev_pf_meta[d]);
+                    ev_pf_meta[d] = nullptr;
+                }
+            }
+        }
+        if (h_pf_buf != nullptr) {
+            (void) cudaFreeHost(h_pf_buf);
+            h_pf_buf = nullptr;
+        }
+        if (h_pf_meta != nullptr) {
+            (void) cudaFreeHost(h_pf_meta);
+            h_pf_meta = nullptr;
+        }
+    }
+};
+
 } // namespace
 
 struct ggml_cuda_gpu_expert_cache {
@@ -2318,18 +2862,28 @@ struct ggml_cuda_gpu_expert_cache {
     // 3-tier Over-RAM Bounce-Buffer streaming state (used when model experts exceed host RAM).
     // Events are tracked per CUDA device so multi-GPU Over-RAM streaming never records a cross-device event!
     bool                              uva_mode            = true;
+    bool                              direct_io_enabled   = false;
     uint8_t                         * h_bounce_buf[2]     = { nullptr, nullptr };
     size_t                            bounce_half_bytes   = 0;
     cudaEvent_t                       ev_bounce_h2d[GGML_CUDA_MAX_DEVICES][2]    = {};
     bool                              bounce_in_flight[GGML_CUDA_MAX_DEVICES][2] = {};
     int                               bounce_owner_dev[2] = { -1, -1 };
     int                               bounce_cur          = 0;
-    uint64_t                          host_p2p_hits       = 0;
-    uint64_t                          host_p2p_bytes      = 0;
+    std::atomic<uint64_t>             host_p2p_hits{0};
+    std::atomic<uint64_t>             host_p2p_bytes{0};
+    std::atomic<uint64_t>             direct_io_reads{0};
+    std::atomic<uint64_t>             direct_io_bytes{0};
     int32_t                         * h_bounce_meta       = nullptr; // [1 + 2 * GGML_GPU_EXPERT_MAX_EXPERTS]
     int32_t                         * h_prefill_bounds    = nullptr; // [GGML_GPU_EXPERT_MAX_EXPERTS + 1]
     std::unique_ptr<bounce_copy_pool> bounce_pool;
     std::vector<bounce_copy_task>     bounce_tasks;
+    std::vector<direct_io_req>        dio_reqs;
+    std::vector<bounce_h2d_span>      dio_h2d;
+    std::unique_ptr<bounce_prefetch_worker> pf_worker;
+#ifdef __linux__
+    std::vector<int>                  dio_fds;
+    std::unique_ptr<direct_io_uring_ctx> dio_ring;
+#endif
 };
 
 bool ggml_cuda_gpu_expert_cache_is_graph_safe(
@@ -2475,8 +3029,11 @@ static void dispatch_gather_misses(
         return;
     }
 
-    const int32_t batch_cap = (st.expert_total_bytes > 0)
-        ? std::max<int32_t>(1, (int32_t) (cache->bounce_half_bytes / st.expert_total_bytes))
+    const size_t per_exp_budget = cache->direct_io_enabled
+        ? (st.expert_total_bytes + (size_t) st.desc.n_components * 2u * k_dio_align)
+        : st.expert_total_bytes;
+    const int32_t batch_cap = (per_exp_budget > 0)
+        ? std::max<int32_t>(1, (int32_t) (cache->bounce_half_bytes / per_exp_budget))
         : 1;
     const int dev = st.desc.device;
     for (int32_t m0 = 0; m0 < host_miss_count; m0 += batch_cap) {
@@ -2485,26 +3042,75 @@ static void dispatch_gather_misses(
         cache->bounce_cur ^= 1;
         ensure_bounce_half_idle(cache, half, dev);
         uint8_t * dst_bounce = cache->h_bounce_buf[half];
-        cache->bounce_tasks.clear();
-        size_t off = 0;
-        for (int32_t j = 0; j < cnt; ++j) {
-            const int32_t e  = h_miss_e[m0 + j];
-            for (uint32_t c = 0; c < st.desc.n_components; ++c) {
-                const size_t sb = st.desc.slice_bytes[c];
-                const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[c]) + (size_t) e * sb;
-                append_striped_copy_tasks(cache->bounce_tasks, dst_bounce + off, hsrc, sb);
-                off += sb;
+
+        bool dio_done = false;
+#ifdef __linux__
+        if (cache->direct_io_enabled && cache->dio_ring != nullptr) {
+            cache->dio_reqs.clear();
+            cache->dio_h2d.clear();
+            size_t buf_off = 0;
+            bool can_dio = true;
+            for (int32_t j = 0; j < cnt && can_dio; ++j) {
+                const int32_t e  = h_miss_e[m0 + j];
+                const int32_t sl = h_miss_s[m0 + j];
+                for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                    if (st.direct_file_idx[c] < 0) {
+                        can_dio = false;
+                        break;
+                    }
+                    const size_t   sb   = st.desc.slice_bytes[c];
+                    const uint64_t foff = st.direct_file_off[c] + (uint64_t) e * (uint64_t) sb;
+                    const uint64_t aoff = foff & ~(uint64_t) (k_dio_align - 1u);
+                    const size_t   lead = (size_t) (foff - aoff);
+                    const size_t   alen = (lead + sb + k_dio_align - 1u) & ~(k_dio_align - 1u);
+                    if (buf_off + alen > cache->bounce_half_bytes) {
+                        can_dio = false;
+                        break;
+                    }
+                    cache->dio_reqs.push_back({
+                        st.direct_file_idx[c], aoff, (uint32_t) alen, (uint32_t) (lead + sb),
+                        dst_bounce + buf_off
+                    });
+                    uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
+                    cache->dio_h2d.push_back({ vdst, dst_bounce + buf_off + lead, sb });
+                    buf_off += alen;
+                }
+            }
+            if (can_dio && !cache->dio_reqs.empty() &&
+                cache->dio_ring->read_batch(cache->dio_reqs.data(), cache->dio_reqs.size())) {
+                uint64_t bytes_sum = 0;
+                for (const auto & sp : cache->dio_h2d) {
+                    CUDA_CHECK(cudaMemcpyAsync(sp.vdst, sp.hsrc, sp.nbytes, cudaMemcpyHostToDevice, stream));
+                    bytes_sum += sp.nbytes;
+                }
+                cache->direct_io_reads.fetch_add((uint64_t) cache->dio_reqs.size(), std::memory_order_relaxed);
+                cache->direct_io_bytes.fetch_add(bytes_sum, std::memory_order_relaxed);
+                dio_done = true;
             }
         }
-        cache->bounce_pool->run(cache->bounce_tasks);
-        off = 0;
-        for (int32_t j = 0; j < cnt; ++j) {
-            const int32_t sl = h_miss_s[m0 + j];
-            for (uint32_t c = 0; c < st.desc.n_components; ++c) {
-                const size_t sb = st.desc.slice_bytes[c];
-                uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
-                CUDA_CHECK(cudaMemcpyAsync(vdst, dst_bounce + off, sb, cudaMemcpyHostToDevice, stream));
-                off += sb;
+#endif
+        if (!dio_done) {
+            cache->bounce_tasks.clear();
+            size_t off = 0;
+            for (int32_t j = 0; j < cnt; ++j) {
+                const int32_t e = h_miss_e[m0 + j];
+                for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                    const size_t sb = st.desc.slice_bytes[c];
+                    const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[c]) + (size_t) e * sb;
+                    append_striped_copy_tasks(cache->bounce_tasks, dst_bounce + off, hsrc, sb);
+                    off += sb;
+                }
+            }
+            cache->bounce_pool->run(cache->bounce_tasks);
+            off = 0;
+            for (int32_t j = 0; j < cnt; ++j) {
+                const int32_t sl = h_miss_s[m0 + j];
+                for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                    const size_t sb = st.desc.slice_bytes[c];
+                    uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) sl * sb;
+                    CUDA_CHECK(cudaMemcpyAsync(vdst, dst_bounce + off, sb, cudaMemcpyHostToDevice, stream));
+                    off += sb;
+                }
             }
         }
         CUDA_CHECK(cudaEventRecord(cache->ev_bounce_h2d[dev][half], stream));
@@ -2627,6 +3233,13 @@ void ggml_cuda_gpu_expert_prepare_decode_handoff(
     }
 }
 
+void ggml_cuda_gpu_expert_wait_prefetch_host(
+        struct ggml_cuda_gpu_expert_cache * cache) {
+    if (cache != nullptr && cache->pf_worker != nullptr) {
+        cache->pf_worker->wait_idle();
+    }
+}
+
 bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
         const ggml_gpu_expert_step & step,
         cudaStream_t compute_stream,
@@ -2639,8 +3252,11 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
         return false;
     }
     ggml_cuda_gpu_expert_cache * cache = step.cache;
-    if (!cache->uva_mode) {
-        return false; // Over-RAM bounce mode skips speculative pre-attention prefetch
+    const bool bounce_async = !cache->uva_mode;
+    if (bounce_async &&
+        (cache->pf_worker == nullptr || aux_stream == nullptr || aux_stream == compute_stream ||
+         ready_event == nullptr || done_event == nullptr)) {
+        return false;
     }
     if (step.layer_idx < 0 || (size_t) step.layer_idx >= cache->layer_to_entry.size()) {
         return false;
@@ -2666,7 +3282,10 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
     const int32_t use_lfu = is_lfu_slru_enabled() ? 1 : 0;
 
     const bool will_gather = (!probe && max_pf > 0);
-    const ese_cond_capture cond_cap = will_gather
+    if (bounce_async && !will_gather) {
+        return false;
+    }
+    const ese_cond_capture cond_cap = (will_gather && cache->uva_mode)
         ? ese_try_create_stream_cond_handle(compute_stream, st.desc.device)
         : ese_cond_capture{};
 
@@ -2697,6 +3316,29 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
 
     if (!will_gather) {
         return false;
+    }
+
+    if (bounce_async) {
+        // Overlapped Async Bounce Lookahead: main thread enqueues tiny D2H of predicted
+        // misses on aux_stream and wakes pf_worker, then IMMEDIATELY returns to queue
+        // Attention on compute_stream while pf_worker runs io_uring O_DIRECT / memcpy
+        // + cudaMemcpyAsync + cudaEventRecord(done_event) in parallel!
+        cache->pf_worker->wait_idle();
+        const int32_t clamped_pf = std::min<int32_t>(max_pf, k_max_pred_k);
+        CUDA_CHECK(cudaEventRecord(ready_event, compute_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ready_event, 0));
+        int32_t * h_meta = cache->pf_worker->h_pf_meta;
+        CUDA_CHECK(cudaMemcpyAsync(h_meta, st.d_n_misses, sizeof(int32_t), cudaMemcpyDeviceToHost, aux_stream));
+        if (clamped_pf > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(h_meta + 1, st.d_miss_expert,
+                    (size_t) clamped_pf * sizeof(int32_t), cudaMemcpyDeviceToHost, aux_stream));
+            CUDA_CHECK(cudaMemcpyAsync(h_meta + 1 + k_max_pred_k, st.d_miss_slot,
+                    (size_t) clamped_pf * sizeof(int32_t), cudaMemcpyDeviceToHost, aux_stream));
+        }
+        cudaEvent_t ev_meta = cache->pf_worker->ensure_meta_event(st.desc.device);
+        CUDA_CHECK(cudaEventRecord(ev_meta, aux_stream));
+        cache->pf_worker->submit({ &st, aux_stream, done_event, clamped_pf });
+        return true;
     }
 
     if (aux_stream != nullptr && aux_stream != compute_stream &&
@@ -3118,8 +3760,11 @@ static void enqueue_h2d_expert_list(
             i += run;
         }
     } else {
-        const uint32_t batch_cap = (st.expert_total_bytes > 0)
-            ? std::max<uint32_t>(1u, (uint32_t) (cache->bounce_half_bytes / st.expert_total_bytes))
+        const size_t per_exp_budget = cache->direct_io_enabled
+            ? (st.expert_total_bytes + (size_t) st.desc.n_components * 2u * k_dio_align)
+            : st.expert_total_bytes;
+        const uint32_t batch_cap = (per_exp_budget > 0)
+            ? std::max<uint32_t>(1u, (uint32_t) (cache->bounce_half_bytes / per_exp_budget))
             : 1u;
         const int dev = st.desc.device;
         uint32_t off = 0u;
@@ -3161,23 +3806,71 @@ static void enqueue_h2d_expert_list(
             // head seeking on spinning HDDs AND pipelines component c's PCIe DMA with c+1's copy!
             for (uint32_t c = 0; c < st.desc.n_components; ++c) {
                 const size_t sb = st.desc.slice_bytes[c];
-                uint8_t * comp_dst = bounce_base + comp_off;
-                cache->bounce_tasks.clear();
-                uint32_t j = 0u;
-                while (j < n) {
-                    const int32_t e0 = experts[off + j];
-                    uint32_t run = 1u;
-                    while (j + run < n && experts[off + j + run] == e0 + (int32_t) run) {
-                        run++;
+                bool dio_ok = false;
+#ifdef __linux__
+                if (cache->direct_io_enabled && cache->dio_ring != nullptr && st.direct_file_idx[c] >= 0) {
+                    cache->dio_reqs.clear();
+                    cache->dio_h2d.clear();
+                    size_t buf_off = (comp_off + k_dio_align - 1u) & ~(k_dio_align - 1u);
+                    bool can_dio = true;
+                    uint32_t j = 0u;
+                    while (j < n && can_dio) {
+                        const int32_t e0 = experts[off + j];
+                        uint32_t run = 1u;
+                        while (j + run < n && experts[off + j + run] == e0 + (int32_t) run) {
+                            run++;
+                        }
+                        const size_t   rbytes = (size_t) run * sb;
+                        const uint64_t foff   = st.direct_file_off[c] + (uint64_t) e0 * (uint64_t) sb;
+                        const uint64_t aoff   = foff & ~(uint64_t) (k_dio_align - 1u);
+                        const size_t   lead   = (size_t) (foff - aoff);
+                        const size_t   alen   = (lead + rbytes + k_dio_align - 1u) & ~(k_dio_align - 1u);
+                        if (buf_off + alen > cache->bounce_half_bytes) {
+                            can_dio = false;
+                            break;
+                        }
+                        cache->dio_reqs.push_back({
+                            st.direct_file_idx[c], aoff, (uint32_t) alen, (uint32_t) (lead + rbytes),
+                            bounce_base + buf_off
+                        });
+                        uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) (dst_slot_base + off + j) * sb;
+                        cache->dio_h2d.push_back({ vdst, bounce_base + buf_off + lead, rbytes });
+                        buf_off += alen;
+                        j += run;
                     }
-                    const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[c]) + (size_t) e0 * sb;
-                    append_striped_copy_tasks(cache->bounce_tasks, comp_dst + (size_t) j * sb, hsrc, (size_t) run * sb);
-                    j += run;
+                    if (can_dio && !cache->dio_reqs.empty() &&
+                        cache->dio_ring->read_batch(cache->dio_reqs.data(), cache->dio_reqs.size())) {
+                        uint64_t bytes_sum = 0;
+                        for (const auto & sp : cache->dio_h2d) {
+                            CUDA_CHECK(cudaMemcpyAsync(sp.vdst, sp.hsrc, sp.nbytes, cudaMemcpyHostToDevice, copy_stream));
+                            bytes_sum += sp.nbytes;
+                        }
+                        cache->direct_io_reads.fetch_add((uint64_t) cache->dio_reqs.size(), std::memory_order_relaxed);
+                        cache->direct_io_bytes.fetch_add(bytes_sum, std::memory_order_relaxed);
+                        comp_off = buf_off;
+                        dio_ok = true;
+                    }
                 }
-                cache->bounce_pool->run(cache->bounce_tasks);
-                uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) (dst_slot_base + off) * sb;
-                CUDA_CHECK(cudaMemcpyAsync(vdst, comp_dst, (size_t) n * sb, cudaMemcpyHostToDevice, copy_stream));
-                comp_off += (size_t) n * sb;
+#endif
+                if (!dio_ok) {
+                    uint8_t * comp_dst = bounce_base + comp_off;
+                    cache->bounce_tasks.clear();
+                    uint32_t j = 0u;
+                    while (j < n) {
+                        const int32_t e0 = experts[off + j];
+                        uint32_t run = 1u;
+                        while (j + run < n && experts[off + j + run] == e0 + (int32_t) run) {
+                            run++;
+                        }
+                        const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[c]) + (size_t) e0 * sb;
+                        append_striped_copy_tasks(cache->bounce_tasks, comp_dst + (size_t) j * sb, hsrc, (size_t) run * sb);
+                        j += run;
+                    }
+                    cache->bounce_pool->run(cache->bounce_tasks);
+                    uint8_t * vdst = reinterpret_cast<uint8_t *>(st.desc.vram_data[c]) + (size_t) (dst_slot_base + off) * sb;
+                    CUDA_CHECK(cudaMemcpyAsync(vdst, comp_dst, (size_t) n * sb, cudaMemcpyHostToDevice, copy_stream));
+                    comp_off += (size_t) n * sb;
+                }
             }
             CUDA_CHECK(cudaEventRecord(cache->ev_bounce_h2d[dev][half], copy_stream));
             cache->bounce_in_flight[dev][half] = true;
@@ -4174,8 +4867,8 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
             return true;
         }
         ggml_cuda_set_device(layers[0].device);
-        const size_t min_half = std::max<size_t>(max_expert_bytes, 4ULL << 20);
-        const size_t cap_half = std::max<size_t>(max_expert_bytes, 64ULL << 20);
+        const size_t min_half = std::max<size_t>(max_expert_bytes + GGML_GPU_EXPERT_MAX_COMPONENTS * 2u * k_dio_align, 4ULL << 20);
+        const size_t cap_half = std::max<size_t>(max_expert_bytes + GGML_GPU_EXPERT_MAX_COMPONENTS * 2u * k_dio_align, 64ULL << 20);
         const size_t half_sz  = std::min<size_t>(std::max<size_t>(max_expert_bytes * 8u, min_half), cap_half);
         for (int h = 0; h < 2; ++h) {
             if (cudaHostAlloc(&cache->h_bounce_buf[h], half_sz, cudaHostAllocPortable) != cudaSuccess) {
@@ -4199,13 +4892,76 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
         cache->pinned_host_bytes = 2u * (uint64_t) half_sz;
         cache->bounce_pool       = std::make_unique<bounce_copy_pool>(6u);
         cache->bounce_tasks.reserve(128u);
+
+        // Optional Linux Direct io_uring O_DIRECT backing (zero OS page-cache / swap pressure).
+        // Enabled automatically only when host expert weights alone exceed available physical RAM
+        // (where OS page cache would thrash), or forced via ESE_EXPERT_DIRECT_IO=1 (opt-out via 0).
+        // When experts exceed safe UVA pinning reserve but still fit in reclaimable OS page cache
+        // (e.g. 32 GiB Q8_0 on a 46 GiB host), mmap-striped bounce + async lookahead stays active
+        // so warm-RAM hits keep full DDR bandwidth without locking RAM.
+        const char * dio_env = std::getenv("ESE_EXPERT_DIRECT_IO");
+        const bool dio_force_on  = dio_env != nullptr && (std::strcmp(dio_env, "1") == 0 || std::strcmp(dio_env, "on") == 0);
+        const bool dio_force_off = dio_env != nullptr && (std::strcmp(dio_env, "0") == 0 || std::strcmp(dio_env, "off") == 0);
+        const bool truly_over_ram = (avail_ram > 0 && additional_ram > avail_ram);
+        const bool want_dio = !dio_force_off && (dio_force_on || truly_over_ram);
+        const std::vector<int> * pf_fds = nullptr;
+#ifdef __linux__
+        if (want_dio) {
+            std::unordered_map<std::string, int32_t> path_to_idx;
+            for (int li = 0; li < n_layers; ++li) {
+                for (uint32_t c = 0; c < layers[li].n_components; ++c) {
+                    const char * p = layers[li].host_file_path[c];
+                    if (!p || !p[0]) {
+                        continue;
+                    }
+                    std::string ps(p);
+                    auto it = path_to_idx.find(ps);
+                    int32_t fidx = -1;
+                    if (it != path_to_idx.end()) {
+                        fidx = it->second;
+                    } else {
+                        int fd = ::open(ps.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+                        if (fd >= 0) {
+                            fidx = (int32_t) cache->dio_fds.size();
+                            cache->dio_fds.push_back(fd);
+                            path_to_idx.emplace(std::move(ps), fidx);
+                        }
+                    }
+                    cache->layers[(size_t) li].direct_file_idx[c] = fidx;
+                    cache->layers[(size_t) li].direct_file_off[c] = layers[li].host_file_offset[c];
+                }
+            }
+            if (!cache->dio_fds.empty()) {
+                auto r = std::make_unique<direct_io_uring_ctx>();
+                if (r->init(cache->dio_fds, 128u)) {
+                    cache->dio_ring          = std::move(r);
+                    cache->direct_io_enabled = true;
+                    pf_fds                   = &cache->dio_fds;
+                }
+            }
+        }
+#else
+        (void) want_dio;
+#endif
+
+        // Persistent async bounce lookahead prefetch worker (overlaps predicted misses with Attention).
+        auto pfw = std::make_unique<bounce_prefetch_worker>();
+        if (pfw->init(max_expert_bytes, layers[0].device, cache->direct_io_enabled, pf_fds,
+                      &cache->direct_io_reads, &cache->direct_io_bytes,
+                      &cache->host_p2p_hits, &cache->host_p2p_bytes)) {
+            cache->pinned_host_bytes += (uint64_t) pfw->pf_buf_bytes;
+            cache->pf_worker = std::move(pfw);
+        }
+
         fprintf(stderr,
                 "ggml_cuda_gpu_expert_cache: activating 3-tier Over-RAM Bounce-Buffer GPU expert streaming "
-                "(avail_ram=%.1f MiB, need=%.1f + %.1f MiB reserve -> pinned_bounce=%.1f MiB, VRAM SLRU active)\n",
+                "(avail_ram=%.1f MiB, need=%.1f + %.1f MiB reserve -> pinned_bounce=%.1f MiB, direct_io=%s, async_lookahead=%s, VRAM SLRU active)\n",
                 avail_ram / (1024.0 * 1024.0),
                 additional_ram / (1024.0 * 1024.0),
                 ram_reserve_bytes / (1024.0 * 1024.0),
-                cache->pinned_host_bytes / (1024.0 * 1024.0));
+                cache->pinned_host_bytes / (1024.0 * 1024.0),
+                cache->direct_io_enabled ? "io_uring O_DIRECT" : "mmap-striped",
+                cache->pf_worker != nullptr ? "on" : "off");
         return true;
     };
 
@@ -4334,6 +5090,16 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_destroy(
     if (!cache) {
         return;
     }
+    cache->pf_worker.reset();
+#ifdef __linux__
+    cache->dio_ring.reset();
+    for (int fd : cache->dio_fds) {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    cache->dio_fds.clear();
+#endif
     int first_dev = -1;
     for (auto & st : cache->layers) {
         if (first_dev < 0 && st.desc.device >= 0) {
@@ -4388,8 +5154,11 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
     if (!cache) {
         return;
     }
-    cache->host_p2p_hits  = 0;
-    cache->host_p2p_bytes = 0;
+    ggml_cuda_gpu_expert_wait_prefetch_host(cache);
+    cache->host_p2p_hits.store(0u, std::memory_order_relaxed);
+    cache->host_p2p_bytes.store(0u, std::memory_order_relaxed);
+    cache->direct_io_reads.store(0u, std::memory_order_relaxed);
+    cache->direct_io_bytes.store(0u, std::memory_order_relaxed);
     for (auto & st : cache->layers) {
         reset_layer_device_state(st);
     }
@@ -4518,6 +5287,7 @@ GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
     if (!cache || !new_desc) {
         return false;
     }
+    ggml_cuda_gpu_expert_wait_prefetch_host(cache);
     if (new_desc->layer_idx < 0 || (size_t) new_desc->layer_idx >= cache->layer_to_entry.size()) {
         return false;
     }
@@ -4660,8 +5430,10 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_get_stats(
     out_stats->prefill_chunks               = cache->prefill_chunks;
     out_stats->prefill_stream_bytes         = cache->prefill_stream_bytes;
     out_stats->prefill_resident_saved_bytes = cache->prefill_resident_saved_bytes;
-    out_stats->p2p_hits                     = cache->host_p2p_hits;
-    out_stats->p2p_bytes                    = cache->host_p2p_bytes;
+    out_stats->p2p_hits                     = cache->host_p2p_hits.load(std::memory_order_relaxed);
+    out_stats->p2p_bytes                    = cache->host_p2p_bytes.load(std::memory_order_relaxed);
+    out_stats->direct_io_reads              = cache->direct_io_reads.load(std::memory_order_relaxed);
+    out_stats->direct_io_bytes              = cache->direct_io_bytes.load(std::memory_order_relaxed);
     out_stats->n_layers                     = (uint32_t) cache->layers.size();
     out_stats->policy                       = cache->policy;
 

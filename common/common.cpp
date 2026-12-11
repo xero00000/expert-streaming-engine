@@ -337,8 +337,10 @@ bool common_speculative_validate_chain(const common_params_speculative & params,
             return fail("two-stage speculative mode currently requires a self-spec stage first");
         }
 
-        if (second != COMMON_SPECULATIVE_TYPE_MTP && second != COMMON_SPECULATIVE_TYPE_DRAFT) {
-            return fail("two-stage speculative mode currently supports only MTP or draft-model fallback after self-spec");
+        if (second != COMMON_SPECULATIVE_TYPE_MTP &&
+                second != COMMON_SPECULATIVE_TYPE_DRAFT &&
+                !common_speculative_type_is_dflash_family(second)) {
+            return fail("two-stage speculative mode currently supports only MTP, DFlash/DSpark, or draft-model fallback after self-spec");
         }
     }
 
@@ -3898,9 +3900,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-gaw,  --grp-attn-w N",         "group-attention width (default: %.1f)", (double)params.grp_attn_w });
     options.push_back({ "*",           "-dkvc, --dump-kv-cache",        "verbose print of the KV cache" });
     options.push_back({ "*",           "-nkvo, --no-kv-offload",        "disable KV offload" });
-    options.push_back({ "*",           "-ctk,  --cache-type-k TYPE",    "KV cache data type for K (default: %s)", params.cache_type_k.c_str() });
+    options.push_back({ "*",           "-ctk,  --cache-type-k TYPE",    "KV cache data type for K (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq; default: %s)", params.cache_type_k.c_str() });
     options.push_back({ "*",           "-ictk, --indexer-cache-type-k TYPE", "indexer K-cache data type (default: %s)", params.indexer_cache_type_k.c_str() });
-    options.push_back({ "*",           "-ctv,  --cache-type-v TYPE",    "KV cache data type for V (default: %s)", params.cache_type_v.c_str() });
+    options.push_back({ "*",           "-ctv,  --cache-type-v TYPE",    "KV cache data type for V (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq; default: %s)", params.cache_type_v.c_str() });
     options.push_back({ "*",           "-ctk-first, --cache-type-k-first TYPE,N", "KV cache data type for the first N layers of K (default: %s,-1)", params.type_k_first.c_str() });
     options.push_back({ "*",           "-ctk-last,  --cache-type-k-last  TYPE,N", "KV cache data type for the last N layers of K  (default: %s,-1)", params.type_k_last.c_str() });
     options.push_back({ "*",           "-ctv-first, --cache-type-v-first TYPE,N", "KV cache data type for the first N layers of V (default: %s,-1)", params.type_v_first.c_str() });
@@ -4063,13 +4065,15 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                               "  cpu          serialise architecture state via host storage; re-decode on rejection\n"
                                                               "  --recurrent-ckpt-mode remains as a deprecated alias" });
     options.push_back({ "*", "--spec-type SPEC[:k=v,...]",      "canonical speculative stage entry; repeat for a supported two-stage chain.\n"
-                                                              "types: none, draft, dflash, dspark, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix\n"
+                                                              "types: none, draft, dflash, dspark, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix (alias: sam)\n"
                                                               "canonical keys: n_max,n_min,p_min,heads,ngram_size_n,ngram_size_m,ngram_min_hits,suffix_min_match_len,suffix_max_depth,suffix_corpus\n"
                                                               "MTP heads: heads=1 is the default; heads>1 and heads=0 (all model heads) are experimental\n"
                                                               "for comma-bearing string values, quote the value inside the stage payload for normal shell use\n"
                                                               "if argv is passed directly without shell unescaping, the parser also accepts escaped commas as \\,\n"
                                                               "examples: --spec-type mtp:n_max=1,p_min=0.0\n"
                                                               "          --model-draft draft.gguf --spec-type dflash:n_max=4\n"
+                                                              "          --spec-type sam:n_max=6,n_min=2 --spec-type mtp:n_max=1,p_min=0.0\n"
+                                                              "          --model-draft draft.gguf --spec-type sam:n_max=6,n_min=2 --spec-type dflash:n_max=8\n"
                                                               "          --spec-type ngram-mod:n_max=64,n_min=2,ngram_size_n=8 --spec-type mtp:n_max=1,p_min=0.0\n"
                                                               "          --spec-type \"suffix:n_max=16,n_min=2,suffix_min_match_len=5,suffix_max_depth=64,suffix_corpus='/tmp/spec,type-corpus.json'\"\n"
                                                               "legacy --spec-stage, --draft-*, --spec-ngram-*, --suffix-* and -mtp flags are rejected" });
@@ -5305,6 +5309,12 @@ static ggml_type kv_cache_type_from_str(const std::string & s) {
     if (s == "q8_KV") {
         return GGML_TYPE_Q8_KV;
     }
+    if (s == "turbo4_0") {
+        return GGML_TYPE_TURBO4_0;
+    }
+    if (s == "turbo3_tcq") {
+        return GGML_TYPE_TURBO3_TCQ;
+    }
 
     throw std::runtime_error("Invalid cache type: " + s);
 }
@@ -5396,6 +5406,9 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     }
     mparams.expert_ram_cache_bytes = uint64_t(params.expert_ram_cache_mib)*mib;
     mparams.expert_ram_staging_bytes = uint64_t(params.expert_ram_staging_mib)*mib;
+    mparams.expert_vram_cache_bytes = params.expert_vram_cache_mib > 0
+        ? uint64_t(params.expert_vram_cache_mib)*mib
+        : 0ULL;
     mparams.expert_load_workers = params.expert_load_workers;
     if (params.expert_storage_backend == "mmap") {
         mparams.expert_storage_backend = LLAMA_EXPERT_STORAGE_MMAP;

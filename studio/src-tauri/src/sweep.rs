@@ -303,7 +303,9 @@ impl SweepManager {
                         } else {
                             "auto"
                         };
-                    let spec_mode = if plan.speculative_modes.iter().any(|m| m == "ngram-mod") {
+                    let spec_mode = if plan.speculative_modes.iter().any(|m| m == "sam") {
+                        "sam"
+                    } else if plan.speculative_modes.iter().any(|m| m == "ngram-mod") {
                         "ngram-mod"
                     } else {
                         "none"
@@ -411,10 +413,12 @@ fn floor_context(context: u64) -> u64 {
 
 fn kv_memory_rank(kv_type: &str) -> u8 {
     match kv_type {
-        "q4_0" => 0,
-        "q8_0" => 1,
-        "f16" => 2,
-        _ => 3,
+        "turbo3_tcq" => 0,
+        "turbo4_0" => 1,
+        "q4_0" => 2,
+        "q8_0" => 3,
+        "f16" => 4,
+        _ => 5,
     }
 }
 
@@ -423,9 +427,9 @@ fn balanced_score(result: &TrialResult) -> f64 {
     // Discount higher-VRAM KV caches so heavy modes must earn their footprint with real speedups,
     // and gently prefer shorter trial wall-clock latency when throughput is similar.
     let vram_factor = match kv_memory_rank(&result.kv_type) {
-        0 => 1.0,
-        1 => 0.95,
-        2 => 0.80,
+        0..=2 => 1.0,
+        3 => 0.95,
+        4 => 0.80,
         _ => 0.75,
     };
     let latency_factor = 1.0 / (1.0 + result.elapsed_seconds.max(0.0) / 60.0);
@@ -553,10 +557,15 @@ pub fn plan(request: &SweepRequest) -> Result<SweepPlan, String> {
         .collect::<Vec<_>>();
     candidate_contexts.sort_unstable();
     candidate_contexts.dedup();
-    let kv_types = if request.preset == "quick" {
-        vec!["q8_0".into(), "f16".into()]
-    } else {
-        vec!["q4_0".into(), "q8_0".into(), "f16".into()]
+    let kv_types = match request.preset.as_str() {
+        "quick" => vec!["q8_0".into(), "f16".into()],
+        "exhaustive" => vec![
+            "turbo4_0".into(),
+            "q4_0".into(),
+            "q8_0".into(),
+            "f16".into(),
+        ],
+        _ => vec!["q4_0".into(), "q8_0".into(), "f16".into()],
     };
     let batch_sizes = if request.preset == "exhaustive" {
         vec![128, 256, 512, 1024]
@@ -578,7 +587,7 @@ pub fn plan(request: &SweepRequest) -> Result<SweepPlan, String> {
         vec!["auto".into()]
     };
     let speculative_modes = if request.objective == "max-throughput" && request.preset != "quick" {
-        vec!["none".into(), "ngram-mod".into()]
+        vec!["none".into(), "sam".into()]
     } else {
         vec!["none".into()]
     };
@@ -680,7 +689,9 @@ fn run_trial(
         if flash_kv_mode == "sparse" {
             plan_cmd.args(["--flash-kv-stream", "--flash-kv-sparse"]);
         }
-        if speculative_mode == "ngram-mod" {
+        if speculative_mode == "sam" {
+            plan_cmd.args(["--spec-type", "sam:n_max=6,n_min=2"]);
+        } else if speculative_mode == "ngram-mod" {
             plan_cmd.args(["--spec-type", "ngram-mod:n_max=6,n_min=2,ngram_size_n=4"]);
         }
         let plan_output = plan_cmd
@@ -1050,8 +1061,19 @@ mod tests {
 
     #[test]
     fn minimum_vram_prefers_quantized_kv_and_smaller_batches() {
+        assert!(kv_memory_rank("turbo3_tcq") < kv_memory_rank("turbo4_0"));
+        assert!(kv_memory_rank("turbo4_0") < kv_memory_rank("q4_0"));
         assert!(kv_memory_rank("q4_0") < kv_memory_rank("q8_0"));
         assert!(kv_memory_rank("q8_0") < kv_memory_rank("f16"));
+    }
+
+    #[test]
+    fn exhaustive_and_max_throughput_plans_include_turbokv_and_sam() {
+        let mut req = request("exhaustive");
+        req.objective = "max-throughput".into();
+        let plan = plan(&req).expect("exhaustive plan should be valid");
+        assert!(plan.kv_types.iter().any(|k| k == "turbo4_0"));
+        assert!(plan.speculative_modes.iter().any(|s| s == "sam"));
     }
 
     fn make_trial(

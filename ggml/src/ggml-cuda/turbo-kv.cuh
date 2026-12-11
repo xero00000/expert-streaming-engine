@@ -32,7 +32,11 @@ void ggml_cuda_turbo_kv_set_rows(
 void ggml_cuda_turbo_kv_quantize(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src,
-        ggml_tensor * dst);
+        ggml_tensor * dst,
+        char ** cdst_indirect = nullptr,
+        int graph_cpynode_index = -1);
+
+void * ggml_cuda_turbo_kv_quantize_fn(ggml_type dst_type);
 
 void ggml_cuda_turbo_kv_dequantize_f16(
         ggml_backend_cuda_context & ctx,

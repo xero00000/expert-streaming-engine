@@ -224,6 +224,10 @@ struct common_speculative_state {
     }
 
     virtual void accept(uint16_t n_accepted) = 0;
+
+    // Clear pending-draft bookkeeping when a two-stage cascade discards a short
+    // self-spec draft (< n_min) and falls through to the secondary drafter.
+    virtual void reset_pending() {}
 };
 
 struct common_speculative_state_mtp;
@@ -875,6 +879,10 @@ struct common_speculative_state_ngram_mod : public common_speculative_state {
         n_draft_last = result.size();
     }
 
+    void reset_pending() override {
+        n_draft_last = 0;
+    }
+
     void accept(uint16_t n_accepted) override {
         if (verbose) {
             LOG_INF("%s: accepted %d tokens from %zu drafted tokens\n", __func__, n_accepted, n_draft_last);
@@ -1089,6 +1097,10 @@ struct common_speculative_state_suffix : public common_speculative_state {
         }
 
         n_draft_last = result.size();
+    }
+
+    void reset_pending() override {
+        n_draft_last = 0;
     }
 
     void accept(uint16_t n_accepted) override {
@@ -1713,6 +1725,7 @@ llama_tokens common_speculative_draft(
         if (common_speculative_type_is_self_spec(impl->type) && impl_params.n_min > 0 && (int)result.size() < impl_params.n_min) {
             LOG_DBG("%s: impl %s drafted %zu tokens, below fallback threshold %d - trying next implementation\n",
                     __func__, common_speculative_type_to_str(impl->type).c_str(), result.size(), impl_params.n_min);
+            impl->reset_pending();
             result.clear();
             continue;
         }

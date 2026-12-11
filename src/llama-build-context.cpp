@@ -3579,13 +3579,19 @@ ggml_tensor * llm_build_context::llm_build_kv(
     uint32_t sparse_recent_pages = 0;
 
     const bool layer_has_gpu_sparse = kv.has_gpu_sparse(resolved_kv_l);
-    const int32_t sparse_max_tokens = layer_has_gpu_sparse ? 8 : 1;
+    const int32_t sparse_max_tokens = layer_has_gpu_sparse
+        ? ((cparams.n_seq_max > 1u && lctx.model.arch != LLM_ARCH_QWEN4EXP) ? GGML_GPU_EXPERT_MAX_BATCH : 8)
+        : 1;
     if (sparse_indexed && n_tokens >= 1 && n_tokens <= sparse_max_tokens && n_swa == 0 && hparams.f_max_alibi_bias == 0.0f &&
         (lctx.model.arch != LLM_ARCH_QWEN4EXP || lctx.qwen4exp_attention_inputs.empty()) &&
         k_cur != nullptr && v_cur != nullptr && store_head >= 0 &&
-        store_head < (int32_t) kv.cells.size()) {
-        const uint32_t ptoks_chk = kv.stream.sparse->page_tokens();
-        if (n_tokens == 1 || ((store_head % (int32_t) ptoks_chk) + n_tokens <= (int32_t) ptoks_chk)) {
+        store_head + n_tokens <= (int32_t) kv.cells.size()) {
+        const uint32_t ptoks = kv.stream.sparse->page_tokens();
+        const uint32_t topk  = kv.stream.sparse->default_top_k_pages();
+        const uint32_t poolk = layer_has_gpu_sparse && kv.stream.sparse_pool_pages >= topk
+            ? kv.stream.sparse_pool_pages : topk;
+        const bool multi_seq_resident_cand = (cparams.n_seq_max > 1u && layer_has_gpu_sparse);
+        if (multi_seq_resident_cand || n_tokens == 1 || ((store_head % (int32_t) ptoks) + n_tokens <= (int32_t) ptoks)) {
         ggml_tensor * qn = q_cur;
         while (qn != nullptr &&
                (qn->op == GGML_OP_RESHAPE || qn->op == GGML_OP_PERMUTE || qn->op == GGML_OP_TRANSPOSE) &&
@@ -3598,13 +3604,31 @@ ggml_tensor * llm_build_context::llm_build_kv(
                 ggml_is_contiguous(qn) && qn->ne[0] == expected_d &&
                 (qn->ne[1] * qn->ne[2] == expected_h * n_tokens) && qn->ne[3] == 1;
 
-        const uint32_t ptoks = kv.stream.sparse->page_tokens();
-        const uint32_t topk  = kv.stream.sparse->default_top_k_pages();
-        const uint32_t poolk = layer_has_gpu_sparse && kv.stream.sparse_pool_pages >= topk
-            ? kv.stream.sparse_pool_pages : topk;
+        const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
+        const int32_t compact_n_kv = std::min<int32_t>(
+                (int32_t) kv.rows(resolved_kv_l),
+                (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad));
+        if (multi_seq_resident_cand) {
+            const uint32_t max_occ_rows = std::max<uint32_t>((uint32_t) n_kv_view, (uint32_t) (store_head + n_tokens));
+            const uint32_t max_tpages   = (max_occ_rows + ptoks - 1u) / ptoks;
+            if (q_ok && topk >= 3u && max_tpages >= 1u && max_tpages <= poolk &&
+                n_kv_view > 0 && n_kv_view <= compact_n_kv &&
+                store_head + n_tokens <= compact_n_kv && kq_mask != nullptr) {
+                use_sparse_decode   = true;
+                sparse_q_node       = qn;
+                eff_store_head      = store_head;
+                eff_n_kv_view       = n_kv_view;
+                eff_kq_mask         = kq_mask;
+                sparse_total_pages  = max_tpages;
+                sparse_top_k_pages  = poolk;
+                llama_flash_kv::sparse_page_index::compute_page_partition(
+                        topk, sparse_sink_pages, sparse_recent_pages);
+            }
+        } else {
         const uint32_t tpages = (uint32_t) (store_head / (int32_t) ptoks) + 1u;
+        const bool resident_pool_mode = (layer_has_gpu_sparse && tpages >= 1u && tpages <= poolk);
 
-        if (q_ok && topk >= 3u && tpages > poolk) {
+        if (q_ok && topk >= 3u && (tpages > poolk || resident_pool_mode)) {
             if (lctx.flash_kv_sparse_prefix_checked < 0) {
                 bool prefix_ok = false;
                 if (kv.qwen4exp_identity_len > 0 && kv.qwen4exp_identity_len == kv.used &&
@@ -3627,12 +3651,10 @@ ggml_tensor * llm_build_context::llm_build_kv(
                 lctx.flash_kv_sparse_prefix_checked = prefix_ok ? 1 : 0;
             }
             if (lctx.flash_kv_sparse_prefix_checked == 1) {
-                const int32_t compact_store = (int32_t) ((poolk - 1u) * ptoks) + (store_head % (int32_t) ptoks);
-                const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
-                const int32_t compact_n_kv = std::min<int32_t>(
-                        (int32_t) kv.rows(resolved_kv_l),
-                        (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad));
-                if (compact_store + n_tokens - 1 < compact_n_kv && compact_n_kv < n_kv_view) {
+                const int32_t compact_store = resident_pool_mode
+                    ? store_head
+                    : ((int32_t) ((poolk - 1u) * ptoks) + (store_head % (int32_t) ptoks));
+                if (compact_store + n_tokens - 1 < compact_n_kv && (resident_pool_mode || compact_n_kv < n_kv_view)) {
                     ggml_tensor * chosen_mask = nullptr;
                     if (lctx.inp_KQ_mask_flash_kv_sparse == nullptr) {
                         lctx.inp_KQ_mask_flash_kv_sparse = ggml_new_tensor_2d(
@@ -3676,6 +3698,7 @@ ggml_tensor * llm_build_context::llm_build_kv(
                     }
                 }
             }
+        }
         }
         }
     }
@@ -3807,7 +3830,7 @@ ggml_tensor * llm_build_context::llm_build_kv(
                     step.gpu_sparse_n_tokens       = (uint32_t) n_tokens;
                     step.gpu_sparse_compact_store  = (uint32_t) eff_store_head;
                     step.gpu_sparse_decode_active  = 1u;
-                } else if (lctx.n_outputs > 0 && n_swa == 0 && hparams.f_max_alibi_bias == 0.0f &&
+                } else if (cparams.n_seq_max == 1u && lctx.n_outputs > 0 && n_swa == 0 && hparams.f_max_alibi_bias == 0.0f &&
                            k_cur != nullptr && v_cur != nullptr && store_head >= 0 && n_tokens > 0 &&
                            store_head + n_tokens <= (int32_t) kv.cells.size()) {
                     // Final prefill ubatch: warm-seed the per-layer VRAM sparse page cache directly
@@ -3829,7 +3852,7 @@ ggml_tensor * llm_build_context::llm_build_kv(
                     const uint32_t poolk   = kv.stream.sparse_pool_pages >= topk ? kv.stream.sparse_pool_pages : topk;
                     const uint32_t end_row = (uint32_t) (store_head + n_tokens);
                     const uint32_t tpages  = (end_row / ptoks) + 1u;
-                    if (q_seed_ok && topk >= 3u && tpages > poolk) {
+                    if (q_seed_ok && topk >= 3u && tpages >= 1u) {
                         if (lctx.flash_kv_sparse_prefix_checked < 0) {
                             bool prefix_ok = end_row > 0u && !kv.cells[end_row - 1u].is_empty() &&
                                              kv.cells[end_row - 1u].seq_id.size() == 1;

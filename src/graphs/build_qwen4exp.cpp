@@ -114,10 +114,17 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             any_gpu_qsa  = any_gpu_qsa  || layer_gpu;
             any_nvme_qsa = any_nvme_qsa || layer_nvme;
             const uint32_t l_pool = layer_gpu ? poolk : topk;
-            const int32_t l_compact_store = (int32_t) ((l_pool - 1u) * ptoks) + (kv_head % (int32_t) ptoks);
-            const int32_t l_compact_n_kv  = (int32_t) GGML_PAD((int64_t) l_pool * ptoks, pad);
-            if (tpages <= l_pool || l_compact_store + n_tokens - 1 >= l_compact_n_kv ||
-                l_compact_n_kv >= n_kv || l_compact_n_kv > (int32_t) kv_self.rows(il)) {
+            const bool layer_resident = (layer_gpu && tpages >= 1u && tpages <= l_pool);
+            const int32_t l_compact_store = layer_resident
+                ? kv_head
+                : ((int32_t) ((l_pool - 1u) * ptoks) + (kv_head % (int32_t) ptoks));
+            const int32_t l_compact_n_kv  = std::min<int32_t>(
+                (int32_t) kv_self.rows(il),
+                (int32_t) GGML_PAD((int64_t) l_pool * ptoks, pad));
+            if ((!layer_resident && tpages <= l_pool) ||
+                l_compact_store + n_tokens - 1 >= l_compact_n_kv ||
+                (!layer_resident && l_compact_n_kv >= n_kv) ||
+                l_compact_n_kv > (int32_t) kv_self.rows(il)) {
                 all_qsa_sparse = false;
                 break;
             }
@@ -285,8 +292,16 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         }
     }
 
-    const llama_seq_id prefix_seq = batch.n_seq_id && batch.seq_id ? batch.seq_id[0][0] : batch.all_seq_id;
-    const bool save_prefixes = kv_self.ckpt.qwen4exp_prefix_offset(prefix_seq) >= 0;
+    const bool has_ple_seq_meta = batch.n_seq_id && batch.seq_id;
+    bool ple_all_same_seq = true;
+    const llama_seq_id prefix_seq = has_ple_seq_meta ? batch.seq_id[0][0] : batch.all_seq_id;
+    for (int64_t i = 1; has_ple_seq_meta && i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] <= 0 || batch.seq_id[i] == nullptr || batch.seq_id[i][0] != prefix_seq) {
+            ple_all_same_seq = false;
+            break;
+        }
+    }
+    const bool save_prefixes = ple_all_same_seq && kv_self.ckpt.qwen4exp_prefix_offset(prefix_seq) >= 0;
     if (save_prefixes && has_ple) {
         const int64_t length = (hparams.qwen4exp_ple_conv_kernel - 1) * hparams.qwen4exp_ple_ngram_size;
         lctx.inp_qwen4exp_prefix_columns = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, length * n_tokens);
@@ -299,23 +314,12 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         ggml_tensor * ple_prefix_states = nullptr;
 
         if (hparams.qwen4exp_ple_layers[il]) {
-            // The production scheduler will split mixed-sequence batches before
-            // this graph. A recurrent row and its rolling n-gram history must
-            // never be shared by unrelated sequences.
             GGML_ASSERT(batch.n_tokens > 0);
-            const bool has_sequence_metadata = batch.n_seq_id && batch.seq_id;
-            const llama_seq_id seq_id = has_sequence_metadata ? batch.seq_id[0][0] : 0;
-            for (int64_t i = 1; has_sequence_metadata && i < batch.n_tokens; ++i) {
-                GGML_ASSERT(batch.n_seq_id[i] > 0 && batch.seq_id[i][0] == seq_id);
-            }
-            GGML_ASSERT(seq_id >= 0 && (uint64_t) seq_id < kv_self.s_l[il]->ne[1]);
-
+            const bool has_sequence_metadata = has_ple_seq_meta;
             const int64_t state_length =
                 (hparams.qwen4exp_ple_conv_kernel - 1) * hparams.qwen4exp_ple_ngram_size;
             const int64_t base_state = hparams.n_embd_v_s();
-            const bool reset_state = has_sequence_metadata && batch.pos && batch.pos[0] == 0;
-            const auto state = qwen4exp_build_ple_state(ctx0, kv_self.s_l[il],
-                    base_state, seq_id, stream_width, state_length, reset_state);
+
             qwen4exp_ple_gate_trace gate_trace;
             const auto gate = qwen4exp_build_ple_gate(ctx0, hidden, lctx.inp_qwen4exp_ple,
                     layer.qwen4exp_ple_key, layer.qwen4exp_ple_value,
@@ -337,18 +341,50 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             cb(gate_trace.value_projected, "qwen4exp_ple_value_projected", il);
             cb(gate.gated_value, "qwen4exp_ple_gated_value", il);
             cb(gate.gated_value_normed, "qwen4exp_ple_gated_value_normed", il);
-            const auto conv = qwen4exp_build_ple_dilated_conv(ctx0,
-                    gate.gated_value_normed, layer.qwen4exp_ple_conv,
-                    state.prior_state, hparams.qwen4exp_ple_conv_kernel,
-                    hparams.qwen4exp_ple_ngram_size,
-                    save_prefixes ? &ple_prefix_states : nullptr,
-                    save_prefixes ? lctx.inp_qwen4exp_prefix_columns : nullptr);
-            cb(conv.output, "qwen4exp_ple_conv_output", il);
+
+            ggml_tensor * conv_output = nullptr;
+            if (ple_all_same_seq) {
+                const llama_seq_id seq_id = has_sequence_metadata ? batch.seq_id[0][0] : 0;
+                GGML_ASSERT(seq_id >= 0 && (uint64_t) seq_id < kv_self.s_l[il]->ne[1]);
+                const bool reset_state = has_sequence_metadata && batch.pos && batch.pos[0] == 0;
+                const auto state = qwen4exp_build_ple_state(ctx0, kv_self.s_l[il],
+                        base_state, seq_id, stream_width, state_length, reset_state);
+                const auto conv = qwen4exp_build_ple_dilated_conv(ctx0,
+                        gate.gated_value_normed, layer.qwen4exp_ple_conv,
+                        state.prior_state, hparams.qwen4exp_ple_conv_kernel,
+                        hparams.qwen4exp_ple_ngram_size,
+                        save_prefixes ? &ple_prefix_states : nullptr,
+                        save_prefixes ? lctx.inp_qwen4exp_prefix_columns : nullptr);
+                conv_output = conv.output;
+                ggml_build_forward_expand(gf,
+                        qwen4exp_build_ple_state_write(ctx0, conv.next_state, state.destination));
+            } else {
+                // Batched multi-sequence decode: each token belongs to a distinct seq_id
+                // (guaranteed by mixed-sequence run splitting in llama_decode_internal).
+                GGML_ASSERT(has_sequence_metadata);
+                for (int64_t t = 0; t < batch.n_tokens; ++t) {
+                    GGML_ASSERT(batch.n_seq_id[t] > 0 && batch.seq_id[t] != nullptr);
+                    const llama_seq_id seq_t = batch.seq_id[t][0];
+                    GGML_ASSERT(seq_t >= 0 && (uint64_t) seq_t < kv_self.s_l[il]->ne[1]);
+                    const bool reset_t = batch.pos && batch.pos[t] == 0;
+                    const auto state_t = qwen4exp_build_ple_state(ctx0, kv_self.s_l[il],
+                            base_state, seq_t, stream_width, state_length, reset_t);
+                    ggml_tensor * norm_t = ggml_view_2d(ctx0, gate.gated_value_normed,
+                            stream_width, 1, gate.gated_value_normed->nb[1],
+                            size_t(t) * gate.gated_value_normed->nb[1]);
+                    const auto conv_t = qwen4exp_build_ple_dilated_conv(ctx0,
+                            norm_t, layer.qwen4exp_ple_conv,
+                            state_t.prior_state, hparams.qwen4exp_ple_conv_kernel,
+                            hparams.qwen4exp_ple_ngram_size, nullptr, nullptr);
+                    ggml_build_forward_expand(gf,
+                            qwen4exp_build_ple_state_write(ctx0, conv_t.next_state, state_t.destination));
+                    conv_output = conv_output ? ggml_concat(ctx0, conv_output, conv_t.output, 1) : conv_t.output;
+                }
+            }
+            cb(conv_output, "qwen4exp_ple_conv_output", il);
             hidden = ggml_add(ctx0, hidden,
-                    qwen4exp_build_ple_output(ctx0, gate.gated_value, conv.output));
+                    qwen4exp_build_ple_output(ctx0, gate.gated_value, conv_output));
             cb(hidden, "qwen4exp_ple_residual", il);
-            ggml_build_forward_expand(gf,
-                    qwen4exp_build_ple_state_write(ctx0, conv.next_state, state.destination));
         }
 
         const auto attn_gr = qwen4exp_build_gated_residual(ctx0, hidden,

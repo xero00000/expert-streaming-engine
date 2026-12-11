@@ -9627,6 +9627,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                             ge_state->ge_step_done_inline = false;
                         } else {
                             if (ge_state->ge_pf_forked && ge_state->ge_pf_done != nullptr) {
+                                ggml_cuda_gpu_expert_wait_prefetch_host(ge_step.cache);
                                 CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ge_state->ge_pf_done, 0));
                                 ge_state->ge_pf_forked = false;
                             }
@@ -9813,6 +9814,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                             if (has_later_moe) {
                                 cudaStream_t compute_stream = cuda_ctx->stream();
                                 if (ge_state->ge_pf_forked && ge_state->ge_pf_done != nullptr) {
+                                    ggml_cuda_gpu_expert_wait_prefetch_host(ge_step.cache);
                                     CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ge_state->ge_pf_done, 0));
                                     ge_state->ge_pf_forked = false;
                                 }
@@ -10222,6 +10224,12 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             fk->primed = false;
             fk->slot_busy[0] = fk->slot_busy[1] = false;
             fk->d2h_slot_recorded[0] = fk->d2h_slot_recorded[1] = false;
+            for (const auto & s : fk->gpu_expert_steps) {
+                if (s.cache != nullptr) {
+                    ggml_cuda_gpu_expert_wait_prefetch_host(s.cache);
+                    break;
+                }
+            }
             fk->gpu_expert_steps.clear();
             fk->gpu_expert_next_step = 0;
             fk->ge_step_forked      = false;
@@ -11248,6 +11256,12 @@ GGML_CALL void ggml_backend_cuda_set_gpu_expert_plan(
                 CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), st->ge_gather_done, 0));
                 st->ge_prefill_seed_pending = false;
                 st->ge_prefill_seed_layer   = -1;
+            }
+            for (const auto & s : st->gpu_expert_steps) {
+                if (s.cache != nullptr) {
+                    ggml_cuda_gpu_expert_wait_prefetch_host(s.cache);
+                    break;
+                }
             }
             st->gpu_expert_steps.clear();
             st->gpu_expert_next_step = 0;

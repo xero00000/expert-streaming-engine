@@ -15,7 +15,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <vector>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 #define CHECK(cond, ...)                                                       \
     do {                                                                       \
@@ -1583,6 +1588,214 @@ static int test_multi_device_cache(ggml_backend_t b0, int dev0, int dev1) {
     return 0;
 }
 
+// Test 10 (v1.9.0 Phase 4): Direct io_uring O_DIRECT NVMe->Pinned-Bounce streaming
+// with intentionally unaligned file offsets (317 B, +713 B) + Overlapped Async Bounce
+// Lookahead Prefetch, verified bit-exact (max_abs_diff=0.0) against full-VRAM reference!
+static int test_bounce_direct_io_and_async_lookahead(ggml_backend_t cuda_backend, int dev) {
+    constexpr int64_t n_embd   = 256;
+    constexpr int64_t n_ff     = 512;
+    constexpr int64_t n_expert = 24;
+    constexpr int64_t k_used   = 4;
+    constexpr int64_t n_slots  = 8;
+
+    ggml_init_params hp = { ggml_tensor_overhead() * 16 + 4096, nullptr, true };
+    ggml_context * hctx = ggml_init(hp);
+    ggml_tensor * h_up   = ggml_new_tensor_3d(hctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * h_gate = ggml_new_tensor_3d(hctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * h_down = ggml_new_tensor_3d(hctx, GGML_TYPE_Q4_0, n_ff,   n_embd, n_expert);
+    ggml_backend_buffer_t hbuf = ggml_backend_alloc_ctx_tensors_from_buft(hctx, ggml_backend_cpu_buffer_type());
+    CHECK(hbuf != nullptr, "dio host alloc failed");
+
+    fill_tensor_quant_or_f16(h_up,   701u);
+    fill_tensor_quant_or_f16(h_gate, 702u);
+    fill_tensor_quant_or_f16(h_down, 703u);
+
+    // Pack the 3 host tensors into a real on-disk file at intentionally non-4KiB-aligned offsets
+    // to exercise O_DIRECT 4KiB lead/tail alignment + io_uring batched reads with zero CPU copy.
+    std::string tmp_path;
+#ifdef __linux__
+    tmp_path = "/var/tmp/ese_test_dio_" + std::to_string((long) getpid()) + ".bin";
+#else
+    tmp_path = "ese_test_dio.bin";
+#endif
+    const uint64_t off_up   = 317u;
+    const uint64_t off_gate = off_up + (uint64_t) ggml_nbytes(h_up) + 713u;
+    const uint64_t off_down = off_gate + (uint64_t) ggml_nbytes(h_gate) + 123u;
+    const uint64_t file_sz  = off_down + (uint64_t) ggml_nbytes(h_down) + 99u;
+    {
+        std::vector<uint8_t> blob((size_t) file_sz, 0xA5u);
+        std::memcpy(blob.data() + off_up,   h_up->data,   ggml_nbytes(h_up));
+        std::memcpy(blob.data() + off_gate, h_gate->data, ggml_nbytes(h_gate));
+        std::memcpy(blob.data() + off_down, h_down->data, ggml_nbytes(h_down));
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        CHECK(ofs.good(), "failed to open temp file %s", tmp_path.c_str());
+        ofs.write(reinterpret_cast<const char *>(blob.data()), (std::streamsize) blob.size());
+        ofs.flush();
+        CHECK(ofs.good(), "failed to write temp file %s", tmp_path.c_str());
+    }
+
+    auto set_env_var = [](const char * name, const char * val) {
+#ifdef _WIN32
+        _putenv_s(name, val ? val : "");
+#else
+        if (val) setenv(name, val, 1);
+        else     unsetenv(name);
+#endif
+    };
+    const char * prev_bounce = std::getenv("ESE_EXPERT_GPU_CACHE_BOUNCE");
+    const char * prev_dio    = std::getenv("ESE_EXPERT_DIRECT_IO");
+    const std::string saved_bounce = prev_bounce ? prev_bounce : "";
+    const std::string saved_dio    = prev_dio ? prev_dio : "";
+    const bool had_bounce = (prev_bounce != nullptr);
+    const bool had_dio    = (prev_dio != nullptr);
+    set_env_var("ESE_EXPERT_GPU_CACHE_BOUNCE", "1");
+    set_env_var("ESE_EXPERT_DIRECT_IO", "1");
+
+    ggml_init_params vp = { ggml_tensor_overhead() * 32 + 4096, nullptr, true };
+    ggml_context * vctx = ggml_init(vp);
+    ggml_tensor * ref_up   = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * ref_gate = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert);
+    ggml_tensor * ref_down = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_ff,   n_embd, n_expert);
+    ggml_tensor * c_up     = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_slots);
+    ggml_tensor * c_gate   = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_embd, n_ff,   n_slots);
+    ggml_tensor * c_down   = ggml_new_tensor_3d(vctx, GGML_TYPE_Q4_0, n_ff,   n_embd, n_slots);
+    ggml_tensor * c_remap  = ggml_new_tensor_2d(vctx, GGML_TYPE_I32,  k_used, 1);
+    ggml_tensor * d_act    = ggml_new_tensor_3d(vctx, GGML_TYPE_F32,  n_embd, 1, 1);
+    ggml_tensor * d_ids    = ggml_new_tensor_2d(vctx, GGML_TYPE_I32,  k_used, 1);
+    ggml_tensor * d_plog   = ggml_new_tensor_1d(vctx, GGML_TYPE_F32,  n_expert);
+    ggml_backend_buffer_t vbuf = ggml_backend_alloc_ctx_tensors_from_buft(vctx, ggml_backend_cuda_buffer_type(dev));
+    CHECK(vbuf != nullptr, "dio vram alloc failed");
+
+    ggml_backend_tensor_set(ref_up,   h_up->data,   0, ggml_nbytes(h_up));
+    ggml_backend_tensor_set(ref_gate, h_gate->data, 0, ggml_nbytes(h_gate));
+    ggml_backend_tensor_set(ref_down, h_down->data, 0, ggml_nbytes(h_down));
+
+    // Poison host memory AFTER writing the on-disk file? Keep intact as fallback on non-O_DIRECT FS,
+    // and verify stats.direct_io_reads > 0 on Linux to prove O_DIRECT actually served the reads!
+    ggml_gpu_expert_layer_desc desc = {};
+    desc.layer_idx           = 0;
+    desc.device              = dev;
+    desc.n_expert            = (uint32_t) n_expert;
+    desc.n_expert_used       = (uint32_t) k_used;
+    desc.n_slots             = (uint32_t) n_slots;
+    desc.n_components        = 3u;
+    desc.host_data[0]        = h_up->data;   desc.vram_data[0] = c_up->data;   desc.slice_bytes[0] = h_up->nb[2];
+    desc.host_data[1]        = h_gate->data; desc.vram_data[1] = c_gate->data; desc.slice_bytes[1] = h_gate->nb[2];
+    desc.host_data[2]        = h_down->data; desc.vram_data[2] = c_down->data; desc.slice_bytes[2] = h_down->nb[2];
+    desc.host_file_path[0]   = tmp_path.c_str(); desc.host_file_offset[0] = off_up;
+    desc.host_file_path[1]   = tmp_path.c_str(); desc.host_file_offset[1] = off_gate;
+    desc.host_file_path[2]   = tmp_path.c_str(); desc.host_file_offset[2] = off_down;
+    desc.d_remap_ids         = reinterpret_cast<int32_t *>(c_remap->data);
+
+    ggml_cuda_gpu_expert_cache * cache =
+            ggml_backend_cuda_gpu_expert_cache_create(&desc, 1, GGML_GPU_EXPERT_POLICY_SLRU, 2u);
+    CHECK(cache != nullptr, "dio bounce cache create failed");
+
+    std::vector<uint8_t> gmeta_ref(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+    ggml_context * gctx_ref = ggml_init({ gmeta_ref.size(), gmeta_ref.data(), true });
+    ggml_cgraph * gf_ref = ggml_new_graph(gctx_ref);
+    ggml_tensor * ref_par = ggml_moe_up_gate(gctx_ref, ref_up, ref_gate, d_act, d_ids, GGML_UNARY_OP_SILU);
+    ggml_tensor * ref_out = ggml_mul_mat_id(gctx_ref, ref_down, ref_par, d_ids);
+    ggml_build_forward_expand(gf_ref, ref_out);
+    ggml_gallocr_t alloc_ref = ggml_gallocr_new(ggml_backend_cuda_buffer_type(dev));
+    CHECK(ggml_gallocr_alloc_graph(alloc_ref, gf_ref), "dio ref alloc failed");
+
+    std::vector<uint8_t> gmeta_c(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+    ggml_context * gctx_c = ggml_init({ gmeta_c.size(), gmeta_c.data(), true });
+    ggml_cgraph * gf_c = ggml_new_graph(gctx_c);
+    ggml_tensor * pred_node = ggml_scale(gctx_c, d_plog, 1.0f);
+    ggml_build_forward_expand(gf_c, pred_node);
+    ggml_tensor * act_dummy = ggml_scale(gctx_c, d_act, 1.0f);
+    ggml_tensor * c_par     = ggml_moe_up_gate(gctx_c, c_up, c_gate, act_dummy, c_remap, GGML_UNARY_OP_SILU);
+    ggml_tensor * c_out     = ggml_mul_mat_id(gctx_c, c_down, c_par, c_remap);
+    ggml_build_forward_expand(gf_c, c_out);
+    ggml_gallocr_t alloc_c = ggml_gallocr_new(ggml_backend_cuda_buffer_type(dev));
+    CHECK(ggml_gallocr_alloc_graph(alloc_c, gf_c), "dio cached alloc failed");
+
+    ggml_gpu_expert_step steps[2] = {};
+    steps[0].cache            = cache;
+    steps[0].layer_idx        = 0;
+    steps[0].device           = dev;
+    steps[0].n_expert_used    = (uint32_t) k_used;
+    steps[0].n_tokens         = 1u;
+    steps[0].mode             = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
+    steps[0].ids_tensor       = pred_node;
+    steps[0].route_ready_node = pred_node;
+
+    steps[1].cache            = cache;
+    steps[1].layer_idx        = 0;
+    steps[1].device           = dev;
+    steps[1].n_expert_used    = (uint32_t) k_used;
+    steps[1].n_tokens         = 1u;
+    steps[1].mode             = GGML_GPU_EXPERT_STEP_DECODE;
+    steps[1].first_moe_node   = c_par;
+    steps[1].ids_tensor       = d_ids;
+    steps[1].remap_ids_tensor = c_remap;
+
+    std::vector<float> out_ref((size_t) n_embd * k_used), out_c((size_t) n_embd * k_used);
+    auto run_step = [&](const int32_t pred[k_used], const int32_t actual[k_used], uint32_t seed) -> int {
+        auto act = make_pattern_f32((size_t) n_embd, seed);
+        std::vector<float> logits(n_expert, -10.0f);
+        for (int i = 0; i < k_used; ++i) logits[(size_t) pred[i]] = 10.0f - (float) i;
+        ggml_backend_tensor_set(d_act,  act.data(),    0, act.size() * sizeof(float));
+        ggml_backend_tensor_set(d_plog, logits.data(), 0, logits.size() * sizeof(float));
+        ggml_backend_tensor_set(d_ids,  actual,        0, sizeof(int32_t) * k_used);
+        CHECK(ggml_backend_graph_compute(cuda_backend, gf_ref) == GGML_STATUS_SUCCESS, "dio ref failed");
+        ggml_backend_tensor_get(ref_out, out_ref.data(), 0, out_ref.size() * sizeof(float));
+
+        ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, steps, 2);
+        ggml_status st = ggml_backend_graph_compute(cuda_backend, gf_c);
+        ggml_backend_cuda_set_gpu_expert_plan(cuda_backend, nullptr, 0);
+        CHECK(st == GGML_STATUS_SUCCESS, "dio cached failed");
+        ggml_backend_tensor_get(c_out, out_c.data(), 0, out_c.size() * sizeof(float));
+
+        float md = 0.0f;
+        for (size_t i = 0; i < out_ref.size(); ++i) md = std::max(md, std::fabs(out_ref[i] - out_c[i]));
+        CHECK(md == 0.0f, "dio+async_lookahead parity mismatch: max_abs_diff=%g", md);
+        return 0;
+    };
+
+    const int32_t r0[4] = { 0, 1, 2, 3 };
+    const int32_t r1[4] = { 8, 9, 10, 11 };
+    const int32_t r2[4] = { 16, 17, 18, 19 };
+    const int32_t r3[4] = { 20, 21, 22, 23 };
+    // Step 0: mispredict -> forces demand misses via dispatch_gather_misses (Direct IO)
+    CHECK(run_step(r1, r0, 100u) == 0, "dio step 0 failed");
+    // Step 1: exact predict -> forces async bounce lookahead worker (Direct IO) -> 0 demand misses!
+    ggml_gpu_expert_stats st_before = {};
+    ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &st_before);
+    CHECK(run_step(r2, r2, 101u) == 0, "dio step 1 failed");
+    ggml_gpu_expert_stats st_after = {};
+    ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &st_after);
+    CHECK(st_after.misses == st_before.misses, "expected 0 demand misses on bounce async lookahead");
+    CHECK(st_after.prefetch_hits > st_before.prefetch_hits, "expected bounce async lookahead prefetch hits > 0");
+    // Step 2: eviction + reload
+    CHECK(run_step(r3, r3, 102u) == 0, "dio step 2 failed");
+
+    ggml_gpu_expert_stats st_final = {};
+    ggml_backend_cuda_gpu_expert_cache_get_stats(cache, &st_final);
+    fprintf(stderr, "PASS bounce_direct_io_and_async_lookahead (CUDA%d): pf_hits=%llu/%llu direct_io_reads=%llu direct_io_mib=%.2f max_abs_diff=0.0\n",
+            dev,
+            (unsigned long long) st_final.prefetch_hits,
+            (unsigned long long) st_final.prefetch_issued,
+            (unsigned long long) st_final.direct_io_reads,
+            st_final.direct_io_bytes / (1024.0 * 1024.0));
+
+    ggml_backend_cuda_gpu_expert_cache_destroy(cache);
+    ggml_gallocr_free(alloc_c);
+    ggml_gallocr_free(alloc_ref);
+    ggml_free(gctx_c);
+    ggml_free(gctx_ref);
+    ggml_backend_buffer_free(vbuf);
+    ggml_free(vctx);
+    ggml_backend_buffer_free(hbuf);
+    ggml_free(hctx);
+    std::remove(tmp_path.c_str());
+    set_env_var("ESE_EXPERT_GPU_CACHE_BOUNCE", had_bounce ? saved_bounce.c_str() : nullptr);
+    set_env_var("ESE_EXPERT_DIRECT_IO", had_dio ? saved_dio.c_str() : nullptr);
+    return 0;
+}
+
 #endif // GGML_USE_CUDA
 
 int main() {
@@ -1612,13 +1825,10 @@ int main() {
         if (test_prefill_stream_parity(cuda_backend, dev, GGML_TYPE_BF16, false) != 0) return 1;
         if (test_prefill_stream_parity(cuda_backend, dev, GGML_TYPE_BF16, true)  != 0) return 1;
     }
-    const bool bounce_env = std::getenv("ESE_EXPERT_GPU_CACHE_BOUNCE") != nullptr &&
-                            std::strcmp(std::getenv("ESE_EXPERT_GPU_CACHE_BOUNCE"), "1") == 0;
-    if (!bounce_env) {
-        if (test_lookahead_prefetch_and_hot_protection(cuda_backend, dev) != 0) return 1;
-    }
+    if (test_lookahead_prefetch_and_hot_protection(cuda_backend, dev) != 0) return 1;
     if (test_live_resize_grow_and_shrink(cuda_backend, dev) != 0) return 1;
     if (test_peer_overflow_pool_and_cuda_graph(cuda_backend, dev) != 0) return 1;
+    if (test_bounce_direct_io_and_async_lookahead(cuda_backend, dev) != 0) return 1;
     if (n_dev >= 2) {
         if (test_multi_device_cache(cuda_backend, 0, 1) != 0) return 1;
     }

@@ -495,6 +495,7 @@ extern "C" {
         uint64_t qwen4exp_ple_cache_bytes; // total bounded PLE page/row cache; 0 selects 256 MiB
         uint32_t qwen4exp_ple_queue_depth; // maximum PLE source batch width; 0 selects 32
         enum llama_qwen4exp_ple_mode qwen4exp_ple_mode;
+        uint64_t expert_vram_cache_bytes;  // per-GPU expert VRAM cache cap for heterogeneous split planning; 0 = uncapped
     };
 
     enum llama_moe_cache_policy {

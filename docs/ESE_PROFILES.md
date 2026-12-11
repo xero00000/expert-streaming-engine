@@ -29,28 +29,36 @@ Key behaviors:
 
 Diagnostic & tuning environment variables:
 - `ESE_EXPERT_GPU_CACHE_POLICY=slru|lru` — eviction policy (default `slru` with LFU tie-breaker).
-- `ESE_EXPERT_GPU_CACHE_RAM_RESERVE_MIB=N` — host RAM headroom required before UVA pinning (default `4096` MiB).
+- `ESE_EXPERT_GPU_CACHE_RAM_RESERVE_MIB=N` — host RAM headroom required before UVA pinning (default `max(4 GiB, 25% total RAM)`).
+- `ESE_EXPERT_DIRECT_IO=auto|1|0` — Linux `io_uring O_DIRECT` direct-to-bounce streaming for Over-RAM models (`auto` activates when expert weights exceed available physical RAM; `1` forces zero page-cache streaming; add `ESE_EXPERT_DIRECT_IO_SQPOLL=1` for kernel SQPOLL).
+- `ESE_EXPERT_GPU_LOOKAHEAD=auto|1|0` — confidence-gated cross-layer expert lookahead (`auto` activates on constrained `<20%` caches in both UVA and Over-RAM Bounce modes).
 - `ESE_EXPERT_GPU_NO_RECLAIM=1` — disable post-prefill idle VRAM reclamation for A/B comparison.
 - `ESE_EXPERT_GPU_CACHE_DIAG_LAYERS=1` — print per-layer slot counts and hit rates on exit.
 
 ---
 
-## 2. FlashKV Long Context (64K → 1M Tokens on Consumer GPUs)
+## 2. FlashKV Phase 6C Long Context & Graduated `TurboKV` (4K → 1M Tokens)
 
-Combine **FlashKV live streaming** (`--flash-kv-stream`) with **Phase 6B GPU-resident sparse decode** (`--flash-kv-sparse`) so KV caches up to 1M tokens run at high speed without VRAM OOM or `-nkvo` host-KV collapse:
+Combine **FlashKV live streaming** (`--flash-kv-stream`) with **Phase 6C GPU-resident sparse decode** (`--flash-kv-sparse`) and optional **`TurboKV` (`-ctk/-ctv turbo4_0` at `3.88×` or `turbo3_tcq` at `4.92×` KV compression)** so KV caches from 4K (zero-overhead resident identity pool) up to 1M tokens run at high speed without VRAM OOM or `-nkvo` collapse:
 
 ```bash
-# 120K f16 KV + GPU-resident expert streaming on a single 10 GB RTX 3080
+# 120K TurboKV 4-bit (3.88x smaller KV) + GPU-resident expert streaming on a single 10 GB RTX 3080
 llama-cli -m Qwen4-35B-A3B.gguf \
-  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 \
   --flash-kv-stream --flash-kv-sparse \
-  -c 131072 -b 512 -ub 512 -fa on -t 16
+  -ctk turbo4_0 -ctv turbo4_0 -c 131072 -b 512 -ub 512 -fa on -t 16
 
 # 1M (1,048,576) context on a single 10 GB RTX 3080 using native zero-scratch q4_0 KV
 llama-cli -m Qwen4-35B-A3B.gguf \
-  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 \
   --flash-kv-stream --flash-kv-sparse \
-  -ctk q4_0 -ctv q4_0 -c 1048576 -b 512 -ub 256 -fa on -t 16
+  -ctk q4_0 -ctv q4_0 -c 1048576 -b 512 -ub 512 -fa on -t 16
+
+# Parallel 4-session MoE + FlashKV server on a single 10 GB GPU
+llama-server -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 \
+  --flash-kv-stream --flash-kv-sparse \
+  -c 32768 -np 4 -b 512 -ub 512 -fa on -t 16
 ```
 
 ### Sliding-Window Models (Gemma-4)
@@ -69,8 +77,9 @@ llama-cli -m gemma-4-26B-A4B.gguf \
 | --- | --- |
 | `--flash-kv-stream` | Stream all eligible full-attention KV layers via CUDA ping-pong staging (shorthand for `--flash-kv-vram-mib 1`) |
 | `--flash-kv-vram-mib N` | Explicit live KV VRAM budget in MiB (`0` = disabled, `1` = stream all eligible layers) |
-| `--flash-kv-sparse` | Enable Phase 6B GPU-resident sparse KV page cache (shorthand for `--flash-kv-top-k-pages 128`, 2,048 active tokens/layer) |
+| `--flash-kv-sparse` | Enable Phase 6C GPU-resident sparse KV page cache + short-context identity pool (default Top-128 pages = 2,048 active tokens/layer) |
 | `--flash-kv-top-k-pages N` | Override number of active sparse KV pages per layer during decode (each page = 16 tokens by default) |
+| `-ctk / -ctv turbo4_0 \| turbo3_tcq` | Production `TurboKV` KV cache compression (`3.88×` / `4.92×` smaller than `f16`, CUDA Graph & FlashKV Sparse compatible; `--kv turbo4_0` in `ese`) |
 | `--flash-kv-dir PATH` | Enable 3-tier `io_uring O_DIRECT NOCOW` NVMe/RAM paged KV prefix cache (`8.7×–49.4×` faster warm TTFT) |
 | `--flash-kv-ram-mib N` | Warm RAM pool size in MiB for `--flash-kv-dir` (default `2048`) |
 | `--flash-kv-disk-mib N` | NVMe pool capacity in MiB for `--flash-kv-dir` (default `16384`) |
@@ -79,14 +88,23 @@ llama-cli -m gemma-4-26B-A4B.gguf \
 
 ---
 
-## 3. Speculative Decoding
+## 3. Speculative Decoding (`SAM` & Hybrid Two-Stage Cascades)
 
-ESE's GPU-resident expert cache supports multi-token speculative verification (`n_tokens = 1..16`) inside CUDA Graphs. For code editing, RAG, summarization, and structured output, self-speculative `ngram-mod` requires zero draft model VRAM:
+ESE's GPU-resident expert cache supports multi-token speculative verification (`n_tokens = 1..16`) inside CUDA Graphs. For code editing, RAG, summarization, and structured output, ESE's linear-time `O(N)` Suffix Automaton (`sam`, `0 MiB` VRAM) can run standalone or as Stage 1 in a **hybrid two-stage cascade** (`SAM -> MTP`, `SAM -> DFlash`, `SAM -> DSpark`, or `SAM -> Draft`) so novel prose falls back cleanly to neural drafting:
 
 ```bash
+# Zero-VRAM self-speculative SAM (2.49x at 4K, 4.34x vs stock at 60K on single RTX 3080)
 llama-cli -m Qwen4-35B-A3B.gguf \
-  -ngl 999 -cmoe --expert-vram-cache-mib 9000 -fa on \
-  --spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 -fa on \
+  --spec-type sam:n_max=6,n_min=2 --spec-ckpt-mode per-step
+
+# Hybrid two-stage SAM -> MTP cascade (3.13x on code refactoring + 1.71x on novel prose)
+llama-server -m Qwen3.8-27B-mtp.gguf -ngl 999 -fa on \
+  --spec-type sam:n_max=6,n_min=2 --spec-type mtp:n_max=2,p_min=0.0 --spec-ckpt-mode per-step
+
+# Hybrid two-stage SAM -> DFlash cascade
+llama-server -m model.gguf -md draft-dflash.gguf -ngld 99 -ngl 999 -fa on \
+  --spec-type sam:n_max=6,n_min=2 --spec-type dflash:n_max=8 --spec-ckpt-mode per-step
 ```
 
 See [Speculative decoding](speculative.md) for `draft`, `mtp`, `suffix`, and two-stage configurations.

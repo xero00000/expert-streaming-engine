@@ -122,6 +122,9 @@ endfunction()
 llama_build(test-sampling-history.cpp)
 llama_test(test-sampling-history)
 
+llama_build(test-speculative-cascade.cpp)
+llama_test(test-speculative-cascade)
+
 llama_build(test-ngram-cache.cpp)
 llama_test(test-ngram-cache)
 

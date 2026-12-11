@@ -33,36 +33,42 @@ The server listens on `http://127.0.0.1:8080` by default (`curl http://127.0.0.1
 
 ## 2. High-Performance Native Recipes (`llama-cli` / `llama-server`)
 
-### GPU-Resident Zero-Sync MoE Expert Streaming + FlashKV Phase 6B
+### GPU-Resident Zero-Sync MoE Expert Streaming + FlashKV Phase 6C & Graduated `TurboKV`
 
 ```bash
-# Single 10 GB GPU: 35B MoE at 120K f16 KV (all decode inside 1 CUDA Graph)
+# Single 10 GB GPU: 35B MoE at 120K TurboKV 4-bit (3.88x smaller KV, all decode in 1 CUDA Graph)
 llama-cli -m Qwen4-35B-A3B.gguf \
-  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 \
   --flash-kv-stream --flash-kv-sparse \
-  -c 131072 -b 512 -ub 512 -fa on -t 16
+  -ctk turbo4_0 -ctv turbo4_0 -c 131072 -b 512 -ub 512 -fa on -t 16
 
 # Single 10 GB GPU: 35B MoE at 1M (1,048,576) context with native zero-scratch q4_0 KV
 llama-cli -m Qwen4-35B-A3B.gguf \
-  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 \
   --flash-kv-stream --flash-kv-sparse \
-  -ctk q4_0 -ctv q4_0 -c 1048576 -b 512 -ub 256 -fa on -t 16
+  -ctk q4_0 -ctv q4_0 -c 1048576 -b 512 -ub 512 -fa on -t 16
 
-# Single 10 GB GPU: Gemma-4-26B at 120K f16 KV with SWA compression
+# Single 10 GB GPU: Parallel 4-session MoE + FlashKV server (-np 4)
+llama-server -m Qwen4-35B-A3B.gguf \
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 \
+  --flash-kv-stream --flash-kv-sparse \
+  -c 32768 -np 4 -b 512 -ub 512 -fa on -t 16
+
+# Single 10 GB GPU: Gemma-4-26B at 120K f16/TurboKV with SWA compression
 llama-cli -m gemma-4-26B-A4B.gguf \
-  -ngl 999 -cmoe --expert-vram-cache-mib 9000 \
+  -ngl 999 -cmoe --expert-vram-cache-mib 8192 \
   --swa-compress --flash-kv-stream --flash-kv-sparse \
   -c 131072 -b 512 -ub 512 -fa on -t 16
 
-# 3-Tier NVMe Prefix Cache + NVMe KV Live Swap (when KV exceeds system RAM)
+# 3-Tier NVMe Prefix Cache + 100%-NVMe Sparse KV streaming (SQPOLL)
 llama-server -m model.gguf -c 131072 -ngl 999 -fa on \
   --flash-kv-dir /path/to/nvme-cache --flash-kv-ram-mib 2048 --flash-kv-disk-mib 16384 \
-  --flash-kv-stream --flash-kv-sparse --flash-kv-host-mib 4096
+  --flash-kv-stream --flash-kv-sparse --flash-kv-host-mib 1
 
-# Universal Speculative Decoding with GPU-Resident MoE Expert Cache (n_tokens = 1..16)
-llama-cli -m Qwen4-35B-A3B.gguf \
-  -ngl 999 -cmoe --expert-vram-cache-mib 9000 -fa on \
-  --spec-type ngram-mod:n_max=6,n_min=2,ngram_size_n=4
+# Hybrid Two-Stage SAM -> MTP (or SAM -> DFlash) Speculative Cascade
+llama-server -m model-with-mtp.gguf \
+  -ngl 999 -fa on \
+  --spec-type sam:n_max=6,n_min=2 --spec-type mtp:n_max=2,p_min=0.0 --spec-ckpt-mode per-step
 ```
 
 See [Profiles and tuning](ESE_PROFILES.md) for the complete flag reference and environment tuning controls.
@@ -103,8 +109,8 @@ Pinned Host RAM (UVA-mapped MoE experts + authoritative full KV history)
         ▼
 Per-Device GPU VRAM (inside whole-model CUDA Graphs):
   ├── Dense weights, routers, norms
-  ├── GPU-Resident LFU-SLRU Expert Cache (with Shared/Dense-FFN overlap + post-prefill reclamation)
-  └── FlashKV Phase 6B Sparse KV Cache (Q8 descriptors + 64-SM Top-K + True-LRU GPU pool)
+  ├── GPU-Resident LFU-SLRU Expert Cache (Shared/Dense-FFN overlap + Direct-IO bounce + VMM reclamation)
+  └── FlashKV Phase 6C Sparse KV Cache (Resident Pool + Q8 Super-Pages + 1-Pass Top-K + TurboKV)
         │
         ▼
 llama-server (OpenAI-compatible API) / llama-cli / ESE Studio
@@ -134,11 +140,11 @@ Run `./ese <command> --help` for the launcher CLI and `build/bin/llama-server --
 
 | Area | Verified evidence |
 | --- | --- |
-| **GPU-Resident Expert Cache** | `test-gpu-expert-cache` CUDA unit suite (LRU/SLRU/LFU parity `max_abs_diff = 0.0`, CUDA Graph capture/replay, prefill warm-seeding, double-buffered GPU prefill 2-comp/3-comp, lookahead prefetch + Hot-tier protection, live grow/shrink resize) |
-| **FlashKV Phase 6B & NVMe** | `test-flash-kv-stream` CUDA & CPU suites (Q8 descriptors, 64-SM multi-block Top-K, UVA sparse gather, `io_uring O_DIRECT` prefix restore, NVMe live swap) |
-| **Single-GPU Long Context** | Single 10 GB RTX 3080 (`sm_86`): `Qwen4-35B-A3B` 4K → **1M (1,007,088 tokens)** (`123.09 → 32.34 tok/s`, 100% NIAH recall 60K→1M); `Gemma-4-26B` 4K → 120K (`111.50 → 85.51 tok/s`, NIAH PASS) |
-| **Multi-GPU Heterogeneous** | Turing (`sm_75`, RTX 2080 SUPER PCIe x1) + Ampere (`sm_86`, RTX 3060 Ti PCIe x4 + RTX 3080 PCIe x16) verified end-to-end across `Gemma-4-26B`, `Qwen3.8-27B`, `Qwen4-35B`, `Kimi Linear 48B` |
-| **Cross-Platform CI** | Linux CUDA CTests, Linux CPU-only CTests, Windows x64 MSVC/MinGW builds, 177 Python launcher/surface tests, 49 ESE Studio tests + `tsc` + Rust `clippy`/`test`, documentation link/version invariants |
+| **GPU-Resident Expert Cache & Direct-IO** | `test-gpu-expert-cache` CUDA unit suite in both UVA and Over-RAM Bounce (`io_uring O_DIRECT` + `SQPOLL` + async bounce lookahead) modes (`max_abs_diff = 0.0`, CUDA Graphs, P2P overflow pooling, live grow/shrink resize) |
+| **FlashKV Phase 6C, TurboKV & NVMe** | `test-flash-kv-stream`, `test-flash-kv`, and `test-turbo-kv-cuda` CUDA & CPU suites (Resident Identity Pool, multi-seq `-np 4`, `turbo4_0`/`turbo3_tcq` CUDA Graphs + sparse integration, `io_uring SQPOLL` NVMe sparse & async prefix cache) |
+| **Single-GPU Long Context & `-np 4`** | Single 10 GB RTX 3080 (`sm_86`): `Qwen4-35B-A3B` 4K → **1M (1,007,088 tokens)** (`115.39–116.72 → 61.49 tok/s`, `20.18 min` 1M PP, 100% NIAH 60K→1M, 100% 32K RULER across `f16`/`q4_0`/`turbo4_0`/`turbo3_tcq`, `186.11 tok/s` at `-np 4`); `Gemma-4-26B` 4K → 120K (`109.12 → 83.86–88.24 tok/s`, `166.90 tok/s` at `-np 4`, NIAH PASS) |
+| **Multi-GPU & Hybrid Spec Cascades** | Heterogeneous Turing (`sm_75`, PCIe x1) + Ampere (`sm_86`, PCIe x4/x16) verified (`3.45×–6.98×` PP / `1.54×–3.51×` TG on `Gemma-4 Q8_0`, `1.96×–2.76×` on capped `Qwen4-35B`); `test-speculative-cascade` + live `SAM -> MTP` (`98.09 tok/s` code / `54.12 tok/s` prose on `Qwen3.8-27B`) |
+| **Cross-Platform CI** | Linux CUDA CTests, Linux CPU-only CTests, Windows x64 MSVC builds, Python launcher/surface tests, 50 ESE Studio frontend tests + `tsc` + 30 Rust `clippy`/`test` checks, documentation link/version invariants |
 
 *Scope limits:* Ada Lovelace (`sm_89`) and Blackwell (`sm_100+`) GPUs are not locally hardware-tested. Physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified; Android/QNN stays a separate draft ([Android status](android.md)).
 

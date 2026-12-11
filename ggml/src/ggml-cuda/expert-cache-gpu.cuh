@@ -41,6 +41,12 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
         cudaEvent_t  ready_event,
         cudaEvent_t  done_event);
 
+// Ensures any in-flight Over-RAM bounce-mode lookahead prefetch worker has finished
+// enqueueing its H2D copy and recording `done_event` on `aux_stream` before the caller
+// invokes `cudaStreamWaitEvent(compute_stream, done_event, 0)`. No-op in UVA mode.
+void ggml_cuda_gpu_expert_wait_prefetch_host(
+        struct ggml_cuda_gpu_expert_cache * cache);
+
 // One-time handoff from GPU-streamed prefill to decode (runs OUTSIDE CUDA Graph capture!).
 // For any layer marked cache_dirty_from_prefill, adopts all already-resident VRAM slots
 // in < 1 us (0 PCIe bytes) or bulk-reseeds if ESE_EXPERT_GPU_PREFILL_RESEED=1.

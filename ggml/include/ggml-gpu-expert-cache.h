@@ -45,10 +45,12 @@ struct ggml_gpu_expert_layer_desc {
     uint32_t  n_expert_used;
     uint32_t  n_slots;
     uint32_t  n_components; // 2 (up_gate, down) or 3 (up, gate, down)
-    void *    host_data[GGML_GPU_EXPERT_MAX_COMPONENTS];
-    void *    vram_data[GGML_GPU_EXPERT_MAX_COMPONENTS];
-    size_t    slice_bytes[GGML_GPU_EXPERT_MAX_COMPONENTS]; // nb[2] per expert
-    int32_t * d_remap_ids;                                 // VRAM [n_expert_used]
+    void *       host_data[GGML_GPU_EXPERT_MAX_COMPONENTS];
+    void *       vram_data[GGML_GPU_EXPERT_MAX_COMPONENTS];
+    size_t       slice_bytes[GGML_GPU_EXPERT_MAX_COMPONENTS]; // nb[2] per expert
+    int32_t *    d_remap_ids;                                 // VRAM [n_expert_used]
+    const char * host_file_path[GGML_GPU_EXPERT_MAX_COMPONENTS];   // optional backing GGUF path (O_DIRECT bounce)
+    uint64_t     host_file_offset[GGML_GPU_EXPERT_MAX_COMPONENTS]; // byte offset of expert 0 in host_file_path
 };
 
 // One execution step armed per graph pass on the layer's CUDA backend.
@@ -85,6 +87,8 @@ struct ggml_gpu_expert_stats {
     uint64_t vram_meta_bytes;
     uint64_t p2p_hits;
     uint64_t p2p_bytes;
+    uint64_t direct_io_reads;
+    uint64_t direct_io_bytes;
     uint32_t n_layers;
     uint32_t policy;
 };

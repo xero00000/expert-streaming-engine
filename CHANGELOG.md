@@ -6,6 +6,67 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-11
+
+### Added
+
+- **Short-Context FlashKV GPU-Resident Identity Pool & Budget-Aware Heterogeneous Multi-GPU Split**
+  (`ggml/src/ggml-cuda/flash-kv-sparse.cu`, `include/llama.h`, `src/llama.cpp`, `tests/test-flash-kv-stream.cpp`):
+  - Adds a GPU-resident identity pool fast path (`1 <= tpages <= poolk`, `<= 4,096` tokens/layer)
+    that bypasses descriptor scoring, Top-K selection, and LRU eviction (`100.0%` hit, `0` misses,
+    `max_dense_err = 0.00e+00`, `1/1` executable CUDA Graph, `+598 MiB` VRAM reclaimed ->
+    `115.39 tok/s` TG on single RTX 3080) with seamless live transition across `4,095 -> 4,096`
+    (`109.17 tok/s` TG, exact needle recall).
+  - Threads explicit `expert_vram_cache_bytes` into heterogeneous PCIe-aware multi-GPU split
+    planning, lifting capped `Qwen4-35B` decode **`1.96×`** (`55.56 -> 109.12 tok/s` on 2-GPU `0,2`)
+    and **`2.76×`** (`30.92 -> 85.28 tok/s` on 3-GPU `0,1,2`) with `1/1` CUDA Graphs on every GPU.
+- **Parallel Multi-Sequence MoE + FlashKV Serving (`llama-server -np 2..4`)**
+  (`ggml/src/ggml-cuda/flash-kv-sparse.cu`, `src/graphs/build_qwen4exp.cpp`,
+  `src/graphs/build_gemma4.cpp`, `src/llama-build-context.cpp`, `src/llama.cpp`, `tools/ese.py`,
+  `studio/src/App.tsx`, `tests/test-flash-kv-stream.cpp`, `tests/test_ese_launcher.py`):
+  - Adds per-sequence `(seq_id, logical_page)` FlashKV sparse page tagging (`max_dense_err = 0.0`),
+    batched `Qwen4-35B` PLE streaming, contiguous mixed-prefill splitting, and launcher/Studio
+    concurrent MoE unlock.
+  - On a single 10 GB RTX 3080, `-np 4` scales `Qwen4-35B` to **`186.11 tok/s` aggregate TG
+    (`1.52×`, `4/4` CUDA Graphs)** with VRAM KV and **`146.05 tok/s` (`1.23×`, `100%` `-np 2 == -np 4`
+    exact)** with FlashKV, and scales `Gemma-4-26B` `f16` FlashKV to **`166.90 tok/s` (`1.89×` e2e)**.
+- **Production Graduation of `TurboKV` (`turbo4_0` & `turbo3_tcq`)**
+  (`ggml/src/ggml-cuda/turbo-kv.{cuh,cu}`, `ggml/src/ggml-cuda/cpy.cu`, `ggml/src/ggml-cuda/fattn.cu`,
+  `src/llama-qwen4exp-ops.cpp`, `common/common.cpp`, `tools/ese.py`, `tests/test-flash-kv-stream.cpp`,
+  `tests/test_turbo_kv_visibility.py`):
+  - Exposes `-ctk`/`-ctv turbo4_0` (`3.88×` smaller than `f16`) and `turbo3_tcq` (`4.92×` smaller
+    than `f16`) in CLI, `ese --kv`, and ESE Studio with full CUDA Graph destination-pointer
+    indirection (`cdst_indirect`), FlashKV Sparse integration, Qwen4Exp QSA support, and Gemma-4
+    support.
+  - Passes **`100.0%` 32K RULER (`7/7`)**, **`100%` 60K/120K NIAH** (`Qwen4-35B`: `91.52`/`90.59` &
+    `87.08`/`82.64 tok/s`; `Gemma-4-26B`: `1,060.79`/`883.02 PP` & `70.30`/`66.91 TG`, all `1/1`
+    executable CUDA Graphs), and **`+0.07%–0.31%` Holdout PPL delta** vs dense `f16`.
+- **Over-RAM Direct `io_uring O_DIRECT` Bounce & Async Bounce Lookahead**
+  (`src/llama-mmap.{h,cpp}`, `ggml/include/ggml-gpu-expert-cache.h`,
+  `ggml/src/ggml-cuda/expert-cache-gpu.{cuh,cu}`, `ggml/src/ggml-cuda.cu`, `src/llama.cpp`,
+  `tests/test-gpu-expert-cache.cpp`):
+  - Adds zero-dependency Linux raw-syscall `io_uring O_DIRECT` (`COOP_TASKRUN` / `SQPOLL` with full
+    `seq_cst` + `IORING_ENTER_SQ_WAKEUP` handling + `IORING_REGISTER_FILES`) direct-to-bounce reads
+    and an overlapped `bounce_prefetch_worker` thread for async bounce lookahead (`ESE_EXPERT_DIRECT_IO`).
+  - Zero-flag `56 GiB Qwen4-35B Q8_0` Auto-Safe Bounce reaches **`485.28 PP (+20.9%) / 23.86 TG
+    (+28.2%)`** (`63.8 MiB` pinned, `100%` exact); explicit `O_DIRECT` streams `66.65 GiB` (`47,262`
+    reads, `+10.5%` cold SATA PP, `0` page cache, `77.4%` LA prec) and `168.64–182.88 PP / 16.66–16.78 TG`
+    from NVMe SSD (`100%` parity across `COOP_TASKRUN` & `SQPOLL`).
+- **Hybrid Two-Stage `SAM` Speculative Cascades (`SAM -> MTP / DFlash / DSpark / Draft`)**
+  (`common/common.cpp`, `common/speculative.cpp`, `examples/server/server-context.cpp`,
+  `tests/test-speculative-cascade.cpp`):
+  - Unlocks `DFlash`/`DSpark` as Stage-2 fallbacks after self-spec (`sam` / `suffix` / `ngram-mod`),
+    adds `reset_pending()` to prevent adaptive `eff_p_min` throttling when Stage 1 falls through,
+    and fixes `llama-server` composite text-history forwarding.
+  - `Qwen3.8-27B` `SAM -> MTP` reaches **`98.09 tok/s` (`3.13×`, `+50.4%` vs `MTP`, `100%` exact
+    parity)** on code refactoring and **`54.12 tok/s` (`1.71×`, `+74.2%` vs `SAM`)** on novel prose.
+- **ESE Studio UI/Sweeper Refresh, `v1.9.0` Technical Paper & Documentation Cleanup**
+  (`studio/src/flash-kv.ts`, `studio/src/App.tsx`, `studio/src-tauri/src/sweep.rs`,
+  `studio/tests/flash-kv.test.mjs`, `docs/paper/ese_paper.md`, `README.md`, `docs/*.md`):
+  - Exposes `TurboKV` (`turbo4_0`/`turbo3_tcq`) and `SAM` in Studio Settings and Config Sweeper
+    (`exhaustive` / `max-throughput`), updates `docs/paper/ese_paper.md` to `v1.9.0`, and removes
+    all outdated version labels across `README.md` and `docs/`.
+
 ## [1.8.0] - 2026-12-11
 
 *(Supersedes `v1.7.0`, whose Windows CI build failed on an `#ifdef __linux__` member guard and did not publish a GitHub release; `v1.8.0` includes all `v1.7.0` subsystems plus the Windows fix and the features below.)*

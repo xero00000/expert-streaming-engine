@@ -1115,30 +1115,52 @@ class LauncherTests(unittest.TestCase):
             "kqv_offload": True,
         })
 
-    def test_parallel_slots_reject_expert_offload_until_parity_is_proven(self) -> None:
-        for policy in ("hybrid", "cache", "stream"):
-            with self.subTest(policy=policy), self.assertRaisesRegex(
-                ESEError, "concurrent sessions currently require a dense resident model"
-            ):
-                build_launch_plan(
+    def test_parallel_slots_support_moe_and_offload_policies(self) -> None:
+        for policy in ("resident", "hybrid", "cache", "stream"):
+            with self.subTest(policy=policy):
+                plan = build_launch_plan(
                     model=moe_model(),
-                    hardware=hardware(7, 9),
+                    hardware=hardware(7, 9, ram_available=47),
                     binary=Path("/server"),
                     policy=policy,
                     context=8192,
                     slots=2,
                 )
+                parallel = plan.arguments.index("-np")
+                self.assertEqual(plan.arguments[parallel + 1], "2")
+                self.assertEqual(plan.as_dict()["concurrency"]["slots"], 2)
+                self.assertEqual(plan.as_dict()["concurrency"]["context_per_slot"], 4096)
 
-        with self.assertRaisesRegex(
-            ESEError, "concurrent sessions currently require a dense resident model"
-        ):
+        single_seq_model = ModelInfo(
+            requested_path=Path("/models/openpangu.gguf"),
+            shards=(Path("/models/openpangu.gguf"),),
+            total_bytes=16 * 1024**3,
+            metadata={
+                "general.architecture": "openpangu",
+                "openpangu.block_count": 32,
+                "openpangu.expert_count": 64,
+                "openpangu.expert_used_count": 8,
+            },
+        )
+        with self.assertRaisesRegex(ESEError, "single-sequence recurrent state only"):
+            build_launch_plan(
+                model=single_seq_model,
+                hardware=hardware(7, 9),
+                binary=Path("/server"),
+                policy="cache",
+                context=8192,
+                slots=2,
+            )
+
+        with self.assertRaisesRegex(ESEError, "--swa-compress"):
             build_launch_plan(
                 model=moe_model(),
                 hardware=hardware(7, 9),
                 binary=Path("/server"),
-                policy="resident",
+                policy="cache",
                 context=8192,
                 slots=2,
+                extra_args=("--swa-compress",),
             )
 
     def test_parallel_slots_require_even_total_context(self) -> None:

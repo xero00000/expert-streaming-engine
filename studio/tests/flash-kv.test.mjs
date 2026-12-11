@@ -76,6 +76,8 @@ test("parseFlashKvSettings recovers gracefully from corrupt or partial JSON", ()
       vramBudgetMib: 1024,
       hostBudgetMib: null,
       sparseTopKPages: null,
+      kvType: "auto",
+      specMode: "off",
       expertVramCacheMode: "auto",
       expertVramCacheMib: 4096,
       prefixDir: "/nvme/kv",
@@ -168,5 +170,28 @@ test("GPU-resident MoE expert VRAM cache override emits expected launcher flags"
   assert.equal(
     summarizeFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS, expertVramCacheMode: "off" }),
     "FlashKV: Auto overflow · Expert VRAM off",
+  );
+});
+
+test("TurboKV precision and SAM self-speculative modes emit expected launcher flags", () => {
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, kvType: "turbo4_0", specMode: "sam" }),
+    ["--kv", "turbo4_0", "--spec-type", "sam:n_max=6,n_min=2"],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, kvType: "turbo3_tcq", streamMode: "all", sparseTopKPages: 128 }),
+    ["--kv", "turbo3_tcq", "--flash-kv-stream", "--flash-kv-top-k-pages", "128"],
+  );
+  assert.equal(
+    summarizeFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS, kvType: "turbo4_0", specMode: "sam" }),
+    "FlashKV: Auto overflow · KV turbo4_0 · SAM Spec",
+  );
+  assert.deepEqual(
+    parseFlashKvSettings(JSON.stringify({ kvType: "turbo3_tcq", specMode: "sam" })),
+    { ...DEFAULT_FLASH_KV_SETTINGS, kvType: "turbo3_tcq", specMode: "sam" },
+  );
+  assert.deepEqual(
+    parseFlashKvSettings(JSON.stringify({ kvType: "turbo4_qjl", specMode: "invalid" })),
+    DEFAULT_FLASH_KV_SETTINGS,
   );
 });

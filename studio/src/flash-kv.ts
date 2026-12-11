@@ -1,11 +1,15 @@
 export type FlashKvStreamMode = "auto" | "all" | "budget" | "off";
 export type ExpertVramCacheMode = "auto" | "custom" | "off";
+export type KvCacheType = "auto" | "f16" | "q8_0" | "q4_0" | "turbo4_0" | "turbo3_tcq";
+export type SelfSpecMode = "off" | "sam";
 
 export interface FlashKvSettings {
   streamMode: FlashKvStreamMode;
   vramBudgetMib: number;
   hostBudgetMib: number | null;
   sparseTopKPages: number | null;
+  kvType: KvCacheType;
+  specMode: SelfSpecMode;
   expertVramCacheMode: ExpertVramCacheMode;
   expertVramCacheMib: number;
   prefixDir: string;
@@ -20,6 +24,8 @@ export const DEFAULT_FLASH_KV_SETTINGS: FlashKvSettings = {
   vramBudgetMib: 1024,
   hostBudgetMib: null,
   sparseTopKPages: null,
+  kvType: "auto",
+  specMode: "off",
   expertVramCacheMode: "auto",
   expertVramCacheMib: 4096,
   prefixDir: "",
@@ -37,6 +43,23 @@ function normalizeExpertCacheMode(value: unknown): ExpertVramCacheMode {
   return value === "auto" || value === "custom" || value === "off"
     ? value
     : DEFAULT_FLASH_KV_SETTINGS.expertVramCacheMode;
+}
+
+function normalizeKvCacheType(value: unknown): KvCacheType {
+  return value === "auto" ||
+      value === "f16" ||
+      value === "q8_0" ||
+      value === "q4_0" ||
+      value === "turbo4_0" ||
+      value === "turbo3_tcq"
+    ? value
+    : DEFAULT_FLASH_KV_SETTINGS.kvType;
+}
+
+function normalizeSelfSpecMode(value: unknown): SelfSpecMode {
+  return value === "off" || value === "sam"
+    ? value
+    : DEFAULT_FLASH_KV_SETTINGS.specMode;
 }
 
 function normalizePositiveInt(value: unknown, fallback: number, min = 1): number {
@@ -61,6 +84,8 @@ export function sanitizeFlashKvSettings(raw: Partial<FlashKvSettings> | null | u
     vramBudgetMib: normalizePositiveInt(raw.vramBudgetMib, DEFAULT_FLASH_KV_SETTINGS.vramBudgetMib, 1),
     hostBudgetMib: raw.hostBudgetMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.hostBudgetMib : normalizeOptionalInt(raw.hostBudgetMib, 1),
     sparseTopKPages: raw.sparseTopKPages === undefined ? DEFAULT_FLASH_KV_SETTINGS.sparseTopKPages : normalizeOptionalInt(raw.sparseTopKPages, 4),
+    kvType: normalizeKvCacheType(raw.kvType),
+    specMode: normalizeSelfSpecMode(raw.specMode),
     expertVramCacheMode: normalizeExpertCacheMode(raw.expertVramCacheMode),
     expertVramCacheMib: normalizePositiveInt(raw.expertVramCacheMib, DEFAULT_FLASH_KV_SETTINGS.expertVramCacheMib, 64),
     prefixDir: typeof raw.prefixDir === "string" ? raw.prefixDir.trim() : "",
@@ -83,6 +108,10 @@ export function buildFlashKvArgs(settings: FlashKvSettings): string[] {
   const clean = sanitizeFlashKvSettings(settings);
   const args: string[] = [];
 
+  if (clean.kvType !== "auto") {
+    args.push("--kv", clean.kvType);
+  }
+
   if (clean.streamMode === "all") {
     args.push("--flash-kv-stream");
   } else if (clean.streamMode === "budget") {
@@ -93,6 +122,10 @@ export function buildFlashKvArgs(settings: FlashKvSettings): string[] {
 
   if (clean.sparseTopKPages !== null && clean.streamMode !== "off") {
     args.push("--flash-kv-top-k-pages", String(clean.sparseTopKPages));
+  }
+
+  if (clean.specMode === "sam") {
+    args.push("--spec-type", "sam:n_max=6,n_min=2");
   }
 
   if (clean.expertVramCacheMode === "custom") {
@@ -127,8 +160,14 @@ export function summarizeFlashKv(settings: FlashKvSettings): string {
         ? `${clean.vramBudgetMib} MiB KV budget`
         : "Streaming off";
   const parts: string[] = [`FlashKV: ${streamLabel}`];
+  if (clean.kvType !== "auto") {
+    parts.push(`KV ${clean.kvType}`);
+  }
   if (clean.sparseTopKPages !== null && clean.streamMode !== "off") {
     parts.push(`Sparse Top-${clean.sparseTopKPages}`);
+  }
+  if (clean.specMode === "sam") {
+    parts.push("SAM Spec");
   }
   if (clean.expertVramCacheMode === "custom") {
     parts.push(`Expert VRAM ${clean.expertVramCacheMib} MiB`);

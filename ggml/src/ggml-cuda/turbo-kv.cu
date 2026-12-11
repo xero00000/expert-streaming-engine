@@ -472,7 +472,9 @@ static __global__ void k_turbo_set_rows(
         int64_t ne11, int64_t ne12,
         int64_t s01, int64_t s02, int64_t s03,
         int64_t s10, int64_t s11, int64_t s12,
-        int64_t nb1, int64_t nb2, int64_t nb3) {
+        int64_t nb1, int64_t nb2, int64_t nb3,
+        char ** cdst_indirect,
+        int graph_cpynode_index) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
     const int64_t block_index = blockIdx.x;
     const int64_t total_blocks = ne00 * ne01 * ne02 * ne03 / qk;
@@ -488,8 +490,11 @@ static __global__ void k_turbo_set_rows(
     const int64_t dst_row = src1 ? src1[i01 * s10 + i11 * s11 + i12 * s12] : i01;
     if (dst_row < 0) return;
 
+    char * dst_base = (cdst_indirect != nullptr && graph_cpynode_index >= 0)
+        ? cdst_indirect[graph_cpynode_index]
+        : static_cast<char *>(dst);
     const float * src_block = src0 + i01 * s01 + i02 * s02 + i03 * s03 + i00;
-    char * dst_row_ptr = static_cast<char *>(dst) + dst_row * nb1 + i02 * nb2 + i03 * nb3;
+    char * dst_row_ptr = dst_base + dst_row * nb1 + i02 * nb2 + i03 * nb3;
     void * dst_block = dst_row_ptr + (i00 / qk) * turbo_block_bytes<format>();
 
     const int tid = threadIdx.x; // 0..127
@@ -595,7 +600,9 @@ static __global__ void k_turbo_tcq_set_rows(
         int64_t ne11, int64_t ne12,
         int64_t s01, int64_t s02, int64_t s03,
         int64_t s10, int64_t s11, int64_t s12,
-        int64_t nb1, int64_t nb2, int64_t nb3) {
+        int64_t nb1, int64_t nb2, int64_t nb3,
+        char ** cdst_indirect,
+        int graph_cpynode_index) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS;
     constexpr int states = 1 << L;
     constexpr int low_states = 1 << (L - K);
@@ -615,8 +622,11 @@ static __global__ void k_turbo_tcq_set_rows(
     const int64_t dst_row = src1 ? src1[i01 * s10 + i11 * s11 + i12 * s12] : i01;
     if (dst_row < 0) return;
 
+    char * dst_base = (cdst_indirect != nullptr && graph_cpynode_index >= 0)
+        ? cdst_indirect[graph_cpynode_index]
+        : static_cast<char *>(dst);
     const float * src_block = src0 + i01 * s01 + i02 * s02 + i03 * s03 + i00;
-    char * dst_row_ptr = static_cast<char *>(dst) + dst_row * nb1 + i02 * nb2 + i03 * nb3;
+    char * dst_row_ptr = dst_base + dst_row * nb1 + i02 * nb2 + i03 * nb3;
     auto * dst_block = reinterpret_cast<Block *>(
         dst_row_ptr + (i00 / qk) * turbo_block_bytes<format>());
 
@@ -844,7 +854,7 @@ static void launch_set_rows(
         ne00, ne01, ne02, ne03, ne11, ne12,
         nb01 / sizeof(float), nb02 / sizeof(float), nb03 / sizeof(float),
         nb10 / sizeof(index_t), nb11 / sizeof(index_t), nb12 / sizeof(index_t),
-        nb1, nb2, nb3);
+        nb1, nb2, nb3, nullptr, -1);
 }
 
 template<int format, int K, int L, typename Block, typename index_t>
@@ -863,7 +873,7 @@ static void launch_tcq_set_rows(
         ne00, ne01, ne02, ne03, ne11, ne12,
         nb01 / sizeof(float), nb02 / sizeof(float), nb03 / sizeof(float),
         nb10 / sizeof(index_t), nb11 / sizeof(index_t), nb12 / sizeof(index_t),
-        nb1, nb2, nb3);
+        nb1, nb2, nb3, nullptr, -1);
 }
 
 static int turbo_format_for_type(ggml_type type) {
@@ -911,7 +921,9 @@ template<int format>
 static void launch_quantize(
         const ggml_tensor * src,
         ggml_tensor * dst,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        char ** cdst_indirect,
+        int graph_cpynode_index) {
     GGML_ASSERT(src->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_are_same_shape(src, dst));
     GGML_ASSERT(src->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS == 0);
@@ -926,44 +938,65 @@ static void launch_quantize(
             static_cast<const float *>(src->data), nullptr, dst->data,
             src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
             src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
-            0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3]);
+            0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
+            cdst_indirect, graph_cpynode_index);
     } else if constexpr (format == 11) {
         k_turbo_tcq_set_rows<11, 1, 8, ggml_turbo1_tcq_block, int32_t>
             <<<static_cast<int>(total_blocks), 1 << 8, 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
                 src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
-                0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3]);
+                0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
+                cdst_indirect, graph_cpynode_index);
     } else if constexpr (format == 12) {
         k_turbo_tcq_set_rows<12, 2, 8, ggml_turbo2_tcq_block, int32_t>
             <<<static_cast<int>(total_blocks), 1 << 8, 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
                 src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
-                0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3]);
+                0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
+                cdst_indirect, graph_cpynode_index);
     } else {
         k_turbo_tcq_set_rows<13, 3, 9, ggml_turbo3_tcq_block, int32_t>
             <<<static_cast<int>(total_blocks), 1 << 9, 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
                 src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
-                0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3]);
+                0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
+                cdst_indirect, graph_cpynode_index);
+    }
+}
+
+void * ggml_cuda_turbo_kv_quantize_fn(ggml_type dst_type) {
+    // Ensure constant rotation/codebook tables are uploaded BEFORE CUDA Graph capture begins.
+    ggml_cuda_turbo_kv_ensure_tables();
+    switch (turbo_format_for_type(dst_type)) {
+        case 2:  return (void *) k_turbo_set_rows<2, int32_t>;
+        case 3:  return (void *) k_turbo_set_rows<3, int32_t>;
+        case 4:  return (void *) k_turbo_set_rows<4, int32_t>;
+        case 8:  return (void *) k_turbo_set_rows<8, int32_t>;
+        case 11: return (void *) k_turbo_tcq_set_rows<11, 1, 8, ggml_turbo1_tcq_block, int32_t>;
+        case 12: return (void *) k_turbo_tcq_set_rows<12, 2, 8, ggml_turbo2_tcq_block, int32_t>;
+        case 13: return (void *) k_turbo_tcq_set_rows<13, 3, 9, ggml_turbo3_tcq_block, int32_t>;
+        default: return nullptr;
     }
 }
 
 void ggml_cuda_turbo_kv_quantize(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        char ** cdst_indirect,
+        int graph_cpynode_index) {
     ggml_cuda_turbo_kv_ensure_tables();
     switch (turbo_format_for_type(dst->type)) {
-        case 2:  launch_quantize<2>(src, dst, ctx.stream()); break;
-        case 3:  launch_quantize<3>(src, dst, ctx.stream()); break;
-        case 4:  launch_quantize<4>(src, dst, ctx.stream()); break;
-        case 8:  launch_quantize<8>(src, dst, ctx.stream()); break;
-        case 11: launch_quantize<11>(src, dst, ctx.stream()); break;
-        case 12: launch_quantize<12>(src, dst, ctx.stream()); break;
-        case 13: launch_quantize<13>(src, dst, ctx.stream()); break;
+        case 2:  launch_quantize<2>(src, dst, ctx.stream(), cdst_indirect, graph_cpynode_index); break;
+        case 3:  launch_quantize<3>(src, dst, ctx.stream(), cdst_indirect, graph_cpynode_index); break;
+        case 4:  launch_quantize<4>(src, dst, ctx.stream(), cdst_indirect, graph_cpynode_index); break;
+        case 8:  launch_quantize<8>(src, dst, ctx.stream(), cdst_indirect, graph_cpynode_index); break;
+        case 11: launch_quantize<11>(src, dst, ctx.stream(), cdst_indirect, graph_cpynode_index); break;
+        case 12: launch_quantize<12>(src, dst, ctx.stream(), cdst_indirect, graph_cpynode_index); break;
+        case 13: launch_quantize<13>(src, dst, ctx.stream(), cdst_indirect, graph_cpynode_index); break;
         default: GGML_ABORT("%s: unsupported destination type %s\n", __func__, ggml_type_name(dst->type));
     }
 }

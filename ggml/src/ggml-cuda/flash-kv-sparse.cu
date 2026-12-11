@@ -844,6 +844,7 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
             : nullptr;
         const size_t vram_k_row_h_stride = k_row_bytes / sizeof(half);
 
+        const uint32_t cur_page_rows = min(n_commit_rows, page_tokens - (write_row % page_tokens));
         for (uint32_t hkv = 0u; hkv < n_head_kv; ++hkv) {
             const size_t open_base = (size_t) hkv * D;
             const size_t q_base    = ((size_t) cur_page * n_head_kv + hkv) * d_pad;
@@ -853,7 +854,7 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
                 if (d < D) {
                     float r_mn = INFINITY;
                     float r_mx = -INFINITY;
-                    for (uint32_t r = 0u; r < n_commit_rows; ++r) {
+                    for (uint32_t r = 0u; r < cur_page_rows; ++r) {
                         float v = 0.0f;
                         if (k_cur_f32 != nullptr) {
                             v = k_cur_f32[((size_t) r * n_head_kv + hkv) * D_alloc + d];
@@ -913,16 +914,19 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
             d_agg_minmax[1] = float_to_ordered(-INFINITY);
         }
         if (d_cut_info != nullptr) {
+            const bool is_resident = (arg.total_pages <= arg.top_k_pages);
             const uint32_t mid_end_c = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : arg.sink_pages;
             const bool deep_inv = (arg.invalidate_from_page != 0xffffffffu && arg.invalidate_from_page < mid_end_c);
-            bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized == 0);
-            if (!cold && arg.sink_pages > 0u && d_slot_to_page[0] != 0) {
+            bool cold = is_resident
+                ? ((arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized != 2))
+                : ((arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized != 1));
+            if (!is_resident && !cold && arg.sink_pages > 0u && d_slot_to_page[0] != 0) {
                 cold = true;
             }
             d_cut_info[0] = 0u;
             d_cut_info[1] = 0u;
             d_cut_info[2] = 0u;
-            d_cut_info[3] = 0u;
+            d_cut_info[3] = is_resident ? 1u : 0u;
             d_cut_info[4] = cold ? 1u : 0u;
         }
     }
@@ -1065,6 +1069,9 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
     }
 
     const flash_kv_sparse_pass_arg arg = *d_arg;
+    if (arg.total_pages <= arg.top_k_pages) {
+        return;
+    }
     const uint32_t mid_begin = arg.sink_pages;
     const uint32_t mid_end   = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : mid_begin;
     const uint32_t n_mid     = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
@@ -1380,6 +1387,7 @@ __global__ void flash_kv_sparse_score_pages_generic_q8_kernel(
     if (hkv >= n_head_kv) return;
 
     const flash_kv_sparse_pass_arg arg = *d_arg;
+    if (arg.total_pages <= arg.top_k_pages) return;
     const uint32_t mid_begin = arg.sink_pages;
     const uint32_t mid_end   = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : mid_begin;
     const uint32_t n_mid     = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
@@ -1977,6 +1985,7 @@ __global__ void flash_kv_sparse_mb_agg_fast_kernel(
         uint32_t super_threshold,
         uint32_t n_head_q) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
+    if (arg.total_pages <= arg.top_k_pages) return;
     const uint32_t mid_begin = arg.sink_pages;
     const uint32_t mid_end   = arg.total_pages > arg.recent_pages ? (arg.total_pages - arg.recent_pages) : mid_begin;
     const uint32_t n_mid     = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
@@ -2098,7 +2107,7 @@ __global__ void flash_kv_sparse_select_super_kernel(
     const uint32_t mid_end     = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
     const uint32_t n_mid       = mid_end > mid_begin ? (mid_end - mid_begin) : 0u;
 
-    if (n_mid <= super_threshold) {
+    if (total_pages <= arg.top_k_pages || n_mid <= super_threshold) {
         if (threadIdx.x == 0u) {
             *d_n_cand = 0u;
         }
@@ -2122,7 +2131,7 @@ __global__ void flash_kv_sparse_select_super_kernel(
     }
     if (threadIdx.x == 0u) {
         const bool deep_inv = (arg.invalidate_from_page != 0xffffffffu && arg.invalidate_from_page < mid_end);
-        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized == 0);
+        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized != 1);
         if (!cold && sink_pages > 0u && d_slot_to_page[0] != 0) {
             cold = true;
         }
@@ -2342,6 +2351,149 @@ __global__ void flash_kv_sparse_select_super_kernel(
 // 2048-bin shared-memory histogram Top-K + register boundary tie-break + True-LRU.
 // Grid: 1 block, Block: 256 threads (CUDA Graph safe, zero global scratch traffic).
 // -----------------------------------------------------------------------------
+// Short-context Resident Identity Pool Mode (1 <= total_pages <= top_k_pages):
+// Every active page p resides at identity VRAM slot p (0 evictions, 0 dropped pages,
+// 100% exact full dense attention, 0 PCIe reads on warm steps, full CUDA Graphs from token 0!).
+// Sets *d_cache_initialized = 2 so crossing total_pages > top_k_pages cleanly triggers
+// a 1-time cold reorganize into [sink | recent_ring | mid | open_slot] sparse mode (= 1).
+__device__ static void flash_kv_sparse_resolve_resident_block(
+        const flash_kv_sparse_pass_arg & arg,
+        int32_t * __restrict__ d_slot_to_page,
+        int32_t * __restrict__ d_page_to_slot,
+        uint32_t * __restrict__ d_slot_last_used,
+        int32_t * __restrict__ d_miss_src_page,
+        int32_t * __restrict__ d_miss_dst_slot,
+        int32_t * __restrict__ d_miss_n_rows,
+        int32_t * __restrict__ d_n_misses,
+        int32_t * __restrict__ d_cache_initialized,
+        uint32_t * __restrict__ d_step_counter,
+        unsigned long long * __restrict__ d_stats,
+        uint32_t page_tokens,
+        uint32_t n_pages,
+        fkv_cond_handle_t cond_handle) {
+    const uint32_t total_pages = arg.total_pages;
+    const uint32_t top_k_pages = arg.top_k_pages;
+
+    __shared__ int32_t  s_cold;
+    __shared__ uint32_t s_step;
+    __shared__ int32_t  s_emitted;
+    __shared__ uint32_t s_hits;
+
+    if (threadIdx.x == 0u) {
+        const bool need_cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || (*d_cache_initialized != 2);
+        s_cold    = need_cold ? 1 : 0;
+        const uint32_t next_step = (*d_step_counter) + 1u;
+        *d_step_counter = next_step;
+        s_step    = next_step;
+        s_emitted = 0;
+        s_hits    = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t step = s_step;
+    if (s_cold != 0) {
+        for (uint32_t s = threadIdx.x; s < top_k_pages; s += blockDim.x) {
+            d_slot_to_page[s]   = -1;
+            d_slot_last_used[s] = 0u;
+        }
+        for (uint32_t p = threadIdx.x; p < n_pages; p += blockDim.x) {
+            d_page_to_slot[p] = -1;
+        }
+        __syncthreads();
+
+        const uint32_t n_full   = total_pages > 0u ? (total_pages - 1u) : 0u;
+        const bool single_tail_open = (total_pages > 0u) &&
+            (arg.is_seed != 0u || ((arg.write_row / page_tokens) == n_full && arg.n_commit_rows <= 1u));
+        const uint32_t last_rows = single_tail_open ? arg.open_slot_row : page_tokens;
+        const uint32_t has_open = (total_pages > 0u && last_rows > 0u) ? 1u : 0u;
+        const uint32_t tot_miss = n_full + has_open;
+
+        for (uint32_t p = threadIdx.x; p < total_pages; p += blockDim.x) {
+            d_slot_to_page[p]   = (int32_t) p;
+            if (p < n_pages) d_page_to_slot[p] = (int32_t) p;
+            d_slot_last_used[p] = step;
+            if (p < n_full) {
+                d_miss_src_page[p] = (int32_t) p;
+                d_miss_dst_slot[p] = (int32_t) p;
+                d_miss_n_rows[p]   = (int32_t) page_tokens;
+            }
+        }
+        if (has_open && threadIdx.x == 0u) {
+            const uint32_t lp = total_pages - 1u;
+            d_miss_src_page[n_full] = (int32_t) lp;
+            d_miss_dst_slot[n_full] = (int32_t) lp;
+            d_miss_n_rows[n_full]   = (int32_t) last_rows;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            *d_cache_initialized = 2;
+            *d_n_misses = (int32_t) tot_miss;
+            fkv_set_graph_conditional(cond_handle, tot_miss > 0u ? 1u : 0u);
+            if (arg.is_seed == 0u) {
+                d_stats[0] += 1ULL;
+                d_stats[1] += (unsigned long long) total_pages;
+                d_stats[2] += (unsigned long long) total_pages;
+                d_stats[3] += 0ULL;
+                d_stats[4] += (unsigned long long) tot_miss;
+            }
+        }
+        return;
+    }
+
+    // Warm resident identity step: clear any rolled-back trailing slots, verify identity
+    // residency (only re-fetching invalidated/unmapped pages — 0 misses on normal decode!).
+    const uint32_t inv_from = arg.invalidate_from_page;
+    for (uint32_t s = total_pages + threadIdx.x; s < top_k_pages; s += blockDim.x) {
+        const int32_t old_p = d_slot_to_page[s];
+        if (old_p >= 0 && old_p < (int32_t) n_pages && d_page_to_slot[old_p] == (int32_t) s) {
+            d_page_to_slot[old_p] = -1;
+        }
+        d_slot_to_page[s]   = -1;
+        d_slot_last_used[s] = 0u;
+    }
+    __syncthreads();
+
+    uint32_t local_hits = 0u;
+    for (uint32_t p = threadIdx.x; p < total_pages; p += blockDim.x) {
+        const bool is_open   = (p + 1u == total_pages);
+        const bool is_mapped = (d_slot_to_page[p] == (int32_t) p);
+        const bool is_inv    = (inv_from != 0xffffffffu && p >= inv_from);
+        if (!is_mapped || is_inv) {
+            d_slot_to_page[p]   = (int32_t) p;
+            if (p < n_pages) d_page_to_slot[p] = (int32_t) p;
+            d_slot_last_used[p] = step;
+            const bool fresh_single_open = is_open && ((arg.write_row / page_tokens) == p) && (arg.n_commit_rows <= 1u);
+            const uint32_t rows = fresh_single_open ? arg.open_slot_row : page_tokens;
+            if (rows > 0u) {
+                const int32_t out_idx = atomicAdd(&s_emitted, 1);
+                if (out_idx < (int32_t) top_k_pages) {
+                    d_miss_src_page[out_idx] = (int32_t) p;
+                    d_miss_dst_slot[out_idx] = (int32_t) p;
+                    d_miss_n_rows[out_idx]   = (int32_t) rows;
+                }
+            }
+        } else {
+            d_slot_last_used[p] = step;
+            if (!is_open) ++local_hits;
+        }
+    }
+    if (local_hits > 0u) {
+        atomicAdd(&s_hits, local_hits);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        const int32_t n_misses = s_emitted < (int32_t) top_k_pages ? s_emitted : (int32_t) top_k_pages;
+        *d_n_misses = n_misses;
+        fkv_set_graph_conditional(cond_handle, n_misses > 0 ? 1u : 0u);
+        d_stats[0] += 1ULL;
+        d_stats[1] += (unsigned long long) total_pages;
+        d_stats[2] += (unsigned long long) total_pages;
+        d_stats[3] += (unsigned long long) s_hits;
+        d_stats[4] += (unsigned long long) n_misses;
+    }
+}
+
 __global__ void flash_kv_sparse_resolve_cache_kernel(
         const flash_kv_sparse_pass_arg * __restrict__ d_arg,
         half * __restrict__ d_scores,
@@ -2374,6 +2526,14 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
     const uint32_t sink_pages     = arg.sink_pages;
     const uint32_t recent_pages   = arg.recent_pages;
     const uint32_t top_k_pages    = arg.top_k_pages;
+    if (total_pages <= top_k_pages) {
+        flash_kv_sparse_resolve_resident_block(
+                arg, d_slot_to_page, d_page_to_slot, d_slot_last_used,
+                d_miss_src_page, d_miss_dst_slot, d_miss_n_rows,
+                d_n_misses, d_cache_initialized, d_step_counter, d_stats,
+                page_tokens, n_pages, cond_handle);
+        return;
+    }
     const uint32_t select_k_pages = arg.select_k_pages;
     const uint32_t mid_begin      = sink_pages;
     const uint32_t mid_end        = total_pages > recent_pages ? (total_pages - recent_pages) : mid_begin;
@@ -2414,7 +2574,7 @@ __global__ void flash_kv_sparse_resolve_cache_kernel(
 
     if (threadIdx.x == 0) {
         const bool deep_inv = (arg.invalidate_from_page != 0xffffffffu && arg.invalidate_from_page < mid_end);
-        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized == 0);
+        bool cold = (arg.is_seed != 0u) || (arg.force_cold != 0u) || deep_inv || (*d_cache_initialized != 1);
         if (!cold && sink_pages > 0u && d_slot_to_page[0] != 0) {
             cold = true;
         }
@@ -2861,6 +3021,12 @@ __global__ void flash_kv_sparse_mb_agg_kernel(
         uint32_t n_head_q) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
     const uint32_t total_pages = arg.total_pages;
+    if (total_pages <= arg.top_k_pages) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            d_cut_info[3] = 1u;
+        }
+        return;
+    }
     const uint32_t sink_pages  = arg.sink_pages;
     const uint32_t recent_pages = arg.recent_pages;
     const uint32_t mid_begin   = sink_pages;
@@ -3175,6 +3341,14 @@ __global__ void flash_kv_sparse_mb_lru_kernel(
         fkv_cond_handle_t cond_handle) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
     const uint32_t total_pages = arg.total_pages;
+    if (total_pages <= arg.top_k_pages) {
+        flash_kv_sparse_resolve_resident_block(
+                arg, d_slot_to_page, d_page_to_slot, d_slot_last_used,
+                d_miss_src_page, d_miss_dst_slot, d_miss_n_rows,
+                d_n_misses, d_cache_initialized, d_step_counter, d_stats,
+                page_tokens, n_pages, cond_handle);
+        return;
+    }
     const uint32_t sink_pages  = arg.sink_pages;
     const uint32_t recent_pages = arg.recent_pages;
     const uint32_t mid_begin   = sink_pages;
@@ -3505,7 +3679,8 @@ __global__ void flash_kv_sparse_post_fa_rotate_kernel(
         uint32_t page_tokens,
         uint32_t n_pages) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
-    if (arg.open_slot_row + 1u != page_tokens || arg.recent_pages <= 1u || arg.total_pages == 0u) {
+    if (arg.open_slot_row + 1u != page_tokens || arg.recent_pages <= 1u || arg.total_pages == 0u ||
+        arg.total_pages <= arg.top_k_pages) {
         return;
     }
 
@@ -4134,7 +4309,9 @@ void ggml_cuda_flash_kv_sparse_prefill_seed(
     arg.top_k_pages    = step.gpu_sparse_top_k_pages;
     arg.select_k_pages = sel_k;
     arg.open_slot_row  = end_row % ptoks;
-    arg.compact_store  = (arg.top_k_pages - 1u) * ptoks + arg.open_slot_row;
+    arg.compact_store  = (arg.total_pages <= arg.top_k_pages)
+        ? end_row
+        : ((arg.top_k_pages - 1u) * ptoks + arg.open_slot_row);
     arg.force_cold           = 1u;
     arg.invalidate_from_page = 0xffffffffu;
     arg.is_seed              = 1u;

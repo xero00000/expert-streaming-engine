@@ -1593,12 +1593,14 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
         // Phase 6 GPU-resident sparse decode graphs have fixed tensor shapes/addresses and
         // zero copy_stream/host-callback state, so they can be reused cleanly across decode steps!
         auto the_prev_chk = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
+        const bool multi_seq_sp = (cparams.n_seq_max > 1u);
         if (!the_prev_chk || !the_prev_chk->graph ||
             the_prev_chk->graph != flash_kv_stream_graph ||
             kv_self.stream.gpu_sparse == nullptr ||
             kv_self.stream.sparse == nullptr ||
             kv_self.stream.sparse_pool_pages == 0 ||
-            u_batch.n_tokens != 1 ||
+            (!multi_seq_sp && u_batch.n_tokens != 1) ||
+            (multi_seq_sp && (u_batch.n_tokens < 1 || u_batch.n_tokens > GGML_GPU_EXPERT_MAX_BATCH)) ||
             flash_kv_stream_steps.empty()) {
             return false;
         }
@@ -1609,16 +1611,25 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
         }
         const uint32_t ptoks  = kv_self.stream.sparse->page_tokens();
         const uint32_t pool_k = kv_self.stream.sparse_pool_pages;
-        if (kv_self.head >= kv_self.cells.size()) return false;
-        const uint32_t tpages = (kv_self.head / ptoks) + 1u;
-        if (tpages <= pool_k) return false;
-        const auto & cur_cell = kv_self.cells[kv_self.head];
-        if (cur_cell.is_empty() || cur_cell.seq_id.size() != 1) return false;
-        if (kv_self.head > 0) {
-            const auto & prev_cell = kv_self.cells[kv_self.head - 1];
-            const llama_seq_id seq0 = *cur_cell.seq_id.begin();
-            if (prev_cell.is_empty() || prev_cell.pos < 0 || prev_cell.pos > cur_cell.pos || !prev_cell.has_seq_id(seq0)) {
+        if (kv_self.head + (uint32_t) u_batch.n_tokens > kv_self.cells.size()) return false;
+        if (multi_seq_sp) {
+            const uint32_t max_occ = std::max<uint32_t>(kv_self.n, kv_self.head + (uint32_t) u_batch.n_tokens);
+            const uint32_t max_tp  = (max_occ + ptoks - 1u) / ptoks;
+            if (max_tp == 0u || max_tp > pool_k || max_occ > kv_self.stream.sparse_rows) {
                 return false;
+            }
+        } else {
+            const uint32_t tpages = (kv_self.head / ptoks) + 1u;
+            if (tpages == 0u) return false;
+            if (tpages <= pool_k && kv_self.head >= kv_self.stream.sparse_rows) return false;
+            const auto & cur_cell = kv_self.cells[kv_self.head];
+            if (cur_cell.is_empty() || cur_cell.seq_id.size() != 1) return false;
+            if (kv_self.head > 0) {
+                const auto & prev_cell = kv_self.cells[kv_self.head - 1];
+                const llama_seq_id seq0 = *cur_cell.seq_id.begin();
+                if (prev_cell.is_empty() || prev_cell.pos < 0 || prev_cell.pos > cur_cell.pos || !prev_cell.has_seq_id(seq0)) {
+                    return false;
+                }
             }
         }
     }
@@ -1814,9 +1825,16 @@ bool llama_context::update_cache_copies() {
                 : (!kv_self.v_l.empty() ? kv_self.v_l[il] : nullptr);
             int32_t eff_head = cache_head;
             if (is_gpu_sp) {
-                const uint32_t ptoks = kv_self.stream.sparse->page_tokens();
-                eff_head = (int32_t) ((kv_self.stream.sparse_pool_pages - 1u) * ptoks) +
-                           (int32_t) (kv_self.head % ptoks);
+                if (cparams.n_seq_max > 1u) {
+                    eff_head = (int32_t) kv_self.head;
+                } else {
+                    const uint32_t ptoks  = kv_self.stream.sparse->page_tokens();
+                    const uint32_t pool_k = kv_self.stream.sparse_pool_pages;
+                    const uint32_t tpages = (kv_self.head / ptoks) + 1u;
+                    eff_head = (tpages <= pool_k)
+                        ? (int32_t) kv_self.head
+                        : ((int32_t) ((pool_k - 1u) * ptoks) + (int32_t) (kv_self.head % ptoks));
+                }
             }
 
             auto& c = cache_copies[2*il+0];
@@ -1843,8 +1861,6 @@ bool llama_context::update_cache_copies() {
         kv_self.stream.sparse != nullptr && kv_self.stream.sparse_pool_pages > 0) {
         const uint32_t ptoks         = kv_self.stream.sparse->page_tokens();
         const uint32_t pool_k        = kv_self.stream.sparse_pool_pages;
-        const uint32_t compact_store = (pool_k - 1u) * ptoks + (kv_self.head % ptoks);
-        const uint32_t tpages        = (kv_self.head / ptoks) + 1u;
         uint32_t batch_nt            = 1u;
         for (const auto & st : flash_kv_stream_steps) {
             if (st.gpu_sparse_cache != nullptr && st.gpu_sparse_decode_active == 1u) {
@@ -1852,10 +1868,19 @@ bool llama_context::update_cache_copies() {
                 break;
             }
         }
-        if (batch_nt > 1u && ((kv_self.head % ptoks) + batch_nt > ptoks)) {
+        const bool multi_seq_sp = (cparams.n_seq_max > 1u);
+        const uint32_t tpages = multi_seq_sp
+            ? ((std::max<uint32_t>(kv_self.n, kv_self.head + batch_nt) + ptoks - 1u) / ptoks)
+            : ((kv_self.head / ptoks) + 1u);
+        const uint32_t compact_store = (multi_seq_sp || tpages <= pool_k)
+            ? kv_self.head
+            : ((pool_k - 1u) * ptoks + (kv_self.head % ptoks));
+        if (!multi_seq_sp && tpages > pool_k && batch_nt > 1u && ((kv_self.head % ptoks) + batch_nt > ptoks)) {
             return false;
         }
-        flash_kv_sparse_valid_end    = (int32_t) (compact_store + batch_nt);
+        if (inp_KQ_mask_flash_kv_sparse != nullptr) {
+            flash_kv_sparse_valid_end = (int32_t) (compact_store + batch_nt);
+        }
         for (auto & st : flash_kv_stream_steps) {
             if (st.gpu_sparse_cache != nullptr && st.gpu_sparse_decode_active == 1u) {
                 st.gpu_sparse_write_row     = kv_self.head;
@@ -3870,13 +3895,16 @@ static bool llama_kv_cache_init(
                 const uint32_t total_ctx_pages = (cache.size + ptoks - 1u) / ptoks;
                 uint32_t pool_pages = cparams.flash_kv_top_k_pages * pool_mult;
                 if (pool_pages * ptoks >= cache.size) {
-                    pool_pages = cparams.flash_kv_top_k_pages;
+                    pool_pages = std::min(cparams.flash_kv_top_k_pages, total_ctx_pages);
                 } else if (pool_pages + 16u >= total_ctx_pages) {
-                    pool_pages = cparams.flash_kv_top_k_pages;
+                    pool_pages = std::min(cparams.flash_kv_top_k_pages, total_ctx_pages);
                 }
-                const uint32_t sparse_rows = (uint32_t) GGML_PAD((int64_t) pool_pages * ptoks, pad);
+                const uint32_t sparse_rows = std::min<uint32_t>(
+                        cache.size,
+                        (uint32_t) GGML_PAD((int64_t) pool_pages * ptoks, pad));
                 const bool allow_gpu_sparse = (getenv("ESE_FLASH_KV_SPARSE_CPU") == nullptr);
-                if (!gpu_slayers.empty() && allow_gpu_sparse && !cache.v_trans && sparse_rows < cache.size && cparams.flash_kv_top_k_pages >= 3u) {
+                if (!gpu_slayers.empty() && allow_gpu_sparse && !cache.v_trans &&
+                    pool_pages >= 3u && sparse_rows <= cache.size && cparams.flash_kv_top_k_pages >= 3u) {
                     std::vector<size_t> sparse_bytes_by_dev((size_t) n_cuda_dev, 0);
                     for (const auto & sc : gpu_slayers) {
                         const int il = sc.layer_idx;
@@ -7441,9 +7469,11 @@ static bool llm_load_tensors(
         bool mtp,
         bool fit,
         bool dry_run,
+        uint64_t expert_vram_cache_bytes,
         llama_progress_callback progress_callback,
         void * progress_callback_user_data) {
     model.t_start_us = ggml_time_us();
+    GGML_UNUSED(expert_vram_cache_bytes);
 
     constexpr size_t k_default_mem_margin = 1024 * 1024 * 1024;
 
@@ -7763,8 +7793,10 @@ static bool llm_load_tensors(
                     if (all_probed && max_bw > 0.0f && min_bw > 0.0f && max_bw >= 1.5f * min_bw) {
                         const int n_total = n_last - i_gpu_start;
                         std::vector<double> full_b((size_t) n_last, 0.0);
+                        std::vector<double> exp_b((size_t) n_last, 0.0);
                         std::vector<double> min_b((size_t) n_last, 0.0);
                         double total_full = 0.0;
+                        double total_exp  = 0.0;
                         const double min_slot_frac = (hparams.n_expert > 0 && hparams.n_expert_used > 0)
                             ? std::min(1.0, (double) hparams.n_expert_used / (double) hparams.n_expert)
                             : 0.125;
@@ -7779,15 +7811,18 @@ static bool llm_load_tensors(
                                 (il < ml.ncmoe || (fit && required_mem > available_mem) || has_host_exp_override));
                             const double base_b = is_he ? std::max(0.0, layer_sizes[il] - eb) : layer_sizes[il];
                             const double vmm_pad = is_he ? (6.0 * 1024.0 * 1024.0) : 0.0;
-                            full_b[(size_t) il] = base_b + (is_he ? (eb + vmm_pad) : 0.0);
+                            exp_b[(size_t) il]  = is_he ? (eb + vmm_pad) : 0.0;
+                            full_b[(size_t) il] = base_b + exp_b[(size_t) il];
                             min_b[(size_t) il]  = base_b + (is_he ? (eb * min_slot_frac + vmm_pad) : 0.0);
                             total_full += full_b[(size_t) il];
+                            total_exp  += exp_b[(size_t) il];
                         }
 
                         std::vector<double> usable_d((size_t) device_count, 0.0);
                         std::vector<bool>   is_slow((size_t) device_count, false);
                         std::vector<double> slow_margin((size_t) device_count, 0.85);
                         double total_usable = 0.0;
+                        double total_exp_cap = 0.0;
                         double w_sum = 0.0;
                         std::vector<double> weights((size_t) device_count, 0.0);
                         for (int id = 0; id < device_count; ++id) {
@@ -7799,17 +7834,28 @@ static bool llm_load_tensors(
                             total_usable += usable_d[(size_t) id];
                             is_slow[(size_t) id] = (bw[(size_t) id] < 0.50f * max_bw);
                             slow_margin[(size_t) id] = (bw[(size_t) id] < 0.15f * max_bw) ? 0.80 : 0.85;
+                            const double dev_exp_lim = (expert_vram_cache_bytes > 0)
+                                ? std::min(usable_d[(size_t) id] * (is_slow[(size_t) id] ? slow_margin[(size_t) id] : 0.85),
+                                           (double) expert_vram_cache_bytes)
+                                : (usable_d[(size_t) id] * (is_slow[(size_t) id] ? slow_margin[(size_t) id] : 0.85));
+                            total_exp_cap += dev_exp_lim;
                             weights[(size_t) id] = usable_d[(size_t) id] * std::sqrt((double) bw[(size_t) id] / (double) max_bw);
                             w_sum += weights[(size_t) id];
                         }
 
                         const double avg_full = total_full / (double) std::max(1, n_total);
-                        const bool exceeds_vram = (total_full > total_usable * 0.88);
+                        const double avg_exp  = total_exp  / (double) std::max(1, n_total);
+                        const bool cap_constrained = (expert_vram_cache_bytes > 0 && total_exp > total_exp_cap * 0.92);
+                        const bool exceeds_vram = (total_full > total_usable * 0.88) || cap_constrained;
                         std::vector<int> n_assign((size_t) device_count, 0);
                         int slow_assigned = 0;
                         for (int id = 0; id < device_count; ++id) {
                             if (!is_slow[(size_t) id]) continue;
-                            const int max_res = (int) std::floor((usable_d[(size_t) id] * slow_margin[(size_t) id]) / std::max(1.0, avg_full));
+                            const int max_res_vram = (int) std::floor((usable_d[(size_t) id] * slow_margin[(size_t) id]) / std::max(1.0, avg_full));
+                            const int max_res_exp  = (expert_vram_cache_bytes > 0 && avg_exp > 1.0)
+                                ? (int) std::floor(((double) expert_vram_cache_bytes * 0.96) / avg_exp)
+                                : n_total;
+                            const int max_res = std::min(max_res_vram, max_res_exp);
                             int want = max_res;
                             if (!exceeds_vram && w_sum > 0.0) {
                                 const int bw_share = (int) std::round((total_full * (weights[(size_t) id] / w_sum)) / std::max(1.0, avg_full));
@@ -7899,10 +7945,16 @@ static bool llm_load_tensors(
                             for (int id = 0; id < device_count; ++id) {
                                 if (!is_slow[(size_t) id] || n_assign[(size_t) id] <= 0) continue;
                                 double actual_full = 0.0;
+                                double actual_exp  = 0.0;
                                 for (int il = i_gpu_start; il < n_last; ++il) {
-                                    if (model.default_layer_device[il] == id) actual_full += full_b[(size_t) il];
+                                    if (model.default_layer_device[il] == id) {
+                                        actual_full += full_b[(size_t) il];
+                                        actual_exp  += exp_b[(size_t) il];
+                                    }
                                 }
-                                if (actual_full > usable_d[(size_t) id] * slow_margin[(size_t) id]) {
+                                const bool over_vram = (actual_full > usable_d[(size_t) id] * slow_margin[(size_t) id]);
+                                const bool over_cap  = (expert_vram_cache_bytes > 0 && actual_exp > (double) expert_vram_cache_bytes * 0.98);
+                                if (over_vram || over_cap) {
                                     double fast_min = 0.0;
                                     for (int il = i_gpu_start; il < n_last; ++il) {
                                         if (model.default_layer_device[il] == fastest_dev) fast_min += min_b[(size_t) il];
@@ -8884,6 +8936,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             params.max_ctx_size, params.n_seq_max, params.n_ubatch, params.amb, params.fit_margin, params.fit_margin_array,
             params.worst_graph_tokens, params.flash_attn, params.swa_compress,
             params.use_mlock, params.validate_quants, params.mtp, params.fit, params.dry_run,
+            params.expert_vram_cache_bytes,
             params.progress_callback, params.progress_callback_user_data
         )) {
             return -2;
@@ -11110,14 +11163,19 @@ static bool llama_refresh_compute_budgets(llama_context & lctx) {
 #ifdef GGML_USE_CUDA
 static bool llama_flash_kv_will_use_gpu_sparse(const llama_context & lctx, const llama_batch & u_batch) {
     const auto & kv = lctx.kv_self;
-    if (u_batch.n_tokens < 1 || u_batch.n_tokens > 8 || !kv.stream.active ||
+    const bool multi_seq = (lctx.cparams.n_seq_max > 1u);
+    const int32_t max_sp_tokens = (multi_seq && lctx.model.arch != LLM_ARCH_QWEN4EXP) ? GGML_GPU_EXPERT_MAX_BATCH : 8;
+    if (u_batch.n_tokens < 1 || u_batch.n_tokens > max_sp_tokens || !kv.stream.active ||
         kv.stream.gpu_sparse == nullptr || kv.stream.sparse == nullptr) {
         return false;
     }
-    if (lctx.model.hparams.f_max_alibi_bias != 0.0f || lctx.cparams.n_seq_max != 1) {
+    if (lctx.model.hparams.f_max_alibi_bias != 0.0f) {
         return false;
     }
     if (lctx.model.arch == LLM_ARCH_QWEN4EXP) {
+        if (multi_seq) {
+            return false;
+        }
         bool fast_ok = true;
         llama_seq_id seq0 = u_batch.all_seq_id;
         for (int32_t t = 0; t < u_batch.n_tokens; ++t) {
@@ -11168,19 +11226,35 @@ static bool llama_flash_kv_will_use_gpu_sparse(const llama_context & lctx, const
     const uint32_t ptoks = kv.stream.sparse->page_tokens();
     const uint32_t topk  = kv.stream.sparse->default_top_k_pages();
     const uint32_t poolk = kv.stream.sparse_pool_pages >= topk ? kv.stream.sparse_pool_pages : topk;
-    if (topk < 3u || kv.head >= kv.cells.size()) {
+    if (topk < 3u || kv.head + (uint32_t) u_batch.n_tokens > kv.cells.size()) {
         return false;
+    }
+    const uint32_t pad = llama_kv_cache::get_padding(lctx.cparams.flash_attn);
+    const int32_t compact_n_kv = std::min<int32_t>(
+            (int32_t) kv.size,
+            (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad));
+    if (multi_seq) {
+        const uint32_t max_occ = std::max<uint32_t>(kv.n, kv.head + (uint32_t) u_batch.n_tokens);
+        const uint32_t max_tp  = (max_occ + ptoks - 1u) / ptoks;
+        return max_tp >= 1u && max_tp <= poolk &&
+               (int32_t) kv.n <= compact_n_kv &&
+               (int32_t) (kv.head + (uint32_t) u_batch.n_tokens) <= compact_n_kv;
     }
     if (u_batch.n_tokens > 1 && ((kv.head % ptoks) + (uint32_t) u_batch.n_tokens > ptoks)) {
         return false;
     }
     const uint32_t tpages = (kv.head / ptoks) + 1u;
-    if (tpages <= poolk) {
+    if (tpages == 0u) {
         return false;
     }
-    const uint32_t pad = llama_kv_cache::get_padding(lctx.cparams.flash_attn);
-    const int32_t compact_n_kv = (int32_t) GGML_PAD((int64_t) poolk * ptoks, pad);
-    if (compact_n_kv >= (int32_t) kv.n) {
+    const bool resident_pool = (tpages <= poolk);
+    if (!resident_pool && compact_n_kv >= (int32_t) kv.n) {
+        return false;
+    }
+    const int32_t compact_store = resident_pool
+        ? (int32_t) kv.head
+        : ((int32_t) ((poolk - 1u) * ptoks) + (int32_t) (kv.head % ptoks));
+    if (compact_store + u_batch.n_tokens - 1 >= compact_n_kv) {
         return false;
     }
     const auto & cur_cell = kv.cells[kv.head];
@@ -12162,9 +12236,18 @@ static int llama_decode_internal(
             }
 
             if (can_check && any_diff && has_dup) {
-                n_tokens = 1;
+                // Split along contiguous same-seq_id runs so mixed-sequence prefills stay
+                // full-batch per sequence instead of collapsing to single-token chunking.
+                uint32_t run = 1u;
+                while (run < n_tokens &&
+                       batch_all.n_seq_id[cur_token + run] > 0 &&
+                       batch_all.seq_id[cur_token + run] != nullptr &&
+                       batch_all.seq_id[cur_token + run][0] == first_seq_id) {
+                    ++run;
+                }
+                n_tokens = run;
                 if (!warned_qnext_mixed_repeat) {
-                    LLAMA_LOG_WARN("%s: qwen3next mixed-sequence batch contains repeated seq_id values; falling back to single-token chunking\n", __func__);
+                    LLAMA_LOG_WARN("%s: hybrid mixed-sequence batch contains repeated seq_id values; splitting along contiguous sequence runs\n", __func__);
                     warned_qnext_mixed_repeat = true;
                 }
             }
@@ -12351,13 +12434,35 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         auto & prev = cparams.mtp_op_type == MTP_OP_NONE ? lctx.prev : lctx.prev_mtp;
-        // A prompt may be split into one-token microbatches.  Preserve its
-        // CPU-MoE scheduling policy and enable the bounded VRAM cache only for
-        // a true single-token decode API call.
-        llama_set_expert_decode_policy(lctx, n_tokens_all == 1);
+        // A prompt may be split into one-token microbatches. Preserve its CPU-MoE
+        // scheduling policy and enable the bounded VRAM cache for single-token decode
+        // OR true multi-sequence batched decode (1 token per distinct active seq_id, <= GGML_GPU_EXPERT_MAX_BATCH).
+        const bool is_multi_seq_decode = [&]() -> bool {
+            if (cparams.n_seq_max <= 1u || n_tokens_all <= 1 ||
+                n_tokens_all > GGML_GPU_EXPERT_MAX_BATCH ||
+                n_tokens_all > (int32_t) cparams.n_seq_max ||
+                u_batch.n_tokens != n_tokens_all ||
+                u_batch.n_seq_id == nullptr || u_batch.seq_id == nullptr) {
+                return false;
+            }
+            for (int32_t i = 0; i < u_batch.n_tokens; ++i) {
+                if (u_batch.n_seq_id[i] != 1 || u_batch.seq_id[i] == nullptr) {
+                    return false;
+                }
+                const llama_seq_id si = u_batch.seq_id[i][0];
+                for (int32_t j = 0; j < i; ++j) {
+                    if (u_batch.seq_id[j][0] == si) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }();
+        const bool is_decode_batch = (n_tokens_all == 1) || is_multi_seq_decode;
+        llama_set_expert_decode_policy(lctx, is_decode_batch);
 #ifdef GGML_USE_CUDA
         if (lctx.gpu_expert_cache.active && !cparams.warmup && cparams.mtp_op_type == MTP_OP_NONE) {
-            if (n_tokens_all == 1) {
+            if (is_decode_batch) {
                 if (lctx.gpu_expert_cache.decode_reclaimed) {
                     if (lctx.kv_self.stream.stage_reclaimed && !llama_flash_kv_will_use_gpu_sparse(lctx, u_batch)) {
                         if (!llama_gpu_expert_cache_restore_for_prefill(lctx)) {
@@ -13839,6 +13944,7 @@ struct llama_model_params llama_model_default_params() {
         /*.qwen4exp_ple_cache_bytes    =*/ 256ULL*1024ULL*1024ULL,
         /*.qwen4exp_ple_queue_depth    =*/ 32,
         /*.qwen4exp_ple_mode           =*/ LLAMA_QWEN4EXP_PLE_AUTO,
+        /*.expert_vram_cache_bytes     =*/ 0,
     };
 
 #ifdef GGML_USE_METAL
@@ -15886,6 +15992,23 @@ static struct llama_context * llama_init_from_model(
                                             break;
                                         }
                                     }
+                                    // Resolve backing GGUF file path + offset for Over-RAM io_uring O_DIRECT bounce streaming.
+                                    for (uint32_t comp = 0; comp < d.n_components; ++comp) {
+                                        const uintptr_t hptr = reinterpret_cast<uintptr_t>(d.host_data[comp]);
+                                        const size_t tbytes  = (size_t) d.n_expert * d.slice_bytes[comp];
+                                        for (const auto & mapping : model->mappings) {
+                                            if (!mapping || mapping->is_anonymous() || mapping->path().empty()) {
+                                                continue;
+                                            }
+                                            const uintptr_t mbase = reinterpret_cast<uintptr_t>(mapping->addr());
+                                            const size_t    msize = mapping->size();
+                                            if (hptr >= mbase && (hptr - mbase) <= msize && tbytes <= msize - (hptr - mbase)) {
+                                                d.host_file_path[comp]   = mapping->path().c_str();
+                                                d.host_file_offset[comp] = (uint64_t) (hptr - mbase);
+                                                break;
+                                            }
+                                        }
+                                    }
                                     descs.push_back(d);
                                     min_slots = std::min(min_slots, c.n_slots);
                                     max_slots = std::max(max_slots, c.n_slots);
@@ -16292,10 +16415,17 @@ void llama_free(struct llama_context * ctx) {
             const bool lfu_on = !(no_lfu_env != nullptr && std::strcmp(no_lfu_env, "1") == 0);
             const char * policy_name = est.policy == GGML_GPU_EXPERT_POLICY_SLRU
                 ? (lfu_on ? "lfu-slru" : "slru") : "lru";
-            char p2p_buf[96] = "";
-            if (est.p2p_hits > 0) {
+            char p2p_buf[160] = "";
+            if (est.p2p_hits > 0 && est.direct_io_bytes > 0) {
+                std::snprintf(p2p_buf, sizeof(p2p_buf), ", p2p_hits=%" PRIu64 " [%.1f MiB], direct_io=%.1f MiB [%" PRIu64 " reads]",
+                        est.p2p_hits, est.p2p_bytes / (1024.0 * 1024.0),
+                        est.direct_io_bytes / (1024.0 * 1024.0), est.direct_io_reads);
+            } else if (est.p2p_hits > 0) {
                 std::snprintf(p2p_buf, sizeof(p2p_buf), ", p2p_hits=%" PRIu64 " [%.1f MiB]",
                         est.p2p_hits, est.p2p_bytes / (1024.0 * 1024.0));
+            } else if (est.direct_io_bytes > 0) {
+                std::snprintf(p2p_buf, sizeof(p2p_buf), ", direct_io=%.1f MiB [%" PRIu64 " reads]",
+                        est.direct_io_bytes / (1024.0 * 1024.0), est.direct_io_reads);
             }
             if (est.prefetch_issued > 0) {
                 const uint64_t raw_hits = est.hits >= est.prefetch_hits ? (est.hits - est.prefetch_hits) : 0;
@@ -18303,12 +18433,11 @@ int32_t llama_flash_kv_sparse_page_room(const struct llama_context * ctx) {
     }
     const uint32_t ptoks = kv.stream.sparse->page_tokens();
     const uint32_t topk  = kv.stream.sparse->default_top_k_pages();
-    const uint32_t poolk = kv.stream.sparse_pool_pages >= topk ? kv.stream.sparse_pool_pages : topk;
     if (ptoks == 0u || topk < 3u || kv.head >= kv.cells.size()) {
         return 0;
     }
     const uint32_t tpages = (kv.head / ptoks) + 1u;
-    if (tpages <= poolk) {
+    if (tpages == 0u) {
         return 0;
     }
     return (int32_t) (ptoks - (kv.head % ptoks));
