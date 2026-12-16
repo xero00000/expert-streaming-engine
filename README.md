@@ -48,6 +48,16 @@ https://github.com/user-attachments/assets/ff072ec7-7868-45e9-b492-a9a4e093261f
 
 ---
 
+## ESE Studio for Android (`v2.4.0` — Galaxy S25 Ultra Live Captures)
+
+ESE Studio runs natively on Android (Tauri v2) with responsive mobile layouts, automatic Engram pairing, **AI Hotspot** (LAN-connectable OpenAI `/v1/chat/completions` server on `0.0.0.0:8080`), **Tri-Silicon (Oryon v2 CPU + Adreno 830 Vulkan + Hexagon v79 HTP NPU)**, **KernelSU Root Performance Boost** (`4.47 GHz` screen-off clock lock with automatic `walt` restore), and **OLED Dim** pocket mode:
+
+| Models & Auto-Discovery | AI Hotspot LAN Server | Expert Cache, Speculative & Root Boost |
+| :---: | :---: | :---: |
+| <img src="docs/media/android/ese_studio_android_models.png" alt="ESE Studio Android Models Tab" width="260"> | <img src="docs/media/android/ese_studio_android_hotspot.png" alt="ESE Studio Android AI Hotspot" width="260"> | <img src="docs/media/android/ese_studio_android_boost.png" alt="ESE Studio Android Settings and Root Boost" width="260"> |
+
+---
+
 ## Why ESE `v2.4.0`?
 
 Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while on 12 GB smartphones naive mmap crashes or thrashes UFS 4.0 to `< 1 tok/s`. ESE `v2.4.0` brings our complete 3-tier memory hierarchy, consumer multi-GPU CUDA Graphs, full-duplex KV pipelines, **Android ARM64 + Adreno Vulkan + Hexagon v79 HTP NPU + ESE Studio Android AI Hotspot**, and **`ESE-JCD5` Trellis quantization** together:
@@ -73,7 +83,11 @@ All desktop runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore
 
 | Model & Footprint | Context & Hardware | Expert Mode | **Peak Host RSS (`VmHWM`)** | L1 / L2 / PCIe Telemetry | **`v2.4.0` PP / TG (`tok/s`)** | Gain / Verification |
 | --- | --- | --- | ---: | --- | ---: | :---: |
-| **`Qwen4-35B ESE-SOTA-IQ1_KT-JCD5`** (`9.46 GiB` + Engram) | **2K** · **Galaxy S25 Ultra** (`12 GB`) | **`--defer-experts` + `--defer-ple`** (ARM64) | **`4.00 GiB` RSS** (`4.22` peak) | Warm in-RAM working set · 2s LAN Hotspot startup | **`17.48 TG`** warm (`2.68–3.11` UFS) | **`16.3×` vs mmap** · **`-0.1556` PPL** |
+| **`Qwen4-35B ESE-SOTA-IQ1_KT-JCD5`** (`9.46 GiB` + Engram) | **4K + MTP** · **Single RTX 3080** (`10 GB`) | **`-ngl 99 -cmoe --auto-vram` + MTP `n_max=2`** | **`9.67 GiB`** | `6,869` L1 slots · **`61.4%` MTP acc** (`45/57`) | **`561.60 / 125.33`** (`104.16` plain) | **`125.33 TG`** on 10 GB · **`-0.1556` PPL** |
+| **`Qwen4-35B ESE-SOTA-IQ1_KT-JCD5`** (`9.46 GiB` + Engram) | **120K `turbo3_tcq`** · **Single RTX 3080** (`10 GB`) | **`--auto-vram` + 3-Tier `4 GiB` L2** | **`5.95 GiB`** (**`8 GB PC FIT`**) | `6,927` L1 + `5,584` L2 · `io_uring O_DIRECT` | **`106.95 / 43.21`** | **35B @ 120K in `< 6 GiB` RAM!** |
+| **`Qwen4-35B ESE-SOTA-IQ1_KT-JCD5`** (`9.46 GiB` + Engram) | **4K** · **Single RTX 3060 Ti** (`8 GB`, PCIe x4) | **`--auto-vram`** (`2-tier` / `4 GiB L2 3-tier`) | **`9.20 / 5.92 GiB`** | `7,172` L1 slots on **8 GB** budget GPU | **`64.75 / 36.97 TG`** | **8 GB VRAM + `< 6 GiB` RAM** |
+| **`Qwen4-35B ESE-SOTA-IQ1_KT-JCD5`** (`9.46 GiB` + Engram) | **4K** · **3-GPU All-VRAM** (`3060Ti+2080S+3080`) | **`-ngl 99`** (plain / MTP `n_max=2`) | **`9.58 GiB`** | 100% resident across 3 consumer GPUs | **`859.61 / 100.52`** (`102.20` MTP) | **Full-VRAM 3-GPU baseline** |
+| **`Qwen4-35B ESE-SOTA-IQ1_KT-JCD5`** (`9.46 GiB` + Engram) | **2K** · **Galaxy S25 Ultra** (`12 GB`) vs **Ryzen 5950X** | **`--defer-experts` + `--defer-ple`** (ARM64 / x64) | **`4.00 / 6.91 GiB`** | Phone warm in-RAM (`17.48`) vs 16c CPU (`12.32`) | **`17.48 TG`** phone · **`12.32 TG`** CPU | **`16.3×` vs mmap** · **2s LAN Hotspot** |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K** · **3-GPU** (`3060Ti+2080S+3080`) | **PCIe-Aware `--auto-vram` Rebalance** | **`0.00 GiB` pinned** | **30/30 layers 100%-resident** (vs `7.30 GiB` pinned) | **`64.77 / 113.92`** | **`+86.8%` PP · `+6.9%` TG** vs `v2.1.1` |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K `suffix:6`** · **RTX 3060 Ti** (`2.85 GB/s`) | **Batched R2 Hybrid GPU+CPU (`n=1..8`)** | **`13.0 GiB`** | `5,059` exps / `5,290` routes CPU · **`15.54 GiB` saved** | **`17.95 TG`** | **`+19.5%` TG** (`15.02 -> 17.95`) · **Exact** |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K `suffix:6`** · **RTX 3080** (`3,000 MiB`) | **2-Pass Hit/Miss Overlapped CUDA Graph** | **`13.01 GiB`** | `85.2%` L1 hit · **`2/2` CUDA Graphs** | **`83.39 TG`** (`90.17` plain) | **`+6.6%` TG** (`78.24 -> 83.39`) · **Exact** |
