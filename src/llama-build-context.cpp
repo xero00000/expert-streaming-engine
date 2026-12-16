@@ -2682,11 +2682,23 @@ llm_expert_gating_func_type   gating_op,
                         : (cand.orig_up == up_exps && cand.orig_gate == gate_exps &&
                            cand.vram_up != nullptr && cand.vram_gate != nullptr)));
             if (weights_match) {
+                const bool can_micro_pass =
+                    n_tokens > 1 && n_tokens <= 8 &&
+                    cand.n_slots >= (uint32_t) n_expert_used &&
+                    (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
+                    !expert_f32 && !weight_before_ffn &&
+                    !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
+                    (up_gate_exps != nullptr || gate_exps != nullptr) &&
+                    lctx.model.arch != LLM_ARCH_DEEPSEEK41 &&
+                    lctx.model.hadamard_rotation(up_exps) == nullptr &&
+                    lctx.model.hadamard_rotation(gate_exps) == nullptr &&
+                    lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
+                    lctx.model.hadamard_rotation(down_exps) == nullptr;
                 const bool can_gpu_decode =
                     n_tokens >= 1 &&
                     n_tokens <= GGML_GPU_EXPERT_MAX_BATCH &&
-                    (int64_t) n_tokens * n_expert_used <= (int64_t) cand.n_slots &&
-                    (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK;
+                    (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
+                    ((int64_t) n_tokens * n_expert_used <= (int64_t) cand.n_slots || can_micro_pass);
                 if (can_gpu_decode) {
                     ge_layer = &cand;
                 } else if (n_tokens > 1) {

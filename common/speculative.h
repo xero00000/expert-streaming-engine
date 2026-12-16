@@ -171,6 +171,19 @@ void common_speculative_apply_draft_threads(const common_params_speculative & sp
 // informs the speculative decoder that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted);
 
+// ESE v2.3.0 R4: Expert-Union-Aware Dynamic Speculative Tree Pruning.
+// Selects up to `max_nodes` valid parent-closed nodes maximizing survival_prob / (1 + alpha * marginal_miss_cost).
+struct common_speculative_tree_node {
+    llama_token token              = 0;
+    int32_t     parent             = -1;   // -1 for root child
+    float       survival_prob      = 1.0f; // cumulative draft acceptance probability
+    float       expert_overlap_est = 0.0f; // [0..1] estimated L1/batch expert overlap
+};
+std::vector<int32_t> common_speculative_prune_tree_expert_aware(
+        const std::vector<common_speculative_tree_node> & tree,
+        int32_t max_nodes,
+        float   miss_penalty = 0.35f);
+
 bool common_speculative_before_draft(
     common_speculative * spec,
     llama_model * model,

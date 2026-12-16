@@ -163,6 +163,32 @@ void ggml_cuda_op_multi_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 }
 
 
+static __global__ void mul_multi_add_f32_vec4(
+        int nused, int64_t ne0_vec, int64_t nb1, int64_t nb01, int64_t nb02, int64_t nb11, int64_t nb12,
+        const char * __restrict__ src0, const char * __restrict__ src1, char * __restrict__ dst) {
+    const int64_t i0 = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
+    if (i0 >= ne0_vec) {
+        return;
+    }
+    const int64_t i1 = blockIdx.y;
+    float4 * __restrict__ result = (float4 *)(dst + i1 * nb1);
+    const char * c0 = src0 + i1 * nb02;
+    const char * c1 = src1 + i1 * nb12;
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < nused; ++j) {
+        const float4 v = ((const float4 *)c0)[i0];
+        const float  w = *(const float *)c1;
+        acc.x = fmaf(v.x, w, acc.x);
+        acc.y = fmaf(v.y, w, acc.y);
+        acc.z = fmaf(v.z, w, acc.z);
+        acc.w = fmaf(v.w, w, acc.w);
+        c0 += nb01;
+        c1 += nb11;
+    }
+    result[i0] = acc;
+}
+
 static __global__ void mul_multi_add_f32(int nused, int64_t ne0, int64_t ne1, int64_t nb1, int64_t nb01, int64_t nb02, int64_t nb11, int64_t nb12, const char * src0, const char * src1, char * dst) {
     const int64_t i = blockDim.x*blockIdx.x + threadIdx.x;
     int64_t k = ne0*ne1;
@@ -189,9 +215,46 @@ static __global__ void mul_multi_add_f32(int nused, int64_t ne0, int64_t ne1, in
 
 static void mul_multi_add_f32_cuda(int nused, int64_t ne0, int64_t ne1, int64_t nb1, int64_t nb01, int64_t nb02, int64_t nb11, int64_t nb12,
         const char * src0, const char * src1, char * dst, cudaStream_t stream) {
+    const bool can_vec4 = (ne0 % 4 == 0) && (ne1 > 0 && ne1 <= 65535) &&
+                          (((uintptr_t)src0 & 15) == 0) && (((uintptr_t)dst & 15) == 0) &&
+                          ((nb1 & 15) == 0) && ((nb01 & 15) == 0) && ((nb02 & 15) == 0);
+    if (can_vec4) {
+        const int64_t ne0_vec = ne0 / 4;
+        const dim3 grid((unsigned int)((ne0_vec + CUDA_MULTI_ADD_BLOCK_SIZE - 1) / CUDA_MULTI_ADD_BLOCK_SIZE), (unsigned int)ne1, 1);
+        mul_multi_add_f32_vec4<<<grid, CUDA_MULTI_ADD_BLOCK_SIZE, 0, stream>>>(nused, ne0_vec, nb1, nb01, nb02, nb11, nb12, src0, src1, dst);
+        return;
+    }
     int64_t k = ne0 * ne1;
     const int num_blocks = (k + CUDA_MULTI_ADD_BLOCK_SIZE - 1) / CUDA_MULTI_ADD_BLOCK_SIZE;
     mul_multi_add_f32<<<num_blocks, CUDA_MULTI_ADD_BLOCK_SIZE, 0, stream>>>(nused, ne0, ne1, nb1, nb01, nb02, nb11, nb12, src0, src1, dst);
+}
+
+static __global__ void mul_multi_add_f32_scaled_vec4(
+        int nused, int64_t ne0_vec, int64_t nb1, int64_t nb01, int64_t nb02, int64_t nb11, int64_t nb12, int64_t nb31,
+        const char * __restrict__ src0, const char * __restrict__ src1, char * __restrict__ dst,
+        const float * __restrict__ scales, const char * __restrict__ cids) {
+    const int64_t i0 = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
+    if (i0 >= ne0_vec) {
+        return;
+    }
+    const int64_t i1 = blockIdx.y;
+    float4 * __restrict__ result = (float4 *)(dst + i1 * nb1);
+    const int * __restrict__ ids = (const int *)(cids + i1 * nb31);
+    const char * c0 = src0 + i1 * nb02;
+    const char * c1 = src1 + i1 * nb12;
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < nused; ++j) {
+        const float4 v = ((const float4 *)c0)[i0];
+        const float  w = (*(const float *)c1) * scales[ids[j]];
+        acc.x = fmaf(v.x, w, acc.x);
+        acc.y = fmaf(v.y, w, acc.y);
+        acc.z = fmaf(v.z, w, acc.z);
+        acc.w = fmaf(v.w, w, acc.w);
+        c0 += nb01;
+        c1 += nb11;
+    }
+    result[i0] = acc;
 }
 
 static __global__ void mul_multi_add_f32(int nused, int64_t ne0, int64_t ne1, int64_t nb1, int64_t nb01, int64_t nb02, int64_t nb11, int64_t nb12, int64_t nb31,
@@ -223,6 +286,16 @@ static __global__ void mul_multi_add_f32(int nused, int64_t ne0, int64_t ne1, in
 
 static void mul_multi_add_f32_cuda(int nused, int64_t ne0, int64_t ne1, int64_t nb1, int64_t nb01, int64_t nb02, int64_t nb11, int64_t nb12, int64_t nb31,
         const char * src0, const char * src1, char * dst, const float * scales, const char * ids, cudaStream_t stream) {
+    const bool can_vec4 = (ne0 % 4 == 0) && (ne1 > 0 && ne1 <= 65535) &&
+                          (((uintptr_t)src0 & 15) == 0) && (((uintptr_t)dst & 15) == 0) &&
+                          ((nb1 & 15) == 0) && ((nb01 & 15) == 0) && ((nb02 & 15) == 0);
+    if (can_vec4) {
+        const int64_t ne0_vec = ne0 / 4;
+        const dim3 grid((unsigned int)((ne0_vec + CUDA_MULTI_ADD_BLOCK_SIZE - 1) / CUDA_MULTI_ADD_BLOCK_SIZE), (unsigned int)ne1, 1);
+        mul_multi_add_f32_scaled_vec4<<<grid, CUDA_MULTI_ADD_BLOCK_SIZE, 0, stream>>>(
+                nused, ne0_vec, nb1, nb01, nb02, nb11, nb12, nb31, src0, src1, dst, scales, ids);
+        return;
+    }
     int64_t k = ne0 * ne1;
     const int num_blocks = (k + CUDA_MULTI_ADD_BLOCK_SIZE - 1) / CUDA_MULTI_ADD_BLOCK_SIZE;
     mul_multi_add_f32<<<num_blocks, CUDA_MULTI_ADD_BLOCK_SIZE, 0, stream>>>(nused, ne0, ne1, nb1, nb01, nb02, nb11, nb12, nb31, src0, src1, dst, scales, ids);

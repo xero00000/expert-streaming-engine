@@ -343,6 +343,120 @@ struct index_lru {
     }
 };
 
+// Adaptive Replacement Cache (ARC: T1 recency + T2 frequency + B1/B2 ghost lists)
+// over fixed slot indices [0 .. cap-1]. Scan-resistant against one-shot prompts
+// while adapting target_t1 dynamically to working-set reuse patterns.
+struct index_arc {
+    static constexpr uint32_t k_none = index_lru::k_none;
+    index_lru t1;
+    index_lru t2;
+    uint32_t  t1_size   = 0;
+    uint32_t  t2_size   = 0;
+    uint32_t  cap       = 0;
+    uint32_t  target_t1 = 0;
+    std::vector<uint8_t> slot_list; // 0 = unlinked, 1 = T1, 2 = T2
+
+    std::deque<page_key>                               b1_fifo;
+    std::unordered_set<page_key, page_key_hash>        b1_set;
+    std::deque<page_key>                               b2_fifo;
+    std::unordered_set<page_key, page_key_hash>        b2_set;
+
+    void init(size_t n) {
+        t1.init(n);
+        t2.init(n);
+        t1_size = 0;
+        t2_size = 0;
+        cap = uint32_t(n);
+        target_t1 = cap / 2u;
+        slot_list.assign(n, 0u);
+        b1_fifo.clear(); b1_set.clear();
+        b2_fifo.clear(); b2_set.clear();
+    }
+
+    void unlink(uint32_t idx) {
+        if (idx >= slot_list.size()) return;
+        const uint8_t which = slot_list[idx];
+        if (which == 1u) {
+            t1.unlink(idx);
+            if (t1_size > 0) --t1_size;
+        } else if (which == 2u) {
+            t2.unlink(idx);
+            if (t2_size > 0) --t2_size;
+        }
+        slot_list[idx] = 0u;
+    }
+
+    void push_ghost(std::deque<page_key> & fifo, std::unordered_set<page_key, page_key_hash> & set, page_key key) {
+        if (cap == 0 || set.find(key) != set.end()) return;
+        while (fifo.size() >= cap) {
+            set.erase(fifo.front());
+            fifo.pop_front();
+        }
+        fifo.push_back(key);
+        set.insert(key);
+    }
+
+    void admit(uint32_t idx, page_key key) {
+        unlink(idx);
+        const bool in_b1 = b1_set.erase(key) > 0;
+        const bool in_b2 = !in_b1 && (b2_set.erase(key) > 0);
+        if (in_b1) {
+            const uint32_t delta = std::max<uint32_t>(1u, uint32_t(b2_set.size() / std::max<size_t>(1u, b1_set.size() + 1u)));
+            target_t1 = std::min<uint32_t>(cap, target_t1 + delta);
+            t2.touch_mru(idx);
+            ++t2_size;
+            slot_list[idx] = 2u;
+        } else if (in_b2) {
+            const uint32_t delta = std::max<uint32_t>(1u, uint32_t(b1_set.size() / std::max<size_t>(1u, b2_set.size() + 1u)));
+            target_t1 = (target_t1 > delta) ? (target_t1 - delta) : 0u;
+            t2.touch_mru(idx);
+            ++t2_size;
+            slot_list[idx] = 2u;
+        } else {
+            t1.touch_mru(idx);
+            ++t1_size;
+            slot_list[idx] = 1u;
+        }
+    }
+
+    void touch_mru(uint32_t idx) {
+        if (idx >= slot_list.size()) return;
+        const uint8_t which = slot_list[idx];
+        if (which == 1u) {
+            t1.unlink(idx);
+            if (t1_size > 0) --t1_size;
+            t2.touch_mru(idx);
+            ++t2_size;
+            slot_list[idx] = 2u;
+        } else if (which == 2u) {
+            t2.touch_mru(idx);
+        } else {
+            t1.touch_mru(idx);
+            ++t1_size;
+            slot_list[idx] = 1u;
+        }
+    }
+
+    void record_eviction_ghost(uint8_t from_list, page_key key) {
+        if (from_list == 1u) {
+            push_ghost(b1_fifo, b1_set, key);
+        } else if (from_list == 2u) {
+            push_ghost(b2_fifo, b2_set, key);
+        }
+    }
+
+    void clear() {
+        t1.clear();
+        t2.clear();
+        t1_size = 0;
+        t2_size = 0;
+        target_t1 = cap / 2u;
+        std::fill(slot_list.begin(), slot_list.end(), 0u);
+        b1_fifo.clear(); b1_set.clear();
+        b2_fifo.clear(); b2_set.clear();
+    }
+};
+
 #if FLASH_KV_HAVE_RUNTIME_SSE42
 __attribute__((target("sse4.2")))
 static uint32_t crc32c_hw_sse42(const void * data, size_t len, uint32_t seed) {
@@ -524,7 +638,8 @@ struct kv_page_store::impl {
     uint32_t                   n_ram_slots = 0;
     std::vector<ram_slot_meta> ram_meta;
     std::vector<uint32_t>      ram_free;
-    index_lru                  ram_lru;
+    index_arc                  ram_lru;
+    bool                       lazy_nvme_offload = false;
     std::unordered_map<page_key, uint32_t, page_key_hash> ram_index;
 
     // Warm RAM recurrent sidecar cache (bounded small LRU)
@@ -650,6 +765,9 @@ struct kv_page_store::impl {
                 ram_free.push_back(i - 1);
             }
             ram_lru.init(n_ram_slots);
+        }
+        if (const char * ev = std::getenv("ESE_FLASH_KV_LAZY_OFFLOAD")) {
+            lazy_nvme_offload = (ev[0] != '\0' && std::strcmp(ev, "0") != 0);
         }
 
         // 3. Initialize Cold NVMe pool if `cfg.dir` is configured.
@@ -814,7 +932,10 @@ struct kv_page_store::impl {
         }
     }
 
-    // Allocate or LRU-evict an unpinned RAM slot. Returns UINT32_MAX if all slots pinned or RAM=0.
+    // Allocate or ARC-evict an unpinned RAM slot. Returns UINT32_MAX if all slots pinned or RAM=0.
+    // Under Eviction-Aware Lazy NVMe Offload (ESE_FLASH_KV_LAZY_OFFLOAD=1), proven-reusable T2
+    // victims that are not yet persisted on NVMe are spilled asynchronously upon eviction while
+    // one-shot T1 pages are dropped cleanly with zero SSD write amplification.
     uint32_t alloc_ram_slot_locked() {
         if (n_ram_slots == 0) return UINT32_MAX;
         if (!ram_free.empty()) {
@@ -822,19 +943,46 @@ struct kv_page_store::impl {
             ram_free.pop_back();
             return s;
         }
-        // Walk from LRU tail to find first unpinned slot.
-        uint32_t cur = ram_lru.tail;
-        while (cur != index_lru::k_none) {
-            if (ram_meta[cur].pin_count == 0) {
-                ram_lru.unlink(cur);
-                if (ram_meta[cur].occupied) {
-                    ram_index.erase(ram_meta[cur].key);
-                    ram_meta[cur].occupied = false;
-                    stat_ram_evictions.fetch_add(1, std::memory_order_relaxed);
+        auto pick_from = [&](index_lru & list) -> uint32_t {
+            uint32_t cur = list.tail;
+            while (cur != index_lru::k_none) {
+                if (ram_meta[cur].pin_count == 0) {
+                    return cur;
                 }
-                return cur;
+                cur = list.nodes[cur].prev;
             }
-            cur = ram_lru.nodes[cur].prev;
+            return index_lru::k_none;
+        };
+        const bool prefer_t1 = (ram_lru.t1_size > 0 && ram_lru.t1_size >= ram_lru.target_t1);
+        uint32_t victim = prefer_t1 ? pick_from(ram_lru.t1) : pick_from(ram_lru.t2);
+        if (victim == index_lru::k_none) {
+            victim = prefer_t1 ? pick_from(ram_lru.t2) : pick_from(ram_lru.t1);
+        }
+        if (victim != index_lru::k_none) {
+            const uint8_t from_list = ram_lru.slot_list[victim];
+            ram_lru.unlink(victim);
+            if (ram_meta[victim].occupied) {
+                const page_key ev_key = ram_meta[victim].key;
+                if (lazy_nvme_offload && from_list == 2u && nvme &&
+                    disk_page_index.find(ev_key) == disk_page_index.end() &&
+                    inflight_standalone_bytes < max_standalone_bytes) {
+                    const uint32_t ds = alloc_disk_page_slot_locked();
+                    if (ds != UINT32_MAX) {
+                        auto spill = std::make_shared<pinned_buffer>(size_t(lay.page_stride_bytes), false);
+                        std::memcpy(spill->data(), ram_slot_ptr(victim), size_t(lay.page_stride_bytes));
+                        disk_page_meta[ds] = { true, false, ev_key };
+                        disk_page_index[ev_key] = ds;
+                        inflight_standalone_bytes += lay.page_stride_bytes;
+                        write_queue.push_back({ false, ev_key, UINT32_MAX, ds, std::move(spill) });
+                        writer_cv.notify_one();
+                    }
+                }
+                ram_lru.record_eviction_ghost(from_list, ev_key);
+                ram_index.erase(ev_key);
+                ram_meta[victim].occupied = false;
+                stat_ram_evictions.fetch_add(1, std::memory_order_relaxed);
+            }
+            return victim;
         }
         return UINT32_MAX;
     }
@@ -1148,10 +1296,10 @@ struct kv_page_store::impl {
         ram_meta[rs].occupied = true;
         ram_meta[rs].key = key;
         ram_index[key] = rs;
-        ram_lru.touch_mru(rs);
+        ram_lru.admit(rs, key);
         stat_pages_saved.fetch_add(1, std::memory_order_relaxed);
 
-        if (nvme) {
+        if (nvme && !lazy_nvme_offload) {
             const uint32_t ds = alloc_disk_page_slot_locked();
             if (ds != UINT32_MAX) {
                 disk_page_meta[ds] = { true, false, key };
@@ -1722,7 +1870,7 @@ struct kv_page_store::impl {
                     std::memcpy(ram_slot_ptr(rs), raw, size_t(lay.page_stride_bytes));
                     ram_meta[rs] = { true, pp.key, 0u };
                     ram_index[pp.key] = rs;
-                    ram_lru.touch_mru(rs);
+                    ram_lru.admit(rs, pp.key);
                 }
             }
         }

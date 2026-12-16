@@ -1647,3 +1647,79 @@ bool ggml_cuda_op_rope_rope_impl(ggml_backend_cuda_context & ctx, ggml_tensor * 
 bool ggml_cuda_op_rope_rope(ggml_backend_cuda_context & ctx, ggml_tensor * dst1, ggml_tensor * dst2) {
     return ggml_cuda_op_rope_rope_impl<true>(ctx, dst1, dst2);
 }
+
+// Single-kernel fused Delta Re-RoPE (CacheBlend): rotates K vectors directly by
+// delta = (new_pos - old_pos) in one pass (norm or NeoX pairing), avoiding separate
+// inverse-RoPE + forward-RoPE memory roundtrips.
+template <typename T, bool is_neox>
+static __global__ void k_re_rope_delta(
+        const T * __restrict__ src, T * __restrict__ dst,
+        int64_t n_rows, int32_t n_heads, int32_t head_dim, int32_t n_dims,
+        const int32_t * __restrict__ delta_pos, float theta_scale, float freq_scale) {
+    const int64_t row  = blockIdx.y;
+    const int32_t head = blockIdx.x;
+    if (row >= n_rows || head >= n_heads) {
+        return;
+    }
+    const int32_t dp = delta_pos[row];
+    const int64_t base = (row * n_heads + head) * head_dim;
+    const T * s = src + base;
+    T * d = dst + base;
+
+    const int32_t half_dims = n_dims >> 1;
+    for (int32_t pair = threadIdx.x; pair < half_dims; pair += blockDim.x) {
+        const int32_t idx0 = is_neox ? pair : (pair << 1);
+        const int32_t idx1 = is_neox ? (pair + half_dims) : (idx0 + 1);
+        const float x0 = (float) s[idx0];
+        const float x1 = (float) s[idx1];
+        if (dp == 0) {
+            d[idx0] = (T) x0;
+            d[idx1] = (T) x1;
+        } else {
+            const float theta = (float) dp * freq_scale * powf(theta_scale, (float) pair);
+            float sin_t, cos_t;
+            __sincosf(theta, &sin_t, &cos_t);
+            d[idx0] = (T) (x0 * cos_t - x1 * sin_t);
+            d[idx1] = (T) (x0 * sin_t + x1 * cos_t);
+        }
+    }
+    for (int32_t i = n_dims + threadIdx.x; i < head_dim; i += blockDim.x) {
+        d[i] = s[i];
+    }
+}
+
+void ggml_cuda_re_rope_delta_f32(
+        const float * src, float * dst,
+        int64_t n_rows, int32_t n_heads, int32_t head_dim, int32_t n_dims,
+        const int32_t * delta_pos, float freq_base, float freq_scale, bool is_neox,
+        cudaStream_t stream) {
+    if (n_rows <= 0 || n_heads <= 0 || n_dims <= 0) return;
+    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
+    const dim3 grid((unsigned int) n_heads, (unsigned int) n_rows, 1);
+    const int threads = std::min(256, std::max(32, n_dims >> 1));
+    if (is_neox) {
+        k_re_rope_delta<float, true><<<grid, threads, 0, stream>>>(
+                src, dst, n_rows, n_heads, head_dim, n_dims, delta_pos, theta_scale, freq_scale);
+    } else {
+        k_re_rope_delta<float, false><<<grid, threads, 0, stream>>>(
+                src, dst, n_rows, n_heads, head_dim, n_dims, delta_pos, theta_scale, freq_scale);
+    }
+}
+
+void ggml_cuda_re_rope_delta_f16(
+        const half * src, half * dst,
+        int64_t n_rows, int32_t n_heads, int32_t head_dim, int32_t n_dims,
+        const int32_t * delta_pos, float freq_base, float freq_scale, bool is_neox,
+        cudaStream_t stream) {
+    if (n_rows <= 0 || n_heads <= 0 || n_dims <= 0) return;
+    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
+    const dim3 grid((unsigned int) n_heads, (unsigned int) n_rows, 1);
+    const int threads = std::min(256, std::max(32, n_dims >> 1));
+    if (is_neox) {
+        k_re_rope_delta<half, true><<<grid, threads, 0, stream>>>(
+                src, dst, n_rows, n_heads, head_dim, n_dims, delta_pos, theta_scale, freq_scale);
+    } else {
+        k_re_rope_delta<half, false><<<grid, threads, 0, stream>>>(
+                src, dst, n_rows, n_heads, head_dim, n_dims, delta_pos, theta_scale, freq_scale);
+    }
+}

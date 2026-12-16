@@ -37,6 +37,7 @@ struct nvme_live_stream_config {
     uint32_t    max_coalesce_bytes = 262144;
     bool        use_direct_io      = true;
     bool        use_sqpoll         = false; // Opt-in Linux IORING_SETUP_SQPOLL (also ESE_FLASH_KV_SQPOLL=1)
+    bool        split_tier_k_ram   = false; // Keep full K plane pinned in RAM; stream only Top-K V pages from NVMe
     io_backend  backend            = io_backend::auto_select;
     std::vector<nvme_layer_layout> layers;
 };
@@ -67,10 +68,11 @@ struct nvme_live_stream_stats {
     uint64_t      swap_bytes         = 0;
     uint64_t      host_ring_bytes    = 0;
     uint64_t      sparse_cache_bytes = 0;
-    uint64_t      sparse_steps       = 0;
-    uint64_t      sparse_hits        = 0;
-    uint64_t      sparse_misses      = 0;
-    bool          cuda_pinned        = false;
+    uint64_t      sparse_steps          = 0;
+    uint64_t      sparse_hits           = 0;
+    uint64_t      sparse_misses         = 0;
+    uint64_t      split_tier_k_ram_hits = 0;
+    bool          cuda_pinned           = false;
     io_link_stats io;
 };
 
@@ -181,9 +183,11 @@ private:
         uint32_t n_rows       = 0;
         uint32_t n_pages      = 0;
         uint32_t cache_pages  = 0;
+        bool     split_tier_k_ram = false;
 
         pinned_buffer k_buf;
         pinned_buffer v_buf;
+        std::vector<uint8_t> k_page_valid; // Used when split_tier_k_ram == true (direct-mapped K pages in RAM)
 
         std::vector<int32_t>  slot_to_page;
         std::vector<int32_t>  page_to_slot;
@@ -275,10 +279,12 @@ private:
     std::vector<uint32_t>           sparse_sel_scratch_;
     std::vector<int32_t>            sparse_slot_scratch_;
     uint64_t                        sparse_cache_bytes_  = 0;
+    bool                            split_tier_k_ram_    = false;
 
     std::atomic<uint64_t> stat_sparse_steps_{0};
     std::atomic<uint64_t> stat_sparse_hits_{0};
     std::atomic<uint64_t> stat_sparse_misses_{0};
+    std::atomic<uint64_t> stat_split_tier_k_hits_{0};
 
     mutable std::mutex      mtx_;
     std::condition_variable cv_worker_;

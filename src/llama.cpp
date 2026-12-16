@@ -11797,7 +11797,13 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
         };
 
         // Distribute 50% of reclaimed VRAM evenly (+1 round-robin) so no layer is starved,
-        // and 50% weighted by observed per-layer routing pressure (misses + prefill tail).
+        // and 50% weighted by observed per-layer routing pressure (misses + prefill tail)
+        // scaled by exposed-miss criticality (1.15x on boundary layers [0,1,L-2,L-1]).
+        static const bool use_criticality = []() {
+            const char * e = std::getenv("ESE_EXPERT_CRITICALITY");
+            return !(e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
+        }();
+        const int32_t total_n_layer = (int32_t) lctx.model.hparams.n_layer;
         std::vector<uint32_t> targets(layers_d.size());
         std::vector<uint64_t> pressure(layers_d.size(), 1u);
         uint64_t total_pressure = 0;
@@ -11811,7 +11817,11 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
             }
             uint64_t misses = 0, tail = 0;
             ggml_backend_cuda_gpu_expert_cache_get_layer_pressure(gec.handle, il, &misses, &tail);
-            pressure[i] = std::max<uint64_t>(1u, misses * 16u + tail);
+            uint64_t p = std::max<uint64_t>(1u, misses * 16u + tail);
+            if (use_criticality && (il <= 1 || il >= total_n_layer - 2)) {
+                p = (p * 115u + 50u) / 100u; // 1.15x boundary-layer criticality boost
+            }
+            pressure[i] = p;
             total_pressure += pressure[i];
         }
         size_t planned_extra = 0;
@@ -12968,13 +12978,25 @@ static int llama_decode_internal(
         lctx.mtp_argmax_valid = false;
         lctx.target_argmax_valid = false;
         lctx.target_argmax_synced = false;
+#ifdef GGML_USE_CUDA
+        if (lctx.future_relay_buf == nullptr && (lctx.mtp_argmax_only || lctx.target_argmax_only)) {
+            ggml_backend_buffer_type_t hbuft = ggml_backend_cuda_host_buffer_type();
+            if (hbuft != nullptr) {
+                lctx.future_relay_buf = ggml_backend_buft_alloc_buffer(hbuft, 16u * sizeof(int32_t));
+                if (lctx.future_relay_buf != nullptr) {
+                    lctx.future_relay_ptr = reinterpret_cast<int32_t *>(ggml_backend_buffer_get_base(lctx.future_relay_buf));
+                }
+            }
+        }
+#endif
         if (cparams.mtp_op_type != MTP_OP_NONE && cparams.mtp_op_type != MTP_OP_WARMUP &&
             lctx.mtp_argmax_only && lctx.mtp_argmax_tensor != nullptr && lctx.n_outputs == 1) {
             ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
                 lctx.sched, lctx.mtp_argmax_tensor);
             if (backend_argmax != nullptr) {
+                int32_t * dst_mtp = lctx.future_relay_ptr ? &lctx.future_relay_ptr[0] : &lctx.mtp_argmax_token;
                 ggml_backend_tensor_get_async(backend_argmax, lctx.mtp_argmax_tensor,
-                        &lctx.mtp_argmax_token, 0, sizeof(int32_t));
+                        dst_mtp, 0, sizeof(int32_t));
                 lctx.mtp_argmax_valid = true;
                 res = nullptr;
             }
@@ -12987,8 +13009,9 @@ static int llama_decode_internal(
                 lctx.sched, lctx.target_argmax_tensor);
             if (backend_argmax != nullptr) {
                 lctx.target_argmax_tokens.resize((size_t) lctx.n_outputs);
+                int32_t * dst_tgt = lctx.future_relay_ptr ? &lctx.future_relay_ptr[1] : lctx.target_argmax_tokens.data();
                 ggml_backend_tensor_get_async(backend_argmax, lctx.target_argmax_tensor,
-                        lctx.target_argmax_tokens.data(), 0, (size_t) lctx.n_outputs * sizeof(int32_t));
+                        dst_tgt, 0, (size_t) lctx.n_outputs * sizeof(int32_t));
                 lctx.target_argmax_valid = true;
                 if (model.arch == LLM_ARCH_QWEN4EXP) {
                     const llama_seq_id seq = llama_qwen4exp_batch_seq(u_batch);
@@ -17025,6 +17048,11 @@ void llama_free(struct llama_context * ctx) {
                 tel.vram_total_bytes / (1024.0 * 1024.0 * 1024.0),
                 extra_diet.c_str());
     }
+    if (ctx && ctx->future_relay_buf != nullptr) {
+        ggml_backend_buffer_free(ctx->future_relay_buf);
+        ctx->future_relay_buf = nullptr;
+        ctx->future_relay_ptr = nullptr;
+    }
     delete ctx;
 }
 
@@ -18346,6 +18374,10 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
         if (ctx.target_argmax_valid && (size_t) step < ctx.target_argmax_tokens.size()) {
             if (!ctx.target_argmax_synced) {
                 llama_synchronize(&ctx);
+                if (ctx.future_relay_ptr != nullptr) {
+                    const size_t n_cpy = std::min<size_t>(ctx.target_argmax_tokens.size(), 8u);
+                    std::memcpy(ctx.target_argmax_tokens.data(), &ctx.future_relay_ptr[1], n_cpy * sizeof(int32_t));
+                }
                 ctx.target_argmax_synced = true;
             }
             ctx.target_argmax_tokens[0] = ctx.target_argmax_tokens[step];
@@ -18627,9 +18659,16 @@ int llama_spec_ckpt_init(struct llama_context * ctx, int mode, int max_tokens) {
         }
     };
 
-    // prefer PER_STEP → GPU_FALLBACK → CPU
+    // prefer PER_STEP → GPU_FALLBACK → CPU (unless ESE_SPEC_RS_REPLAY=1 selects compact 1-plane
+    // deferred-commit GPU_FALLBACK, cutting recurrent checkpoint VRAM ~85-90%!)
+    static const bool prefer_rs_replay = []() {
+        const char * e = std::getenv("ESE_SPEC_RS_REPLAY");
+        return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0);
+    }();
     if (requested == LLAMA_SPEC_CKPT_AUTO) {
-        requested = LLAMA_SPEC_CKPT_PER_STEP;
+        requested = (prefer_rs_replay || (!is_dsv4 && ctx->model.arch != LLM_ARCH_QWEN4EXP && ctx->cparams.n_seq_max > 1))
+            ? LLAMA_SPEC_CKPT_GPU_FALLBACK
+            : LLAMA_SPEC_CKPT_PER_STEP;
     }
 
     if (requested == LLAMA_SPEC_CKPT_PER_STEP) {
@@ -23976,6 +24015,9 @@ bool llama_get_mtp_argmax_token(llama_context * ctx, llama_token * out_token) {
         return false;
     }
     ggml_backend_sched_synchronize(ctx->sched);
+    if (ctx->future_relay_ptr != nullptr) {
+        ctx->mtp_argmax_token = ctx->future_relay_ptr[0];
+    }
     *out_token = (llama_token) ctx->mtp_argmax_token;
     return true;
 }
@@ -24006,6 +24048,10 @@ bool llama_get_target_argmax_token(llama_context * ctx, int32_t i, llama_token *
     }
     if (!ctx->target_argmax_synced) {
         llama_synchronize(ctx);
+        if (ctx->future_relay_ptr != nullptr) {
+            const size_t n_cpy = std::min<size_t>(ctx->target_argmax_tokens.size(), 8u);
+            std::memcpy(ctx->target_argmax_tokens.data(), &ctx->future_relay_ptr[1], n_cpy * sizeof(int32_t));
+        }
         ctx->target_argmax_synced = true;
     }
     *out_token = (llama_token) ctx->target_argmax_tokens[j];

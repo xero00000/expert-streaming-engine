@@ -506,6 +506,9 @@ struct gpt_params {
     int64_t expert_vram_cache_mib = 0; // explicit per-device capacity; 0 disables
     int64_t expert_vram_reserve_mib = 0;
     int64_t expert_l2_ram_mib = -1; // -1 = auto, 0 = disable L2 RAM tier, >0 = strict bounded pinned L2 MiB
+    std::string expert_store_dir = ""; // optional directory for 4 KiB slot-packed .ese-expert-store NVMe cache
+    bool    flash_kv_split_tier = false; // Split-Tier K-in-RAM / V-on-NVMe for sparse NVMe KV streaming
+    bool    cache_blend = false;    // 16-token rolling-hash prompt reorder / CacheBlend planner
     bool    auto_vram = false;      // Elastic Unified CUDA VMM Fabric (auto Expert Cache + FlashKV arbitration)
     bool    radix_prefix_sharing = true; // zero-copy CoW shared KV prefix across -np slots
     int32_t chunked_prefill_tokens = 0;  // 0 = auto (256 when -np>1 & decoding), -1 = off, >0 = explicit chunk tokens

@@ -1838,6 +1838,43 @@ llama_tokens common_speculative_draft(
     return result;
 }
 
+std::vector<int32_t> common_speculative_prune_tree_expert_aware(
+        const std::vector<common_speculative_tree_node> & tree,
+        int32_t max_nodes,
+        float   miss_penalty) {
+    std::vector<int32_t> selected;
+    if (tree.empty() || max_nodes <= 0) {
+        return selected;
+    }
+    const size_t n = tree.size();
+    const float alpha = std::max(0.0f, miss_penalty);
+    std::vector<uint8_t> chosen(n, 0u);
+    selected.reserve((size_t) std::min<int32_t>(max_nodes, (int32_t) n));
+
+    for (int32_t step = 0; step < max_nodes; ++step) {
+        int32_t best = -1;
+        float   best_score = -1.0f;
+        for (size_t i = 0; i < n; ++i) {
+            if (chosen[i]) continue;
+            const int32_t par = tree[i].parent;
+            if (par >= 0 && ((size_t) par >= n || !chosen[(size_t) par])) {
+                continue; // parent-closed constraint
+            }
+            const float overlap = std::max(0.0f, std::min(1.0f, tree[i].expert_overlap_est));
+            const float denom   = 1.0f + alpha * (1.0f - overlap);
+            const float score   = std::max(0.0f, tree[i].survival_prob) / denom;
+            if (score > best_score) {
+                best_score = score;
+                best = (int32_t) i;
+            }
+        }
+        if (best < 0) break;
+        chosen[(size_t) best] = 1u;
+        selected.push_back(best);
+    }
+    return selected;
+}
+
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
     if (spec == nullptr) {
         return;

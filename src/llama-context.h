@@ -1077,6 +1077,10 @@ struct llama_context {
     bool target_argmax_synced = false;
     std::vector<int32_t> target_argmax_tokens;
     struct ggml_tensor * target_argmax_tensor = nullptr;
+    // ESE v2.3.0 R3 FutureRelay: pinned host relay buffer [0]=mtp_argmax, [1..8]=target_argmax[0..7]
+    // so ggml_backend_tensor_get_async executes as a true zero-stall async D2H DMA!
+    ggml_backend_buffer_t future_relay_buf = nullptr;
+    int32_t * future_relay_ptr = nullptr;
     std::vector<uint8_t> qwen4exp_last_logits_argmax_only;
 
     void reset_scheduler();

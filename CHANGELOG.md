@@ -6,6 +6,30 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-16
+
+### Added
+
+- **`.ese-expert-store` Contiguous 4 KiB Slot-Packed NVMe Cache & Matrix-Granularity Pipelining**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.{cuh,cu}`, `ggml/src/ggml-cuda.cu`, `common/common.{h,cpp}`, `src/llama.cpp`, `tools/ese.py`):
+  - Adds `--expert-store-dir <dir>` (`ESE_EXPERT_STORE_DIR`) creating an FNV-1a fingerprinted 4 KiB-aligned `<dir>/ese_expert_store_<fp16>.bin` (`magic="ESEEXP01"`, atomic `.tmp -> fdatasync -> rename`, warm reuse across restarts) wired into all 5 `O_DIRECT` read sites, reducing scattered 3-component GGUF reads to **1 aligned `READ_FIXED` SQE per expert** (`test_expert_store_slot_packed`: `3.0×` fewer IOPS, `max_abs_diff = 0.0`).
+  - Adds Matrix-Granularity (`GATE+UP -> DOWN`) pipelined 3-tier streaming (`ESE_EXPERT_MATRIX_PIPELINE=auto|0|1`), opt-in Policy-D tail-miss capping (`ESE_EXPERT_POLICY_D_MAX_MISSES=N`), and `1.15×` boundary-layer criticality pressure protection (`ESE_EXPERT_CRITICALITY`).
+- **Micro-Pass Overflow Verify, DSpark Fixed-Window Graph, `rs_replay` & Expert-Aware Tree Pruner**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.{cuh,cu}`, `ggml/src/ggml-cuda.cu`, `src/llama-build-context.cpp`, `src/llama-deepseek-v41-dspark.cpp`, `src/llama.cpp`, `common/speculative.{h,cpp}`):
+  - Removes the `n_tokens * k_used <= n_slots` cliff for speculative verify and `-np 2..8` batches via multi-micro-pass `-2` hit-preserve execution inside 1 unbroken CUDA Graph (`test_micro_pass_overflow_decode`: `n_tok=6`, `n_slots=8`, 3 micro-passes, `max_abs_diff = 0.0`).
+  - Pre-allocates DSpark `propose_cache` once at `sliding_window` capacity with dynamic `-INFINITY` masking, adds `common_speculative_prune_tree_expert_aware()`, and adds `ESE_SPEC_RS_REPLAY=1` deferred-commit compact recurrent checkpointing.
+- **Keyed Breakable CUDA Graphs, `FutureRelay` & Consumer CUDA Kernel Suite**
+  (`ggml/src/ggml-cuda.cu`, `src/llama-context.h`, `src/llama.cpp`, `ggml/src/ggml-cuda/mmq_id.cu`, `multiadd.cu`, `fattn-mma-f16.cuh`):
+  - Adds `ESE_CUDA_BREAKABLE_GRAPHS=1` partitioning `SPLIT_MODE_GRAPH` cgraphs around isolated `GGML_OP_REDUCE` break nodes into executable CUDA Graph segments, plus `FutureRelay` CUDA-pinned async argmax token readback.
+  - Adds narrow `mmq-few-id` Tensor Core tile selection (`8/16/24/32` when `avg <= 16.0`, opt-out `ESE_CUDA_DISABLE_MMQ_ID_FEW_TILE=1`), 128-bit `float4` 2D-grid vectorized `mul_multi_add_f32` MoE finalize kernels, and `0.85×` wave-balanced split-KV capping.
+- **`TurboKV 3.0` Asymmetric `DK ≠ DV`, Split-Tier K/V, ARC FlashKV, 3-Stream Full-Duplex KV, CacheBlend & DWQ**
+  (`ggml/src/ggml-cuda/turbo-kv.cu`, `src/llama-flash-kv-nvme-stream.{h,cpp}`, `src/llama-flash-kv.cpp`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/fattn.{cuh,cu}`, `rope.{cuh,cu}`, `examples/server/server-context.cpp`, `tools/ese_dwq_calibrate.py`):
+  - Adds native asymmetric `DK ≠ DV` multi-block rotated-space FlashAttention + SM-aware `turbo_choose_splits` in `TurboKV 3.0`.
+  - Adds `--flash-kv-split-tier` (`ESE_FLASH_KV_SPLIT_TIER=1`) keeping full K direct-mapped in pinned Tier-1 RAM while streaming only Top-K V pages from NVMe (verified bit-exact in `test-flash-kv-stream`), upgrades FlashKV RAM replacement to **ARC (`T1/T2/B1/B2`)** + opt-in `ESE_FLASH_KV_LAZY_OFFLOAD=1`, and splits D2H writeback onto dedicated `GGML_CUDA_FLASH_KV_D2H_STREAM` for 3-stream full-duplex `H2D(L+1) || Compute(L) || D2H(L-1)` pipelining.
+  - Adds base-2 log-sum-exp `ggml_cuda_flash_attn_cascade_merge_f32`, single-kernel fused `ggml_cuda_re_rope_delta_{f32,f16}`, role-tiered Radix priority (`system > user > assistant`), `--cache-blend` 16-tok overlap detection, `ESE_RAGGED_PREFILL_DECODE=1` unified ragged batching, and offline zero-runtime-cost `tools/ese_dwq_calibrate.py` (`tests/test_dwq_calibrate.py`, `33.2%` weighted-MSE reduction).
+- **Dual-Path Mapped Pinned-Host Consumer PCIe AllReduce** (`ggml/src/ggml-cuda/reduce.cu`):
+  - Adds a 4-slot mapped pinned-host ring (`cudaHostAllocMapped | cudaHostAllocPortable`) with monotonic arrival tokens for non-P2P consumer multi-GPU rigs (`<= 64 KiB`, `F32`/`F16`/`BF16`, opt-out `ESE_CUDA_DISABLE_HOST_ALLREDUCE=1`), verified at **`341.03 tok/s`** (`2/2` executable CUDA graphs per GPU, 256/256 byte-exact) on 2-GPU `-sm graph -ts 1,1`.
+
 ## [2.2.0] - 2026-12-16
 
 ### Added

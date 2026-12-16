@@ -546,3 +546,46 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
 
     return ggml_cuda_fattn_mma_f16_is_supported(ctx, dst);
 }
+
+// Cascade Attention two-stage log2-LSE merge: combines shared-prefix attention output (O0, LSE0)
+// with private-suffix attention output (O1, LSE1) in base-2 log-sum-exp form with exact stability.
+static __global__ void k_flash_attn_cascade_merge_f32(
+        const float * __restrict__ o0, const float * __restrict__ lse0,
+        const float * __restrict__ o1, const float * __restrict__ lse1,
+        float * __restrict__ o_out, float * __restrict__ lse_out,
+        int64_t n_rows, int32_t head_dim) {
+    const int64_t row = blockIdx.x;
+    if (row >= n_rows) {
+        return;
+    }
+    const float m0 = lse0[row];
+    const float m1 = lse1[row];
+    const float m  = fmaxf(m0, m1);
+    const float e0 = isfinite(m0) ? exp2f(m0 - m) : 0.0f;
+    const float e1 = isfinite(m1) ? exp2f(m1 - m) : 0.0f;
+    const float denom = e0 + e1;
+    const float inv_d = denom > 0.0f ? (1.0f / denom) : 0.0f;
+    const float w0 = e0 * inv_d;
+    const float w1 = e1 * inv_d;
+
+    if (threadIdx.x == 0 && lse_out != nullptr) {
+        lse_out[row] = denom > 0.0f ? (m + log2f(denom)) : -INFINITY;
+    }
+
+    const int64_t base = row * head_dim;
+    for (int32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        o_out[base + d] = fmaf(w0, o0[base + d], w1 * o1[base + d]);
+    }
+}
+
+void ggml_cuda_flash_attn_cascade_merge_f32(
+        const float * o0, const float * lse0,
+        const float * o1, const float * lse1,
+        float * o_out, float * lse_out,
+        int64_t n_rows, int32_t head_dim,
+        cudaStream_t stream) {
+    if (n_rows <= 0 || head_dim <= 0) return;
+    const int threads = std::min(256, std::max(32, head_dim));
+    k_flash_attn_cascade_merge_f32<<<(unsigned int) n_rows, threads, 0, stream>>>(
+            o0, lse0, o1, lse1, o_out, lse_out, n_rows, head_dim);
+}

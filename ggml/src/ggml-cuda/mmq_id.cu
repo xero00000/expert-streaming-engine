@@ -176,12 +176,24 @@ int64_t mmq_id_select_tile_ncols(const mmq_args_id & args, int cc) {
     if (disable) {
         return args.ncols_max;
     }
-    // Size the MoE MMQ tile width to expected routed tokens per expert (1.5x mean)
-    // with a floor of 48 so Turing/Ampere MMA keeps granularity=16 (rows_per_warp=32,
-    // ntx=2) and avoids excessive weight reloads on skewed hot experts, while avoiding
-    // oversized 96..128-column tiles that waste tile_y bandwidth and spill registers.
+    static const bool disable_few = []() {
+        const char * v = getenv("ESE_CUDA_DISABLE_MMQ_ID_FEW_TILE");
+        return v && strcmp(v, "1") == 0;
+    }();
+    // Size the MoE MMQ tile width to expected routed tokens per expert.
+    // For narrow batches (speculative verify, -np 2..8, or 128-256E sparse MoE where
+    // avg <= 16 tokens/expert), engage mmq-few-id tiles (8/16/24/32) so Turing/Ampere
+    // MMA avoids 3x-6x wasted tile_y bandwidth and register spills. For heavy prefill
+    // (avg > 16), retain the floor of 48 (granularity=16, ntx=2) to minimize weight
+    // reloads on skewed hot experts.
     const double avg = (double) args.ncols_dst / (double) args.nchannels_y;
-    const int64_t target = std::max<int64_t>(48, (int64_t) ceil(avg * 1.5));
+    int64_t target;
+    if (!disable_few && avg <= 16.0) {
+        const int64_t est = (int64_t) ceil(avg * 2.0);
+        target = std::max<int64_t>(8, ((est + 7) / 8) * 8);
+    } else {
+        target = std::max<int64_t>(48, (int64_t) ceil(avg * 1.5));
+    }
     return std::min<int64_t>(args.ncols_max, target);
 }
 

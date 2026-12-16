@@ -197,7 +197,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '--embd-normalize', '--embd-output-format', '--embd-separator', '--ese-ple-cache-mib', '--ese-ple-mode',
     '--ese-ple-queue-depth', '--expert-cache-min-observations', '--expert-hybrid-cpu-ns-per-expert', '--expert-hybrid-gpu-experts', '--expert-hybrid-maximum-drift-ppm',
     '--expert-hybrid-minimum-cpu-calls', '--expert-hybrid-upload-ns-per-expert', '--expert-l2-ram-mib', '--expert-load-workers', '--expert-prefill-staging-mib', '--expert-ram-cache-mib',
-    '--expert-ram-staging-mib', '--expert-storage-backend', '--expert-vram-cache-mib', '--expert-vram-reserve-mib', '--expiring-logit-bias-file',
+    '--expert-ram-staging-mib', '--expert-storage-backend', '--expert-store-dir', '--expert-vram-cache-mib', '--expert-vram-reserve-mib', '--expiring-logit-bias-file',
     '--file', '--fit-margin', '--flash-attn', '--flash-kv-dir', '--flash-kv-disk-mib', '--flash-kv-host-mib',
     '--flash-kv-page-tokens', '--flash-kv-queue-depth', '--flash-kv-ram-mib', '--flash-kv-top-k-pages', '--flash-kv-vram-mib', '--frequency-penalty', '--from-chunk',
     '--fused-delta-net', '--gpu-fit-margin', '--gpu-layers', '--gpu-layers-draft', '--grammar',
@@ -3037,7 +3037,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 2.2.0")
+    parser.add_argument("--version", action="version", version="ese 2.3.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

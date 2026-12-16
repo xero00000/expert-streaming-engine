@@ -286,6 +286,12 @@ nvme_live_streamer::nvme_live_streamer(const nvme_live_stream_config & config) {
     if (config.swap_dir.empty()) {
         throw std::invalid_argument("nvme_live_streamer: swap_dir must not be empty");
     }
+    bool split_tier_env = false;
+    if (const char * ev = std::getenv("ESE_FLASH_KV_SPLIT_TIER")) {
+        split_tier_env = (ev[0] != '\0' && std::strcmp(ev, "0") != 0);
+    }
+    split_tier_k_ram_ = config.split_tier_k_ram || split_tier_env;
+
     if (config.layers.empty()) {
         throw std::invalid_argument("nvme_live_streamer: layers must not be empty");
     }
@@ -453,14 +459,25 @@ void nvme_live_streamer::attach_sparse_index(
                 : std::max<uint32_t>(top_k_pages + 32u, top_k_pages * 2u);
         desired = std::max<uint32_t>(desired, top_k_pages);
         lc.cache_pages = std::min<uint32_t>(desired, lc.n_pages);
+        lc.split_tier_k_ram = split_tier_k_ram_;
 
-        const size_t k_buf_bytes = (size_t) align_up_4k((uint64_t) lc.cache_pages * (uint64_t) lc.page_k_bytes);
+        const uint32_t k_pages_alloc = lc.split_tier_k_ram ? lc.n_pages : lc.cache_pages;
+        const size_t k_buf_bytes = (size_t) align_up_4k((uint64_t) k_pages_alloc * (uint64_t) lc.page_k_bytes);
         lc.k_buf = pinned_buffer(k_buf_bytes, /*prefer_cuda_pinned=*/true);
+        if (!lc.k_buf && lc.split_tier_k_ram) {
+            // Graceful fallback to compact LRU K cache if system RAM cannot pin full K plane.
+            lc.split_tier_k_ram = false;
+            const size_t fb_bytes = (size_t) align_up_4k((uint64_t) lc.cache_pages * (uint64_t) lc.page_k_bytes);
+            lc.k_buf = pinned_buffer(fb_bytes, /*prefer_cuda_pinned=*/true);
+        }
         if (!lc.k_buf) {
             throw std::runtime_error("nvme_live_streamer: failed to allocate sparse K page cache");
         }
         std::memset(lc.k_buf.data(), 0, lc.k_buf.size());
         sparse_cache_bytes_ += lc.k_buf.size();
+        if (lc.split_tier_k_ram) {
+            lc.k_page_valid.assign(lc.n_pages, 0u);
+        }
 
         if (lc.page_v_bytes > 0) {
             const size_t v_buf_bytes = (size_t) align_up_4k((uint64_t) lc.cache_pages * (uint64_t) lc.page_v_bytes);
@@ -562,6 +579,9 @@ void nvme_live_streamer::invalidate_sparse_layer_cache(int32_t layer_idx) {
     std::fill(lc.slot_to_page.begin(), lc.slot_to_page.end(), -1);
     std::fill(lc.page_to_slot.begin(), lc.page_to_slot.end(), -1);
     std::fill(lc.slot_last_used.begin(), lc.slot_last_used.end(), 0);
+    if (lc.split_tier_k_ram) {
+        std::fill(lc.k_page_valid.begin(), lc.k_page_valid.end(), 0u);
+    }
     lc.tail_k_valid = false;
     lc.tail_v_valid = false;
 }
@@ -579,6 +599,9 @@ void nvme_live_streamer::invalidate_sparse_layer_range(int32_t layer_idx, uint32
             lc.slot_to_page[(size_t) s]   = -1;
             lc.slot_last_used[(size_t) s] = 0;
             lc.page_to_slot[p]            = -1;
+        }
+        if (lc.split_tier_k_ram && p < lc.k_page_valid.size()) {
+            lc.k_page_valid[p] = 0u;
         }
     }
     lc.tail_k_valid = false;
@@ -842,16 +865,40 @@ void nvme_live_streamer::select_sparse(
         ++misses;
     }
 
-    // Pass 3: Fetch ALL missed pages from NVMe in a single merged/coalesced io_uring batch.
-    if (!miss_list.empty()) {
+    // Pass 3: Fetch missed pages from NVMe in a single merged/coalesced io_uring batch.
+    // Under Split-Tier K-in-RAM / V-on-NVMe, K pages are direct-mapped in lc.k_buf; steady-state
+    // misses skip NVMe K reads completely and fetch ONLY Top-K V pages (~2x fewer NVMe bytes/IOPS!).
+    std::vector<std::pair<uint32_t, int32_t>> k_miss_list;
+    if (lc.split_tier_k_ram) {
+        for (uint32_t i = 0; i < n_sel; ++i) {
+            const uint32_t p = sparse_sel_scratch_[i];
+            if (p < lc.n_pages) {
+                if (lc.k_page_valid[p]) {
+                    stat_split_tier_k_hits_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    k_miss_list.emplace_back(p, (int32_t) p);
+                }
+            }
+        }
+    }
+    if (!miss_list.empty() || !k_miss_list.empty()) {
         std::sort(miss_list.begin(), miss_list.end(),
                   [](const auto & a, const auto & b) { return a.first < b.first; });
+        if (!k_miss_list.empty()) {
+            std::sort(k_miss_list.begin(), k_miss_list.end(),
+                      [](const auto & a, const auto & b) { return a.first < b.first; });
+        }
 
+        const auto & k_fetch_list = lc.split_tier_k_ram ? k_miss_list : miss_list;
         std::vector<merged_span> k_spans_io;
         std::vector<merged_span> v_spans_io;
         size_t bounce_needed = 0;
-        build_merged_miss_spans(miss_list, lc.page_k_bytes, lay.k_bytes, lay.k_aligned, lay.k_valid_bytes, k_spans_io, bounce_needed);
-        build_merged_miss_spans(miss_list, lc.page_v_bytes, lay.v_bytes, lay.v_aligned, lay.v_valid_bytes, v_spans_io, bounce_needed);
+        if (!k_fetch_list.empty()) {
+            build_merged_miss_spans(k_fetch_list, lc.page_k_bytes, lay.k_bytes, lay.k_aligned, lay.k_valid_bytes, k_spans_io, bounce_needed);
+        }
+        if (!miss_list.empty()) {
+            build_merged_miss_spans(miss_list, lc.page_v_bytes, lay.v_bytes, lay.v_aligned, lay.v_valid_bytes, v_spans_io, bounce_needed);
+        }
 
         if (bounce_needed > 0) {
             if (!sparse_miss_bounce_ || sparse_miss_bounce_.size() < bounce_needed) {
@@ -876,8 +923,17 @@ void nvme_live_streamer::select_sparse(
         }
 
         const uint8_t * bptr = sparse_miss_bounce_ ? sparse_miss_bounce_.data() : nullptr;
-        unpack_missed_pages_from_bounce(miss_list, k_spans_io, bptr, lc.k_buf.data(), lc.page_k_bytes, lay.k_bytes);
-        if (lc.v_buf && lc.page_v_bytes > 0) {
+        if (!k_fetch_list.empty()) {
+            unpack_missed_pages_from_bounce(k_fetch_list, k_spans_io, bptr, lc.k_buf.data(), lc.page_k_bytes, lay.k_bytes);
+            if (lc.split_tier_k_ram) {
+                for (const auto & kv : k_miss_list) {
+                    if (kv.first < lc.k_page_valid.size()) {
+                        lc.k_page_valid[kv.first] = 1u;
+                    }
+                }
+            }
+        }
+        if (!miss_list.empty() && lc.v_buf && lc.page_v_bytes > 0) {
             unpack_missed_pages_from_bounce(miss_list, v_spans_io, bptr, lc.v_buf.data(), lc.page_v_bytes, lay.v_bytes);
         }
     }
@@ -892,29 +948,72 @@ void nvme_live_streamer::select_sparse(
     int32_t nv = 0;
     const uint32_t last_page_prior_rows = st.plan.write_row % sparse_page_tokens_;
 
-    uint32_t i = 0;
-    while (i < n_sel) {
-        const uint32_t dst_start_page = i;
-        const int32_t  src_start_slot = sparse_slot_scratch_[i];
-        uint32_t run_end = i + 1;
-        while (run_end < n_sel && sparse_slot_scratch_[run_end] == src_start_slot + (int32_t) (run_end - i)) {
-            ++run_end;
-        }
-        uint32_t n_rows = (run_end - i) * sparse_page_tokens_;
-        if (run_end == n_sel) {
-            n_rows = (run_end - i - 1u) * sparse_page_tokens_ + last_page_prior_rows;
-        }
-        if (n_rows > 0) {
-            const size_t dst_row = (size_t) dst_start_page * sparse_page_tokens_;
-            const size_t src_row = (size_t) src_start_slot * sparse_page_tokens_;
-            if (lc.k_row_bytes > 0 && nk < span_cap) {
+    if (lc.split_tier_k_ram) {
+        // K is direct-mapped in lc.k_buf (slot == page_id): coalesce contiguous page_id runs.
+        uint32_t ik = 0;
+        while (ik < n_sel) {
+            const uint32_t dst_start_page = ik;
+            const uint32_t src_start_page = sparse_sel_scratch_[ik];
+            uint32_t run_end = ik + 1;
+            while (run_end < n_sel && sparse_sel_scratch_[run_end] == src_start_page + (run_end - ik)) {
+                ++run_end;
+            }
+            uint32_t n_rows = (run_end - ik) * sparse_page_tokens_;
+            if (run_end == n_sel) {
+                n_rows = (run_end - ik - 1u) * sparse_page_tokens_ + last_page_prior_rows;
+            }
+            if (n_rows > 0 && lc.k_row_bytes > 0 && nk < span_cap) {
+                const size_t dst_row = (size_t) dst_start_page * sparse_page_tokens_;
+                const size_t src_row = (size_t) src_start_page * sparse_page_tokens_;
                 out_k_spans[nk++] = { dst_row * lc.k_row_bytes, src_row * lc.k_row_bytes, (size_t) n_rows * lc.k_row_bytes };
             }
-            if (lc.v_row_bytes > 0 && nv < span_cap) {
+            ik = run_end;
+        }
+        // V uses the compact LRU slot mapping: coalesce contiguous slot runs.
+        uint32_t iv = 0;
+        while (iv < n_sel) {
+            const uint32_t dst_start_page = iv;
+            const int32_t  src_start_slot = sparse_slot_scratch_[iv];
+            uint32_t run_end = iv + 1;
+            while (run_end < n_sel && sparse_slot_scratch_[run_end] == src_start_slot + (int32_t) (run_end - iv)) {
+                ++run_end;
+            }
+            uint32_t n_rows = (run_end - iv) * sparse_page_tokens_;
+            if (run_end == n_sel) {
+                n_rows = (run_end - iv - 1u) * sparse_page_tokens_ + last_page_prior_rows;
+            }
+            if (n_rows > 0 && lc.v_row_bytes > 0 && nv < span_cap) {
+                const size_t dst_row = (size_t) dst_start_page * sparse_page_tokens_;
+                const size_t src_row = (size_t) src_start_slot * sparse_page_tokens_;
                 out_v_spans[nv++] = { dst_row * lc.v_row_bytes, src_row * lc.v_row_bytes, (size_t) n_rows * lc.v_row_bytes };
             }
+            iv = run_end;
         }
-        i = run_end;
+    } else {
+        uint32_t i = 0;
+        while (i < n_sel) {
+            const uint32_t dst_start_page = i;
+            const int32_t  src_start_slot = sparse_slot_scratch_[i];
+            uint32_t run_end = i + 1;
+            while (run_end < n_sel && sparse_slot_scratch_[run_end] == src_start_slot + (int32_t) (run_end - i)) {
+                ++run_end;
+            }
+            uint32_t n_rows = (run_end - i) * sparse_page_tokens_;
+            if (run_end == n_sel) {
+                n_rows = (run_end - i - 1u) * sparse_page_tokens_ + last_page_prior_rows;
+            }
+            if (n_rows > 0) {
+                const size_t dst_row = (size_t) dst_start_page * sparse_page_tokens_;
+                const size_t src_row = (size_t) src_start_slot * sparse_page_tokens_;
+                if (lc.k_row_bytes > 0 && nk < span_cap) {
+                    out_k_spans[nk++] = { dst_row * lc.k_row_bytes, src_row * lc.k_row_bytes, (size_t) n_rows * lc.k_row_bytes };
+                }
+                if (lc.v_row_bytes > 0 && nv < span_cap) {
+                    out_v_spans[nv++] = { dst_row * lc.v_row_bytes, src_row * lc.v_row_bytes, (size_t) n_rows * lc.v_row_bytes };
+                }
+            }
+            i = run_end;
+        }
     }
 
     // Locate c_open (resident slot of the active open page receiving D2H writeback for write_row)
@@ -926,8 +1025,12 @@ void nvme_live_streamer::select_sparse(
     if (c_open >= 0) {
         const size_t row_in_page = (size_t) (st.plan.write_row % sparse_page_tokens_);
         if (lc.k_row_bytes > 0 && nk < max_spans) {
-            const size_t cache_wr_k = (size_t) c_open * lc.page_k_bytes + row_in_page * lc.k_row_bytes;
+            const size_t k_slot = lc.split_tier_k_ram ? (size_t) open_page : (size_t) c_open;
+            const size_t cache_wr_k = k_slot * lc.page_k_bytes + row_in_page * lc.k_row_bytes;
             out_k_spans[nk++] = { std::numeric_limits<size_t>::max(), cache_wr_k, 0 };
+            if (lc.split_tier_k_ram && open_page < lc.k_page_valid.size()) {
+                lc.k_page_valid[open_page] = 1u;
+            }
         }
         if (lc.v_row_bytes > 0 && nv < max_spans) {
             const size_t cache_wr_v = (size_t) c_open * lc.page_v_bytes + row_in_page * lc.v_row_bytes;
@@ -953,7 +1056,10 @@ void nvme_live_streamer::on_d2h_done(int32_t step_idx) {
                 const auto & lc = sparse_caches_[(size_t) st.sparse_cache_idx];
                 const size_t row_in_page = (size_t) (st.plan.write_row % sparse_page_tokens_);
                 if (st.plan.write_k_bytes > 0 && lc.k_buf) {
-                    const size_t off = (size_t) st.sparse_open_slot * lc.page_k_bytes + row_in_page * lc.k_row_bytes;
+                    const size_t k_slot = lc.split_tier_k_ram
+                        ? (size_t) (st.plan.write_row / sparse_page_tokens_)
+                        : (size_t) st.sparse_open_slot;
+                    const size_t off = k_slot * lc.page_k_bytes + row_in_page * lc.k_row_bytes;
                     st.sparse_write_k.resize(st.plan.write_k_bytes);
                     std::memcpy(st.sparse_write_k.data(), lc.k_buf.data() + off, st.plan.write_k_bytes);
                 }
@@ -1066,6 +1172,16 @@ void nvme_live_streamer::submit_write_step(int32_t step_idx, host_ring_slot & sl
     if (sparse_ != nullptr && st.sparse_cache_idx >= 0 && st.plan.write_n_rows > 0 && st.plan.write_k_bytes > 0) {
         sparse_->update_rows_external(st.plan.layer_idx, k_base, st.plan.write_row, st.plan.write_n_rows, 0u);
         invalidate_sparse_layer_range(st.plan.layer_idx, st.plan.write_row, st.plan.write_n_rows);
+        auto & lc = sparse_caches_[(size_t) st.sparse_cache_idx];
+        if (lc.split_tier_k_ram && lc.k_buf &&
+            st.plan.write_k_off + st.plan.write_k_bytes <= lc.k_buf.size()) {
+            std::memcpy(lc.k_buf.data() + st.plan.write_k_off, k_base + st.plan.write_k_off, st.plan.write_k_bytes);
+            const uint32_t first_p = st.plan.write_row / sparse_page_tokens_;
+            const uint32_t last_p  = std::min<uint32_t>(lc.n_pages - 1u, (st.plan.write_row + st.plan.write_n_rows - 1u) / sparse_page_tokens_);
+            for (uint32_t p = first_p; p <= last_p; ++p) {
+                lc.k_page_valid[p] = 1u;
+            }
+        }
     }
 }
 
@@ -1625,10 +1741,11 @@ nvme_live_stream_stats nvme_live_streamer::stats() const {
     out.swap_bytes         = swap_bytes_;
     out.host_ring_bytes    = host_ring_bytes_;
     out.sparse_cache_bytes = sparse_cache_bytes_;
-    out.sparse_steps       = stat_sparse_steps_.load(std::memory_order_relaxed);
-    out.sparse_hits        = stat_sparse_hits_.load(std::memory_order_relaxed);
-    out.sparse_misses      = stat_sparse_misses_.load(std::memory_order_relaxed);
-    out.cuda_pinned        = cuda_pinned_;
+    out.sparse_steps          = stat_sparse_steps_.load(std::memory_order_relaxed);
+    out.sparse_hits           = stat_sparse_hits_.load(std::memory_order_relaxed);
+    out.sparse_misses         = stat_sparse_misses_.load(std::memory_order_relaxed);
+    out.split_tier_k_ram_hits = stat_split_tier_k_hits_.load(std::memory_order_relaxed);
+    out.cuda_pinned           = cuda_pinned_;
     if (io_) {
         out.io = io_->stats();
     }

@@ -2678,6 +2678,36 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--expert-store-dir") {
+        CHECK_ARG;
+        params.expert_store_dir = argv[i];
+        if (!params.expert_store_dir.empty()) {
+#ifdef _WIN32
+            _putenv_s("ESE_EXPERT_STORE_DIR", params.expert_store_dir.c_str());
+#else
+            setenv("ESE_EXPERT_STORE_DIR", params.expert_store_dir.c_str(), 1);
+#endif
+        }
+        return true;
+    }
+    if (arg == "--flash-kv-split-tier") {
+        params.flash_kv_split_tier = true;
+#ifdef _WIN32
+        _putenv_s("ESE_FLASH_KV_SPLIT_TIER", "1");
+#else
+        setenv("ESE_FLASH_KV_SPLIT_TIER", "1", 1);
+#endif
+        return true;
+    }
+    if (arg == "--cache-blend") {
+        params.cache_blend = true;
+#ifdef _WIN32
+        _putenv_s("ESE_CACHE_BLEND", "1");
+#else
+        setenv("ESE_CACHE_BLEND", "1", 1);
+#endif
+        return true;
+    }
     if (arg == "--auto-vram") {
         params.auto_vram = true;
         return true;

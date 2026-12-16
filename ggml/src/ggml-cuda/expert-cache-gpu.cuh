@@ -30,7 +30,32 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
         cudaStream_t aux_stream,
         cudaEvent_t  route_event,
         cudaEvent_t  done_event,
-        bool         two_pass = false);
+        bool         two_pass = false,
+        cudaEvent_t  ug_done_event = nullptr);
+
+// ESE v2.3.0 R1: Returns true iff `step` supports matrix-granularity (GATE+UP -> DOWN)
+// pipelined 3-tier bounce streaming (Stage 0 signals `ug_done_event` so Pass-2 Up+Gate+SwiGLU
+// overlaps directly with Stage 1 Down NVMe read + H2D DMA).
+bool ggml_cuda_gpu_expert_is_matrix_pipelined(
+        const ggml_gpu_expert_step & step);
+
+// Waits for Stage 0 (Up+Gate) H2D enqueue on the 3-tier bounce prefetch worker.
+void ggml_cuda_gpu_expert_wait_ug_host(
+        struct ggml_cuda_gpu_expert_cache * cache);
+
+// ESE v2.3.0 R4: Micro-pass overflow decode when speculative/batch `n_tokens * k_used > n_slots`.
+// Returns 1 when all routed slots fit in a single pass, or the number of micro-passes (2..8)
+// needed to stay on fast graphed GPU DECODE instead of dropping to PREFILL_STREAM.
+int32_t ggml_cuda_gpu_expert_micro_pass_count(
+        const ggml_gpu_expert_step & step);
+
+// Prepares micro-pass `pass_idx` in [0, n_passes) on compute_stream (tokens outside this pass's
+// slice receive -2 sentinel to preserve prior micro-pass outputs bit-for-bit).
+void ggml_cuda_gpu_expert_prepare_micro_pass(
+        const ggml_gpu_expert_step & step,
+        int32_t pass_idx,
+        int32_t n_passes,
+        cudaStream_t compute_stream);
 
 // ESE v2.2.0 Pillar 4: Returns true iff `step` supports 2-pass Hit/Miss overlapped MoE
 // execution inside a single unbroken CUDA Graph (Pass 1 runs L1 hits immediately while

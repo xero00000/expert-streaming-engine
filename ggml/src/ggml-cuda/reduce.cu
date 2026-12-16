@@ -9,6 +9,8 @@
 #include "ggml-common.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #ifdef GGML_USE_NCCL
 // Private CUDA implementation helpers; no public backend API/layout change.
@@ -61,6 +63,97 @@ struct copy_task {
     int nptr;
     int nelem;
 };
+
+// Mapped Pinned-Host Low-Latency Consumer PCIe AllReduce (for !p2p_enabled multi-GPU rigs):
+// Each GPU writes its small decode tensor (<= 64 KiB) to a 4-slot mapped pinned-host ring,
+// publishes a monotonic arrival sequence number, spins until peers arrive, and reduces all
+// peers directly in parallel in 1 PCIe roundtrip instead of 2 serial cudaMemcpyPeerAsync trips!
+static constexpr int    ESE_HOST_AR_SLOTS      = 4;
+static constexpr int    ESE_HOST_AR_MAX_DEVS   = 8;
+static constexpr size_t ESE_HOST_AR_MAX_BYTES  = 65536; // 64 KiB per device per slot
+
+struct ese_host_allreduce_ring {
+    uint8_t *  host_data  = nullptr;
+    uint32_t * host_flags = nullptr;
+    uint32_t   seq        = 0;
+    bool       ready      = false;
+    std::mutex mtx;
+
+    bool ensure_init() {
+        if (ready) return true;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (ready) return true;
+        const size_t data_bytes = (size_t) ESE_HOST_AR_SLOTS * ESE_HOST_AR_MAX_DEVS * ESE_HOST_AR_MAX_BYTES;
+        const size_t flag_bytes = (size_t) ESE_HOST_AR_MAX_DEVS * sizeof(uint32_t);
+        cudaError_t e1 = cudaHostAlloc((void **) &host_data,  data_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        if (e1 != cudaSuccess) {
+            host_data = nullptr;
+            return false;
+        }
+        cudaError_t e2 = cudaHostAlloc((void **) &host_flags, flag_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        if (e2 != cudaSuccess) {
+            cudaFreeHost(host_data);
+            host_data = nullptr;
+            host_flags = nullptr;
+            return false;
+        }
+        std::memset(host_flags, 0, flag_bytes);
+        ready = true;
+        return true;
+    }
+};
+
+static ese_host_allreduce_ring & ese_get_host_allreduce_ring() {
+    static ese_host_allreduce_ring ring;
+    return ring;
+}
+
+template <typename T>
+static __global__ void k_host_allreduce_mapped(
+        T * __restrict__ local_buf,
+        uint8_t * __restrict__ ring_slot_base,
+        volatile uint32_t * __restrict__ arrival_flags,
+        int rank,
+        int nhave,
+        int nelem,
+        uint32_t seq) {
+    T * my_slot = reinterpret_cast<T *>(ring_slot_base + (size_t) rank * ESE_HOST_AR_MAX_BYTES);
+    for (int i = threadIdx.x; i < nelem; i += blockDim.x) {
+        my_slot[i] = local_buf[i];
+    }
+    __syncthreads();
+    __threadfence_system();
+
+    if (threadIdx.x == 0) {
+        arrival_flags[rank] = seq;
+        __threadfence_system();
+        for (int p = 0; p < nhave; ++p) {
+            if (p == rank) continue;
+            while (arrival_flags[p] < seq) {
+#if __CUDA_ARCH__ >= 700
+                __nanosleep(64);
+#endif
+            }
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < nelem; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p < nhave; ++p) {
+            const T * peer_slot = reinterpret_cast<const T *>(ring_slot_base + (size_t) p * ESE_HOST_AR_MAX_BYTES);
+            acc += (float) peer_slot[i];
+        }
+        if constexpr (std::is_same_v<T, nv_bfloat16>) {
+            local_buf[i] = __float2bfloat16(acc);
+        } else if constexpr (std::is_same_v<T, half>) {
+            local_buf[i] = __float2half(acc);
+        } else {
+            local_buf[i] = acc;
+        }
+    }
+}
 
 template <typename T, int block_size>
 static __global__ void k_reduce_add(copy_task task) {
@@ -586,6 +679,66 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
         }
         return;
     }
+    // Non-P2P consumer multi-GPU fast path: single-roundtrip mapped pinned-host AllReduce
+    // for small decode tensors (<= 64 KiB, F32/F16/BF16, 2..8 GPUs). Avoids 2 serial
+    // driver-staged cudaMemcpyPeerAsync roundtrips and cross-device event chains.
+    static const bool disable_host_ar = []() {
+        const char * ev = std::getenv("ESE_CUDA_DISABLE_HOST_ALLREDUCE");
+        return ev != nullptr && ev[0] != '\0' && std::strcmp(ev, "0") != 0;
+    }();
+    if (!disable_host_ar && nhave >= 2 && nhave <= ESE_HOST_AR_MAX_DEVS &&
+        nbytes > 0 && nbytes <= ESE_HOST_AR_MAX_BYTES &&
+        (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16)) {
+        bool capturing = false;
+        for (int ii = 0; ii < nhave; ++ii) {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(all_ctx[idx[ii]]->stream(), &st) == cudaSuccess &&
+                st != cudaStreamCaptureStatusNone) {
+                capturing = true;
+                break;
+            }
+        }
+        auto & ring = ese_get_host_allreduce_ring();
+        if (!capturing && ring.ensure_init()) {
+            uint32_t seq = 0;
+            {
+                std::lock_guard<std::mutex> lock(ring.mtx);
+                seq = ++ring.seq;
+                if (seq == 0) {
+                    std::memset(ring.host_flags, 0, ESE_HOST_AR_MAX_DEVS * sizeof(uint32_t));
+                    seq = ++ring.seq;
+                }
+            }
+            const size_t slot_off = (size_t) (seq & (ESE_HOST_AR_SLOTS - 1)) * ESE_HOST_AR_MAX_DEVS * ESE_HOST_AR_MAX_BYTES;
+            const int nelem_i = (int) ggml_nelements(dst);
+            for (int ii = 0; ii < nhave; ++ii) {
+                const int dev = idx[ii];
+                GGML_ASSERT(dst->src[dev]->type == dst->type);
+                GGML_ASSERT(ggml_are_same_shape(dst, dst->src[dev]));
+                ggml_cuda_set_device(dev);
+                uint8_t * dev_ring_base = nullptr;
+                uint32_t * dev_flags = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer((void **) &dev_ring_base, ring.host_data + slot_off, 0));
+                CUDA_CHECK(cudaHostGetDevicePointer((void **) &dev_flags, ring.host_flags, 0));
+                if (dst->type == GGML_TYPE_F16) {
+                    k_host_allreduce_mapped<half><<<1, CUDA_REDUCE_BLOCK_SIZE, 0, all_ctx[dev]->stream()>>>(
+                            (half *) dst->src[dev]->data, dev_ring_base, dev_flags, ii, nhave, nelem_i, seq);
+                } else if (dst->type == GGML_TYPE_BF16) {
+                    k_host_allreduce_mapped<nv_bfloat16><<<1, CUDA_REDUCE_BLOCK_SIZE, 0, all_ctx[dev]->stream()>>>(
+                            (nv_bfloat16 *) dst->src[dev]->data, dev_ring_base, dev_flags, ii, nhave, nelem_i, seq);
+                } else {
+                    k_host_allreduce_mapped<float><<<1, CUDA_REDUCE_BLOCK_SIZE, 0, all_ctx[dev]->stream()>>>(
+                            (float *) dst->src[dev]->data, dev_ring_base, dev_flags, ii, nhave, nelem_i, seq);
+                }
+            }
+            ggml_cuda_set_device(ctx.device);
+            if (ncopy > 0) {
+                copy_missing_tensors(ctx, dst, nhave, ncopy, idx, copy_idx);
+            }
+            return;
+        }
+    }
+
     auto required_size = nbytes*(nhave-1);
     if (required_size > ctx.copy_size) {
         if (ctx.copy_buffer) {

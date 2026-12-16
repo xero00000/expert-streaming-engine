@@ -3,16 +3,16 @@
   <img src="docs/brand/ese-hero.svg" alt="ESE — Bigger AI. The PC you already own. Put your SSD, RAM and GPU to work together." width="1280">
 </picture>
 
-# ESE v2.2.0 · Bigger AI. Million-Token Context. Fits a 16 GB PC.
+# ESE v2.3.0 · Bigger AI. Million-Token Context. Fits a 16 GB PC.
 
-**Run 26B–56 GiB MoE models up to 1M-token contexts — with 2-Pass Hit/Miss Overlapped CUDA Graphs, `+19.5%` faster batched Hybrid GPU+CPU verify, `+86.8%` faster heterogeneous multi-GPU `--auto-vram`, and up to `4.84×` stock speed — on consumer GPUs.**
+**Run 26B–56 GiB MoE models up to 1M-token contexts — with `.ese-expert-store` 4 KiB slot-packed NVMe (`3.0×` fewer IOPS), micro-pass CUDA Graph speculative verify, Split-Tier K-in-RAM/V-on-NVMe, ARC FlashKV, 3-stream full-duplex KV, Breakable CUDA Graphs + Mapped Host PCIe AllReduce, and up to `4.84×` stock speed — on consumer GPUs.**
 
-Expert Streaming Engine (ESE) is a local inference engine and desktop app built on `ik_llama.cpp` and `llama.cpp`. It turns your NVIDIA GPU, system RAM, and NVMe SSD into a unified CUDA-Graph-native memory hierarchy: **2-Pass Hit/Miss Overlapped MoE Execution inside 1 CUDA Graph**, **Zero-SM-Occupancy Graphed 3-Tier Expert Streaming** (`VRAM L1 -> Bounded Pinned RAM L2 -> io_uring O_DIRECT NVMe L3` with **Cross-Layer `L→L+1` Predictive NVMe→L2 Prefetch**), **Multi-Token Batched Zero-Repack Hybrid GPU+CPU Miss-Compute (`n_tokens = 1..8`)**, **PCIe-Topology-Aware Elastic Unified CUDA VMM (`--auto-vram`) & N-GPU Dynamic Peer VRAM Directory**, **FlashKV Phase 6C + `TurboKV 3.0`** (`turbo3_tcq` `4.92×` KV compression up to **1M context in `4.06 GiB` KV**), **Live Zero-Copy Chunk-Hashed Radix CoW Prefix Sharing + Interleaved Chunked Prefill**, **Universal Speculative Decoding 2.0**, **Day-1 `Qwen4-Air` & `Qwen4` support**, and the **ESE Studio Mission Control HUD**. CPU-only packages are available too.
+Expert Streaming Engine (ESE) is a local inference engine and desktop app built on `ik_llama.cpp` and `llama.cpp`. It turns your NVIDIA GPU, system RAM, and NVMe SSD into a unified CUDA-Graph-native memory hierarchy: **2-Pass Hit/Miss Overlapped + Micro-Pass Overflow MoE Execution inside 1 CUDA Graph**, **Zero-SM-Occupancy Graphed 3-Tier Expert Streaming** (`VRAM L1 -> Bounded Pinned RAM L2 -> io_uring O_DIRECT NVMe L3` with **`.ese-expert-store` 4 KiB Slot-Packed NVMe Cache**, **Matrix-Granularity Pipelining**, and **Cross-Layer `L→L+1` Predictive NVMe→L2 Prefetch**), **Multi-Token Batched Zero-Repack Hybrid GPU+CPU Miss-Compute (`n_tokens = 1..8`)**, **Keyed Breakable CUDA Graphs + Mapped Pinned-Host Consumer PCIe AllReduce**, **PCIe-Topology-Aware Elastic Unified CUDA VMM (`--auto-vram`) & N-GPU Dynamic Peer VRAM Directory**, **3-Stream Full-Duplex ARC FlashKV Phase 6C + Split-Tier K/V + `TurboKV 3.0`** (`turbo3_tcq` `4.92×` KV compression up to **1M context in `4.06 GiB` KV**), **Role-Tiered Chunk-Hashed Radix CoW + CacheBlend + Interleaved/Ragged Chunked Prefill**, **Universal Speculative Decoding 2.0**, **Offline DWQ Calibration**, **Day-1 `Qwen4-Air` & `Qwen4` support**, and the **ESE Studio Mission Control HUD**. CPU-only packages are available too.
 
 **[Start here →](docs/START_HERE.md)** ·
 [Live 1× Demos](#live-1-real-time-launch-demos-v200) ·
 [16 GB PC Showcase](#1-16-gb-ram-pc-low-memory-showcase--3-tier-expert-streaming) ·
-[v2.2.0 Benchmarks](#measured-benchmarks-v220) ·
+[v2.3.0 Benchmarks](#measured-benchmarks-v230) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
 [Meet ESE Studio](#meet-ese-studio-20) ·
 [Downloads](https://github.com/xero00000/expert-streaming-engine/releases)
@@ -47,29 +47,28 @@ https://github.com/user-attachments/assets/ff072ec7-7868-45e9-b492-a9a4e093261f
 
 ---
 
-## Why ESE `v2.2.0`?
+## Why ESE `v2.3.0`?
 
-Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while traditional host offloading stalls on per-layer CPU syncs, `-nkvo` collapses long-context decode to sub-1 tok/s, and naive pinning blows past 16 GB of system RAM. ESE `v2.2.0` unifies all three memory tiers (plus 2-pass hit/miss overlap and batched AVX2 CPU miss-compute on slow PCIe links) inside whole-model CUDA Graphs:
+Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while traditional host offloading stalls on per-layer CPU syncs, `-nkvo` collapses long-context decode to sub-1 tok/s, and naive pinning blows past 16 GB of system RAM. ESE `v2.3.0` completes our 10-redesign cross-engine architecture, unifying all three memory tiers, consumer multi-GPU fabrics, and full-duplex KV pipelines inside whole-model CUDA Graphs:
 
-| Capability | What it does | Headline result (`v2.2.0`) |
+| Capability | What it does | Headline result (`v2.3.0`) |
 | --- | --- | --- |
-| **2-Pass Hit/Miss Overlapped MoE CUDA Graphs (`ESE_EXPERT_GPU_TWO_PASS=1`)** | Splits active routes into Pass-1 L1 hits (`compute_stream`) and Pass-2 L1 misses (`-2` hit-preserve sentinel after `aux_stream` finishes DMA) inside **1 unbroken CUDA Graph** across quantized batched MMVQ and vectorized `BF16`/`F16` (`n_tokens = 1..8`). | **`+6.6%` TG (`78.24 -> 83.39 tok/s`)** on RTX 3080 `Gemma-4-26B` speculative verify (`suffix:6`) and **`+0.8%` (`89.47 -> 90.17 tok/s`)** plain decode — **256/256 byte-exact**, `max_abs_diff = 0.0` in CUDA tests. |
-| **Graphed 3-Tier Expert Hierarchy & Cross-Layer `L→L+1` NVMe→L2 Prefetch** | Streams MoE weights across **VRAM L1 → Bounded Pinned RAM L2 (`SWAR CMS` + `Cyclic-CRF-LCNU`) → Linux `io_uring O_DIRECT` NVMe L3** with non-blocking online `L→L+1` co-activation prefetch (`< 256 KiB` RAM, `0` VRAM) inside **1 full CUDA Graph**. | **`Qwen4-35B` @ 120K `turbo3_tcq` (`6 GiB` L2, `9.84 GiB` RSS)** hits **`913.46 PP / 56.40 TG` (`+42.8%` TG, 100% NIAH)**; **`56 GiB Q8_0` (`4 GiB` L2, `7.17 GiB` RSS)** gains **`+8.8%` TG (`2.62 -> 2.85 tok/s`)** at **`37%–58%` `L→L+1` NVMe→L2 hit rate**. |
-| **Multi-Token Batched Hybrid GPU+CPU (`n_tokens = 1..8`, `ESE_EXPERT_HYBRID_CPU=auto`)** | Auto-detects slow PCIe links (`< 8 GB/s`) and deduplicates cold expert misses across speculative/batch tokens onto 8 AVX2+FMA+F16C threads (`iqk_mul_mat`) directly on stock unrepacked GGUF weights inside 1 CUDA Graph. | On **RTX 3060 Ti (`2.85 GB/s` PCIe x4)**: **`+19.5%` TG (`15.02 -> 17.95 tok/s`, `15.54 GiB` PCIe saved, 256/256 byte-exact)** on `Gemma-4-26B` `suffix:6` verify; **`+19.6%` (`60.15 TG`)** UVA & **`+17.8%` (`31.64 TG`)** 3-tier on `Qwen4-35B`. |
-| **PCIe-Topology-Aware Elastic VMM (`--auto-vram`) & N-GPU Peer VRAM Directory** | Fast-GPU 100%-Residency Rebalance Pass + PCIe-H2D-sorted P2P donor ordering (up to **4 donors/layer**, blocking slow x1/x4→x16 regressions) + live CUDA VMM grow/shrink (`0` PCIe bytes). | 3-GPU (`3060Ti x4 + 2080S x1 + 3080 x16`) `Gemma-4-26B` jumps **`+86.8%` PP (`34.68 -> 64.77`) & `+6.9%` TG (`106.57 -> 113.92`)** at **`0.00 GiB` pinned RAM (30/30 resident)**; single-3080 hits **`128.49 TG` (`4.84×` vs Stock)**. |
-| **Chunk-Hashed Radix CoW Prefix Sharing & Chunked Prefill (`llama-server -np 4`)** | 16-token chunk-hashed Radix CoW with Leader Coalescing (`0.02–0.08 ms` attach), quadratic position-weighted FlashStates checkpoint eviction, and interleaved chunked prefill (`--chunked-prefill-tokens N`). | **`3.74×` faster 8K cold burst**, **`3.86×` less KV** (`1,453.5 MiB` saved zero-copy, `23,880` tok skipped), **`4.34×` lower worst-case freeze**, and **`44.6 ms` median decode ITL** under an 8K prefill bomb (`Gemma-4-26B -np 4`). |
-| **FlashKV Phase 6C & `TurboKV 3.0` (`turbo4_0` / `turbo3_tcq` up to 1M Context)** | Warp-shuffle in-register FWHT, automatic boundary-layer `Q8_0` protection for ultra-low-bit formats, VRAM-aware zero-scratch MMA threshold, zero-sync persistent WMMA BF16/F16 grouped MoE prefill, and **`4.92×` KV compression to 1M tokens**. | **1,044,368 tokens (1M) in `4.06 GiB` KV (`turbo3_tcq`) at `719.74 PP / 53.65 TG`** on single 10 GB RTX 3080 (**100% NIAH**); `q4_0` 1M reaches **`831.81 PP / 61.49 TG`**; **100% 32K RULER (`7/7`) & `+0.07%` PPL**. |
-| **Universal Speculative 2.0 + Expert-Aware Adaptive Depth & ESE Studio** | `DFlash` v1/v2, `SAM -> MTP`, Workspace-Prewarmed Shared `SAM` (`--spec-sam-corpus`), EMA expert-union-aware draft depth (`ESE_SPEC_EXPERT_AWARE=1`), Jinja `**`/`//`/`**kwargs`, Day-1 `Qwen4-Air`, and expanded `/v1/ese/telemetry`. | **`2.00×`** (`DFlash2`), **`149.85 tok/s` (`+19.8%`)** on `Qwen4-35B` prose (`SAM -> MTP`), **`+68%` per-slot (`61.4 tok/s`, `98.6%` accept)** via shared Workspace `SAM` across `-np 4`. |
+| **`.ese-expert-store` Slot-Packed NVMe & Matrix-Granularity Pipelining (`--expert-store-dir`)** | Packs every expert's `up+gate+down` contiguously at 4 KiB alignment (`1 READ_FIXED SQE/expert`) across all 5 `O_DIRECT` sites, overlaps `GATE+UP` compute with `DOWN` DMA (`ESE_EXPERT_MATRIX_PIPELINE`), and protects boundary layers (`1.15×`). | **`3.0×` fewer `O_DIRECT` NVMe IOPS** (`12` vs `36` scattered reads, **`max_abs_diff = 0.0`** in `test_expert_store_slot_packed`), atomic crash-safe creation & instant warm reuse. |
+| **2-Pass Overlap + Micro-Pass Overflow Verify inside 1 CUDA Graph** | Splits active routes into Pass-1 L1 hits and Pass-2 L1 misses (`-2` sentinel) AND slices tight-cache `n_tokens * k_used > n_slots` batches into multi-micro-passes inside **1 unbroken CUDA Graph** + `mmq-few-id` (`8/16/24/32`) & `float4` MoE finalize. | **`+6.6%` TG (`83.39 tok/s`)** on RTX 3080 `Gemma-4-26B` `suffix:6`; **`max_abs_diff = 0.0`** on 3-micro-pass overflow (`n_tok=6, n_slots=8`); **`+19.5%` TG** batched Hybrid CPU on RTX 3060 Ti x4. |
+| **Keyed Breakable CUDA Graphs, `FutureRelay` & Mapped Host PCIe AllReduce** | Partitions `SPLIT_MODE_GRAPH` around `GGML_OP_REDUCE` (`ESE_CUDA_BREAKABLE_GRAPHS=1`), pins async argmax D2H (`FutureRelay`), and runs 1-roundtrip mapped pinned-host AllReduce on non-P2P consumer multi-GPU rigs. | **`341.03 tok/s`** (`2/2` executable CUDA Graphs/GPU, 256/256 byte-exact) on 2-GPU `-sm graph -ts 1,1`; 3-GPU `--auto-vram` hits **`+86.8%` PP / `113.92 TG` at `0.00 GiB` pinned RAM**. |
+| **3-Stream Full-Duplex ARC FlashKV, Split-Tier K/V & `TurboKV 3.0`** | Full-duplex `H2D(L+1) || Compute(L) || D2H(L-1)` (`GGML_CUDA_FLASH_KV_D2H_STREAM`), **Split-Tier K-in-RAM / V-on-NVMe** (`--flash-kv-split-tier`), **ARC (`T1/T2/B1/B2`) + Lazy NVMe Offload**, and asymmetric `DK ≠ DV` + SM-aware `TurboKV 3.0`. | **1,044,368 tokens (1M) in `4.06 GiB` KV (`turbo3_tcq`) at `719.74 PP / 53.65 TG`** on single 10 GB RTX 3080 (**100% NIAH**); `~2×` fewer NVMe KV reads in Split-Tier (bit-exact `test-flash-kv-stream`). |
+| **Role-Tiered Radix CoW, Cascade Merge, Delta Re-RoPE, CacheBlend & Ragged Batching** | Role-tiered donor priority (`system > user > assistant`), `--cache-blend` 16-tok overlap planner, single-kernel `ggml_cuda_re_rope_delta`, `ggml_cuda_flash_attn_cascade_merge_f32`, and `ESE_RAGGED_PREFILL_DECODE=1`. | **`3.74×` faster 8K cold burst**, **`3.86×` less KV** (`1,453.5 MiB` saved zero-copy), **`4.34×` lower worst-case freeze**, and **`44.6 ms` median decode ITL** (`Gemma-4-26B -np 4`). |
+| **Universal Speculative 2.0 (`DSpark`, `DFlash2`, `SAM`, `rs_replay`) & Offline DWQ** | Fixed-window `DSpark` propose graph, `ESE_SPEC_RS_REPLAY=1` compact recurrent checkpoints, expert-aware tree pruner, Workspace `SAM`, and zero-runtime-cost `tools/ese_dwq_calibrate.py`. | **`2.00×`** (`DFlash2`), **`149.85 tok/s`** (`Qwen4-35B` `SAM -> MTP`), **`+68%`/slot** Workspace `SAM`, and **`33.2%` weighted-MSE reduction** via offline DWQ calibration. |
 
 ---
 
-## Measured Benchmarks (`v2.2.0`)
+## Measured Benchmarks (`v2.3.0`)
 
-All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.85 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, and 32K LongBench are in the [Technical Paper](docs/paper/ese_paper.md); full `v2.2.0` tables are in the [v2.2.0 release notes](docs/releases/v2.2.0.md) and [Reference Benchmarks](docs/ESE_BENCHMARKS.md).
+All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.85 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, and 32K LongBench are in the [Technical Paper](docs/paper/ese_paper.md); full `v2.3.0` tables are in the [v2.3.0 release notes](docs/releases/v2.3.0.md) and [Reference Benchmarks](docs/ESE_BENCHMARKS.md).
 
-### 1. 16 GB RAM PC Low-Memory Showcase & `v2.2.0` Engine Upgrades
+### 1. 16 GB RAM PC Low-Memory Showcase & `v2.3.0` Engine Upgrades
 
-| Model & Footprint | Context & Hardware | Expert Mode | **Peak Host RSS (`VmHWM`)** | L1 / L2 / PCIe Telemetry | **`v2.2.0` PP / TG (`tok/s`)** | Gain / Verification |
+| Model & Footprint | Context & Hardware | Expert Mode | **Peak Host RSS (`VmHWM`)** | L1 / L2 / PCIe Telemetry | **`v2.3.0` PP / TG (`tok/s`)** | Gain / Verification |
 | --- | --- | --- | ---: | --- | ---: | :---: |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K** · **3-GPU** (`3060Ti+2080S+3080`) | **PCIe-Aware `--auto-vram` Rebalance** | **`0.00 GiB` pinned** | **30/30 layers 100%-resident** (vs `7.30 GiB` pinned) | **`64.77 / 113.92`** | **`+86.8%` PP · `+6.9%` TG** vs `v2.1.1` |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K `suffix:6`** · **RTX 3060 Ti** (`2.85 GB/s`) | **Batched R2 Hybrid GPU+CPU (`n=1..8`)** | **`13.0 GiB`** | `5,059` exps / `5,290` routes CPU · **`15.54 GiB` saved** | **`17.95 TG`** | **`+19.5%` TG** (`15.02 -> 17.95`) · **Exact** |
@@ -146,16 +145,16 @@ These are actual interface captures.
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.2.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.2.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.3.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.3.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.2.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.2.0). Always verify checksums for the exact version you download.
+**Release:** the v2.3.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.3.0). Always verify checksums for the exact version you download.
 
-| Your system | v2.2.0 package |
+| Your system | v2.3.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.2.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_2.2.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_2.3.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_2.3.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -171,7 +170,7 @@ From a source checkout:
 ./ese serve /models/model.gguf # start the local OpenAI-compatible server
 ```
 
-Use ESE `v2.2.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
+Use ESE `v2.3.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
 
 ```bash
 # 1) Zero-tuning Elastic VMM (--auto-vram): auto-sizes GPU expert cache, SWA compress & FlashKV
@@ -204,13 +203,14 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.2.0 release notes](docs/releases/v2.2.0.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.3.0 release notes](docs/releases/v2.3.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
 ## Go Deeper
 
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.3.0 Release Notes](docs/releases/v2.3.0.md) ·
 [v2.2.0 Release Notes](docs/releases/v2.2.0.md) ·
 [v2.1.1 Release Notes](docs/releases/v2.1.1.md) ·
 [v2.1.0 Release Notes](docs/releases/v2.1.0.md) ·

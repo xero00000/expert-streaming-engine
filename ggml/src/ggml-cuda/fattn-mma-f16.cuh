@@ -1687,17 +1687,20 @@ void launch_fattn_mma(
         parallel_blocks = std::min(parallel_blocks, ntiles_KQ);
 
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
-        // Test whether parallel_blocks can be set to a higher value for better efficiency.
+        // Test whether parallel_blocks can be set to a higher value for better wave balance,
+        // stopping once efficiency reaches >=85% (FlashDecoding 0.85x heuristic) and capping
+        // parallel_blocks to prevent excessive combine overhead / dst_tmp VRAM at long context.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
+        const int parallel_blocks_cap = std::min(ntiles_KQ, std::max(parallel_blocks * 4, 64));
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
-        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KQ; ++parallel_blocks_test) {
+        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= parallel_blocks_cap; ++parallel_blocks_test) {
             const int nblocks_total = ntiles_total * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 
-            // Stop trying configurations with more waves if we already have good efficiency to avoid excessive overhead.
-            if (efficiency_percent_best >= 90 && nwaves > nwaves_best) {
+            // Stop trying configurations with more waves once wave efficiency is >= 85%.
+            if (efficiency_percent_best >= 85 && nwaves > nwaves_best) {
                 break;
             }
 

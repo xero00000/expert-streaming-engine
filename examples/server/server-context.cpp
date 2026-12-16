@@ -5795,6 +5795,25 @@ bool server_context::try_radix_cow_attach(server_slot & slot) {
     int best_donor_idx = -1;
     const server_prompt_checkpoint * best_donor_ckpt = nullptr;
     size_t best_lcp = own_lcp;
+    int best_role_priority = -1; // Role-Tiered Priority: 2 = system/idle warm donor, 1 = user prompt donor, 0 = active assistant tail
+    const bool cache_blend_enabled = params_base.cache_blend ||
+        (std::getenv("ESE_CACHE_BLEND") != nullptr && std::strcmp(std::getenv("ESE_CACHE_BLEND"), "0") != 0);
+
+    // 16-token chunk hash index for CacheBlend non-prefix overlap estimation.
+    std::unordered_set<uint64_t> p_chunk_set;
+    if (cache_blend_enabled && n_p_chunks > 1) {
+        p_chunk_set.reserve(n_p_chunks);
+        for (size_t c = 0; c < n_p_chunks; ++c) {
+            uint64_t ch = 0x9e3779b97f4a7c15ULL;
+            const size_t base = c * k_radix_chunk;
+            for (size_t k = 0; k < k_radix_chunk; ++k) {
+                uint64_t v = (uint64_t) (uint32_t) p_toks[base + k] + 0x9e3779b97f4a7c15ULL;
+                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                ch ^= v + (ch << 6) + (ch >> 2);
+            }
+            p_chunk_set.insert(ch);
+        }
+    }
 
     auto compute_lcp_fast = [&](const std::vector<llama_token> & d_toks, size_t lim) -> size_t {
         // Fast reject at current best_lcp boundary before linear scan!
@@ -5845,7 +5864,38 @@ bool server_context::try_radix_cow_attach(server_slot & slot) {
         if (lim < best_lcp + 16u) {
             continue;
         }
+        // Role-Tiered Priority (system > user > assistant): prefer donors holding reusable
+        // system/user prefixes (idle or early prompt) over mid-generation assistant tails on ties.
+        const int donor_role_prio = (donor.state == SLOT_STATE_IDLE)
+            ? 2
+            : (donor.n_decoded == 0 ? 1 : 0);
+
         size_t lcp = compute_lcp_fast(d_toks, lim);
+        if (cache_blend_enabled && !p_chunk_set.empty() && lcp < lim && d_toks.size() >= k_radix_chunk) {
+            size_t blend_chunks = 0;
+            const size_t d_chunks = d_toks.size() / k_radix_chunk;
+            for (size_t c = lcp / k_radix_chunk; c < d_chunks; ++c) {
+                uint64_t ch = 0x9e3779b97f4a7c15ULL;
+                const size_t base = c * k_radix_chunk;
+                for (size_t k = 0; k < k_radix_chunk; ++k) {
+                    uint64_t v = (uint64_t) (uint32_t) d_toks[base + k] + 0x9e3779b97f4a7c15ULL;
+                    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    ch ^= v + (ch << 6) + (ch >> 2);
+                }
+                if (p_chunk_set.find(ch) != p_chunk_set.end()) {
+                    ++blend_chunks;
+                }
+            }
+            if (blend_chunks > 0) {
+                LOG_VERBOSE("CacheBlend 16-tok chunk overlap detected", {
+                    {"slot_id", slot.id},
+                    {"donor_id", donor.id},
+                    {"lcp_tokens", lcp},
+                    {"blend_chunks", blend_chunks},
+                    {"blend_tokens", blend_chunks * k_radix_chunk},
+                });
+            }
+        }
         if (is_recurrent && lcp != d_toks.size()) {
             // FlashStates recurrent checkpoint-assisted CoW: if donor has an in-RAM checkpoint
             // at an exact prefix <= lcp, we can restore that checkpoint into `slot` directly!
@@ -5863,13 +5913,15 @@ bool server_context::try_radix_cow_attach(server_slot & slot) {
                 best_lcp = matched_ckpt_len;
                 best_donor_idx = (int) di;
                 best_donor_ckpt = matched_ckpt;
+                best_role_priority = donor_role_prio;
             }
             continue;
         }
-        if (lcp >= best_lcp + 16u) {
+        if (lcp >= best_lcp + 16u || (best_donor_idx >= 0 && lcp == best_lcp && donor_role_prio > best_role_priority)) {
             best_lcp = lcp;
             best_donor_idx = (int) di;
             best_donor_ckpt = nullptr;
+            best_role_priority = donor_role_prio;
         }
     }
 
@@ -7437,9 +7489,22 @@ void server_context::update_slots() {
         }
     }
 
+    static const bool ragged_prefill_decode = []() {
+        const char * ev = std::getenv("ESE_RAGGED_PREFILL_DECODE");
+        return ev != nullptr && ev[0] != '\0' && std::strcmp(ev, "0") != 0;
+    }();
     int32_t batch_type = -1;
     if (chunk_limit > 0 && has_decoding_slot && has_pending_prompt) {
-        if (interleave_decode_streak < 2) {
+        if (ragged_prefill_decode) {
+            // Unified Ragged Prefill+Decode Batching (Sarathi-Serve / POD-Attention):
+            // pack active decode tokens + bounded prefill chunk into one llama_batch!
+            add_sampled_tokens();
+            batch_type = batch.n_tokens > 0 ? 0 : -1;
+            const int32_t ragged_cap = std::min<int32_t>(n_batch, batch.n_tokens + chunk_limit);
+            batch_pending_prompt(n_ubatch, ragged_cap, batch_type);
+            interleave_decode_streak = 0;
+            metrics.chunked_prefill_interleaves++;
+        } else if (interleave_decode_streak < 2) {
             add_sampled_tokens();
             batch_type = batch.n_tokens > 0 ? 0 : -1;
             interleave_decode_streak++;
