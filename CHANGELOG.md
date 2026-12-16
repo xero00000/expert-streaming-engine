@@ -6,6 +6,30 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-16
+
+### Added
+
+- **2-Pass Hit/Miss Overlapped MoE Execution inside 1 Unbroken CUDA Graph (`ESE_EXPERT_GPU_TWO_PASS=1`)**
+  (`ggml/src/ggml-cuda/mmvq-templates.cuh`, `ggml/src/ggml-cuda/expert-cache-gpu.{cuh,cu}`, `ggml/src/ggml-cuda.cu`):
+  - Splits `gpu_expert_resolve_kernel` remapping into Pass-1 L1 hits (`d_remap_ids`, `-1` for misses) and Pass-2 L1 misses (`st.d_remap_misses`, `-2` hit-preserve sentinel), so `compute_stream` immediately executes L1-resident hit experts concurrently while `aux_stream` streams cold misses into disjoint victim slots.
+  - Adds the `-2` hit-preserve sentinel to `mul_mat_vec_q_moe`, `mul_mat_vec_q_moe_subwarp`, `fused_mul_mat_vec_q_moe`, `gpu_expert_mul_mat_vec_fp16_bf16_id_kernel`, and `gpu_expert_fused_up_gate_fp16_bf16_id_kernel` (supporting both quantized batched MMVQ and vectorized `BF16`/`F16`, both post-route and inline forks, `n_tokens = 1..8`).
+  - Lifts RTX 3080 `Gemma-4-26B IQ4_XS` (`3,000 MiB` cache) speculative verify (`--spec-type suffix:n_max=6`) **`+6.6%` (`78.24 -> 83.39 tok/s`)** and plain decode **`+0.8%` (`89.47 -> 90.17 tok/s`)** with **256/256 byte-exact parity** inside 1–2 CUDA graphs; `test_two_pass_hit_miss_overlap` passes with **`max_abs_diff = 0.0`** on `Q4_0` and `BF16` (`n_tokens = 1, 4`).
+- **Multi-Token Batched Zero-Repack Hybrid GPU+CPU (`n_tokens = 1..8`) & Batched 3-Tier Verify**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `ggml/src/ggml-cuda.cu`, `src/llama-build-context.cpp`, `src/graphs/build_gemma4.cpp`):
+  - Extends `hybrid_cpu_slot` (`k_hybrid_max_batch = 8`, `k_hybrid_max_routes = 64`), resolve/scatter kernels, and `hybrid_cpu_worker::service_hybrid` to deduplicate unique cold experts across tokens in a verify batch and score them via multi-column `iqk_mul_mat` inside 1 CUDA Graph; raises `bounce_mailbox_slot` `k_mailbox_max_evict` (`16 -> 64`) for Exclusive L2 victim preservation.
+  - Unlocks `w_down_s` models (`Gemma-4`), moves `cur_moe` (`ffn_pre_norm_2`) ahead of the overlapped router in `build_gemma4.cpp`, and adds a universal `x_in` liveness guard in `ggml-cuda.cu`.
+  - On RTX 3060 Ti (`2.85 GB/s` PCIe x4), lifts `Gemma-4-26B IQ4_XS` + `--spec-type suffix:n_max=6` **`+19.5%` (`15.02 -> 17.95 tok/s`, `5,059` unique exps / `5,290` routes on CPU, `15.54 GiB` PCIe saved, 256/256 byte-identical, 1 CUDA graph)**.
+- **Cross-Layer Online Predictive NVMe-to-L2 Prefetch (`L -> L+1`)**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Adds `cross_layer_l2_predictor` (4-way Space-Saving online co-activation table, `< 256 KiB` RAM, `0` VRAM), `cross_layer_l2_engine` (adaptive precision throttle + probation-only L2 insertion), and non-blocking `direct_io_uring_ctx::submit_async()` / `poll_or_wait_async()`, wired into both `bounce_mailbox_worker` and `bounce_prefetch_worker` (`ESE_EXPERT_L2_CROSS_PREFETCH=auto|0|1`, `ESE_EXPERT_L2_CROSS_PREFETCH_K=1..4`).
+  - Lifts `56 GiB Qwen4-35B Q8_0` 3-tier `4 GiB` L2 decode **`+8.8%` (`2.62 -> 2.85 tok/s`)** in `7.16–7.17 GiB` Peak RSS with **`37.0%–58.0%`** real `L->L+1` NVMe->L2 hit accuracy (`75.0%` in `test_cross_layer_l2_prefetch`, `max_abs_diff = 0.0`).
+- **Heterogeneous Multi-GPU PCIe-Topology-Aware `--auto-vram` & Expanded Telemetry**
+  (`src/llama.cpp`, `include/llama.h`, `ggml/include/ggml-gpu-expert-cache.h`, `examples/server/server-context.cpp`):
+  - Adds a Fast-GPU 100%-Residency Rebalance Pass in `--auto-vram`, sorts cross-GPU P2P Expert & FlashKV donors by descending probed PCIe H2D bandwidth (feeding slowest-PCIe constrained consumers first), and blocks slow x1/x4 donors (`< 4 GB/s`) from feeding fast x16 GPUs (`>= 12 GB/s`).
+  - Lifts 3-GPU (`3060 Ti x4 + 2080S x1 + 3080 x16`) `Gemma-4-26B IQ4_XS` `--auto-vram` prefill **`+86.8%` (`34.68 -> 64.77 tok/s`)** and decode **`+6.9%` (`106.57 -> 113.92 tok/s`)** while dropping pinned RAM from **`7.30 GiB -> 0.00 GiB`** (30/30 layers 100%-resident).
+  - Exposes `l2_victim_writes/bytes`, `l2_cross_prefetches/hits`, and `hybrid_cpu_experts/routes/bytes_saved` in `ggml_gpu_expert_stats`, `llama_ese_telemetry`, CLI `ESE Memory Diet`, and `GET /v1/ese/telemetry`.
+
 ## [2.1.1] - 2026-12-16
 
 ### Fixed

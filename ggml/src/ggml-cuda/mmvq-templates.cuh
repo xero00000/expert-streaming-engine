@@ -1182,6 +1182,9 @@ static __global__ void mul_mat_vec_q_moe(
 
     float * cdst = (float *)((char *)dst + token_idx * nb2_tok + ie * nb2);
     const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 == -2) {
+        return; // ESE 2-pass miss replay: preserve Pass-1 hit output without overwriting
+    }
     if (i02 < 0) {
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || row0 + threadIdx.x < nrows_dst)) {
             cdst[row0 + threadIdx.x] = 0.0f;
@@ -1288,6 +1291,9 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
 
     float * cdst = (float *)((char *)dst + token_idx * nb2_tok + ie * nb2);
     const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 == -2) {
+        return; // ESE 2-pass miss replay: preserve Pass-1 hit output without overwriting
+    }
     if (i02 < 0) {
         if (sub_lane == 0 && row < nrows_dst) {
             cdst[row] = 0.0f;
@@ -1403,6 +1409,9 @@ static __global__ void fused_mul_mat_vec_q_moe(
 
     float * cdst = (float *)((char *)dst + token_idx * nb2_tok + ie * nb2);
     const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 == -2) {
+        return; // ESE 2-pass miss replay: preserve Pass-1 hit output without overwriting
+    }
     if (i02 < 0) {
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || row0 + threadIdx.x < nrows_dst)) {
             cdst[row0 + threadIdx.x] = 0.0f;

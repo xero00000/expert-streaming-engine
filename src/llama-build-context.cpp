@@ -2238,7 +2238,7 @@ llm_expert_gating_func_type   gating_op,
 
         ggml_tensor * experts = llm_build_lora_mm_id(lctx, ctx, w_down, par, w_ids); // [n_embd, n_expert_used, n_tokens]
         if (use_gpu_decode && !expert_f32 && !weight_before_ffn &&
-            !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b && !w_down_s &&
+            !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
             lctx.model.hadamard_rotation(up_exps) == nullptr &&
             lctx.model.hadamard_rotation(gate_exps) == nullptr &&
             lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&

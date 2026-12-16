@@ -2255,6 +2255,13 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
         uint64_t expert_l3_dio_reads;
         uint64_t expert_p2p_hits;
         uint64_t expert_p2p_bytes;
+        uint64_t expert_l2_victim_writes;
+        uint64_t expert_l2_victim_bytes;
+        uint64_t expert_l2_cross_prefetches;
+        uint64_t expert_l2_cross_prefetch_hits;
+        uint64_t expert_hybrid_cpu_experts;
+        uint64_t expert_hybrid_cpu_routes;
+        uint64_t expert_hybrid_cpu_bytes_saved;
 
         bool     flash_kv_stream_active;
         bool     flash_kv_sparse_active;

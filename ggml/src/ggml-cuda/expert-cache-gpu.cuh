@@ -21,12 +21,27 @@ void ggml_cuda_gpu_expert_prepare(
 // Runs 1-warp `gpu_expert_resolve_kernel` on `compute_stream` immediately after `route_ready_node`
 // finishes (consuming `step.ids_tensor` before ggml_gallocr can reuse its buffer), then forks
 // ONLY the vectorized UVA miss gather onto `aux_stream` so misses overlap with weights/Shared/Dense FFN.
+// When `two_pass == true`, emits Pass-1 hit-only remap IDs (-1 for misses) into `d_remap_ids` and
+// Pass-2 miss-only remap IDs (-2 for hits, preserving Pass-1 outputs) into `st.d_remap_misses`,
+// enabling Pass-1 L1-hit MoE compute to overlap directly with miss PCIe/NVMe streaming!
 void ggml_cuda_gpu_expert_prepare_decode_async(
         const ggml_gpu_expert_step & step,
         cudaStream_t compute_stream,
         cudaStream_t aux_stream,
         cudaEvent_t  route_event,
-        cudaEvent_t  done_event);
+        cudaEvent_t  done_event,
+        bool         two_pass = false);
+
+// ESE v2.2.0 Pillar 4: Returns true iff `step` supports 2-pass Hit/Miss overlapped MoE
+// execution inside a single unbroken CUDA Graph (Pass 1 runs L1 hits immediately while
+// aux_stream fetches L1 misses; Pass 2 replays misses only with -2 hit-preserve sentinel).
+bool ggml_cuda_gpu_expert_can_two_pass(
+        const ggml_gpu_expert_step & step);
+
+// Returns the persistent device pointer `st.d_remap_misses` for Pass-2 miss replay,
+// or nullptr if unavailable.
+void * ggml_cuda_gpu_expert_get_miss_remap_ptr(
+        const ggml_gpu_expert_step & step);
 
 // Pre-attention cross-layer speculative lookahead prefetch (100% CUDA Graph capturable):
 // Executes 1-warp Top-K prediction + Probation-only victim selection on `compute_stream`

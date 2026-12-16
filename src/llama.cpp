@@ -8023,6 +8023,51 @@ static bool llm_load_tensors(
                             }
                             if (!trimmed) break;
                         }
+
+                        // ESE v2.2.0: Fast-GPU 100%-residency rebalance pass.
+                        // If a fast-PCIe GPU exceeds its 100%-resident VRAM budget while slower GPUs
+                        // still have spare resident VRAM headroom (e.g. under !exceeds_vram bw_share),
+                        // shift overflow layers to the fastest peer GPU with resident headroom so
+                        // models that fit aggregate VRAM stay 100% resident with zero PCIe streaming.
+                        for (int iter = 0; iter < n_total; ++iter) {
+                            apply_contiguous();
+                            bool rebalanced = false;
+                            for (int id = 0; id < device_count; ++id) {
+                                if (is_slow[(size_t) id] || n_assign[(size_t) id] <= 1) continue;
+                                double fast_full = 0.0;
+                                double fast_exp  = 0.0;
+                                for (int il = i_gpu_start; il < n_last; ++il) {
+                                    if (model.default_layer_device[il] == id) {
+                                        fast_full += full_b[(size_t) il];
+                                        fast_exp  += exp_b[(size_t) il];
+                                    }
+                                }
+                                const bool fast_over_vram = (fast_full > usable_d[(size_t) id] * 0.85);
+                                const bool fast_over_cap  = (expert_vram_cache_bytes > 0 && fast_exp > (double) expert_vram_cache_bytes * 0.98);
+                                if (!fast_over_vram && !fast_over_cap) continue;
+                                for (int dst : bw_desc) {
+                                    if (dst == id) continue;
+                                    double dst_full = 0.0;
+                                    double dst_exp  = 0.0;
+                                    for (int il = i_gpu_start; il < n_last; ++il) {
+                                        if (model.default_layer_device[il] == dst) {
+                                            dst_full += full_b[(size_t) il];
+                                            dst_exp  += exp_b[(size_t) il];
+                                        }
+                                    }
+                                    const double dst_lim = usable_d[(size_t) dst] * (is_slow[(size_t) dst] ? slow_margin[(size_t) dst] : 0.85);
+                                    const bool fits_vram = (dst_full + avg_full <= dst_lim);
+                                    const bool fits_cap  = (expert_vram_cache_bytes == 0 || dst_exp + avg_exp <= (double) expert_vram_cache_bytes * 0.98);
+                                    if (fits_vram && fits_cap) {
+                                        n_assign[(size_t) id]--;
+                                        n_assign[(size_t) dst]++;
+                                        rebalanced = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!rebalanced) break;
+                        }
                         apply_contiguous();
 
                         std::string summary;
@@ -8031,10 +8076,15 @@ static bool llm_load_tensors(
                             if (id > 0) summary += ", ";
                             char buf[128];
                             if (n_assign[(size_t) id] > 0) {
+                                double id_full = 0.0;
+                                for (int il = cur; il < cur + n_assign[(size_t) id] && il < n_last; ++il) {
+                                    id_full += full_b[(size_t) il];
+                                }
+                                const bool id_res = is_slow[(size_t) id] || (id_full <= usable_d[(size_t) id] * 0.85);
                                 std::snprintf(buf, sizeof(buf), "CUDA%d (%.2f GB/s): %d layers [%d..%d]%s",
                                         model.devices[id], bw[(size_t) id], n_assign[(size_t) id],
                                         cur, cur + n_assign[(size_t) id] - 1,
-                                        is_slow[(size_t) id] ? " [100%-res target]" : " [stream]");
+                                        id_res ? " [100%-res target]" : " [stream]");
                                 cur += n_assign[(size_t) id];
                             } else {
                                 std::snprintf(buf, sizeof(buf), "CUDA%d (%.2f GB/s): 0 layers [bypassed]",
@@ -16355,7 +16405,34 @@ static struct llama_context * llama_init_from_model(
                                     const size_t peer_reserve = std::max<size_t>(
                                             (size_t) cparams.expert_vram_reserve_bytes,
                                             512ULL * 1024ULL * 1024ULL) + 256ULL * 1024ULL * 1024ULL;
-                                    for (int donor = 0; donor < n_cuda_dev && !constrained_by_dev.empty(); ++donor) {
+                                    // ESE v2.2.0: PCIe-topology-aware P2P donor & consumer ordering.
+                                    // Prefer fastest-PCIe donors first, feed slowest-PCIe constrained GPUs first,
+                                    // and never pull P2P misses from a slow x1/x4 donor onto a fast x16 GPU
+                                    // whose local L2 pinned RAM H2D bandwidth is much higher.
+                                    std::vector<float> p2p_dev_bw((size_t) n_cuda_dev, 0.0f);
+                                    std::vector<int> donor_order;
+                                    for (int d = 0; d < n_cuda_dev; ++d) {
+                                        p2p_dev_bw[(size_t) d] = ggml_backend_cuda_probe_h2d_gbps(d);
+                                        donor_order.push_back(d);
+                                    }
+                                    std::sort(donor_order.begin(), donor_order.end(), [&](int a, int b) {
+                                        if (p2p_dev_bw[(size_t) a] != p2p_dev_bw[(size_t) b]) {
+                                            return p2p_dev_bw[(size_t) a] > p2p_dev_bw[(size_t) b];
+                                        }
+                                        return a < b;
+                                    });
+                                    std::vector<int32_t> dst_order;
+                                    for (const auto & kv_c : constrained_by_dev) {
+                                        dst_order.push_back(kv_c.first);
+                                    }
+                                    std::sort(dst_order.begin(), dst_order.end(), [&](int32_t a, int32_t b) {
+                                        if (p2p_dev_bw[(size_t) a] != p2p_dev_bw[(size_t) b]) {
+                                            return p2p_dev_bw[(size_t) a] < p2p_dev_bw[(size_t) b];
+                                        }
+                                        return a < b;
+                                    });
+                                    for (int donor : donor_order) {
+                                        if (constrained_by_dev.empty()) break;
                                         if (!dev_fully_resident[(size_t) donor] || dev_backends[(size_t) donor] == nullptr) {
                                             continue;
                                         }
@@ -16365,12 +16442,19 @@ static struct llama_context * llama_init_from_model(
                                             continue;
                                         }
                                         size_t donor_budget = d_free - peer_reserve;
-                                        for (auto & kv_c : constrained_by_dev) {
-                                            const int dst_dev = kv_c.first;
+                                        const float donor_bw = p2p_dev_bw[(size_t) donor];
+                                        for (int32_t dst_dev : dst_order) {
                                             if (dst_dev == donor || !ggml_backend_cuda_gpu_expert_can_peer(dst_dev, donor)) {
                                                 continue;
                                             }
-                                            auto & clayers = kv_c.second;
+                                            const float dst_bw = p2p_dev_bw[(size_t) dst_dev];
+                                            if (donor_bw > 0.0f && dst_bw >= 12.0f && donor_bw < 4.0f && donor_bw < 0.35f * dst_bw) {
+                                                LLAMA_LOG_INFO(
+                                                        "%s: skipping slow-PCIe P2P expert donor CUDA%d (%.2f GB/s) -> fast CUDA%d (%.2f GB/s)\n",
+                                                        __func__, donor, donor_bw, dst_dev, dst_bw);
+                                                continue;
+                                            }
+                                            auto & clayers = constrained_by_dev[dst_dev];
                                             std::vector<uint32_t> peer_slots(clayers.size(), 0u);
                                             size_t planned = 0;
                                             bool grew_p = true;
@@ -16600,16 +16684,34 @@ static struct llama_context * llama_init_from_model(
                     const size_t donor_reserve = std::max<size_t>(
                             (size_t) cparams.expert_vram_reserve_bytes,
                             512ULL * 1024ULL * 1024ULL) + 256ULL * 1024ULL * 1024ULL;
-                    for (int donor = 0; donor < n_cuda_dev && !sp_layers_by_dev.empty(); ++donor) {
+                    std::vector<float> kv_dev_bw((size_t) n_cuda_dev, 0.0f);
+                    std::vector<int> kv_donor_order;
+                    for (int d = 0; d < n_cuda_dev; ++d) {
+                        kv_dev_bw[(size_t) d] = ggml_backend_cuda_probe_h2d_gbps(d);
+                        kv_donor_order.push_back(d);
+                    }
+                    std::sort(kv_donor_order.begin(), kv_donor_order.end(), [&](int a, int b) {
+                        if (kv_dev_bw[(size_t) a] != kv_dev_bw[(size_t) b]) {
+                            return kv_dev_bw[(size_t) a] > kv_dev_bw[(size_t) b];
+                        }
+                        return a < b;
+                    });
+                    for (int donor : kv_donor_order) {
+                        if (sp_layers_by_dev.empty()) break;
                         size_t d_free = 0, d_total = 0;
                         ggml_backend_cuda_get_device_memory(donor, &d_free, &d_total);
                         if (d_free <= donor_reserve + 128ULL * 1024ULL * 1024ULL) {
                             continue;
                         }
                         size_t donor_budget = d_free - donor_reserve;
+                        const float donor_bw = kv_dev_bw[(size_t) donor];
                         for (auto & kv_d : sp_layers_by_dev) {
                             const int dst_dev = kv_d.first;
                             if (dst_dev == donor || !ggml_backend_cuda_gpu_expert_can_peer(dst_dev, donor)) {
+                                continue;
+                            }
+                            const float dst_bw = kv_dev_bw[(size_t) dst_dev];
+                            if (donor_bw > 0.0f && dst_bw >= 12.0f && donor_bw < 4.0f && donor_bw < 0.35f * dst_bw) {
                                 continue;
                             }
                             const auto & llist = kv_d.second;
@@ -16900,6 +17002,20 @@ void llama_free(struct llama_context * ctx) {
     if (ctx && (ctx->gpu_expert_cache.active || ctx->kv_self.stream.active)) {
         llama_ese_telemetry tel = {};
         llama_get_ese_telemetry(ctx, &tel);
+        std::string extra_diet;
+        if (tel.kv_radix_saved_cells > 0) {
+            extra_diet += format(", Radix CoW saved=%" PRIu64 " cells [%.1f MiB]",
+                    tel.kv_radix_saved_cells, tel.kv_radix_saved_bytes / (1024.0 * 1024.0));
+        }
+        if (tel.expert_hybrid_cpu_experts > 0) {
+            extra_diet += format(", Hybrid CPU=%" PRIu64 " exps/%" PRIu64 " routes [%.1f MiB PCIe saved]",
+                    tel.expert_hybrid_cpu_experts, tel.expert_hybrid_cpu_routes,
+                    tel.expert_hybrid_cpu_bytes_saved / (1024.0 * 1024.0));
+        }
+        if (tel.expert_l2_cross_prefetches > 0) {
+            extra_diet += format(", L->L+1 NVMe->L2=%" PRIu64 "/%" PRIu64 " hits",
+                    tel.expert_l2_cross_prefetch_hits, tel.expert_l2_cross_prefetches);
+        }
         LLAMA_LOG_INFO("%s: ESE Memory Diet: Peak Host RSS=%.2f GiB (current=%.2f GiB), Pinned RAM=%.2f GiB, GPU VRAM=%.2f/%.2f GiB%s\n",
                 __func__,
                 tel.peak_rss_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -16907,10 +17023,7 @@ void llama_free(struct llama_context * ctx) {
                 tel.pinned_host_bytes / (1024.0 * 1024.0 * 1024.0),
                 tel.vram_used_bytes / (1024.0 * 1024.0 * 1024.0),
                 tel.vram_total_bytes / (1024.0 * 1024.0 * 1024.0),
-                tel.kv_radix_saved_cells > 0
-                    ? format(", Radix CoW saved=%" PRIu64 " cells [%.1f MiB]",
-                             tel.kv_radix_saved_cells, tel.kv_radix_saved_bytes / (1024.0 * 1024.0)).c_str()
-                    : "");
+                extra_diet.c_str());
     }
     delete ctx;
 }
@@ -20642,9 +20755,16 @@ void llama_get_ese_telemetry(const struct llama_context * ctx, struct llama_ese_
         out->expert_l2_misses         = est.l2_ram_misses;
         out->expert_l3_dio_bytes      = est.direct_io_bytes;
         out->expert_l3_dio_reads      = est.direct_io_reads;
-        out->expert_p2p_hits          = est.p2p_hits;
-        out->expert_p2p_bytes         = est.p2p_bytes;
-        out->pinned_host_bytes       += est.pinned_host_bytes;
+        out->expert_p2p_hits               = est.p2p_hits;
+        out->expert_p2p_bytes              = est.p2p_bytes;
+        out->expert_l2_victim_writes       = est.l2_victim_writes;
+        out->expert_l2_victim_bytes        = est.l2_victim_bytes;
+        out->expert_l2_cross_prefetches    = est.l2_cross_prefetches;
+        out->expert_l2_cross_prefetch_hits = est.l2_cross_prefetch_hits;
+        out->expert_hybrid_cpu_experts     = est.hybrid_cpu_experts;
+        out->expert_hybrid_cpu_routes      = est.hybrid_cpu_routes;
+        out->expert_hybrid_cpu_bytes_saved = est.hybrid_cpu_bytes_saved;
+        out->pinned_host_bytes            += est.pinned_host_bytes;
     }
 
     if (ctx->kv_self.stream.gpu_sparse) {

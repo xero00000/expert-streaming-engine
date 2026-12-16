@@ -1190,6 +1190,12 @@ ggml_cgraph * llm_build_context::build_gemma4() {
             ggml_tensor * logits  = nullptr;
 
             if (overlap_gemma4_moe) {
+                // Compute MoE pre-norm BEFORE router/overlap_tensor so cur_moe (x_in) is 100% live
+                // when route_ready_node forks R2 hybrid GPU+CPU concurrently with Dense FFN (cur_mlp)!
+                cur_moe = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_pre_norm_2, nullptr, LLM_NORM_RMS, cb, il);
+                cb(cur_moe, "ffn_norm_2", il);
+                ggml_build_forward_expand(gf, cur_moe);
+
                 auto tmp = ggml_fused_rms_norm(ctx0, attn_out, model.layers[il].ffn_gate_inp_s, hparams.f_norm_rms_eps);
                 cb(tmp, "tmp", il);
                 logits = llm_build_lora_mm(lctx, ctx0, model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_tokens]
@@ -1203,9 +1209,6 @@ ggml_cgraph * llm_build_context::build_gemma4() {
                         model.layers[il].ffn_down, nullptr, nullptr,
                         nullptr,
                         LLM_FFN_GELU, LLM_FFN_PAR, cb, il, nullptr);
-
-                cur_moe = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_pre_norm_2, nullptr, LLM_NORM_RMS, cb, il);
-                cb(cur_moe, "ffn_norm_2", il);
             } else {
                 cur_mlp = llm_build_norm(ctx0, attn_out, hparams, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, cb, il);
                 cb(cur_mlp, "ffn_norm_1", il);

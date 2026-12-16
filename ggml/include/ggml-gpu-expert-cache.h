@@ -100,6 +100,13 @@ struct ggml_gpu_expert_stats {
     uint32_t l2_ram_slots_total;
     uint32_t n_layers;
     uint32_t policy;
+    uint64_t l2_victim_writes;
+    uint64_t l2_victim_bytes;
+    uint64_t l2_cross_prefetches;
+    uint64_t l2_cross_prefetch_hits;
+    uint64_t hybrid_cpu_experts;
+    uint64_t hybrid_cpu_routes;
+    uint64_t hybrid_cpu_bytes_saved;
 };
 
 // Optional Cross-GPU P2P overflow pool binding for a cached MoE layer.
