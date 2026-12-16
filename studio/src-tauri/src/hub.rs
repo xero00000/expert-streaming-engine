@@ -2,14 +2,16 @@ use fs2::available_space;
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "android"))]
 use serde_json::Value;
+#[cfg(not(target_os = "android"))]
+use std::process::Command;
 use std::{
     collections::BTreeMap,
     env,
     fs::{self, OpenOptions},
     io::Write,
     path::{Component, Path, PathBuf},
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -227,6 +229,33 @@ fn quality_rank(quant: &str) -> u16 {
     }
 }
 
+#[cfg(target_os = "android")]
+fn hardware(_ese_binary: &Path) -> Result<HardwareSummary, String> {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let parse_kb = |key: &str| -> u64 {
+        meminfo
+            .lines()
+            .find(|line| line.starts_with(key))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|val| val.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1024)
+    };
+    let ram_total = parse_kb("MemTotal:");
+    let ram_available = parse_kb("MemAvailable:");
+    let usable_ram = ram_available.saturating_sub(2 * GIB);
+    Ok(HardwareSummary {
+        gpu_names: vec!["Android SoC (CPU / Adreno Vulkan / Hexagon NPU)".into()],
+        vram_total_bytes: 0,
+        vram_free_bytes: 0,
+        ram_total_bytes: ram_total,
+        ram_available_bytes: ram_available,
+        resident_budget_bytes: usable_ram,
+        hybrid_budget_bytes: usable_ram,
+    })
+}
+
+#[cfg(not(target_os = "android"))]
 fn hardware(ese_binary: &Path) -> Result<HardwareSummary, String> {
     let output = Command::new(ese_binary)
         .args(["doctor", "--json"])

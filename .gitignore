@@ -58,6 +58,11 @@ lcov-report/
 /out/
 /tmp/
 /autogen-*.md
+/studio/src-tauri/gen/android/.gradle/
+/studio/src-tauri/gen/android/local.properties
+/studio/src-tauri/gen/android/build/
+/studio/src-tauri/gen/android/app/build/
+/studio/src-tauri/gen/android/app/src/main/jniLibs/
 /common/build-info.cpp
 /studio/runtime/
 
@@ -175,6 +180,7 @@ a.out.*
 
 # ESE Studio / benchmark collector
 node_modules/
+studio/src-tauri/gen/
 .wrangler/
 .dev.vars
 wrangler.toml

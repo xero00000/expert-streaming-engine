@@ -77,6 +77,7 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 #define VK_VENDOR_ID_APPLE 0x106b
 #define VK_VENDOR_ID_INTEL 0x8086
 #define VK_VENDOR_ID_NVIDIA 0x10de
+#define VK_VENDOR_ID_QUALCOMM 0x5143
 
 #define VK_DEVICE_DESCRIPTOR_POOL_SIZE 256
 
@@ -231,6 +232,7 @@ enum vk_device_architecture {
     AMD_RDNA2,
     AMD_RDNA3,
     INTEL_XE2,
+    QUALCOMM_ADRENO,
 };
 
 // HSK x HSV
@@ -324,6 +326,8 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
             // https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-0/intel-xe-gpu-architecture.html
             return vk_device_architecture::INTEL_XE2;
         }
+    } else if (props.vendorID == VK_VENDOR_ID_QUALCOMM) {
+        return vk_device_architecture::QUALCOMM_ADRENO;
     }
     return vk_device_architecture::OTHER;
 }
@@ -1047,8 +1051,8 @@ struct ggml_backend_vk_context {
 
     size_t semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
-    size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k;
-    vk_buffer prealloc_x, prealloc_y, prealloc_split_k;
+    size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_up_gate;
+    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_up_gate;
     vk::Fence fence, almost_ready_fence;
     bool almost_ready_fence_pending {};
 
@@ -2663,8 +2667,15 @@ static void ggml_vk_load_shaders(vk_device& device) {
             rm_stdq = 2;
             rm_kq = 4;
         }
-    } else if (device->vendor_id == VK_VENDOR_ID_INTEL)
+    } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
+    } else if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        // Adreno 830 has 64-wide waves and 32 KiB shared memory:
+        // rm_stdq = 2 lifts Q8_0/Q4_0 GEMV occupancy, while rm_kq = 2 avoids
+        // exceeding Adreno's shader shared-memory/register budget on Q4_K/Q6_K.
+        rm_stdq = 2;
+        rm_kq = 2;
+    }
     uint32_t rm_iq = 2 * rm_kq;
 
     for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
@@ -3210,6 +3221,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device->shader_core_count = sm_props.shaderSMCount;
         } else if (amd_shader_core_properties2) {
             device->shader_core_count = amd_shader_core_properties2_props.activeComputeUnitCount;
+        } else if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+            // Adreno 830 (Snapdragon 8 Elite): 3 slices x 4 SPs = 12 shader cores
+            device->shader_core_count = 12;
         } else {
             device->shader_core_count = 0;
         }
@@ -4025,6 +4039,7 @@ static void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->prealloc_size_x = 0;
     ctx->prealloc_size_y = 0;
     ctx->prealloc_size_split_k = 0;
+    ctx->prealloc_size_up_gate = 0;
 
     ctx->fence = ctx->device->device.createFence({});
     ctx->almost_ready_fence = ctx->device->device.createFence({});
@@ -4372,6 +4387,12 @@ static vk_buffer ggml_vk_create_buffer_temp(ggml_backend_vk_context * ctx, size_
 
 static void * ggml_vk_host_malloc(vk_device& device, size_t size) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
+    // Qualcomm Adreno KGSL-mapped Vulkan_Host buffers suffer ~6.7x slower CPU
+    // memory access latency on Oryon/Kryo cores (measured 2.96 vs 19.74 tok/s on
+    // S25 Ultra). Return nullptr so CPU compute buffers stay on normal cached RAM.
+    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        return nullptr;
+    }
     vk_buffer buf = ggml_vk_create_buffer(device, size,
         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -5230,7 +5251,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && !y_non_contig;
 
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0;
+    // On Adreno 830 (64-wide waves, 32 KiB shmem), the int-dot MMQ prefill shader spills registers
+    // (~22 tok/s), whereas FP16 dequant + mul_mm hits Adreno's 2x-rate FP16 pipelines (3.3x+ faster).
+    const bool allow_mmq = ctx->device->integer_dot_product && ctx->device->architecture != QUALCOMM_ADRENO;
+    bool quantize_y = allow_mmq && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0;
 
     // Check for mmq first
     vk_matmul_pipeline mmp = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0]) : nullptr;
@@ -5329,8 +5353,15 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         return;
     }
 
-    vk_buffer d_D = dst_buf_ctx->dev_buffer;
-    const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    vk_buffer d_D = nullptr;
+    size_t d_buf_offset = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, dst->data, d_D, d_buf_offset);
+    }
+    if (d_D == nullptr) {
+        d_D = dst_buf_ctx->dev_buffer;
+        d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    }
     GGML_ASSERT(d_D != nullptr);
     GGML_ASSERT(d_D->size >= d_buf_offset + d_sz * ne02 * ne03);
     vk_buffer d_X;
@@ -5515,8 +5546,15 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         return;
     }
 
-    vk_buffer d_D = dst_buf_ctx->dev_buffer;
-    const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    vk_buffer d_D = nullptr;
+    size_t d_buf_offset = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, dst->data, d_D, d_buf_offset);
+    }
+    if (d_D == nullptr) {
+        d_D = dst_buf_ctx->dev_buffer;
+        d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    }
     GGML_ASSERT(d_D != nullptr);
     vk_buffer d_X;
     uint64_t x_buf_offset = 0;
@@ -5648,8 +5686,15 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
         return;
     }
 
-    vk_buffer d_D = dst_buf_ctx->dev_buffer;
-    const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    vk_buffer d_D = nullptr;
+    size_t d_buf_offset = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, dst->data, d_D, d_buf_offset);
+    }
+    if (d_D == nullptr) {
+        d_D = dst_buf_ctx->dev_buffer;
+        d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    }
     GGML_ASSERT(d_D != nullptr);
     vk_buffer d_Qx = src0_buf_ctx->dev_buffer;
     const uint64_t qx_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
@@ -5737,8 +5782,15 @@ static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_con
         return;
     }
 
-    vk_buffer d_D = dst_buf_ctx->dev_buffer;
-    const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    vk_buffer d_D = nullptr;
+    size_t d_buf_offset = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, dst->data, d_D, d_buf_offset);
+    }
+    if (d_D == nullptr) {
+        d_D = dst_buf_ctx->dev_buffer;
+        d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    }
     GGML_ASSERT(d_D != nullptr);
     vk_buffer d_Qx = src0_buf_ctx->dev_buffer;
     const uint64_t qx_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
@@ -6123,8 +6175,15 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         return;
     }
 
-    vk_buffer d_D = dst_buf_ctx->dev_buffer;
-    const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    vk_buffer d_D = nullptr;
+    size_t d_buf_offset = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, dst->data, d_D, d_buf_offset);
+    }
+    if (d_D == nullptr) {
+        d_D = dst_buf_ctx->dev_buffer;
+        d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    }
     GGML_ASSERT(d_D != nullptr);
     vk_buffer d_X;
     uint64_t x_buf_offset = 0;
@@ -7140,15 +7199,22 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     uint64_t z_sz = use_src2 ? ggml_type_size(src2->type) * ne2 : 0;
     uint64_t d_sz = ggml_type_size(dst->type) * ned;
 
-    vk_buffer d_D = dst_buf_ctx->dev_buffer;
+    vk_buffer d_D = nullptr;
+    size_t d_buf_offset = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, dst->data, d_D, d_buf_offset);
+    }
+    if (d_D == nullptr) {
+        d_D = dst_buf_ctx->dev_buffer;
+        d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    }
+
+    GGML_ASSERT(d_D != nullptr);
 
     // Workaround for tiny tensor inputs on ROPE
     if (op == GGML_OP_ROPE && use_src1 && y_sz > d_D->size) {
         y_sz = VK_WHOLE_SIZE;
     }
-
-    GGML_ASSERT(d_D != nullptr);
-    uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
     if(!src0_uma) {
         d_X = src0_buf_ctx->dev_buffer;
         x_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
@@ -7934,6 +8000,41 @@ static void ggml_vk_fused_mul_unary(ggml_backend_vk_context * ctx, vk_context& s
     GGML_ASSERT(ggml_are_same_shape(src0, src1));
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, src1, nullptr, dst, GGML_OP_FUSED_MUL_UNARY, { (uint32_t)ggml_nelements(src0), 0, 0.0f, 0.0f }, dryrun);
+}
+
+static void ggml_vk_fused_up_gate(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * b, const ggml_tensor * ids, ggml_tensor * dst, bool is_moe, bool dryrun = false) {
+    const size_t gate_bytes = ggml_nbytes(dst);
+    if (dryrun) {
+        if (ctx->prealloc_size_up_gate < gate_bytes) {
+            ctx->prealloc_size_up_gate = gate_bytes;
+        }
+    }
+
+    ggml_tensor tmp_gate = *dst;
+    tmp_gate.view_src  = nullptr;
+    tmp_gate.view_offs = 0;
+    tmp_gate.data      = vk_ptr_base;
+
+    std::string tmp_name = "prealloc_up_gate";
+    vk_buffer tmp_vk_buf = ctx->prealloc_up_gate;
+    ggml_backend_vk_buffer_context tmp_buf_ctx(ctx->device, std::move(tmp_vk_buf), tmp_name);
+    ggml_backend_buffer tmp_buf = {};
+    tmp_buf.buft    = &ctx->device->buffer_type;
+    tmp_buf.context = &tmp_buf_ctx;
+    tmp_buf.size    = gate_bytes;
+    tmp_gate.buffer = &tmp_buf;
+
+    if (is_moe) {
+        ggml_vk_mul_mat_id(ctx, subctx, up,   b, ids, dst,       dryrun);
+        ggml_vk_mul_mat_id(ctx, subctx, gate, b, ids, &tmp_gate, dryrun);
+    } else {
+        ggml_vk_mul_mat(ctx, subctx, up,   b, dst,       dryrun);
+        ggml_vk_mul_mat(ctx, subctx, gate, b, &tmp_gate, dryrun);
+    }
+    if (!dryrun) {
+        ggml_vk_sync_buffers(subctx);
+    }
+    ggml_vk_fused_mul_unary(ctx, subctx, &tmp_gate, dst, dst, dryrun);
 }
 
 static void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
@@ -9160,6 +9261,13 @@ static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx) {
         }
         ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_split_k);
     }
+    if (ctx->prealloc_size_up_gate > 0 && (ctx->prealloc_up_gate == nullptr || ctx->prealloc_up_gate->size < ctx->prealloc_size_up_gate)) {
+        VK_LOG_MEMORY("ggml_vk_preallocate_buffers(up_gate_size: " << ctx->prealloc_size_up_gate << ")");
+        if (ctx->prealloc_up_gate != nullptr) {
+            ggml_vk_destroy_buffer(ctx->prealloc_up_gate);
+        }
+        ctx->prealloc_up_gate = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_up_gate);
+    }
 }
 
 static bool ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool use_fence, bool almost_ready);
@@ -9251,6 +9359,8 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
     case GGML_OP_ROPE_BACK:
     case GGML_OP_MUL_MAT:
     case GGML_OP_MUL_MAT_ID:
+    case GGML_OP_FUSED_UP_GATE:
+    case GGML_OP_MOE_FUSED_UP_GATE:
     case GGML_OP_ARGSORT:
     case GGML_OP_SUM:
     case GGML_OP_SUM_ROWS:
@@ -9562,6 +9672,14 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         ggml_vk_mul_mat_id(ctx, compute_ctx, src0, src1, src2, node, dryrun);
 
         break;
+    case GGML_OP_FUSED_UP_GATE:
+        ggml_vk_fused_up_gate(ctx, compute_ctx, src0, src1, src2, nullptr, node, false, dryrun);
+
+        break;
+    case GGML_OP_MOE_FUSED_UP_GATE:
+        ggml_vk_fused_up_gate(ctx, compute_ctx, src0, src1, src2, src3, node, true, dryrun);
+
+        break;
 
     case GGML_OP_FLASH_ATTN_EXT:
         ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node, dryrun);
@@ -9718,6 +9836,8 @@ static bool ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph *
     //    break;
     case GGML_OP_MUL_MAT:
     case GGML_OP_MUL_MAT_ID:
+    case GGML_OP_FUSED_UP_GATE:
+    case GGML_OP_MOE_FUSED_UP_GATE:
     case GGML_OP_FLASH_ATTN_EXT:
         buf = tensor->buffer;
 
@@ -9820,6 +9940,7 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_x);
     ggml_vk_destroy_buffer(ctx->prealloc_y);
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+    ggml_vk_destroy_buffer(ctx->prealloc_up_gate);
 
     for (auto& buffer : ctx->buffer_pool) {
         ggml_vk_destroy_buffer(buffer);
@@ -9828,6 +9949,7 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->prealloc_size_x = 0;
     ctx->prealloc_size_y = 0;
     ctx->prealloc_size_split_k = 0;
+    ctx->prealloc_size_up_gate = 0;
 
     for (auto& event : ctx->gc.events) {
         ctx->device->device.destroyEvent(event);
@@ -10038,7 +10160,11 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
         ptr = ggml_vk_host_malloc(vk_instance.devices[0], size);
     } catch (vk::SystemError& e) {
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory (%s)\n", e.what());
-        // fallback to cpu buffer
+        ptr = nullptr;
+    }
+    if (ptr == nullptr) {
+        // fallback to L1/L2/L3-cached CPU buffer (critical on Qualcomm Adreno where
+        // HOST_COHERENT Vulkan allocations without HOST_CACHED are uncached MT_NORMAL_NC).
         return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
     }
 
@@ -10080,6 +10206,9 @@ ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
 
     // Make sure device 0 is initialized
     ggml_vk_instance_init();
+    if (vk_instance.device_indices.empty()) {
+        return nullptr;
+    }
     ggml_vk_get_device(0);
 
     return &ggml_backend_vk_buffer_type_host;
@@ -10263,6 +10392,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ggml_vk_build_graph(ctx, cgraph, i, nullptr, 0, true, false, false, false);
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT || cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
             total_mat_mul_bytes += ggml_nbytes(cgraph->nodes[i]->src[0]);
+        } else if (cgraph->nodes[i]->op == GGML_OP_FUSED_UP_GATE || cgraph->nodes[i]->op == GGML_OP_MOE_FUSED_UP_GATE) {
+            total_mat_mul_bytes += ggml_nbytes(cgraph->nodes[i]->src[0]) + ggml_nbytes(cgraph->nodes[i]->src[1]);
         }
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
@@ -10313,11 +10444,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // Estimate the amount of matmul work by looking at the weight matrix size, and submit every 100MB
     // (and scaled down based on model size, so smaller models submit earlier).
     // Also submit at least every 100 nodes, in case there are workloads without as much matmul.
-    int nodes_per_submit = 100;
+    // On Android Adreno (KGSL), a single vkQueueSubmit running > ~2s trips the GPU watchdog
+    // (VK_ERROR_DEVICE_LOST). Use larger submit batches ONLY for small-batch decode graphs
+    // (where total runtime is <100ms), and keep conservative chunks during large-batch prefill.
+    int nodes_per_submit = (ctx->device->architecture == QUALCOMM_ADRENO) ? 40 : 100;
     int submitted_nodes = 0;
     int submit_count = 0;
     uint64_t mul_mat_bytes = 0;
-    uint64_t mul_mat_bytes_per_submit = std::min(uint64_t(100*1000*1000), total_mat_mul_bytes / 40u);
+    uint64_t mul_mat_bytes_per_submit = std::min(
+        uint64_t(ctx->device->architecture == QUALCOMM_ADRENO ? 64*1000*1000 : 100*1000*1000),
+        total_mat_mul_bytes / 40u);
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
@@ -10325,6 +10461,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT || cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
             mul_mat_bytes += ggml_nbytes(cgraph->nodes[i]->src[0]);
+        } else if (cgraph->nodes[i]->op == GGML_OP_FUSED_UP_GATE || cgraph->nodes[i]->op == GGML_OP_MOE_FUSED_UP_GATE) {
+            mul_mat_bytes += ggml_nbytes(cgraph->nodes[i]->src[0]) + ggml_nbytes(cgraph->nodes[i]->src[1]);
         }
 
         if (!ctx->device->disable_fusion && ggml_vk_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
@@ -10455,6 +10593,33 @@ static bool ggml_backend_vk_supports_op(ggml_backend_t backend, const ggml_tenso
         //            return false;
         //    }
         //    break;
+        case GGML_OP_FUSED_UP_GATE:
+        case GGML_OP_MOE_FUSED_UP_GATE:
+            {
+                const ggml_unary_op uop = (ggml_unary_op) op->op_params[0];
+                if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_GELU && uop != GGML_UNARY_OP_RELU) {
+                    return false;
+                }
+                float limit = 0.0f;
+                memcpy(&limit, (const float *) op->op_params + 1, sizeof(float));
+                if (limit > 0.0f) {
+                    return false;
+                }
+                if (op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                // Check both up (src[0]) and gate (src[1]) against MUL_MAT / MUL_MAT_ID support
+                ggml_tensor fake_mm = *op;
+                fake_mm.op = (op->op == GGML_OP_MOE_FUSED_UP_GATE) ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT;
+                fake_mm.src[0] = op->src[0];
+                fake_mm.src[1] = op->src[2];
+                fake_mm.src[2] = (op->op == GGML_OP_MOE_FUSED_UP_GATE) ? op->src[3] : nullptr;
+                if (!ggml_backend_vk_supports_op(backend, &fake_mm)) {
+                    return false;
+                }
+                fake_mm.src[0] = op->src[1];
+                return ggml_backend_vk_supports_op(backend, &fake_mm);
+            } break;
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
@@ -10485,6 +10650,16 @@ static bool ggml_backend_vk_supports_op(ggml_backend_t backend, const ggml_tenso
                     case GGML_TYPE_Q4_K:
                     case GGML_TYPE_Q5_K:
                     case GGML_TYPE_Q6_K:
+                        // Adreno's QGP Vulkan compiler rejects mul_mat_vec_q*_k pipelines with
+                        // VK_ERROR_UNKNOWN, while batched prefill (ne[1] > mul_mat_vec_max_cols)
+                        // uses the clean dequant_q*_k + mul_mm path. Fall back K-quant GEMV
+                        // decode to Oryon CPU while keeping batched prefill & Q8_0/F16 on Adreno.
+                        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM &&
+                            op->op == GGML_OP_MUL_MAT &&
+                            op->ne[1] <= mul_mat_vec_max_cols) {
+                            return false;
+                        }
+                        break;
                     case GGML_TYPE_IQ1_S:
                     case GGML_TYPE_IQ1_M:
                     case GGML_TYPE_IQ2_XXS:
@@ -10725,10 +10900,11 @@ static bool ggml_backend_vk_supports_op(ggml_backend_t backend, const ggml_tenso
         case GGML_OP_CLAMP:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_UPSCALE:
-        case GGML_OP_ACC:
         case GGML_OP_CONCAT:
-        case GGML_OP_SCALE:
         case GGML_OP_PAD:
+            return true;
+        case GGML_OP_ACC:
+        case GGML_OP_SCALE:
         //case GGML_OP_ROLL:
         case GGML_OP_DIAG_MASK_INF:
         case GGML_OP_SOFT_MAX:
@@ -10738,7 +10914,6 @@ static bool ggml_backend_vk_supports_op(ggml_backend_t backend, const ggml_tenso
         case GGML_OP_SUM_ROWS:
         case GGML_OP_ARGMAX:
         //case GGML_OP_COUNT_EQUAL:
-        case GGML_OP_IM2COL:
         case GGML_OP_TIMESTEP_EMBEDDING:
         //case GGML_OP_CONV_2D_DW:
         case GGML_OP_POOL_2D:
@@ -10746,6 +10921,8 @@ static bool ggml_backend_vk_supports_op(ggml_backend_t backend, const ggml_tenso
         //case GGML_OP_RWKV_WKV7:
         case GGML_OP_LEAKY_RELU:
         //case GGML_OP_OPT_STEP_ADAMW:
+            return ggml_vk_dim01_contiguous(op->src[0]);
+        case GGML_OP_IM2COL:
             return true;
         case GGML_OP_CONV_TRANSPOSE_1D:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
@@ -10806,6 +10983,11 @@ static ggml_guid_t ggml_backend_vk_guid() {
 
 ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     VK_LOG_DEBUG("ggml_backend_vk_init(" << dev_num << ")");
+
+    ggml_vk_instance_init();
+    if (dev_num >= vk_instance.device_indices.size()) {
+        return nullptr;
+    }
 
     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
     ggml_vk_init(ctx, dev_num);

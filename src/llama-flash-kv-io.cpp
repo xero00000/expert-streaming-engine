@@ -482,6 +482,27 @@ struct io_link::impl {
 
     bool try_init_io_uring() {
 #if defined(__linux__)
+#if defined(__ANDROID__)
+        // Android app Zygote seccomp-bpf kills the process with SIGSYS on io_uring_setup
+        // (arm64 syscall 425) instead of returning EPERM/ENOSYS. Check /proc/self/status
+        // before invoking the syscall so Android apps fall back cleanly to parallel pread.
+        {
+            if (FILE * f = std::fopen("/proc/self/status", "r")) {
+                char line[128];
+                bool seccomp_bpf = false;
+                while (std::fgets(line, sizeof(line), f)) {
+                    if (std::strncmp(line, "Seccomp:", 8) == 0) {
+                        seccomp_bpf = (std::atoi(line + 8) == 2);
+                        break;
+                    }
+                }
+                std::fclose(f);
+                if (seccomp_bpf) {
+                    return false;
+                }
+            }
+        }
+#endif
         const uint32_t desired_entries = std::max<uint32_t>(128u, next_pow2_u32(cfg.queue_depth * 4u));
         io_uring_params params = {};
         coop_taskrun  = false;

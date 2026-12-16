@@ -502,6 +502,9 @@ extern "C" GGML_CALL ggml_backend_buffer_type_t ggml_backend_metal_buffer_type(v
 #ifdef GGML_USE_VULKAN
 extern "C" GGML_CALL int ggml_backend_vk_reg_devices(void);
 #endif
+#ifdef GGML_USE_QNN
+extern "C" GGML_CALL int ggml_backend_qnn_reg_devices(void);
+#endif
 #ifdef GGML_USE_CANN
 extern "C" GGML_CALL int ggml_backend_cann_reg_devices(void);
 #endif
@@ -535,6 +538,10 @@ GGML_CALL static void ggml_backend_registry_init(void) {
 
 #ifdef GGML_USE_VULKAN
     ggml_backend_vk_reg_devices();
+#endif
+
+#ifdef GGML_USE_QNN
+    ggml_backend_qnn_reg_devices();
 #endif
 
 #ifdef GGML_USE_CANN
@@ -872,6 +879,7 @@ struct ggml_backend_cpu_context {
     bool moe_expert_prefetch;
     ggml_expert_acquire_callback expert_lease_acquire;
     ggml_expert_release_callback expert_lease_release;
+    ggml_expert_prefetch_callback expert_lease_prefetch;
     void * expert_lease_user_data;
     bool expert_lease_required;
 
@@ -925,6 +933,7 @@ GGML_CALL static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(gg
     cpu_plan->cplan.moe_expert_prefetch = cpu_ctx->moe_expert_prefetch;
     cpu_plan->cplan.expert_lease_acquire = cpu_ctx->expert_lease_acquire;
     cpu_plan->cplan.expert_lease_release = cpu_ctx->expert_lease_release;
+    cpu_plan->cplan.expert_lease_prefetch = cpu_ctx->expert_lease_prefetch;
     cpu_plan->cplan.expert_lease_user_data = cpu_ctx->expert_lease_user_data;
     cpu_plan->cplan.expert_lease_required = cpu_ctx->expert_lease_required;
     cpu_plan->cplan.cpu_affinity        = cpu_ctx->cpu_affinity;
@@ -971,6 +980,7 @@ GGML_CALL static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t 
     cplan.moe_expert_prefetch = cpu_ctx->moe_expert_prefetch;
     cplan.expert_lease_acquire = cpu_ctx->expert_lease_acquire;
     cplan.expert_lease_release = cpu_ctx->expert_lease_release;
+    cplan.expert_lease_prefetch = cpu_ctx->expert_lease_prefetch;
     cplan.expert_lease_user_data = cpu_ctx->expert_lease_user_data;
     cplan.expert_lease_required = cpu_ctx->expert_lease_required;
     cplan.cpu_affinity        = cpu_ctx->cpu_affinity;
@@ -1071,6 +1081,7 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->moe_expert_prefetch = false;
     ctx->expert_lease_acquire = nullptr;
     ctx->expert_lease_release = nullptr;
+    ctx->expert_lease_prefetch = nullptr;
     ctx->expert_lease_user_data = nullptr;
     ctx->expert_lease_required = false;
     ctx->n_cpu_affinity      = 0;
@@ -1120,6 +1131,14 @@ void ggml_backend_cpu_set_expert_lease_callbacks(
     ctx->expert_lease_release = release;
     ctx->expert_lease_user_data = user_data;
     ctx->expert_lease_required = required;
+}
+
+void ggml_backend_cpu_set_expert_prefetch_callback(
+        ggml_backend_t backend_cpu,
+        ggml_expert_prefetch_callback prefetch) {
+    GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
+    auto * ctx = (struct ggml_backend_cpu_context *) backend_cpu->context;
+    ctx->expert_lease_prefetch = prefetch;
 }
 
 void ggml_backend_cpu_set_cpu_affinity(ggml_backend_t backend_cpu, const int32_t * cpus, int n_cpus) {

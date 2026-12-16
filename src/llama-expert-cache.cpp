@@ -1,13 +1,16 @@
 #include "llama-expert-cache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <sstream>
 #include <set>
 #include <iterator>
+#include <thread>
 #include <utility>
 
 #if defined(_WIN32)
@@ -167,6 +170,107 @@ struct file_source::impl {
     unsigned * cq_mask = nullptr;
     io_uring_cqe * cqes = nullptr;
     mutable std::mutex ring_mutex;
+#if defined(__ANDROID__)
+    // Persistent 4-thread parallel pread pool for UFS 4.0 QD=4 saturation (rootless-safe).
+    struct pread_pool {
+        std::vector<std::thread> workers;
+        std::mutex mtx;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        const source::read_request * cur_reqs = nullptr;
+        size_t cur_total = 0;
+        std::atomic<size_t> next_idx{0};
+        size_t active_workers = 0;
+        uint64_t generation = 0;
+        bool stop = false;
+        int fd = -1;
+        bool dontneed = false;
+        std::exception_ptr first_err;
+
+        void start(int file_fd, bool drop_cache, size_t n_threads = 4) {
+            fd = file_fd;
+            dontneed = drop_cache;
+            workers.reserve(n_threads);
+            for (size_t t = 0; t < n_threads; ++t) {
+                workers.emplace_back([this]() {
+                    uint64_t my_gen = 0;
+                    for (;;) {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_work.wait(lk, [&]() { return stop || generation != my_gen; });
+                        if (stop) return;
+                        my_gen = generation;
+                        const source::read_request * reqs = cur_reqs;
+                        const size_t total = cur_total;
+                        lk.unlock();
+
+                        std::exception_ptr err;
+                        for (;;) {
+                            const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= total) break;
+                            const auto & req = reqs[i];
+                            if (req.length == 0) continue;
+                            size_t done = 0;
+                            while (done < req.length) {
+                                const size_t chunk = std::min(req.length - done, size_t(SSIZE_MAX));
+                                const ssize_t r = ::pread(fd, static_cast<uint8_t *>(req.destination) + done,
+                                        chunk, off_t(req.offset + done));
+                                if (r < 0 && errno == EINTR) continue;
+                                if (r <= 0) {
+                                    err = std::make_exception_ptr(std::runtime_error(
+                                        "parallel pread failed for expert source: " + std::string(std::strerror(errno))));
+                                    break;
+                                }
+                                done += size_t(r);
+                            }
+                            if (err) break;
+                            if (dontneed && req.length >= 4096) {
+                                ::posix_fadvise(fd, off_t(req.offset), off_t(req.length), POSIX_FADV_DONTNEED);
+                            }
+                        }
+
+                        lk.lock();
+                        if (err && !first_err) first_err = err;
+                        if (--active_workers == 0) {
+                            cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+
+        void run(const source::read_request * reqs, size_t total) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cur_reqs = reqs;
+            cur_total = total;
+            next_idx.store(0, std::memory_order_relaxed);
+            first_err = nullptr;
+            active_workers = workers.size();
+            ++generation;
+            lk.unlock();
+            cv_work.notify_all();
+
+            lk.lock();
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+            std::exception_ptr err = first_err;
+            lk.unlock();
+            if (err) std::rethrow_exception(err);
+        }
+
+        ~pread_pool() {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stop = true;
+            }
+            cv_work.notify_all();
+            for (auto & w : workers) {
+                if (w.joinable()) w.join();
+            }
+        }
+    };
+    mutable std::unique_ptr<pread_pool> android_pool;
+    mutable std::mutex android_pool_mutex;
+    bool android_dontneed = false;
+#endif
 #endif
 
     impl(uint32_t id, source_identity identity, std::string path, read_backend backend) :
@@ -198,6 +302,12 @@ struct file_source::impl {
             if (std::strcmp(advice, "random") == 0 && ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) != 0)
                 throw std::runtime_error("cannot set random-access advice for expert source");
         }
+#if defined(__ANDROID__)
+        else {
+            // Avoid 128 KiB kernel readahead amplification on 394 KiB random MoE expert reads over UFS 4.0.
+            (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+        }
+#endif
 
         if (source_backend == read_backend::mmap) {
             if (source_size > std::numeric_limits<size_t>::max()) {
@@ -208,6 +318,29 @@ struct file_source::impl {
             if (result == MAP_FAILED) throw std::runtime_error("cannot mmap expert source: " + std::string(std::strerror(errno)));
             mapping = static_cast<const uint8_t *>(result);
         } else if (source_backend == read_backend::io_uring) {
+#if defined(__ANDROID__)
+            // Android app Zygote seccomp-bpf sends SIGSYS on io_uring_setup (arm64 syscall 425).
+            // Detect Seccomp: 2 via /proc/self/status and fall back cleanly to the 8-thread pread pool.
+            {
+                if (FILE * f = std::fopen("/proc/self/status", "r")) {
+                    char line[128];
+                    bool seccomp_bpf = false;
+                    while (std::fgets(line, sizeof(line), f)) {
+                        if (std::strncmp(line, "Seccomp:", 8) == 0) {
+                            seccomp_bpf = (std::atoi(line + 8) == 2);
+                            break;
+                        }
+                    }
+                    std::fclose(f);
+                    if (seccomp_bpf) {
+                        source_backend = read_backend::pread;
+                        const char * dn = std::getenv("ESE_ANDROID_DONTNEED");
+                        android_dontneed = (dn != nullptr && std::strcmp(dn, "1") == 0);
+                        return;
+                    }
+                }
+            }
+#endif
             io_uring_params params = {};
             const char * sqpoll_env = std::getenv("ESE_EXPERT_IO_URING_SQPOLL");
             const bool want_sqpoll = sqpoll_env != nullptr && std::strcmp(sqpoll_env, "1") == 0;
@@ -231,7 +364,18 @@ struct file_source::impl {
                 params = {};
                 ring_fd = int(::syscall(__NR_io_uring_setup, 128u, &params));
             }
+#if defined(__ANDROID__)
+            if (ring_fd < 0) {
+                // Rootless Android seccomp sandboxes often block io_uring_setup (EPERM/ENOSYS).
+                // Seamlessly fall back to our 4-thread parallel pread pool for UFS 4.0 QD=4.
+                source_backend = read_backend::pread;
+                const char * dn = std::getenv("ESE_ANDROID_DONTNEED");
+                android_dontneed = (dn != nullptr && std::strcmp(dn, "1") == 0);
+                return;
+            }
+#else
             if (ring_fd < 0) throw std::runtime_error("io_uring is unavailable for expert source: " + std::string(std::strerror(errno)));
+#endif
 
             sq_ring_size = params.sq_off.array + params.sq_entries*sizeof(unsigned);
             cq_ring_size = params.cq_off.cqes + params.cq_entries*sizeof(io_uring_cqe);
@@ -276,6 +420,14 @@ struct file_source::impl {
         } else if (source_backend != read_backend::pread) {
             throw std::invalid_argument("unknown expert file read backend");
         }
+#if defined(__ANDROID__)
+        {
+            const char * dn = std::getenv("ESE_ANDROID_DONTNEED");
+            if (source_backend == read_backend::pread && dn != nullptr && std::strcmp(dn, "1") == 0) {
+                android_dontneed = true;
+            }
+        }
+#endif
 #else
         (void) source_backend;
         throw std::runtime_error("expert file sources currently require Linux");
@@ -418,6 +570,26 @@ struct file_source::impl {
                 source_backend == read_backend::mmap &&
                 fd >= 0 &&
                 source_size > (64ULL << 20);
+#if defined(__ANDROID__)
+            if ((source_backend == read_backend::pread || use_pread) && fd >= 0 && total >= 4) {
+                size_t total_bytes = 0;
+                for (size_t i = 0; i < total; ++i) total_bytes += requests[i].length;
+                if (total_bytes >= 65536) {
+                    std::lock_guard<std::mutex> pool_lk(android_pool_mutex);
+                    if (!android_pool) {
+                        size_t n_io_threads = 8;
+                        if (const char * env_t = std::getenv("ESE_ANDROID_PREAD_THREADS")) {
+                            const long v = std::strtol(env_t, nullptr, 10);
+                            if (v >= 1 && v <= 16) n_io_threads = size_t(v);
+                        }
+                        android_pool = std::make_unique<pread_pool>();
+                        android_pool->start(fd, android_dontneed, n_io_threads);
+                    }
+                    android_pool->run(requests, total);
+                    return;
+                }
+            }
+#endif
             for (size_t i = 0; i < total; ++i) {
                 const source::read_request & request = requests[i];
                 if (request.length == 0) continue;
@@ -426,6 +598,11 @@ struct file_source::impl {
                 } else {
                     read_exact(request.offset, request.destination, request.length);
                 }
+#if defined(__ANDROID__)
+                if (android_dontneed && source_backend == read_backend::pread && request.length >= 4096) {
+                    ::posix_fadvise(fd, off_t(request.offset), off_t(request.length), POSIX_FADV_DONTNEED);
+                }
+#endif
             }
             return;
         }
@@ -621,7 +798,7 @@ std::shared_ptr<const descriptor> descriptor::make(
     }
 
     uint64_t expected_bytes = 1;
-    uint64_t tensor_span = spec.block_bytes;
+    uint64_t tensor_span = uint64_t(spec.block_bytes) + uint64_t(spec.row_meta_bytes);
     for (uint8_t axis = 0; axis < spec.rank; ++axis) {
         if (spec.dimensions[axis] == 0) {
             throw std::invalid_argument("expert descriptor dimensions cannot contain zero");
@@ -634,7 +811,8 @@ std::shared_ptr<const descriptor> descriptor::make(
                 throw std::overflow_error("expert descriptor quantized dimension overflows");
             }
             axis_units = rounded/spec.block_elements;
-            if (!checked_mul_u64(axis_units, spec.block_bytes, axis_bytes)) {
+            if (!checked_mul_u64(axis_units, spec.block_bytes, axis_bytes) ||
+                    !checked_add_u64(axis_bytes, spec.row_meta_bytes, axis_bytes)) {
                 throw std::overflow_error("expert descriptor quantized row bytes overflow");
             }
         }
@@ -848,6 +1026,10 @@ void ram_cache::observe(const expert_key & key) {
 }
 
 void ram_cache::touch(const std::shared_ptr<entry> & value, bool inserted) {
+    if (!inserted && value->last_used == clock_ &&
+            (!config_.frequency_retention || value->frequency == observations_.at(value->desc->key()))) {
+        return;
+    }
     auto node = by_recency_.extract(value);
     if (node.empty()) throw std::logic_error("expert cache LRU index is missing an entry");
     value->last_used = ++clock_;
@@ -1229,6 +1411,203 @@ ram_cache::lease ram_cache::try_acquire(std::shared_ptr<const descriptor> value)
     touch(found->second);
     ++stats_.hits;
     return lease(found->second);
+}
+
+void ram_cache::prefetch_batch(const std::vector<std::shared_ptr<const descriptor>> & values) {
+    if (values.empty()) return;
+    const uint64_t total_budget = (config_.capacity_bytes * 3ULL) / 4ULL;
+    const size_t max_batch_items = 128;
+    uint64_t prefetched_bytes = 0;
+    size_t cursor = 0;
+
+    while (cursor < values.size() && prefetched_bytes < total_budget) {
+        std::vector<std::shared_ptr<pending_load>> loads;
+        std::map<uint32_t, std::vector<source::read_request>> source_batches;
+        loads.reserve(std::min(max_batch_items, values.size() - cursor));
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (cursor < values.size() && loads.size() < max_batch_items && prefetched_bytes < total_budget) {
+            const auto & value = values[cursor++];
+            if (!value || value->bytes() == 0 ||
+                    value->bytes() > config_.capacity_bytes ||
+                    value->bytes() > config_.staging_bytes ||
+                    value->bytes() > std::numeric_limits<size_t>::max()) {
+                continue;
+            }
+            const auto canonical = canonical_descriptors_.find(value->key());
+            if (canonical == canonical_descriptors_.end()) {
+                canonical_descriptors_.emplace(value->key(), value);
+            } else if (canonical->second != value) {
+                continue;
+            }
+            const auto cached = entries_.find(value->key());
+            if (cached != entries_.end() && cached->second->ready) {
+                observe(value->key());
+                touch(cached->second);
+                continue;
+            }
+            if (pending_.count(value->key())) {
+                continue;
+            }
+            bool valid = true;
+            for (const auto & extent : value->extents()) {
+                const auto source_it = sources_.find(extent.source);
+                if (source_it == sources_.end() || source_it->second->identity() != extent.identity) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) continue;
+
+            auto load = std::make_shared<pending_load>();
+            load->result = std::make_shared<entry>();
+            load->result->desc = value;
+            if (!allocation_plan(value->bytes(), load->arena_offset, load->victims) ||
+                    !staging_plan(value->bytes(), load->staging_offset)) {
+                // Stop admitting to this chunk when staging or arena fills up.
+                if (!loads.empty()) {
+                    --cursor;
+                }
+                break;
+            }
+
+            observe(value->key());
+            pending_.emplace(value->key(), load);
+            for (const auto & victim : load->victims) victim->reserved_by = load.get();
+            ++stats_.misses;
+            ++stats_.active_loads;
+            stats_.peak_active_loads = std::max(stats_.peak_active_loads, stats_.active_loads);
+            stats_.reserved_bytes += value->bytes();
+            stats_.staging_used_bytes += value->bytes();
+            stats_.peak_staging_used_bytes = std::max(stats_.peak_staging_used_bytes, stats_.staging_used_bytes);
+            prefetched_bytes += value->bytes();
+
+            size_t dest_off = size_t(load->staging_offset);
+            for (const auto & extent : value->extents()) {
+                source_batches[extent.source].push_back({
+                    extent.offset,
+                    staging_.data() + dest_off,
+                    size_t(extent.length),
+                });
+                dest_off += size_t(extent.length);
+            }
+            loads.push_back(std::move(load));
+        }
+
+        if (loads.empty()) {
+            break;
+        }
+
+        lock.unlock();
+
+        const auto read_start = std::chrono::steady_clock::now();
+        std::array<uint64_t, size_t(read_backend::count)> bytes_read{};
+        std::exception_ptr read_error;
+        try {
+            for (auto & batch : source_batches) {
+                const auto & input = sources_.at(batch.first);
+                std::sort(batch.second.begin(), batch.second.end(),
+                        [](const source::read_request & a, const source::read_request & b) {
+                            return a.offset < b.offset;
+                        });
+                input->read_many(batch.second);
+                for (const auto & req : batch.second) {
+                    bytes_read[size_t(input->backend())] += req.length;
+                }
+            }
+        } catch (...) {
+            read_error = std::current_exception();
+        }
+        const auto read_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - read_start).count());
+
+        lock.lock();
+        stats_.storage_read_ns += read_ns;
+        for (size_t i = 0; i < bytes_read.size(); ++i) stats_.bytes_read[i] += bytes_read[i];
+
+        if (read_error) {
+            for (auto & load : loads) {
+                load->error = read_error;
+                load->state = pending_load::phase::failed;
+                ++stats_.failed_loads;
+                release_reservation(load);
+            }
+            return;
+        }
+
+        std::vector<std::shared_ptr<pending_load>> published;
+        published.reserve(loads.size());
+        for (auto & load : loads) {
+            const auto & value = load->result->desc;
+            if (std::any_of(load->victims.begin(), load->victims.end(), [](const auto & victim) {
+                    return victim->pins.load(std::memory_order_acquire) != 0;
+                })) {
+                std::vector<std::shared_ptr<entry>> replacement;
+                uint64_t offset = 0;
+                if (!allocation_plan(value->bytes(), offset, replacement, load.get())) {
+                    load->state = pending_load::phase::failed;
+                    ++stats_.pinned_capacity_failures;
+                    release_reservation(load);
+                    continue;
+                }
+                for (const auto & victim : load->victims) victim->reserved_by = nullptr;
+                load->victims.swap(replacement);
+                load->arena_offset = offset;
+                for (const auto & victim : load->victims) victim->reserved_by = load.get();
+            }
+
+            auto & loaded = load->result;
+            loaded->arena_offset = load->arena_offset;
+            loaded->data = resident_arena_.get() + size_t(load->arena_offset);
+            loaded->ready = false;
+
+            offset_index prepared_offset;
+            prepared_offset.emplace(loaded->arena_offset, loaded.get());
+            auto offset_node = prepared_offset.extract(prepared_offset.begin());
+            lru_index prepared_lru;
+            prepared_lru.insert(loaded);
+            auto lru_node = prepared_lru.extract(prepared_lru.begin());
+            const auto inserted = entries_.emplace(value->key(), loaded);
+            if (!inserted.second) {
+                load->state = pending_load::phase::failed;
+                release_reservation(load);
+                continue;
+            }
+            for (const auto & victim : load->victims) {
+                stats_.resident_bytes -= victim->desc->bytes();
+                by_offset_.erase(victim->arena_offset);
+                by_recency_.erase(victim);
+                entries_.erase(victim->desc->key());
+                ++stats_.evictions;
+            }
+            if (!by_offset_.insert(std::move(offset_node)).inserted ||
+                    !by_recency_.insert(std::move(lru_node)).inserted) {
+                throw std::logic_error("expert cache batch publication duplicated an index entry");
+            }
+            load->state = pending_load::phase::copying;
+            published.push_back(load);
+        }
+
+        lock.unlock();
+        for (const auto & load : published) {
+            std::memcpy(const_cast<uint8_t *>(load->result->data),
+                    staging_.data() + size_t(load->staging_offset),
+                    size_t(load->result->desc->bytes()));
+        }
+        lock.lock();
+        for (auto & load : published) {
+            auto & loaded = load->result;
+            touch(loaded, true);
+            loaded->ready = true;
+            loaded->pins.fetch_add(1, std::memory_order_acq_rel); // balanced by ~pending_load()
+            load->state = pending_load::phase::ready;
+            stats_.resident_bytes += loaded->desc->bytes();
+            stats_.peak_resident_bytes = std::max(stats_.peak_resident_bytes, stats_.resident_bytes);
+            release_reservation(load);
+        }
+        lock.unlock();
+        // loads destructor drops completion pins outside lock
+    }
 }
 
 bool ram_cache::erase(const expert_key & key) {

@@ -298,7 +298,17 @@ struct llama_mmap::impl {
         int flags = MAP_PRIVATE;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+        const char * env_mmap_random = std::getenv("ESE_MMAP_RANDOM");
+        const bool android_large_random =
+#if defined(__ANDROID__)
+            (file->size() > (2ULL << 30)) && !(env_mmap_random && std::strcmp(env_mmap_random, "0") == 0);
+#else
+            (env_mmap_random && std::strcmp(env_mmap_random, "1") == 0);
+#endif
+        if (android_large_random) {
+            prefetch = 0;
+            (void) posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+        } else if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }
@@ -349,7 +359,11 @@ struct llama_mmap::impl {
                         strerror(errno));
             }
         }
-        if (numa) {
+        if (numa
+#ifdef __linux__
+            || android_large_random
+#endif
+        ) {
             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
                         strerror(errno));

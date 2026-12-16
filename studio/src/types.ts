@@ -1,4 +1,46 @@
-export type View = "models" | "chat" | "telemetry" | "hub" | "apps" | "sweeper" | "settings";
+export type View = "models" | "chat" | "hotspot" | "telemetry" | "hub" | "apps" | "sweeper" | "settings";
+
+export interface HotspotStartRequest {
+  modelPath: string;
+  engramPath?: string;
+  port: number;
+  host: string;
+  apiKey?: string;
+  backend: "cpu" | "gpu" | "npu" | "tri";
+  memoryMode: "ram_cache" | "mmap";
+  ramCacheMib: number;
+  contextSize: number;
+  threads: number;
+  topK?: number;
+  specMode?: "off" | "mtp" | "sam";
+  rootBoost?: boolean;
+}
+
+export interface HotspotStatus {
+  active: boolean;
+  ready: boolean;
+  host: string;
+  port: number;
+  lanIps: string[];
+  baseUrl: string;
+  webuiUrl: string;
+  apiKeySet: boolean;
+  modelPath?: string;
+  modelName?: string;
+  engramPath?: string;
+  backend: string;
+  memoryMode: string;
+  ramCacheMib: number;
+  contextSize: number;
+  threads: number;
+  topK?: number;
+  pid?: number;
+  uptimeSeconds: number;
+  rootAvailable?: boolean;
+  rootBoostActive?: boolean;
+  logs: string[];
+  error?: string;
+}
 
 export interface EseTelemetrySlot {
   id: number;

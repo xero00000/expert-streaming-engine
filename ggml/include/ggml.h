@@ -895,6 +895,8 @@ extern "C" {
             void * user_data, int layer, int expert, int component,
             struct ggml_expert_lease * lease);
     typedef void (*ggml_expert_release_callback)(void * user_data, void * handle);
+    typedef void (*ggml_expert_prefetch_callback)(
+            void * user_data, int layer, const int * experts, int n_experts, int component_mask);
 
     // the compute plan that needs to be prepared for ggml_graph_compute()
     // since https://github.com/ggerganov/ggml/issues/287
@@ -917,6 +919,7 @@ extern "C" {
         // Optional bounded expert source used directly by CPU MoE kernels.
         ggml_expert_acquire_callback expert_lease_acquire;
         ggml_expert_release_callback expert_lease_release;
+        ggml_expert_prefetch_callback expert_lease_prefetch;
         void * expert_lease_user_data;
         bool expert_lease_required;
         // optional CPU affinity: pin worker ith to cpu_affinity[ith % n_cpu_affinity]

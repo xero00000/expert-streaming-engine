@@ -6,6 +6,28 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-16
+
+### Added
+
+- **Android ARM64 Engine: Qualcomm QNN Hexagon v79 HTP Backend, Adreno 830 Vulkan Fixes & Seccomp Guard**
+  (`ggml/include/ggml-qnn.h`, `ggml/src/ggml-qnn.cpp`, `ggml/src/ggml-vulkan.cpp`, `src/llama-flash-kv-io.cpp`, `src/llama-expert-cache.cpp`):
+  - Adds native Qualcomm QNN Hexagon v79 HTP backend (`libQnnHtp.so`) with a 384 MiB persistent FP16 weight cache, expanded quant support (`Q2_K..Q6_K`, `IQ4_NL`, `IQ4_XS`), and `ESE_QNN_MIN_N` (default `32`) prefill gating.
+  - Fixes Adreno 830 Vulkan UMA `dst_uma` resolution, guards broken `mul_mat_vec_q*_k` K-quant GEMV shaders, and disables Qualcomm KGSL `Vulkan_Host` (fixing a `6.7×` Oryon v2 CPU slowdown).
+  - Guards `io_uring_setup` behind `/proc/self/status` `Seccomp: 2` detection on Android to prevent Zygote sandbox `SIGSYS` crashes.
+- **ESE Studio Android Port, AI Hotspot, KernelSU Root Performance Boost & OLED Dim**
+  (`studio/src-tauri/src/{hotspot.rs,lib.rs,telemetry.rs}`, `studio/src/components/HotspotPane.tsx`, `studio/src/{App.tsx,App.css,types.ts}`, `studio/scripts/build-android.sh`, `studio/src-tauri/tauri.android.conf.json`):
+  - Ports ESE Studio directly to Android (Tauri v2) with responsive mobile layouts, matching adaptive icon, LAN-connectable OpenAI `/v1/chat/completions` AI Hotspot (`0.0.0.0:8080`, 2s startup, `4.00 GiB` RSS on 35B + Engram), Tri-Silicon mode, OLED Dim pocket overlay, and opt-in Root Boost locking full `3.53 GHz` / `4.47 GHz` clocks screen-off with automatic `walt` restore.
+- **`ESE-JCD` Multi-Pass Trellis Quantization, `ESE-HTQ`, & Official `Qwen4-35B-A3B` Mobile GGUF Release**
+  (`ggml/src/ggml-cuda/kt-encoder.cu`, `ggml/src/iqk/iqk_quantize.cpp`, `src/llama-quantize.cpp`, `tools/make_mobile_qwen4_quant.sh`):
+  - Adds `ESE_KT_JCD=3|5` multi-pass Joint Scale + Codeword Coordinate Descent for standard `IQ1_KT`/`IQ2_KT` Trellis GGUFs (`-0.0275` PPL free at identical size; **`-0.1556` PPL** combined with Qwen4 architecture-aware F16 Engram/Indexer + Q8_0 DeltaNet/HC + 56 `IQ2_KT` / 64 `IQ1_KT` + Q3_K MTP in `xero0000/Qwen4-35B-A3B-ESE-Mobile-GGUF`, hitting **`17.48 tok/s`** warm in-RAM on Galaxy S25 Ultra).
+  - Adds `ESE_HTQ_BLOCK` Randomized Signed Block-Hadamard preconditioning and `ESE_QUANTIZE_SKIP_REGEX`.
+
+### Fixed
+
+- **Trellis `_KT`/`_KS` `--defer-experts` Geometry Validation** (`src/llama-expert-cache.{h,cpp}`, `src/llama-model-loader.cpp`): accounts for `row_meta_bytes` (e.g., 4-byte per-row scale on `IQ1_KT`/`IQ2_KT`) so deferred expert streaming and bounded LFU RAM caches work across all Trellis and `_KS` quant types.
+- **Fused-MoE Hadamard Activation Rotation** (`src/llama-build-context.cpp`): applies memoized `hadamard_rotation` to `branch_cur` before `ggml_moe_up_gate` / `ggml_moe_up_gate_ext` and resolves original tensor rotations when GPU expert cache wrappers are active.
+
 ## [2.3.0] - 2026-12-16
 
 ### Added

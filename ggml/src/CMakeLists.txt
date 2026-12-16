@@ -833,6 +833,18 @@ if (GGML_VULKAN)
     endif()
 endif()
 
+if (GGML_QNN)
+    if (NOT GGML_QNN_INCLUDE_DIR)
+        message(FATAL_ERROR "GGML_QNN=ON requires -DGGML_QNN_INCLUDE_DIR=<path-to-QAIRT>/include/QNN")
+    endif()
+    message(STATUS "Qualcomm QNN Hexagon HTP NPU enabled (headers: ${GGML_QNN_INCLUDE_DIR})")
+    list(APPEND GGML_CDEF_PUBLIC GGML_USE_QNN)
+    set(GGML_HEADERS_QNN ${CMAKE_CURRENT_SOURCE_DIR}/../include/ggml-qnn.h)
+    set(GGML_SOURCES_QNN ggml-qnn.cpp)
+    set(GGML_EXTRA_INCLUDES ${GGML_EXTRA_INCLUDES} ${GGML_QNN_INCLUDE_DIR})
+    set(GGML_EXTRA_LIBS     ${GGML_EXTRA_LIBS} ${CMAKE_DL_LIBS})
+endif()
+
 
 
 if (GGML_CPU_HBM)
@@ -1120,7 +1132,7 @@ if (CMAKE_OSX_ARCHITECTURES      STREQUAL "arm64" OR
             add_compile_definitions(__ARM_FEATURE_DOTPROD)
         endif ()
 
-        check_cxx_source_compiles("#include <arm_neon.h>\nint main() { int8x16_t _a, _b; int32x4_t _s = vmlaq_f32(_s, _a, _b); return 0; }" GGML_COMPILER_SUPPORT_MATMUL_INT8)
+        check_cxx_source_compiles("#include <arm_neon.h>\nint main() { int8x16_t _a = vdupq_n_s8(0), _b = vdupq_n_s8(0); int32x4_t _s = vmmlaq_s32(vdupq_n_s32(0), _a, _b); (void)_s; return 0; }" GGML_COMPILER_SUPPORT_MATMUL_INT8)
 
         if (GGML_COMPILER_SUPPORT_MATMUL_INT8)
             add_compile_definitions(__ARM_FEATURE_MATMUL_INT8)
@@ -1394,6 +1406,7 @@ add_library(ggml
             ${GGML_SOURCES_EXTRA}     ${GGML_HEADERS_EXTRA}
             ${GGML_SOURCES_SYCL}      ${GGML_HEADERS_SYCL}
             ${GGML_SOURCES_VULKAN}    ${GGML_HEADERS_VULKAN}
+            ${GGML_SOURCES_QNN}       ${GGML_HEADERS_QNN}
             ${GGML_SOURCES_ROCM}      ${GGML_HEADERS_ROCM}
             ${GGML_SOURCES_BLAS}      ${GGML_HEADERS_BLAS}
             ${GGML_SOURCES_IQK_MM}    ${GGML_HEADERS_IQK_MM}

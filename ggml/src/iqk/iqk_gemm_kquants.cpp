@@ -4070,6 +4070,58 @@ void mul_mat_q8_k_r8_q8_k(int n, const void * vx, size_t bx, const DataInfo& inf
             auto d4l = vcvt_f32_f16(vld1_f16((const float16_t *)iq8[ibl].d+0));
             auto d4h = vcvt_f32_f16(vld1_f16((const float16_t *)iq8[ibl].d+4));
             int32x4_t isum[2*nrc_y] = {};
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+            if constexpr (nrc_y >= 2) {
+                constexpr int npairs = nrc_y / 2;
+                int32x4_t c01[npairs] = {}, c23[npairs] = {}, c45[npairs] = {}, c67[npairs] = {};
+                for (int ib = 0; ib < QK_K/16; ++ib) {
+                    auto q1 = vld1q_s8_x4(iq8[ibl].qs + 128*ib +  0);
+                    auto q2 = vld1q_s8_x4(iq8[ibl].qs + 128*ib + 64);
+                    const int8x16_t a01_0 = vreinterpretq_s8_s32(vzip1q_s32(vreinterpretq_s32_s8(q1.val[0]), vreinterpretq_s32_s8(q1.val[2])));
+                    const int8x16_t a23_0 = vreinterpretq_s8_s32(vzip2q_s32(vreinterpretq_s32_s8(q1.val[0]), vreinterpretq_s32_s8(q1.val[2])));
+                    const int8x16_t a45_0 = vreinterpretq_s8_s32(vzip1q_s32(vreinterpretq_s32_s8(q1.val[1]), vreinterpretq_s32_s8(q1.val[3])));
+                    const int8x16_t a67_0 = vreinterpretq_s8_s32(vzip2q_s32(vreinterpretq_s32_s8(q1.val[1]), vreinterpretq_s32_s8(q1.val[3])));
+                    const int8x16_t a01_1 = vreinterpretq_s8_s32(vzip1q_s32(vreinterpretq_s32_s8(q2.val[0]), vreinterpretq_s32_s8(q2.val[2])));
+                    const int8x16_t a23_1 = vreinterpretq_s8_s32(vzip2q_s32(vreinterpretq_s32_s8(q2.val[0]), vreinterpretq_s32_s8(q2.val[2])));
+                    const int8x16_t a45_1 = vreinterpretq_s8_s32(vzip1q_s32(vreinterpretq_s32_s8(q2.val[1]), vreinterpretq_s32_s8(q2.val[3])));
+                    const int8x16_t a67_1 = vreinterpretq_s8_s32(vzip2q_s32(vreinterpretq_s32_s8(q2.val[1]), vreinterpretq_s32_s8(q2.val[3])));
+                    for (int ip = 0; ip < npairs; ++ip) {
+                        const int iy = 2*ip;
+                        const int64x2_t y0 = vreinterpretq_s64_s8(vld1q_s8(q8.y[iy+0][ibl].qs + 16*ib));
+                        const int64x2_t y1 = vreinterpretq_s64_s8(vld1q_s8(q8.y[iy+1][ibl].qs + 16*ib));
+                        const int8x16_t b0 = vreinterpretq_s8_s64(vzip1q_s64(y0, y1));
+                        const int8x16_t b1 = vreinterpretq_s8_s64(vzip2q_s64(y0, y1));
+                        c01[ip] = vmmlaq_s32(c01[ip], a01_0, b0);
+                        c23[ip] = vmmlaq_s32(c23[ip], a23_0, b0);
+                        c45[ip] = vmmlaq_s32(c45[ip], a45_0, b0);
+                        c67[ip] = vmmlaq_s32(c67[ip], a67_0, b0);
+                        c01[ip] = vmmlaq_s32(c01[ip], a01_1, b1);
+                        c23[ip] = vmmlaq_s32(c23[ip], a23_1, b1);
+                        c45[ip] = vmmlaq_s32(c45[ip], a45_1, b1);
+                        c67[ip] = vmmlaq_s32(c67[ip], a67_1, b1);
+                    }
+                    if constexpr (nrc_y % 2 == 1) {
+                        const int iy = nrc_y - 1;
+                        auto y = vld1q_s8(q8.y[iy][ibl].qs+16*ib);
+                        isum[2*iy+0] = vdotq_laneq_s32(isum[2*iy+0], q1.val[0], y, 0);
+                        isum[2*iy+1] = vdotq_laneq_s32(isum[2*iy+1], q1.val[1], y, 0);
+                        isum[2*iy+0] = vdotq_laneq_s32(isum[2*iy+0], q1.val[2], y, 1);
+                        isum[2*iy+1] = vdotq_laneq_s32(isum[2*iy+1], q1.val[3], y, 1);
+                        isum[2*iy+0] = vdotq_laneq_s32(isum[2*iy+0], q2.val[0], y, 2);
+                        isum[2*iy+1] = vdotq_laneq_s32(isum[2*iy+1], q2.val[1], y, 2);
+                        isum[2*iy+0] = vdotq_laneq_s32(isum[2*iy+0], q2.val[2], y, 3);
+                        isum[2*iy+1] = vdotq_laneq_s32(isum[2*iy+1], q2.val[3], y, 3);
+                    }
+                }
+                for (int ip = 0; ip < npairs; ++ip) {
+                    const int iy = 2*ip;
+                    isum[2*iy+0]     = vuzp1q_s32(c01[ip], c23[ip]);
+                    isum[2*iy+1]     = vuzp1q_s32(c45[ip], c67[ip]);
+                    isum[2*(iy+1)+0] = vuzp2q_s32(c01[ip], c23[ip]);
+                    isum[2*(iy+1)+1] = vuzp2q_s32(c45[ip], c67[ip]);
+                }
+            } else
+#endif
             for (int ib = 0; ib < QK_K/16; ++ib) {
                 auto q1 = vld1q_s8_x4(iq8[ibl].qs + 128*ib +  0);
                 auto q2 = vld1q_s8_x4(iq8[ibl].qs + 128*ib + 64);

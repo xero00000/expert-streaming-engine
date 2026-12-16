@@ -159,6 +159,8 @@ option(GGML_VULKAN_NO_COOPMAT               "ggml: don't use Vulkan coopmat even
 option(GGML_VULKAN_NO_COOPMAT2              "ggml: don't use Vulkan coopmat2 even if supported"      OFF)
 option(GGML_VULKAN_NO_BF16                  "ggml: don't use Vulkan bf16 even if supported"          OFF)
 option(GGML_VULKAN_NO_INT_DOT               "ggml: don't use Vulkan integer dot even if supported"   OFF)
+option(GGML_QNN                             "ggml: use Qualcomm Hexagon HTP QNN NPU"                   OFF)
+set(GGML_QNN_INCLUDE_DIR "" CACHE PATH      "ggml: path to Qualcomm QAIRT include/QNN directory")
 option(GGML_METAL                           "ggml: use Metal"                                 ${GGML_METAL_DEFAULT})
 option(GGML_METAL_NDEBUG                    "ggml: disable Metal debugging"                   OFF)
 option(GGML_METAL_SHADER_DEBUG              "ggml: compile Metal with -fno-fast-math"         OFF)

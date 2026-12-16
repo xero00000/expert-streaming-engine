@@ -963,6 +963,12 @@ void llama_model_loader::build_expert_tensor_index(const llama_hparams & hparams
             spec.quant_axis = 0;
             spec.block_elements = uint32_t(ggml_blck_size(weight.tensor->type));
             spec.block_bytes = uint32_t(ggml_type_size(weight.tensor->type));
+            {
+                const uint64_t row_blocks = (uint64_t(weight.tensor->ne[0]) + spec.block_elements - 1) / spec.block_elements;
+                const uint64_t row_bytes  = ggml_row_size(weight.tensor->type, weight.tensor->ne[0]);
+                const uint64_t payload    = row_blocks * uint64_t(spec.block_bytes);
+                spec.row_meta_bytes       = row_bytes > payload ? uint32_t(row_bytes - payload) : 0;
+            }
             const uint64_t source_alignment = std::gcd<uint64_t>(weight.alignment, bytes);
             if (source_alignment > UINT32_MAX) {
                 throw std::overflow_error("expert descriptor source alignment exceeds 32 bits");

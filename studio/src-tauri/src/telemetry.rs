@@ -1,5 +1,4 @@
 use crate::sweep::{SweepStatus, TrialResult};
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -56,11 +55,11 @@ struct CommunityBenchmark {
 }
 
 fn roots() -> Result<(PathBuf, PathBuf), String> {
-    let dirs = ProjectDirs::from("io", "xero00000", "ese")
-        .ok_or_else(|| "could not locate the user data directory".to_string())?;
+    let config_dir = crate::app_config_dir()?;
+    let data_local_dir = crate::app_data_local_dir()?;
     Ok((
-        dirs.config_dir().join("telemetry-installation-id"),
-        dirs.data_local_dir().join("telemetry/outbox"),
+        config_dir.join("telemetry-installation-id"),
+        data_local_dir.join("telemetry/outbox"),
     ))
 }
 

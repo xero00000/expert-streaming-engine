@@ -5,13 +5,14 @@ import { getBundleType, getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronUp, CloudDownload, Download, Gauge, HardDrive, Heart, Library, MessageSquare, Play, Plus, RefreshCw, RotateCcw, Search, Send, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareTerminal, StopCircle, Trash2, User, X } from "lucide-react";
+import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronUp, CloudDownload, Download, Gauge, HardDrive, Heart, Library, MessageSquare, Play, Plus, RefreshCw, RotateCcw, Search, Send, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareTerminal, StopCircle, Trash2, User, Wifi, X } from "lucide-react";
 import { TerminalPane } from "./components/TerminalPane";
 import { MissionControlPane } from "./components/MissionControlPane";
+import { HotspotPane } from "./components/HotspotPane";
 import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
 import { privacySafeError } from "./privacy";
 import { checkPackageUpdate, manualUpdateInstructions } from "./update-policy";
-import type { AppProfile, ChatStatus, DownloadStatus, HubModel, HubModelDetails, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
+import type { AppProfile, ChatStatus, DownloadStatus, HotspotStatus, HubModel, HubModelDetails, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
 import "./App.css";
 
 const demoSnapshot: StudioSnapshot = {
@@ -32,13 +33,14 @@ const demoSnapshot: StudioSnapshot = {
   ],
 };
 
-const nav: Array<{ id: View; label: string; icon: typeof Library }> = [
-  { id: "models", label: "Models", icon: Library },
-  { id: "chat", label: "Chat", icon: MessageSquare },
-  { id: "telemetry", label: "Mission Control", icon: Activity },
-  { id: "hub", label: "Model hub", icon: CloudDownload },
-  { id: "apps", label: "Apps", icon: AppWindow },
-  { id: "sweeper", label: "Config sweeper", icon: Gauge },
+const nav: Array<{ id: View; label: string; shortLabel: string; icon: typeof Library; mobilePrimary?: boolean }> = [
+  { id: "models", label: "Models", shortLabel: "Models", icon: Library, mobilePrimary: true },
+  { id: "chat", label: "Chat", shortLabel: "Chat", icon: MessageSquare, mobilePrimary: true },
+  { id: "hotspot", label: "AI Hotspot", shortLabel: "Hotspot", icon: Wifi, mobilePrimary: true },
+  { id: "telemetry", label: "Mission Control", shortLabel: "Control", icon: Activity, mobilePrimary: true },
+  { id: "hub", label: "Model hub", shortLabel: "Hub", icon: CloudDownload, mobilePrimary: true },
+  { id: "apps", label: "Apps", shortLabel: "Apps", icon: AppWindow },
+  { id: "sweeper", label: "Config sweeper", shortLabel: "Sweeper", icon: Gauge },
 ];
 
 interface ChatEntry {
@@ -190,6 +192,7 @@ function App() {
   const [familyFilter, setFamilyFilter] = useState("");
   const [quantFilter, setQuantFilter] = useState("");
   const [showUnavailable, setShowUnavailable] = useState(false);
+  const [hotspotStatus, setHotspotStatus] = useState<HotspotStatus>();
   const [expandedFamilies, setExpandedFamilies] = useState<Set<string>>(() => new Set());
   const [selectedId, setSelectedId] = useState<string>();
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
@@ -232,7 +235,7 @@ function App() {
   const [chatDraft, setChatDraft] = useState("");
   const [chatRunning, setChatRunning] = useState(false);
   const [chatRequestId, setChatRequestId] = useState<string>();
-  const [appVersion, setAppVersion] = useState("2.3.0");
+  const [appVersion, setAppVersion] = useState("2.4.0");
   const [pendingUpdate, setPendingUpdate] = useState<Update>();
   const [updateState, setUpdateState] = useState<UpdateState>("idle");
   const [updateDetail, setUpdateDetail] = useState("Check GitHub Releases for a signed ESE Studio and runtime update.");
@@ -572,6 +575,10 @@ function App() {
 
   const launchEse = (mode: "plan" | "serve") => {
     if (!selected || !selectedLaunchable) return;
+    if (snapshot.platform === "android") {
+      setView("hotspot");
+      return;
+    }
     const args = [mode, selected.path, "--slots", String(concurrentSessions), ...buildFlashKvArgs(flashKv)];
     if (mode === "serve" && selected.source === "sweep") {
       if (selected.memoryPolicy) args.push("--policy", selected.memoryPolicy);
@@ -658,12 +665,58 @@ function App() {
     document.addEventListener("pointerup", finish, { once: true });
   };
 
+  const isAndroid = snapshot.platform === "android";
+  const viewTitle =
+    view === "models" ? "Models"
+    : view === "chat" ? "Chat"
+    : view === "hotspot" ? "AI Hotspot"
+    : view === "telemetry" ? "Mission Control"
+    : view === "hub" ? "Hugging Face models"
+    : view === "apps" ? "Apps"
+    : view === "sweeper" ? "Config sweeper"
+    : "Settings";
+  const viewSubtitle =
+    view === "models" ? "Discover, configure, and start local GGUF models."
+    : view === "chat" ? "Talk directly to the active local model."
+    : view === "hotspot" ? "Share your local model over Wi-Fi LAN or Mobile Hotspot with OpenAI API & WebUI."
+    : view === "telemetry" ? "Live 3-tier VRAM / Pinned-RAM / NVMe telemetry, Radix CoW prefix sharing, and multi-session monitor."
+    : view === "hub" ? "Find GGUF models and choose a hardware-matched quantization."
+    : view === "apps" ? "Launch terminal apps without leaving your workspace."
+    : view === "sweeper" ? "Find the fastest stable configuration at your target context."
+    : "Portable configuration and discovery.";
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${isAndroid ? "platform-android" : ""}`}>
+      <header className="mobile-header">
+        <div className="mobile-brand">
+          <span className="brand-mark">E</span>
+          <div>
+            <strong>ESE Studio</strong>
+            <small>{viewTitle}</small>
+          </div>
+        </div>
+        <div className="mobile-header-actions">
+          <button
+            type="button"
+            className={`mobile-status-pill ${hotspotStatus?.ready || chatStatus.ready ? "ready" : hotspotStatus?.active || chatStatus.active ? "starting" : "offline"}`}
+            onClick={() => setView("hotspot")}
+          >
+            <i />
+            {hotspotStatus?.ready ? "LAN Live" : hotspotStatus?.active ? "Starting" : chatStatus.ready ? "Ready" : "Hotspot"}
+          </button>
+          <button type="button" className="icon-button" onClick={() => void refresh()} aria-label="Refresh">
+            <RefreshCw size={16} className={loading ? "spin" : ""} />
+          </button>
+          <button type="button" className={`icon-button ${view === "settings" ? "active" : ""}`} onClick={() => setView("settings")} aria-label="Settings">
+            <Settings size={16} />
+          </button>
+        </div>
+      </header>
+
       <aside className="sidebar">
         <div className="brand"><span className="brand-mark">E</span><span><strong>ESE Studio</strong><small>Expert Streaming Engine</small></span></div>
         <nav aria-label="Primary">
-          {nav.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}><Icon size={16} />{label}</button>)}
+          {nav.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}><Icon size={16} />{label}{id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}</button>)}
         </nav>
         <div className="sidebar-spacer" />
         <div className={`runtime-card ${snapshot.eseBinary ? "ready" : "unavailable"}`}><span><i />{snapshot.eseBinary ? "Runtime ready" : "Runtime unavailable"}</span><small>{snapshot.eseBinary ?? "ESE launcher not found"}</small></div>
@@ -672,12 +725,14 @@ function App() {
 
       <main className={`workspace ${terminalOpen ? "with-terminal" : ""}`} style={terminalOpen ? { gridTemplateRows: `auto minmax(100px, 1fr) ${clampTerminalHeight(terminalHeight)}px` } : undefined}>
         <header className="topbar">
-          <div><h1>{view === "models" ? "Models" : view === "chat" ? "Chat" : view === "telemetry" ? "Mission Control" : view === "hub" ? "Hugging Face models" : view === "apps" ? "Apps" : view === "sweeper" ? "Config sweeper" : "Settings"}</h1><p>{view === "models" ? "Discover, configure, and start local GGUF models." : view === "chat" ? "Talk directly to the active local model." : view === "telemetry" ? "Live 3-tier VRAM / Pinned-RAM / NVMe telemetry, Radix CoW prefix sharing, and multi-session monitor." : view === "hub" ? "Find GGUF models and choose a hardware-matched quantization." : view === "apps" ? "Launch terminal apps without leaving your workspace." : view === "sweeper" ? "Find the fastest stable configuration at your target context." : "Portable configuration and discovery."}</p></div>
+          <div><h1>{viewTitle}</h1><p>{viewSubtitle}</p></div>
           <div className="top-actions"><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh" title="Refresh"><RefreshCw size={16} className={loading ? "spin" : ""} /></button>{view === "models" && <button className="primary" onClick={() => setView("settings")}><Plus size={15} />Add model folder</button>}</div>
         </header>
 
         <section className="content">
           {notice && <div className="notice" role="alert"><span>{notice}</span><div className="notice-actions">{native && !notice.startsWith("Applied verified profile") && <button className="report-error" onClick={() => void reportError(view, notice)}><Bug size={13} />Report error</button>}<button className="dismiss-notice" onClick={() => setNotice(undefined)} aria-label="Dismiss"><X size={14} /></button></div></div>}
+
+          {view === "hotspot" && <HotspotPane native={native} platform={snapshot.platform} models={snapshot.models} selectedModel={selected} onStatusChange={setHotspotStatus} />}
 
           {view === "chat" && <div className="chat-layout">
             <div className="chat-statusbar"><span className={`chat-model-state ${chatStatus.ready ? "ready" : chatStatus.active ? "starting" : "offline"}`}><i />{chatStatus.ready ? "Model connected" : chatStatus.active ? "Model starting" : "No active model"}</span><code title={chatStatus.modelId}>{chatStatus.modelId ?? "Start a model from Models to begin"}</code><div><button onClick={regenerateChat} disabled={chatRunning || !chatStatus.ready || !chatMessages.some((message) => message.role === "user")} aria-label="Regenerate last response" title="Regenerate last response"><RotateCcw size={14} />Regenerate</button><button onClick={() => setChatMessages([])} disabled={chatRunning || chatMessages.length === 0} aria-label="Clear conversation" title="Clear conversation"><Trash2 size={14} />Clear</button></div></div>
@@ -821,6 +876,17 @@ function App() {
         {terminalOpen && <section className="terminal-drawer"><div className="terminal-resize-handle" role="separator" aria-label="Resize terminal" aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={Math.max(140, window.innerHeight - 170)} aria-valuenow={clampTerminalHeight(terminalHeight)} tabIndex={0} onPointerDown={beginTerminalResize} onDoubleClick={() => setTerminalHeight(320)} onKeyDown={(event) => { if (event.key === "ArrowUp") { event.preventDefault(); setTerminalHeight((height) => clampTerminalHeight(height + 24)); } else if (event.key === "ArrowDown") { event.preventDefault(); setTerminalHeight((height) => clampTerminalHeight(height - 24)); } }}><span /></div><div className="terminal-tabs">{tabs.map((tab) => <div className={`terminal-tab ${activeTab === tab.id ? "active" : ""}`} key={tab.id}><button className="terminal-tab-select" onClick={() => setActiveTab(tab.id)} aria-label={`${tab.name}, ${tab.status}`}><SquareTerminal size={13} /><span>{tab.name}</span><i className={tab.status} /></button><button className="terminal-tab-close" onClick={() => void closeTab(tab)} aria-label={`Close ${tab.name}`} title={`Close ${tab.name}`}><X size={12} /></button></div>)}<button className="terminal-collapse" onClick={() => setTerminalOpen(false)} aria-label="Collapse terminal" title="Collapse terminal"><ChevronDown size={15} /></button></div>{currentTab && <TerminalPane tab={currentTab} history={currentTab.sessionId ? terminalHistory.current.get(currentTab.sessionId) : ""} />}</section>}
         {!terminalOpen && tabs.length > 0 && <button className="terminal-restore" onClick={() => setTerminalOpen(true)} aria-label="Show terminal"><SquareTerminal size={14} /><span>{currentTab?.name ?? "Terminal"}</span><i>{tabs.length}</i><ChevronUp size={14} /></button>}
       </main>
+      <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
+        {nav.filter((item) => item.mobilePrimary).map(({ id, shortLabel, icon: Icon }) => (
+          <button key={id} type="button" className={view === id ? "active" : ""} onClick={() => setView(id)}>
+            <span className="mobile-nav-icon">
+              <Icon size={20} />
+              {id === "hotspot" && hotspotStatus?.ready && <i className="nav-live-dot" />}
+            </span>
+            <span>{shortLabel}</span>
+          </button>
+        ))}
+      </nav>
       {native && !loading && !snapshot.onboardingComplete && <div className="consent-backdrop" role="presentation"><section className="consent-dialog" role="dialog" aria-modal="true" aria-labelledby="consent-title" aria-describedby="consent-detail"><span className="consent-icon"><Heart size={20} /></span><div><small>One optional choice</small><h2 id="consent-title">Help improve ESE</h2><p id="consent-detail">Allow ESE Studio to automatically share sanitized benchmark summaries after verified sweeps. Raw submissions remain private; only organized aggregate results are published on GitHub.</p></div><label className="consent-choice"><span><strong>Share verified sweep data</strong><small>No prompts, responses, usernames, hostnames, paths, or raw logs.</small></span><span className="toggle telemetry-toggle"><input type="checkbox" checked={onboardingChoice} onChange={(event) => setOnboardingChoice(event.target.checked)} /><span /></span></label><button className="primary wide consent-continue" onClick={() => void saveHelpImproveEse(onboardingChoice)} disabled={savingConsent}>{savingConsent ? "Saving…" : "Continue"}</button><small className="consent-footnote">Off by default. You can change this anytime in Settings.</small></section></div>}
     </div>
   );

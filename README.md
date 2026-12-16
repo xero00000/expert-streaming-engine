@@ -3,16 +3,17 @@
   <img src="docs/brand/ese-hero.svg" alt="ESE — Bigger AI. The PC you already own. Put your SSD, RAM and GPU to work together." width="1280">
 </picture>
 
-# ESE v2.3.0 · Bigger AI. Million-Token Context. Fits a 16 GB PC.
+# ESE v2.4.0 · Bigger AI. Million-Token Context. Desktop & Android.
 
-**Run 26B–56 GiB MoE models up to 1M-token contexts — with `.ese-expert-store` 4 KiB slot-packed NVMe (`3.0×` fewer IOPS), micro-pass CUDA Graph speculative verify, Split-Tier K-in-RAM/V-on-NVMe, ARC FlashKV, 3-stream full-duplex KV, Breakable CUDA Graphs + Mapped Host PCIe AllReduce, and up to `4.84×` stock speed — on consumer GPUs.**
+**Run 26B–56 GiB MoE models up to 1M-token contexts on consumer PCs — and now run 35B MoE (`17.48 tok/s` warm in-RAM, `4.00 GiB` RSS Wi-Fi AI Hotspot) directly on Android flagships with ESE Studio Mobile, Snapdragon 8 Elite Oryon v2 + Adreno 830 Vulkan + Hexagon v79 HTP NPU, and `ESE-JCD5` Trellis quantization.**
 
 Expert Streaming Engine (ESE) is a local inference engine and desktop app built on `ik_llama.cpp` and `llama.cpp`. It turns your NVIDIA GPU, system RAM, and NVMe SSD into a unified CUDA-Graph-native memory hierarchy: **2-Pass Hit/Miss Overlapped + Micro-Pass Overflow MoE Execution inside 1 CUDA Graph**, **Zero-SM-Occupancy Graphed 3-Tier Expert Streaming** (`VRAM L1 -> Bounded Pinned RAM L2 -> io_uring O_DIRECT NVMe L3` with **`.ese-expert-store` 4 KiB Slot-Packed NVMe Cache**, **Matrix-Granularity Pipelining**, and **Cross-Layer `L→L+1` Predictive NVMe→L2 Prefetch**), **Multi-Token Batched Zero-Repack Hybrid GPU+CPU Miss-Compute (`n_tokens = 1..8`)**, **Keyed Breakable CUDA Graphs + Mapped Pinned-Host Consumer PCIe AllReduce**, **PCIe-Topology-Aware Elastic Unified CUDA VMM (`--auto-vram`) & N-GPU Dynamic Peer VRAM Directory**, **3-Stream Full-Duplex ARC FlashKV Phase 6C + Split-Tier K/V + `TurboKV 3.0`** (`turbo3_tcq` `4.92×` KV compression up to **1M context in `4.06 GiB` KV**), **Role-Tiered Chunk-Hashed Radix CoW + CacheBlend + Interleaved/Ragged Chunked Prefill**, **Universal Speculative Decoding 2.0**, **Offline DWQ Calibration**, **Day-1 `Qwen4-Air` & `Qwen4` support**, and the **ESE Studio Mission Control HUD**. CPU-only packages are available too.
 
 **[Start here →](docs/START_HERE.md)** ·
 [Live 1× Demos](#live-1-real-time-launch-demos-v200) ·
 [16 GB PC Showcase](#1-16-gb-ram-pc-low-memory-showcase--3-tier-expert-streaming) ·
-[v2.3.0 Benchmarks](#measured-benchmarks-v230) ·
+[v2.4.0 Benchmarks](#measured-benchmarks-v240) ·
+[Mobile GGUF (HF)](https://huggingface.co/xero0000/Qwen4-35B-A3B-ESE-Mobile-GGUF) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
 [Meet ESE Studio](#meet-ese-studio-20) ·
 [Downloads](https://github.com/xero00000/expert-streaming-engine/releases)
@@ -47,12 +48,14 @@ https://github.com/user-attachments/assets/ff072ec7-7868-45e9-b492-a9a4e093261f
 
 ---
 
-## Why ESE `v2.3.0`?
+## Why ESE `v2.4.0`?
 
-Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while traditional host offloading stalls on per-layer CPU syncs, `-nkvo` collapses long-context decode to sub-1 tok/s, and naive pinning blows past 16 GB of system RAM. ESE `v2.3.0` completes our 10-redesign cross-engine architecture, unifying all three memory tiers, consumer multi-GPU fabrics, and full-duplex KV pipelines inside whole-model CUDA Graphs:
+Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while on 12 GB smartphones naive mmap crashes or thrashes UFS 4.0 to `< 1 tok/s`. ESE `v2.4.0` brings our complete 3-tier memory hierarchy, consumer multi-GPU CUDA Graphs, full-duplex KV pipelines, **Android ARM64 + Adreno Vulkan + Hexagon v79 HTP NPU + ESE Studio Android AI Hotspot**, and **`ESE-JCD5` Trellis quantization** together:
 
-| Capability | What it does | Headline result (`v2.3.0`) |
+| Capability | What it does | Headline result (`v2.4.0`) |
 | --- | --- | --- |
+| **Android Flagship Engine, ESE Studio Mobile & AI Hotspot (`v2.4.0`)** | Native ARM64 Oryon v2, Adreno 830 Vulkan fixes (`6.7×` faster CPU by disabling KGSL `Vulkan_Host`), Qualcomm QNN Hexagon v79 HTP NPU (`384 MiB` FP16 weight cache + `ESE_QNN_MIN_N`), Android Seccomp guard, Trellis `_KT` `--defer-experts`, and ESE Studio Android with Root Boost (`4.47 GHz` screen-off lock), OLED Dim, & LAN AI Hotspot. | **`17.48 tok/s`** warm in-RAM (`16.3×` vs direct mmap) & **`4.00 GiB` RSS** live Wi-Fi AI Hotspot serving `Qwen4-35B-A3B` (`9.46 GiB` + `10.7 GiB` Engram) on a 12 GB Galaxy S25 Ultra. |
+| **`ESE-JCD5` Multi-Pass Trellis Quantization & Mobile GGUF (`v2.4.0`)** | 5-pass GPU/CPU Joint Scale + Codeword Coordinate Descent (`ESE_KT_JCD=5`) for 100% standard `IQ1_KT`/`IQ2_KT` GGUFs + `ESE-HTQ` Block-Hadamard + Qwen4 F16 Engram/Indexer & Q8_0 DeltaNet/HC allocation (`tools/make_mobile_qwen4_quant.sh`). | **`-0.1556` PPL** (`2.6502` vs `2.8058` stock `IQ1_KT`, 60 chunks) at **`9.46 GiB`** with **64.7% MTP acceptance** — published at **[`xero0000/Qwen4-35B-A3B-ESE-Mobile-GGUF`](https://huggingface.co/xero0000/Qwen4-35B-A3B-ESE-Mobile-GGUF)**. |
 | **`.ese-expert-store` Slot-Packed NVMe & Matrix-Granularity Pipelining (`--expert-store-dir`)** | Packs every expert's `up+gate+down` contiguously at 4 KiB alignment (`1 READ_FIXED SQE/expert`) across all 5 `O_DIRECT` sites, overlaps `GATE+UP` compute with `DOWN` DMA (`ESE_EXPERT_MATRIX_PIPELINE`), and protects boundary layers (`1.15×`). | **`3.0×` fewer `O_DIRECT` NVMe IOPS** (`12` vs `36` scattered reads, **`max_abs_diff = 0.0`** in `test_expert_store_slot_packed`), atomic crash-safe creation & instant warm reuse. |
 | **2-Pass Overlap + Micro-Pass Overflow Verify inside 1 CUDA Graph** | Splits active routes into Pass-1 L1 hits and Pass-2 L1 misses (`-2` sentinel) AND slices tight-cache `n_tokens * k_used > n_slots` batches into multi-micro-passes inside **1 unbroken CUDA Graph** + `mmq-few-id` (`8/16/24/32`) & `float4` MoE finalize. | **`+6.6%` TG (`83.39 tok/s`)** on RTX 3080 `Gemma-4-26B` `suffix:6`; **`max_abs_diff = 0.0`** on 3-micro-pass overflow (`n_tok=6, n_slots=8`); **`+19.5%` TG** batched Hybrid CPU on RTX 3060 Ti x4. |
 | **Keyed Breakable CUDA Graphs, `FutureRelay` & Mapped Host PCIe AllReduce** | Partitions `SPLIT_MODE_GRAPH` around `GGML_OP_REDUCE` (`ESE_CUDA_BREAKABLE_GRAPHS=1`), pins async argmax D2H (`FutureRelay`), and runs 1-roundtrip mapped pinned-host AllReduce on non-P2P consumer multi-GPU rigs. | **`341.03 tok/s`** (`2/2` executable CUDA Graphs/GPU, 256/256 byte-exact) on 2-GPU `-sm graph -ts 1,1`; 3-GPU `--auto-vram` hits **`+86.8%` PP / `113.92 TG` at `0.00 GiB` pinned RAM**. |
@@ -62,14 +65,15 @@ Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM 
 
 ---
 
-## Measured Benchmarks (`v2.3.0`)
+## Measured Benchmarks (`v2.4.0`)
 
-All runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.85 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, and 32K LongBench are in the [Technical Paper](docs/paper/ese_paper.md); full `v2.3.0` tables are in the [v2.3.0 release notes](docs/releases/v2.3.0.md) and [Reference Benchmarks](docs/ESE_BENCHMARKS.md).
+All desktop runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.85 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Android runs were measured live on a 12 GB Samsung Galaxy S25 Ultra (`SM-S938U1`, Snapdragon 8 Elite, UFS 4.0). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, and 32K LongBench are in the [Technical Paper](docs/paper/ese_paper.md); full `v2.4.0` tables are in the [v2.4.0 release notes](docs/releases/v2.4.0.md) and [Reference Benchmarks](docs/ESE_BENCHMARKS.md).
 
-### 1. 16 GB RAM PC Low-Memory Showcase & `v2.3.0` Engine Upgrades
+### 1. Mobile & 16 GB RAM PC Low-Memory Showcase (`v2.4.0` Engine Upgrades)
 
-| Model & Footprint | Context & Hardware | Expert Mode | **Peak Host RSS (`VmHWM`)** | L1 / L2 / PCIe Telemetry | **`v2.3.0` PP / TG (`tok/s`)** | Gain / Verification |
+| Model & Footprint | Context & Hardware | Expert Mode | **Peak Host RSS (`VmHWM`)** | L1 / L2 / PCIe Telemetry | **`v2.4.0` PP / TG (`tok/s`)** | Gain / Verification |
 | --- | --- | --- | ---: | --- | ---: | :---: |
+| **`Qwen4-35B ESE-SOTA-IQ1_KT-JCD5`** (`9.46 GiB` + Engram) | **2K** · **Galaxy S25 Ultra** (`12 GB`) | **`--defer-experts` + `--defer-ple`** (ARM64) | **`4.00 GiB` RSS** (`4.22` peak) | Warm in-RAM working set · 2s LAN Hotspot startup | **`17.48 TG`** warm (`2.68–3.11` UFS) | **`16.3×` vs mmap** · **`-0.1556` PPL** |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K** · **3-GPU** (`3060Ti+2080S+3080`) | **PCIe-Aware `--auto-vram` Rebalance** | **`0.00 GiB` pinned** | **30/30 layers 100%-resident** (vs `7.30 GiB` pinned) | **`64.77 / 113.92`** | **`+86.8%` PP · `+6.9%` TG** vs `v2.1.1` |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K `suffix:6`** · **RTX 3060 Ti** (`2.85 GB/s`) | **Batched R2 Hybrid GPU+CPU (`n=1..8`)** | **`13.0 GiB`** | `5,059` exps / `5,290` routes CPU · **`15.54 GiB` saved** | **`17.95 TG`** | **`+19.5%` TG** (`15.02 -> 17.95`) · **Exact** |
 | **`Gemma-4-26B IQ4_XS`** (`13.3 GiB`) | **4K `suffix:6`** · **RTX 3080** (`3,000 MiB`) | **2-Pass Hit/Miss Overlapped CUDA Graph** | **`13.01 GiB`** | `85.2%` L1 hit · **`2/2` CUDA Graphs** | **`83.39 TG`** (`90.17` plain) | **`+6.6%` TG** (`78.24 -> 83.39`) · **Exact** |
@@ -145,16 +149,16 @@ These are actual interface captures.
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.3.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.3.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.4.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.4.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.3.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.3.0). Always verify checksums for the exact version you download.
+**Release:** the v2.4.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.4.0). Always verify checksums for the exact version you download.
 
-| Your system | v2.3.0 package |
+| Your system | v2.4.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.3.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_2.3.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_2.4.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_2.4.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -170,7 +174,7 @@ From a source checkout:
 ./ese serve /models/model.gguf # start the local OpenAI-compatible server
 ```
 
-Use ESE `v2.3.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
+Use ESE `v2.4.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
 
 ```bash
 # 1) Zero-tuning Elastic VMM (--auto-vram): auto-sizes GPU expert cache, SWA compress & FlashKV
@@ -203,14 +207,15 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.3.0 release notes](docs/releases/v2.3.0.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.4.0 release notes](docs/releases/v2.4.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
 ## Go Deeper
 
 [Technical Paper](docs/paper/ese_paper.md) ·
-[v2.3.0 Release Notes](docs/releases/v2.3.0.md) ·
+[v2.4.0 Release Notes](docs/releases/v2.4.0.md) ·
+[Qwen4-35B Mobile GGUF](https://huggingface.co/xero0000/Qwen4-35B-A3B-ESE-Mobile-GGUF) ·
 [v2.2.0 Release Notes](docs/releases/v2.2.0.md) ·
 [v2.1.1 Release Notes](docs/releases/v2.1.1.md) ·
 [v2.1.0 Release Notes](docs/releases/v2.1.0.md) ·

@@ -634,9 +634,9 @@ static __global__ void k_iq2kt_row_scale(const float * __restrict__ scales, cons
     row_d[row] = d;
 }
 
-template <ggml_type type>
-static __global__ void k_iq2kt_final_pass(const float * __restrict__ x, const float * __restrict__ w, const int * __restrict__ idx,
-        const float * qtmp, const uint32_t * __restrict__ packed, const float * __restrict__ row_d, float * qout,
+template <ggml_type type, bool jcd>
+static __global__ void k_iq2kt_final_pass(const float * __restrict__ x, const float * __restrict__ w, int * __restrict__ idx,
+        const float * qtmp, uint32_t * __restrict__ packed, const float * __restrict__ row_d, float * qout,
         char * __restrict__ y, int * __restrict__ error, int64_t nsuper, int np, size_t row_bytes, const kt_bank b) {
     __shared__ int sidx[kKtWarps][QK_K/8];
     const int64_t isb = (blockIdx.x*int64_t(blockDim.x) + threadIdx.x)/WARP_SIZE;
@@ -649,32 +649,62 @@ static __global__ void k_iq2kt_final_pass(const float * __restrict__ x, const fl
     const int64_t row = isb/nb;
     const int ibl = isb % nb;
     const float d = row_d[row];
-    const uint32_t p = packed[isb];
+    uint32_t p = packed[isb];
     for (int ib = 0; ib < QK_K/kKtBlock; ++ib) {
         const int64_t e = isb*QK_K + ib*kKtBlock + lane;
         int iout = 0;
         float qo = 0.f;
         if (d != 0.f) {
-            const int ls = iq4k_values[(p >> (8*(ib%4) + 4*(ib/4))) & 0xf];
-            const float dl = __fmul_rn(d, float(ls));
+            const int pshift = 8*(ib%4) + 4*(ib/4);
+            const int cur_ls_idx = (p >> pshift) & 0xf;
+            const int ls0 = iq4k_values[cur_ls_idx];
+            const float dl0 = __fmul_rn(d, float(ls0));
             const float xv = x[e], wv = w[e];
-            const int inew = kt_find_best_match_g8<false>(b, dl, xv, wv, error);
             const float q1 = qtmp[e];
-            const float q2 = b.values[8*inew + (lane & 7)];
-            const float diff1 = __fmaf_rn(-dl, q1, xv);
-            const float diff2 = __fmaf_rn(-dl, q2, xv);
-            const float t1 = __fmul_rn(wv, diff1), t2 = __fmul_rn(wv, diff2);
-            float mse1 = 0.f, mse2 = 0.f;
+            const float diff1 = __fmaf_rn(-dl0, q1, xv);
+            const float t1 = __fmul_rn(wv, diff1);
+            float best_mse = 0.f;
             for (int k = 0; k < kKtBlock; ++k) {
-                mse1 = __fmaf_rn(__shfl_sync(0xffffffff, t1, k), __shfl_sync(0xffffffff, diff1, k), mse1);
-                mse2 = __fmaf_rn(__shfl_sync(0xffffffff, t2, k), __shfl_sync(0xffffffff, diff2, k), mse2);
+                best_mse = __fmaf_rn(__shfl_sync(0xffffffff, t1, k), __shfl_sync(0xffffffff, diff1, k), best_mse);
             }
-            const bool prev = mse1 < mse2;
-            iout = prev ? idx[(isb*(QK_K/kKtBlock) + ib)*(kKtBlock/8) + lane/8] : inew;
-            qo = __fmul_rn(prev ? q1 : q2, float(ls));
+            int best_ls_idx = cur_ls_idx;
+            int best_inew = idx[(isb*(QK_K/kKtBlock) + ib)*(kKtBlock/8) + lane/8];
+            float best_q = q1;
+
+            const int dmin = jcd ? -1 : 0;
+            const int dmax = jcd ?  1 : 0;
+            for (int delta = dmin; delta <= dmax; ++delta) {
+                const int cand_ls_idx = cur_ls_idx + delta;
+                if (cand_ls_idx < 0 || cand_ls_idx > 15) continue;
+                const int cls = iq4k_values[cand_ls_idx];
+                const float dl = __fmul_rn(d, float(cls));
+                const int inew = kt_find_best_match_g8<false>(b, dl, xv, wv, error);
+                const float q2 = b.values[8*inew + (lane & 7)];
+                const float diff2 = __fmaf_rn(-dl, q2, xv);
+                const float t2 = __fmul_rn(wv, diff2);
+                float mse2 = 0.f;
+                for (int k = 0; k < kKtBlock; ++k) {
+                    mse2 = __fmaf_rn(__shfl_sync(0xffffffff, t2, k), __shfl_sync(0xffffffff, diff2, k), mse2);
+                }
+                if (mse2 < best_mse) {
+                    best_mse = mse2;
+                    best_ls_idx = cand_ls_idx;
+                    best_inew = inew;
+                    best_q = q2;
+                }
+            }
+            p = (p & ~(0xfu << pshift)) | (uint32_t(best_ls_idx) << pshift);
+            iout = best_inew;
+            if (jcd && (lane & 7) == 0) {
+                idx[(isb*(QK_K/kKtBlock) + ib)*(kKtBlock/8) + lane/8] = iout;
+            }
+            qo = __fmul_rn(best_q, float(iq4k_values[best_ls_idx]));
         }
         qout[e] = qo;
         if ((lane & 7) == 0) sidx[wid][4*ib + lane/8] = iout;
+    }
+    if (jcd && lane == 0) {
+        packed[isb] = p;
     }
     __syncwarp();
     const int * gi = sidx[wid];
@@ -869,14 +899,33 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
             }
             k_iq2kt_row_try<<<(nr*kKtTries + 127)/128, 128>>>(d_x, d_w, d_scales, d_q, d_index, d_sums, nr, np);
             k_iq2kt_row_scale<<<(nr + 127)/128, 128>>>(d_scales, d_sums, d_index, d_row_d, d_packed, d_y, nr, np, row_bytes, fudge);
-            if (type == GGML_TYPE_IQ2_KT) {
-                k_iq2kt_final_pass<GGML_TYPE_IQ2_KT><<<warp_grid_super, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_idx, d_q, d_packed, d_row_d, d_q, d_y,
-                        d_error, nsuper, np, row_bytes, cb.bank[0]);
+            static const int cuda_jcd_loops = []() {
+                const char * env = std::getenv("ESE_KT_JCD");
+                if (!env || env[0] == '\0' || env[0] == '0') return 1;
+                int v = std::atoi(env);
+                return v >= 2 ? std::min(v, 5) : 3;
+            }();
+            if (cuda_jcd_loops > 1) {
+                for (int jloop = 0; jloop < cuda_jcd_loops; ++jloop) {
+                    if (type == GGML_TYPE_IQ2_KT) {
+                        k_iq2kt_final_pass<GGML_TYPE_IQ2_KT, true><<<warp_grid_super, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_idx, d_q, d_packed, d_row_d, d_q, d_y,
+                                d_error, nsuper, np, row_bytes, cb.bank[0]);
+                    } else {
+                        k_iq2kt_final_pass<GGML_TYPE_IQ1_KT, true><<<warp_grid_super, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_idx, d_q, d_packed, d_row_d, d_q, d_y,
+                                d_error, nsuper, np, row_bytes, cb.bank[0]);
+                    }
+                    k_kt_refit<false><<<(nr + 127)/128, 128>>>(d_x, d_w, d_q, d_row_d, d_y, nr, np, row_bytes, fudge);
+                }
             } else {
-                k_iq2kt_final_pass<GGML_TYPE_IQ1_KT><<<warp_grid_super, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_idx, d_q, d_packed, d_row_d, d_q, d_y,
-                        d_error, nsuper, np, row_bytes, cb.bank[0]);
+                if (type == GGML_TYPE_IQ2_KT) {
+                    k_iq2kt_final_pass<GGML_TYPE_IQ2_KT, false><<<warp_grid_super, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_idx, d_q, d_packed, d_row_d, d_q, d_y,
+                            d_error, nsuper, np, row_bytes, cb.bank[0]);
+                } else {
+                    k_iq2kt_final_pass<GGML_TYPE_IQ1_KT, false><<<warp_grid_super, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_idx, d_q, d_packed, d_row_d, d_q, d_y,
+                            d_error, nsuper, np, row_bytes, cb.bank[0]);
+                }
+                k_kt_refit<false><<<(nr + 127)/128, 128>>>(d_x, d_w, d_q, d_row_d, d_y, nr, np, row_bytes, fudge);
             }
-            k_kt_refit<false><<<(nr + 127)/128, 128>>>(d_x, d_w, d_q, d_row_d, d_y, nr, np, row_bytes, fudge);
         } else if (iq3) {
             k_iq3kt_first_pass<<<warp_grid_blocks, kKtWarps*WARP_SIZE>>>(d_x, d_w, d_sb_amax, d_scales, d_q, d_error, nblocks, np, cb.bank[0]);
             k_iq3kt_row_try<<<(nr*kKtTries + 127)/128, 128>>>(d_x, d_w, d_scales, d_q, d_sums, nr, np);

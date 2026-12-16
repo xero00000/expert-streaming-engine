@@ -6,7 +6,6 @@
   "permissions": [
     "core:default",
     "process:allow-restart",
-    "updater:default",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

@@ -2118,6 +2118,21 @@ llm_expert_gating_func_type   gating_op,
             cb(branch_cur, "ffn_moe_weighted", il);
         }
 
+        // Helper for Hadamard-folded MoE weights consumed by fused ggml_moe_up_gate ops:
+        // matches llm_build_lora_mm_id's memoized activation rotation.
+        auto rotate_moe_cur = [&](ggml_tensor * x, const llama_hadamard_transform * rot) -> ggml_tensor * {
+            if (!rot) return x;
+            const auto memo_key = std::make_tuple((const struct ggml_tensor *) x, (const struct ggml_tensor *) rot->signs,
+                    rot->block_size, rot->perm_hd, rot->perm_nk, rot->perm_rep);
+            const auto memo_it = lctx.hadamard_memo.find(memo_key);
+            if (memo_it != lctx.hadamard_memo.end()) {
+                return memo_it->second;
+            }
+            ggml_tensor * rotated = llm_build_hadamard_rotate(ctx, x, *rot, false, true);
+            lctx.hadamard_memo[memo_key] = rotated;
+            return rotated;
+        };
+
         // For now we don't modify the fused up/gate op to include biases.
         // Hence, if we have biases, we cannot use fmoe.
         //
@@ -2126,13 +2141,14 @@ llm_expert_gating_func_type   gating_op,
 
         ggml_tensor * par;
         if (can_use_fmoe && w_up_gate) {
+            ggml_tensor * fmoe_cur = rotate_moe_cur(branch_cur, lctx.model.hadamard_rotation(up_gate_exps));
             if (up_gate_exps_b || type_op == LLM_FFN_SWIGLU_OAI) {
-                par = ggml_moe_up_gate_ext(ctx, w_up_gate, nullptr, branch_cur, w_ids, up_gate_exps_b, nullptr,
+                par = ggml_moe_up_gate_ext(ctx, w_up_gate, nullptr, fmoe_cur, w_ids, up_gate_exps_b, nullptr,
                         type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
                         type_op == LLM_FFN_GELU ? GGML_UNARY_OP_GELU : GGML_UNARY_OP_SWIGLU_OAI);
             } else {
                 GGML_ASSERT(type_op != LLM_FFN_SWIGLU_OAI);
-                par = ggml_moe_up_gate(ctx, w_up_gate, nullptr, branch_cur, w_ids,
+                par = ggml_moe_up_gate(ctx, w_up_gate, nullptr, fmoe_cur, w_ids,
                         type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
             }
             if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4) {
@@ -2152,14 +2168,19 @@ llm_expert_gating_func_type   gating_op,
                     ggml_backend_sched_expert_cache_get_policy(lctx.sched, &cache_policy) && cache_policy.slots > 0 &&
                     ((up_exps->buffer && ggml_backend_buffer_is_host(up_exps->buffer)) ||
                      (gate_exps->buffer && ggml_backend_buffer_is_host(gate_exps->buffer))));
-            if (can_use_fmoe && w_gate && (lctx.cparams.fused_moe_up_gate || expert_f32 || ge_prefill_stream) && !cache_bias_lookup && w_up->type == w_gate->type) {
+            const auto * hadamard_u = lctx.model.hadamard_rotation(up_exps);
+            const auto * hadamard_g = lctx.model.hadamard_rotation(gate_exps);
+            const bool hadamard_fusable = (!hadamard_u && !hadamard_g) ||
+                    (hadamard_u == hadamard_g) || (hadamard_u && hadamard_g && *hadamard_u == *hadamard_g);
+            if (can_use_fmoe && w_gate && hadamard_fusable && (lctx.cparams.fused_moe_up_gate || expert_f32 || ge_prefill_stream) && !cache_bias_lookup && w_up->type == w_gate->type) {
+                ggml_tensor * fmoe_cur = rotate_moe_cur(branch_cur, hadamard_u);
                 if (up_exps_b || gate_exps_b || type_op == LLM_FFN_SWIGLU_OAI) {
-                    par = ggml_moe_up_gate_ext(ctx, w_up, w_gate, branch_cur, w_ids, up_exps_b, gate_exps_b,
+                    par = ggml_moe_up_gate_ext(ctx, w_up, w_gate, fmoe_cur, w_ids, up_exps_b, gate_exps_b,
                             type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
                             type_op == LLM_FFN_GELU ? GGML_UNARY_OP_GELU : GGML_UNARY_OP_SWIGLU_OAI);
                 } else {
                     GGML_ASSERT(type_op != LLM_FFN_SWIGLU_OAI);
-                    par = ggml_moe_up_gate(ctx, w_up, w_gate, branch_cur, w_ids,
+                    par = ggml_moe_up_gate(ctx, w_up, w_gate, fmoe_cur, w_ids,
                             type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
                 }
                 if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4) {
@@ -2167,7 +2188,7 @@ llm_expert_gating_func_type   gating_op,
                 }
                 emit_gpu_expert_step(par);
             } else if (!w_gate) {
-                ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, w_up, branch_cur, w_ids); // [n_ff, n_expert_used, n_tokens]
+                ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, up_exps, branch_cur, w_ids, use_gpu_expert ? w_up : nullptr); // [n_ff, n_expert_used, n_tokens]
                 if (graph) {
                     ggml_build_forward_expand(graph, up);
                 }
@@ -2191,10 +2212,10 @@ llm_expert_gating_func_type   gating_op,
                     GGML_ABORT("fatal error");
                 }
             } else {
-                ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, w_up, branch_cur, w_ids); // [n_ff, n_expert_used, n_tokens]
+                ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, up_exps, branch_cur, w_ids, use_gpu_expert ? w_up : nullptr); // [n_ff, n_expert_used, n_tokens]
                 cb(up, "ffn_moe_up", il);
 
-                ggml_tensor * gate = llm_build_lora_mm_id(lctx, ctx, w_gate, branch_cur, w_ids); // [n_ff, n_expert_used, n_tokens]
+                ggml_tensor * gate = llm_build_lora_mm_id(lctx, ctx, gate_exps, branch_cur, w_ids, use_gpu_expert ? w_gate : nullptr); // [n_ff, n_expert_used, n_tokens]
                 cb(gate, "ffn_moe_gate", il);
 
                 if (graph) {
@@ -2236,7 +2257,7 @@ llm_expert_gating_func_type   gating_op,
         }
         cb(par, "ffn_moe_gate_par", il);
 
-        ggml_tensor * experts = llm_build_lora_mm_id(lctx, ctx, w_down, par, w_ids); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = llm_build_lora_mm_id(lctx, ctx, down_exps, par, w_ids, use_gpu_expert ? w_down : nullptr); // [n_embd, n_expert_used, n_tokens]
         if (use_gpu_decode && !expert_f32 && !weight_before_ffn &&
             !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
             lctx.model.hadamard_rotation(up_exps) == nullptr &&
@@ -2858,6 +2879,24 @@ llm_expert_gating_func_type   gating_op,
          ggml_tensor * up_gate_exps, ggml_tensor * up_gate_exps_b,
          ggml_tensor * shexp_gate,
          ggml_tensor * add_extra) {
+
+    // Opt-in MoE active-expert top-K reduction with EMNLP 2026 ("Watch Your Norms" Eq. 4)
+    // norm-preserving compensation (e.g. ESE_MOE_TOP_K=6 cuts routed expert traffic by 25%).
+    static const int64_t env_moe_top_k = []() -> int64_t {
+        const char * e = std::getenv("ESE_MOE_TOP_K");
+        if (!e || !*e) return 0;
+        char * end = nullptr;
+        long v = std::strtol(e, &end, 10);
+        return (end != e && *end == '\0' && v >= 1) ? int64_t(v) : 0;
+    }();
+    if (env_moe_top_k > 0 && env_moe_top_k < n_expert_used && n_expert_used <= n_expert) {
+        const float norm_alpha = std::sqrt(float(n_expert_used) / float(env_moe_top_k));
+        if (!norm_w) {
+            w_scale = scale_w ? (w_scale * norm_alpha) : norm_alpha;
+            scale_w = true;
+        }
+        n_expert_used = env_moe_top_k;
+    }
 
     auto split_up_exps    = up_exps ? (ggml_split_tensor_t *)up_exps->extra : nullptr;
     auto split_gate_exps  = gate_exps ? (ggml_split_tensor_t *)gate_exps->extra : nullptr;

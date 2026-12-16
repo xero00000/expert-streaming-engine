@@ -10527,39 +10527,74 @@ void quantize_row_iq1_kt_impl(const float * x, void * vy, int n_per_row, const f
     *dptr = fudge*d;
     if (!d) return;
 
-    for (int iloop = 0; iloop < 1; ++iloop) {
+    static const int jcd_loops = []() {
+        const char * env = std::getenv("ESE_KT_JCD");
+        if (!env || env[0] == '\0' || env[0] == '0') return 1;
+        int v = std::atoi(env);
+        return v >= 2 ? std::min(v, 5) : 3;
+    }();
+    const bool use_jcd = jcd_loops > 1;
+
+    for (int iloop = 0; iloop < jcd_loops; ++iloop) {
 
         float sumqx = 0, sumq2 = 0;
         for (int ibl = 0; ibl < nblock; ++ibl) {
 
+            if (iloop > 0) {
+                memset(y[ibl].qh, 0, sizeof(y[ibl].qh));
+                for (int ib = 0; ib < Q::kNblock; ++ib) {
+                    y[ibl].sh[ib] &= 0x0f;
+                }
+            }
             const float * xbl = x + ibl*Q::kSuperBlockSize;
 
             for (int ib = 0; ib < Q::kNblock; ++ib) {
                 const float * xb = xbl + Q::kBlockSize*ib;
                 const float * weight = all_weights + ibl*Q::kSuperBlockSize + ib*Q::kBlockSize;
-                int ls = iq4k_values[y[ibl].sh[ib] & 0xf];
-                float dl = d*ls;
-                quantizer.find_best_match(dl, xb, weight, best_idx);
-
+                int cur_ls_idx = y[ibl].sh[ib] & 0xf;
                 auto prev_idx = all_idx + (ibl*Q::kSuperBlockSize + ib*Q::kBlockSize)/Q::kGroupSize;
 
-                float mse1 = 0, mse2 = 0;
-                for (int ig = 0; ig < Q::kNg; ++ig) {
-                    auto q1 = quantizer.values() + Q::kGroupSize*prev_idx[ig];
-                    auto q2 = quantizer.values() + Q::kGroupSize*best_idx[ig];
-                    for (int j = 0; j < Q::kGroupSize; ++j) {
-                        int jj = ig*Q::kGroupSize + j;
-                        float diff1 = xb[jj] - dl*q1[j];
-                        float diff2 = xb[jj] - dl*q2[j];
-                        mse1 += weight[jj]*diff1*diff1;
-                        mse2 += weight[jj]*diff2*diff2;
+                float best_mse = 0.0f;
+                {
+                    float dl0 = d * iq4k_values[cur_ls_idx];
+                    for (int ig = 0; ig < Q::kNg; ++ig) {
+                        auto q1 = quantizer.values() + Q::kGroupSize*prev_idx[ig];
+                        for (int j = 0; j < Q::kGroupSize; ++j) {
+                            int jj = ig*Q::kGroupSize + j;
+                            float diff1 = xb[jj] - dl0*q1[j];
+                            best_mse += weight[jj]*diff1*diff1;
+                        }
                     }
                 }
-                if (mse1 < mse2) {
-                    for (int ig = 0; ig < Q::kNg; ++ig) best_idx[ig] = prev_idx[ig];
-                } else {
-                    for (int ig = 0; ig < Q::kNg; ++ig) prev_idx[ig] = best_idx[ig];
+                int best_ls_idx = cur_ls_idx;
+                for (int ig = 0; ig < Q::kNg; ++ig) best_idx[ig] = prev_idx[ig];
+
+                const int d_min = use_jcd ? -1 : 0;
+                const int d_max = use_jcd ?  1 : 0;
+                int cand_idx[Q::kNg];
+                for (int delta = d_min; delta <= d_max; ++delta) {
+                    int cand_ls_idx = cur_ls_idx + delta;
+                    if (cand_ls_idx < 0 || cand_ls_idx > 15) continue;
+                    float dl = d * iq4k_values[cand_ls_idx];
+                    quantizer.find_best_match(dl, xb, weight, cand_idx);
+                    float mse2 = 0.0f;
+                    for (int ig = 0; ig < Q::kNg; ++ig) {
+                        auto q2 = quantizer.values() + Q::kGroupSize*cand_idx[ig];
+                        for (int j = 0; j < Q::kGroupSize; ++j) {
+                            int jj = ig*Q::kGroupSize + j;
+                            float diff2 = xb[jj] - dl*q2[j];
+                            mse2 += weight[jj]*diff2*diff2;
+                        }
+                    }
+                    if (mse2 < best_mse) {
+                        best_mse = mse2;
+                        best_ls_idx = cand_ls_idx;
+                        for (int ig = 0; ig < Q::kNg; ++ig) best_idx[ig] = cand_idx[ig];
+                    }
                 }
+                y[ibl].sh[ib] = (uint8_t) best_ls_idx;
+                for (int ig = 0; ig < Q::kNg; ++ig) prev_idx[ig] = best_idx[ig];
+                int ls = iq4k_values[best_ls_idx];
 
                 for (int j = 0; j < Q::kNg; ++j) {
                     y[ibl].ql[ib*Q::kNg+j] = best_idx[j] & 0xff;
@@ -10819,7 +10854,15 @@ void quantize_row_iq2_kt_impl(const float * x, void * vy, int n_per_row, const f
     *dptr = d * fudge;
     if (!d) return;
 
-    for (int iloop = 0; iloop < 1; ++iloop) {
+    static const int jcd_loops_2 = []() {
+        const char * env = std::getenv("ESE_KT_JCD");
+        if (!env || env[0] == '\0' || env[0] == '0') return 1;
+        int v = std::atoi(env);
+        return v >= 2 ? std::min(v, 5) : 3;
+    }();
+    const bool use_jcd_2 = jcd_loops_2 > 1;
+
+    for (int iloop = 0; iloop < jcd_loops_2; ++iloop) {
 
         float sumqx = 0, sumq2 = 0;
         for (int ibl = 0; ibl < nblock; ++ibl) {
@@ -10830,29 +10873,52 @@ void quantize_row_iq2_kt_impl(const float * x, void * vy, int n_per_row, const f
             for (int ib = 0; ib < Q::kNblock; ++ib) {
                 const float * xb = xbl + Q::kBlockSize*ib;
                 const float * weight = all_weights + ibl*Q::kSuperBlockSize + ib*Q::kBlockSize;
-                int ls = iq4k_values[(y[ibl].scales[ib%(Q::kNblock/2)] >> 4*(ib/(Q::kNblock/2))) & 0xf];
-                float dl = d*ls;
-                quantizer.find_best_match(dl, xb, weight, best_idx);
-
+                const int sc_byte = ib % (Q::kNblock/2);
+                const int sc_shift = 4 * (ib / (Q::kNblock/2));
+                int cur_ls_idx = (y[ibl].scales[sc_byte] >> sc_shift) & 0xf;
                 auto prev_idx = all_idx + (ibl*Q::kSuperBlockSize + ib*Q::kBlockSize)/Q::kGroupSize;
 
-                float mse1 = 0, mse2 = 0;
-                for (int ig = 0; ig < Q::kNg; ++ig) {
-                    auto q1 = quantizer.values() + Q::kGroupSize*prev_idx[ig];
-                    auto q2 = quantizer.values() + Q::kGroupSize*best_idx[ig];
-                    for (int j = 0; j < Q::kGroupSize; ++j) {
-                        int jj = ig*Q::kGroupSize + j;
-                        float diff1 = xb[jj] - dl*q1[j];
-                        float diff2 = xb[jj] - dl*q2[j];
-                        mse1 += weight[jj]*diff1*diff1;
-                        mse2 += weight[jj]*diff2*diff2;
+                float best_mse = 0.0f;
+                {
+                    float dl0 = d * iq4k_values[cur_ls_idx];
+                    for (int ig = 0; ig < Q::kNg; ++ig) {
+                        auto q1 = quantizer.values() + Q::kGroupSize*prev_idx[ig];
+                        for (int j = 0; j < Q::kGroupSize; ++j) {
+                            int jj = ig*Q::kGroupSize + j;
+                            float diff1 = xb[jj] - dl0*q1[j];
+                            best_mse += weight[jj]*diff1*diff1;
+                        }
                     }
                 }
-                if (mse1 < mse2) {
-                    for (int ig = 0; ig < Q::kNg; ++ig) best_idx[ig] = prev_idx[ig];
-                } else {
-                    for (int ig = 0; ig < Q::kNg; ++ig) prev_idx[ig] = best_idx[ig];
+                int best_ls_idx = cur_ls_idx;
+                for (int ig = 0; ig < Q::kNg; ++ig) best_idx[ig] = prev_idx[ig];
+
+                const int d_min = use_jcd_2 ? -1 : 0;
+                const int d_max = use_jcd_2 ?  1 : 0;
+                int cand_idx[Q::kNg];
+                for (int delta = d_min; delta <= d_max; ++delta) {
+                    int cand_ls_idx = cur_ls_idx + delta;
+                    if (cand_ls_idx < 0 || cand_ls_idx > 15) continue;
+                    float dl = d * iq4k_values[cand_ls_idx];
+                    quantizer.find_best_match(dl, xb, weight, cand_idx);
+                    float mse2 = 0.0f;
+                    for (int ig = 0; ig < Q::kNg; ++ig) {
+                        auto q2 = quantizer.values() + Q::kGroupSize*cand_idx[ig];
+                        for (int j = 0; j < Q::kGroupSize; ++j) {
+                            int jj = ig*Q::kGroupSize + j;
+                            float diff2 = xb[jj] - dl*q2[j];
+                            mse2 += weight[jj]*diff2*diff2;
+                        }
+                    }
+                    if (mse2 < best_mse) {
+                        best_mse = mse2;
+                        best_ls_idx = cand_ls_idx;
+                        for (int ig = 0; ig < Q::kNg; ++ig) best_idx[ig] = cand_idx[ig];
+                    }
                 }
+                y[ibl].scales[sc_byte] = (uint8_t) ((y[ibl].scales[sc_byte] & ~(0xf << sc_shift)) | (best_ls_idx << sc_shift));
+                for (int ig = 0; ig < Q::kNg; ++ig) prev_idx[ig] = best_idx[ig];
+                int ls = iq4k_values[best_ls_idx];
 
                 for (int j = 0; j < Q::kNg; ++j) {
                     qs[j] = best_idx[j];

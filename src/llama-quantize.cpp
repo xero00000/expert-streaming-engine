@@ -1837,15 +1837,67 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
     };
 
     // decide every tensor before the header is written; an NVFP4_KS or FP8 weight written unchanged keeps its input scale
+    std::unique_ptr<std::regex> skip_tensor_regex;
+    if (const char * skip_env = std::getenv("ESE_QUANTIZE_SKIP_REGEX"); skip_env && skip_env[0] != '\0') {
+        skip_tensor_regex.reset(new std::regex(skip_env));
+        LLAMA_LOG_INFO("%s: skipping tensors matching ESE_QUANTIZE_SKIP_REGEX='%s'\n", __func__, skip_env);
+    }
+    auto should_skip_tensor = [&](const std::string & name) -> bool {
+        return skip_tensor_regex && std::regex_search(name, *skip_tensor_regex);
+    };
+
     struct tensor_plan {
         bool quantize = false;
+        bool skip = false;
+        bool htq_rotate = false;
         ggml_type new_type = GGML_TYPE_COUNT;
         const llama_model_loader::llama_tensor_weight * input_scale = nullptr;
     };
+    uint32_t htq_block = 0;
+    std::unique_ptr<std::regex> htq_regex;
+    if (const char * htq_env = std::getenv("ESE_HTQ_BLOCK"); htq_env && htq_env[0] != '\0') {
+        int b = std::atoi(htq_env);
+        if (b >= 32 && (b & (b - 1)) == 0) {
+            htq_block = (uint32_t) b;
+            const char * rx = std::getenv("ESE_HTQ_REGEX");
+            std::string pattern = (rx && rx[0] != '\0') ? std::string(rx) : std::string("ffn_(gate|up|down)_exps\\.weight");
+            htq_regex.reset(new std::regex(pattern));
+            LLAMA_LOG_INFO("%s: ESE-HTQ enabled (block=%u, regex='%s')\n", __func__, htq_block, pattern.c_str());
+        }
+    }
+    std::map<int64_t, std::vector<int32_t>> htq_signs_by_width;
+    std::vector<std::string> htq_weight_names;
+    auto ensure_htq_signs = [&](int64_t width) -> const std::vector<int32_t> & {
+        auto it = htq_signs_by_width.find(width);
+        if (it != htq_signs_by_width.end()) return it->second;
+        std::vector<int32_t> signs(width);
+        uint64_t state = 0x4553454854510001ULL ^ (uint64_t) width;
+        for (int64_t j = 0; j < width; ++j) {
+            state += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = state;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            signs[j] = (z & 1ULL) ? 1 : -1;
+        }
+        return htq_signs_by_width.emplace(width, std::move(signs)).first->second;
+    };
+
     std::vector<tensor_plan> plan(ml.n_tensors);
-    for (int i = 0; !params->only_repack && i < ml.n_tensors; ++i) {
+    for (int i = 0; i < ml.n_tensors; ++i) {
         ggml_tensor * tensor = ml.get_weight(i)->tensor;
+        if (should_skip_tensor(ggml_get_name(tensor))) {
+            plan[i].skip = true;
+            continue;
+        }
+        if (params->only_repack) continue;
         std::tie(plan[i].quantize, plan[i].new_type) = get_new_type(qs, tensor);
+        if (htq_block > 0 && plan[i].quantize && tensor->ne[0] % (int64_t) htq_block == 0 &&
+            std::regex_search(ggml_get_name(tensor), *htq_regex)) {
+            plan[i].htq_rotate = true;
+            htq_weight_names.emplace_back(ggml_get_name(tensor));
+            ensure_htq_signs(tensor->ne[0]);
+        }
         const bool keeps = tensor->type == GGML_TYPE_NVFP4_KS || tensor->type == GGML_TYPE_F8_E4M3_KS || tensor->type == GGML_TYPE_F8_E4M3_B128;
         if (plan[i].quantize || !keeps || params->partial_requant) continue;
         const std::string name = ggml_get_name(tensor);
@@ -1853,8 +1905,29 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         for (const auto & w : ml.scale_weights) if (is_name == ggml_get_name(w.tensor)) plan[i].input_scale = &w;
     }
 
+    // Write prism.hadamard v2 metadata BEFORE new_ofstream(0) so GGUF header size is exact.
+    if (htq_block > 0 && !htq_weight_names.empty()) {
+        std::vector<const char *> name_ptrs;
+        name_ptrs.reserve(htq_weight_names.size());
+        for (const auto & wn : htq_weight_names) name_ptrs.push_back(wn.c_str());
+        std::vector<int32_t> sign_widths;
+        std::vector<int32_t> sign_values;
+        for (const auto & kv : htq_signs_by_width) {
+            sign_widths.push_back((int32_t) kv.first);
+            sign_values.insert(sign_values.end(), kv.second.begin(), kv.second.end());
+        }
+        gguf_set_val_u32(ctx_outs[0], "prism.hadamard.version", 2);
+        gguf_set_val_u32(ctx_outs[0], "prism.hadamard.block_size", htq_block);
+        gguf_set_arr_str(ctx_outs[0], "prism.hadamard.weight_names", name_ptrs.data(), (int) name_ptrs.size());
+        gguf_set_arr_data(ctx_outs[0], "prism.hadamard.sign_widths", GGUF_TYPE_INT32, sign_widths.data(), (int) sign_widths.size());
+        gguf_set_arr_data(ctx_outs[0], "prism.hadamard.sign_values", GGUF_TYPE_INT32, sign_values.data(), (int) sign_values.size());
+        LLAMA_LOG_INFO("%s: ESE-HTQ registered %zu Hadamard-rotated tensors (block=%u, %zu sign widths)\n",
+                __func__, htq_weight_names.size(), htq_block, sign_widths.size());
+    }
+
     // populate the original tensors so we get an initial meta data
     for (int i = 0; i < ml.n_tensors; ++i) {
+        if (plan[i].skip) continue;
         auto weight = ml.get_weight(i);
         uint16_t i_split = params->keep_split ? weight->idx : 0;
         struct ggml_tensor * tensor = weight->tensor;
@@ -1941,6 +2014,11 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
 
     new_ofstream(0);
     for (int i = 0; i < ml.n_tensors; ++i) {
+        if (plan[i].skip) {
+            LLAMA_LOG_INFO("[%4d/%4d] %36s - skipped by ESE_QUANTIZE_SKIP_REGEX\n",
+                   ++idx, ml.n_tensors, ggml_get_name(ml.get_weight(i)->tensor));
+            continue;
+        }
         auto weight = ml.get_weight(i);
         struct ggml_tensor * tensor = weight->tensor;
         if (weight->idx != cur_split && params->keep_split) {
@@ -2091,6 +2169,74 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                 } else if (!use_slabs) {
                     llama_tensor_dequantize_internal(tensor, f32_conv_buf, workers, nelements, nthread);
                     f32_data = (float *) f32_conv_buf.data();
+                }
+
+                // ESE-HTQ: apply orthogonal Randomized Signed Block-Hadamard transform R = H_B * D
+                // to every row of W (and exact block-mean transform to the imatrix diagonal) before
+                // Trellis / low-bit quantization, flattening heavy-tail outliers into near-Gaussian blocks.
+                std::vector<float> htq_imatrix_buf;
+                if (plan[i].htq_rotate && !use_slabs && f32_data != nullptr) {
+                    if (tensor->type == GGML_TYPE_F32) {
+                        if (f32_conv_buf.size() < (size_t) nelements) {
+                            f32_conv_buf.resize(nelements);
+                        }
+                        std::memcpy((void *) f32_conv_buf.data(), f32_data, (size_t) nelements * sizeof(float));
+                        f32_data = (float *) f32_conv_buf.data();
+                    }
+                    const int64_t n_cols = tensor->ne[0];
+                    const int64_t n_rows = nelements / n_cols;
+                    const int nh = (int) htq_block;
+                    const auto & signs = htq_signs_by_width.at(n_cols);
+                    auto fwht_block = [nh](float * v) {
+                        constexpr float ksqrt2 = 0.707106781f;
+                        float scale = 1.0f;
+                        for (int h = 1; h < nh; h <<= 1) {
+                            for (int a = 0; a < nh; a += 2 * h) {
+                                for (int b = a; b < a + h; ++b) {
+                                    float x0 = v[b], x1 = v[b + h];
+                                    v[b]     = x0 + x1;
+                                    v[b + h] = x0 - x1;
+                                }
+                            }
+                            scale *= ksqrt2;
+                        }
+                        for (int b = 0; b < nh; ++b) v[b] *= scale;
+                    };
+                    const int n_workers = std::max(1, std::min(nthread, (int) n_rows));
+                    workers.clear();
+                    for (int tid = 0; tid < n_workers; ++tid) {
+                        int64_t r0 = (n_rows * tid) / n_workers;
+                        int64_t r1 = (n_rows * (tid + 1)) / n_workers;
+                        workers.emplace_back([&, r0, r1]() {
+                            for (int64_t r = r0; r < r1; ++r) {
+                                float * row = f32_data + r * n_cols;
+                                for (int64_t c = 0; c < n_cols; ++c) {
+                                    row[c] *= (float) signs[c];
+                                }
+                                for (int64_t c = 0; c < n_cols; c += nh) {
+                                    fwht_block(row + c);
+                                }
+                            }
+                        });
+                    }
+                    for (auto & w : workers) w.join();
+                    workers.clear();
+
+                    if (imatrix != nullptr) {
+                        const int64_t im_len = n_cols * tensor->ne[2];
+                        htq_imatrix_buf.resize((size_t) im_len);
+                        for (int64_t e = 0; e < tensor->ne[2]; ++e) {
+                            const float * src_im = imatrix + e * n_cols;
+                            float * dst_im = htq_imatrix_buf.data() + e * n_cols;
+                            for (int64_t c = 0; c < n_cols; c += nh) {
+                                double sum = 0.0;
+                                for (int b = 0; b < nh; ++b) sum += src_im[c + b];
+                                const float avg = (float) (sum / (double) nh);
+                                for (int b = 0; b < nh; ++b) dst_im[c + b] = avg;
+                            }
+                        }
+                        imatrix = htq_imatrix_buf.data();
+                    }
                 }
 
                 auto expected_size = ggml_row_size(new_type, tensor->ne[0])*tensor->ne[1]*tensor->ne[2]*tensor->ne[3];

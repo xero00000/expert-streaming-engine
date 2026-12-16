@@ -113,6 +113,9 @@ extern "C" {
             ggml_expert_release_callback release,
             void * user_data,
             bool required);
+    GGML_API           void ggml_backend_cpu_set_expert_prefetch_callback(
+            ggml_backend_t backend_cpu,
+            ggml_expert_prefetch_callback prefetch);
     GGML_API           void ggml_backend_cpu_set_cpu_affinity  (ggml_backend_t backend_cpu, const int32_t * cpus, int n_cpus);
     GGML_API           void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data);
 

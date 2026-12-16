@@ -641,6 +641,9 @@ expert_prefetch_mode expert_prefetch_requested() {
 #ifdef GGML_USE_METAL
 #  include "ggml-metal.h"
 #endif
+#ifdef GGML_USE_QNN
+#  include "ggml-qnn.h"
+#endif
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -1117,6 +1120,43 @@ static bool llama_expert_lease_acquire(
 
 static void llama_expert_lease_release(void *, void * handle) {
     delete static_cast<llama_expert_lease_handle *>(handle);
+}
+
+static void llama_expert_lease_prefetch(
+        void * user_data,
+        int layer,
+        const int * experts,
+        int n_experts,
+        int component_mask) {
+    auto * model = static_cast<llama_model *>(user_data);
+    if (!model || !model->expert_ram_cache || !experts || n_experts <= 0 || layer < 0 || component_mask == 0) {
+        return;
+    }
+    std::vector<std::shared_ptr<const llama_expert_cache::descriptor>> descs;
+    descs.reserve(size_t(n_experts) * 3u);
+    for (int i = 0; i < n_experts; ++i) {
+        const int expert = experts[i];
+        if (expert < 0) continue;
+        for (int c = 0; c <= 5; ++c) {
+            if ((component_mask & (1 << c)) == 0) continue;
+            const llama_expert_cache::expert_key key = {
+                uint32_t(layer),
+                uint32_t(expert),
+                llama_expert_cache::component(c),
+            };
+            const auto found = model->expert_index.descriptors.find(key);
+            if (found != model->expert_index.descriptors.end()) {
+                descs.push_back(found->second);
+            }
+        }
+    }
+    if (!descs.empty()) {
+        try {
+            model->expert_ram_cache->prefetch_batch(descs);
+        } catch (const std::exception & error) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, error.what());
+        }
+    }
 }
 
 struct llama_expert_load_batch {
@@ -12003,6 +12043,9 @@ static ggml_status llama_graph_compute(
                 lctx.model.expert_ram_cache ? llama_expert_lease_release : nullptr,
                 const_cast<llama_model *>(&lctx.model),
                 lctx.model.expert_sidecar_only);
+        ggml_backend_cpu_set_expert_prefetch_callback(
+                lctx.backend_cpu,
+                lctx.model.expert_ram_cache ? llama_expert_lease_prefetch : nullptr);
     }
 
     if (refresh_budgets && !llama_refresh_compute_budgets(lctx)) return GGML_STATUS_ALLOC_FAILED;
@@ -12149,6 +12192,9 @@ static void llama_graph_compute_sched(
                 lctx.model.expert_ram_cache ? llama_expert_lease_release : nullptr,
                 const_cast<llama_model *>(&lctx.model),
                 lctx.model.expert_sidecar_only);
+        ggml_backend_cpu_set_expert_prefetch_callback(
+                lctx.backend_cpu,
+                lctx.model.expert_ram_cache ? llama_expert_lease_prefetch : nullptr);
     }
 
     if (lctx.moe_cache && sched == lctx.sched) lctx.moe_cache->begin_compute(false);
@@ -15271,25 +15317,27 @@ static struct llama_context * llama_init_from_model(
             }
         }
 #elif defined(GGML_USE_VULKAN)
-        if (model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
-            LLAMA_LOG_ERROR("%s: split mode 'graph' or 'attn' not supported. Failed to initialize Vulkan backend\n", __func__);
-            return nullptr;
-        }
-        if (model->split_mode == LLAMA_SPLIT_MODE_NONE) {
-            ggml_backend_t backend = ggml_backend_vk_init(main_gpu_id);
-            if (backend == nullptr) {
-                LLAMA_LOG_ERROR("%s: failed to initialize Vulkan backend\n", __func__);
+        if (model->n_gpu_layers > 0 && ggml_backend_vk_get_device_count() > 0) {
+            if (model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
+                LLAMA_LOG_ERROR("%s: split mode 'graph' or 'attn' not supported. Failed to initialize Vulkan backend\n", __func__);
                 return nullptr;
             }
-            ggml_backend_add_from_device(ctx, backend);
-        } else {
-            for (int device = 0; device < ggml_backend_vk_get_device_count(); ++device) {
-                ggml_backend_t backend = ggml_backend_vk_init(device);
+            if (model->split_mode == LLAMA_SPLIT_MODE_NONE) {
+                ggml_backend_t backend = ggml_backend_vk_init(main_gpu_id);
                 if (backend == nullptr) {
-                    LLAMA_LOG_ERROR("%s: failed to initialize Vulkan%d backend\n", __func__, device);
-                        return nullptr;
+                    LLAMA_LOG_ERROR("%s: failed to initialize Vulkan backend\n", __func__);
+                    return nullptr;
                 }
                 ggml_backend_add_from_device(ctx, backend);
+            } else {
+                for (int device = 0; device < ggml_backend_vk_get_device_count(); ++device) {
+                    ggml_backend_t backend = ggml_backend_vk_init(device);
+                    if (backend == nullptr) {
+                        LLAMA_LOG_ERROR("%s: failed to initialize Vulkan%d backend\n", __func__, device);
+                        return nullptr;
+                    }
+                    ggml_backend_add_from_device(ctx, backend);
+                }
             }
         }
 #elif defined(GGML_USE_SYCL)
@@ -15361,6 +15409,15 @@ static struct llama_context * llama_init_from_model(
             }
             ctx->backends = std::move(backends);
         }
+
+#if defined(GGML_USE_QNN)
+        if (getenv("ESE_USE_QNN_HTP") != nullptr && ggml_backend_qnn_get_device_count() > 0) {
+            ggml_backend_t qnn_backend = ggml_backend_qnn_init(0);
+            if (qnn_backend != nullptr) {
+                ggml_backend_add_from_device(ctx, qnn_backend);
+            }
+        }
+#endif
 
         ctx->backend_cpu = ggml_backend_cpu_init();
         if (ctx->backend_cpu == nullptr) {

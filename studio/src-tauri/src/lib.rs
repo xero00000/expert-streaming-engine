@@ -1,4 +1,7 @@
-use directories::{BaseDirs, ProjectDirs};
+use directories::BaseDirs;
+#[cfg(not(target_os = "android"))]
+use directories::ProjectDirs;
+#[cfg(not(target_os = "android"))]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,7 +13,7 @@ use std::{
     process::Command as ProcessCommand,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -20,9 +23,11 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 mod gguf;
+mod hotspot;
 mod hub;
 mod sweep;
 mod telemetry;
+use hotspot::{HotspotManager, HotspotStartRequest, HotspotStatus};
 use hub::{DownloadManager, DownloadRequest, DownloadStatus, HubModel, HubModelDetails};
 use sweep::{SweepManager, SweepPlan, SweepRequest, SweepStatus};
 
@@ -193,10 +198,17 @@ struct LaunchRequest {
     model_endpoint: Option<ModelEndpoint>,
 }
 
+#[cfg(not(target_os = "android"))]
 struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
+}
+
+#[cfg(target_os = "android")]
+struct TerminalSession {
+    child: std::process::Child,
+    writer: Option<std::process::ChildStdin>,
 }
 
 #[derive(Clone)]
@@ -210,6 +222,7 @@ struct ManagedModel {
 struct StudioState {
     terminals: Mutex<HashMap<String, TerminalSession>>,
     active_model: Mutex<Option<ManagedModel>>,
+    hotspot: HotspotManager,
     sweep: SweepManager,
     downloads: DownloadManager,
     chat_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -219,13 +232,39 @@ fn default_safe_margin() -> f32 {
     0.9
 }
 
+static APP_DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(not(target_os = "android"))]
 fn project_dirs() -> Result<ProjectDirs, String> {
     ProjectDirs::from("io", "xero00000", "ese")
         .ok_or_else(|| "could not locate the user config directory".into())
 }
 
+pub(crate) fn app_config_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "android")]
+    {
+        let dir = APP_DATA_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("/data/user/0/io.github.xero00000.ese_studio/files"));
+        let _ = fs::create_dir_all(&dir);
+        return Ok(dir);
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(project_dirs()?.config_dir().to_path_buf())
+}
+
+pub(crate) fn app_data_local_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "android")]
+    {
+        return app_config_dir();
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(project_dirs()?.data_local_dir().to_path_buf())
+}
+
 fn config_path() -> Result<PathBuf, String> {
-    Ok(project_dirs()?.config_dir().join("studio.toml"))
+    Ok(app_config_dir()?.join("studio.toml"))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -356,19 +395,43 @@ fn merge_detected_apps(configured: &mut Vec<AppProfile>, detected: Vec<AppProfil
 
 fn default_model_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(home) = home_dir() {
-        let mut candidates = vec![home.join("models")];
-        #[cfg(target_os = "windows")]
-        candidates.push(home.join("Documents/ESE/models"));
-        #[cfg(not(target_os = "windows"))]
-        candidates.push(home.join(".local/share/ese/models"));
-        for path in candidates {
-            if path.is_dir() {
+    #[cfg(target_os = "android")]
+    {
+        for dir in [
+            "/storage/emulated/0/Download",
+            "/storage/emulated/0/Models",
+        ] {
+            let path = PathBuf::from(dir);
+            if path.is_dir() && !roots.contains(&path) {
                 roots.push(path);
             }
         }
+        if roots.is_empty() {
+            for dir in ["/sdcard/Download", "/sdcard/Models"] {
+                let path = PathBuf::from(dir);
+                if path.is_dir() && !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+        }
+        return roots;
     }
-    roots
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(home) = home_dir() {
+            let mut candidates = vec![home.join("models")];
+            #[cfg(target_os = "windows")]
+            candidates.push(home.join("Documents/ESE/models"));
+            #[cfg(not(target_os = "windows"))]
+            candidates.push(home.join(".local/share/ese/models"));
+            for path in candidates {
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+        roots
+    }
 }
 
 fn load_config() -> Result<StudioConfig, String> {
@@ -587,31 +650,39 @@ fn discover_models(config: &StudioConfig) -> Vec<ModelProfile> {
 }
 
 fn locate_ese(app: Option<&AppHandle>) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(explicit) = std::env::var_os("ESE_BIN") {
-        candidates.push(PathBuf::from(explicit));
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        return hotspot::locate_server_binary(None);
     }
-    if let Some(resource_dir) = app.and_then(|handle| handle.path().resource_dir().ok()) {
-        for name in executable_names("ese") {
-            candidates.push(resource_dir.join("ese").join(name));
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut candidates = Vec::new();
+        if let Some(explicit) = std::env::var_os("ESE_BIN") {
+            candidates.push(PathBuf::from(explicit));
         }
-    }
-    if let Ok(executable) = std::env::current_exe() {
-        for name in executable_names("ese") {
-            candidates.push(executable.with_file_name(name));
+        if let Some(resource_dir) = app.and_then(|handle| handle.path().resource_dir().ok()) {
+            for name in executable_names("ese") {
+                candidates.push(resource_dir.join("ese").join(name));
+            }
         }
-        for ancestor in executable.ancestors() {
-            candidates.extend(executable_candidates(ancestor, "ese"));
+        if let Ok(executable) = std::env::current_exe() {
+            for name in executable_names("ese") {
+                candidates.push(executable.with_file_name(name));
+            }
+            for ancestor in executable.ancestors() {
+                candidates.extend(executable_candidates(ancestor, "ese"));
+            }
         }
+        if let Some(home) = home_dir() {
+            candidates.extend(executable_candidates(&home.join(".local/bin"), "ese"));
+            candidates.extend(executable_candidates(&home.join("bin"), "ese"));
+        }
+        if let Some(resolved) = resolve_executable("ese") {
+            candidates.push(resolved);
+        }
+        candidates.into_iter().find(|candidate| candidate.is_file())
     }
-    if let Some(home) = home_dir() {
-        candidates.extend(executable_candidates(&home.join(".local/bin"), "ese"));
-        candidates.extend(executable_candidates(&home.join("bin"), "ese"));
-    }
-    if let Some(resolved) = resolve_executable("ese") {
-        candidates.push(resolved);
-    }
-    candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
 #[tauri::command]
@@ -1082,6 +1153,7 @@ fn refresh_model_endpoint(endpoint: &mut ModelEndpoint) -> bool {
     props.is_some()
 }
 
+#[cfg(not(target_os = "android"))]
 fn apply_model_environment(command: &mut CommandBuilder, endpoint: &ModelEndpoint) {
     let context = endpoint.context.to_string();
     let model_path = endpoint.model_path.to_string_lossy();
@@ -1169,46 +1241,80 @@ fn spawn_terminal(
         )?;
     }
     let session_id = Uuid::new_v4().to_string();
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: request.rows.unwrap_or(30),
-            cols: request.columns.unwrap_or(100),
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|error| error.to_string())?;
-    let mut command = terminal_command(&request.command, &request.args);
-    if let Some(endpoint) = &endpoint {
-        apply_model_environment(&mut command, endpoint);
-    }
-    if let Some(directory) = &request.working_directory {
-        command.cwd(directory);
-    }
-    let child = pair
-        .slave
-        .spawn_command(command)
-        .map_err(|error| error.to_string())?;
-    drop(pair.slave);
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|error| error.to_string())?;
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|error| error.to_string())?;
-    state
-        .terminals
-        .lock()
-        .map_err(|_| "terminal state is poisoned")?
-        .insert(
-            session_id.clone(),
+    #[cfg(not(target_os = "android"))]
+    let (mut reader, session_value) = {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: request.rows.unwrap_or(30),
+                cols: request.columns.unwrap_or(100),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| error.to_string())?;
+        let mut command = terminal_command(&request.command, &request.args);
+        if let Some(endpoint) = &endpoint {
+            apply_model_environment(&mut command, endpoint);
+        }
+        if let Some(directory) = &request.working_directory {
+            command.cwd(directory);
+        }
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|error| error.to_string())?;
+        drop(pair.slave);
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|error| error.to_string())?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|error| error.to_string())?;
+        (
+            reader,
             TerminalSession {
                 master: pair.master,
                 child,
                 writer,
             },
-        );
+        )
+    };
+    #[cfg(target_os = "android")]
+    let (mut reader, session_value) = {
+        let mut command = ProcessCommand::new(&request.command);
+        command.args(&request.args);
+        if let Some(directory) = &request.working_directory {
+            command.current_dir(directory);
+        }
+        if let Some(lib_dir) = hotspot::android_native_lib_dir() {
+            let s = lib_dir.to_string_lossy().into_owned();
+            command.env(
+                "LD_LIBRARY_PATH",
+                format!("{s}:/data/local/tmp/ese:/data/local/tmp/ese/qnn:/system/lib64:/vendor/lib64"),
+            );
+            command.env(
+                "ADSP_LIBRARY_PATH",
+                format!("{s};/data/local/tmp/ese/qnn;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"),
+            );
+        }
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to capture process stdout".to_string())?;
+        let writer = child.stdin.take();
+        (stdout, TerminalSession { child, writer })
+    };
+    state
+        .terminals
+        .lock()
+        .map_err(|_| "terminal state is poisoned")?
+        .insert(session_id.clone(), session_value);
     if request.role.as_deref() == Some("model") {
         *state
             .active_model
@@ -1251,6 +1357,7 @@ fn spawn_terminal(
     Ok(session_id)
 }
 
+#[cfg(not(target_os = "android"))]
 fn terminal_command(command: &str, arguments: &[String]) -> CommandBuilder {
     #[cfg(target_os = "windows")]
     if Path::new(command).extension().is_some_and(|extension| {
@@ -1282,11 +1389,24 @@ fn write_terminal(
     let session = terminals
         .get_mut(&session_id)
         .ok_or_else(|| "terminal session not found".to_string())?;
-    session
-        .writer
-        .write_all(data.as_bytes())
-        .map_err(|error| error.to_string())?;
-    session.writer.flush().map_err(|error| error.to_string())
+    #[cfg(not(target_os = "android"))]
+    {
+        session
+            .writer
+            .write_all(data.as_bytes())
+            .map_err(|error| error.to_string())?;
+        session.writer.flush().map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        if let Some(writer) = session.writer.as_mut() {
+            writer
+                .write_all(data.as_bytes())
+                .map_err(|error| error.to_string())?;
+            writer.flush().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -1296,22 +1416,30 @@ fn resize_terminal(
     rows: u16,
     state: State<'_, StudioState>,
 ) -> Result<(), String> {
-    let terminals = state
-        .terminals
-        .lock()
-        .map_err(|_| "terminal state is poisoned")?;
-    let session = terminals
-        .get(&session_id)
-        .ok_or_else(|| "terminal session not found".to_string())?;
-    session
-        .master
-        .resize(PtySize {
-            rows,
-            cols: columns,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|error| error.to_string())
+    #[cfg(target_os = "android")]
+    {
+        let _ = (session_id, columns, rows, state);
+        return Ok(());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let terminals = state
+            .terminals
+            .lock()
+            .map_err(|_| "terminal state is poisoned")?;
+        let session = terminals
+            .get(&session_id)
+            .ok_or_else(|| "terminal session not found".to_string())?;
+        session
+            .master
+            .resize(PtySize {
+                rows,
+                cols: columns,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[tauri::command]
@@ -1470,7 +1598,7 @@ fn start_sweep(
 
     let ese_binary = locate_ese(Some(&app))
         .ok_or_else(|| "ESE launcher was not found in PATH or the Studio bundle".to_string())?;
-    let checkpoint_root = project_dirs()?.config_dir().join("sweeps");
+    let checkpoint_root = app_config_dir()?.join("sweeps");
     let status = match state
         .sweep
         .start(request, ese_binary, checkpoint_root, app.clone())
@@ -1649,12 +1777,88 @@ fn llama_server_pids() -> Vec<u32> {
     Vec::new()
 }
 
+#[tauri::command]
+fn get_hotspot_status(state: State<'_, StudioState>) -> HotspotStatus {
+    state.hotspot.status()
+}
+
+#[tauri::command]
+fn start_hotspot(
+    request: HotspotStartRequest,
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<HotspotStatus, String> {
+    let ese_binary = locate_ese(Some(&app));
+    let status = state
+        .hotspot
+        .start(request.clone(), ese_binary.as_deref(), app)?;
+    if let Ok(mut active) = state.active_model.lock() {
+        let model_id = request.model_path.to_string_lossy().into_owned();
+        *active = Some(ManagedModel {
+            session_id: "hotspot".into(),
+            request: LaunchRequest {
+                command: "llama-server".into(),
+                args: Vec::new(),
+                working_directory: None,
+                columns: None,
+                rows: None,
+                role: Some("model".into()),
+                app_id: None,
+                endpoint_aware: false,
+                model_endpoint: None,
+            },
+            endpoint: ModelEndpoint {
+                base_url: format!("http://127.0.0.1:{}/v1", request.port),
+                api_key: request
+                    .api_key
+                    .clone()
+                    .filter(|k| !k.trim().is_empty())
+                    .unwrap_or_else(|| "sk-local-placeholder".into()),
+                model_id,
+                model_path: request.model_path,
+                context: u64::from(request.context_size),
+                architecture: None,
+                quantization: None,
+                kv_type: Some("q4_0".into()),
+                batch_size: Some(512),
+                ubatch_size: Some(256),
+                slots: 1,
+                resource_plan: None,
+            },
+        });
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+fn stop_hotspot(state: State<'_, StudioState>) -> Result<HotspotStatus, String> {
+    let status = state.hotspot.stop()?;
+    if let Ok(mut active) = state.active_model.lock() {
+        if active
+            .as_ref()
+            .is_some_and(|model| model.session_id == "hotspot")
+        {
+            *active = None;
+        }
+    }
+    Ok(status)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
+        .setup(|app| {
+            if let Ok(dir) = app.path().app_data_dir() {
+                let _ = fs::create_dir_all(&dir);
+                let _ = APP_DATA_DIR_OVERRIDE.set(dir);
+            }
+            Ok(())
+        })
         .manage(StudioState::default())
         .invoke_handler(tauri::generate_handler![
             get_studio_snapshot,
@@ -1679,7 +1883,10 @@ pub fn run() {
             get_sweep_status,
             start_sweep,
             cancel_sweep,
-            promote_sweep
+            promote_sweep,
+            get_hotspot_status,
+            start_hotspot,
+            stop_hotspot
         ])
         .run(tauri::generate_context!())
         .expect("error while running ESE Studio");

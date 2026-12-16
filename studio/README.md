@@ -60,7 +60,7 @@ are recognized rather than overwritten. Use `HF_TOKEN` or
 
 The AppImage, DEB and RPM packages contain both Studio and ESE, with separate
 CPU and CUDA variants. New users can follow the [first conversation guide](../docs/START_HERE.md).
-The v2.3.0 candidate AppImage signatures and local installation/recovery checks
+The v2.4.0 candidate AppImage signatures and local installation/recovery checks
 were verified before publication. AppImage and Windows NSIS packages use signed
 automatic updates; DEB/RPM use their package manager. See the
 [installation guide](../docs/install.md) for exact filenames and verification limits.
@@ -176,10 +176,35 @@ endpointAware = true
 ## Supported platforms
 
 Linux packages are produced as DEB and RPM files. Windows packages are produced
-as NSIS and MSI installers. The same GUI, configuration format, app discovery,
-embedded terminals, model hub, and sweep workflow are used on both platforms.
-The same local chat interface is included on both platforms and connects only
-to the model server started by Studio.
+as NSIS and MSI installers. Android (`arm64-v8a`) APKs are built natively from
+the same Tauri v2 project with responsive mobile layouts (mobile header, 5-tab
+bottom navigation bar, touch-friendly cards) and built-in **AI Hotspot** LAN
+serving.
+
+## Android & AI Hotspot
+
+ESE Studio runs natively on Android (`arm64-v8a`, targeting Snapdragon 8 Elite
+and modern ARMv8.6+ `i8mm` devices) both **rooted and rootless**:
+
+- **Bundled Native Runtime**: `studio/scripts/build-android.sh` stages stripped
+  `libggml.so` (custom Oryon v2 `i8mm SMMLA` + Prime-first weighted scheduler,
+  Adreno 830 Vulkan 1.3, and Hexagon v79 HTP QNN backend), `libllama.so`,
+  `libllama_server.so`, `libc++_shared.so`, and Qualcomm QNN HTP v79 runtime
+  libraries into `jniLibs/arm64-v8a/` with `useLegacyPackaging = true` for
+  rootless Android 15/16 execution.
+- **Built-in AI Hotspot**: The **AI Hotspot** tab (available on Android and
+  Desktop) binds `llama-server` to `0.0.0.0:8080`, auto-detects LAN / Mobile
+  Hotspot IPv4 addresses and adjacent Engram files (`--ngram-file`), supports
+  Oryon CPU / Hybrid Adreno GPU / Hexagon NPU profiles, bounded 8-thread UFS 4.0
+  LFU expert caching or `MADV_RANDOM` zero-copy `mmap`, opt-in `K=6` EMNLP Eq. 4
+  norm-compensated routing, optional Bearer API key auth, and keeps Android's
+  `EseKeepAliveService` foreground service + WakeLock + WiFiLock active while
+  serving LAN clients.
+- **Build command** (requires Android NDK r29, JDK 17, and `aarch64-linux-android` Rust target):
+
+```bash
+./studio/scripts/build-android.sh
+```
 
 ## Release validation
 

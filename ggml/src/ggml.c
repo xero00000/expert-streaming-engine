@@ -6,6 +6,9 @@
 //
 #define _CRT_SECURE_NO_DEPRECATE // Disables ridiculous "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
+#if defined(__ANDROID__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include "ggml-impl.h"
 #include "ggml-turbo-kv.h"
@@ -30,6 +33,10 @@
 #include <malloc.h> // using malloc.h with MSC/MINGW
 #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
 #include <alloca.h>
+#endif
+
+#if defined(__ANDROID__)
+#include <sched.h>
 #endif
 
 #include <assert.h>
@@ -19739,6 +19746,40 @@ static void ggml_cpu_expert_release(
     lease->handle = NULL;
 }
 
+static void ggml_cpu_expert_prefetch_active(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * src0_1,
+        const struct ggml_tensor * src0_2,
+        bool include_down,
+        const int64_t * matrix_row_counts,
+        int n_as) {
+    const struct ggml_cplan * cplan = params->shared->cplan;
+    if (!cplan || !cplan->expert_lease_prefetch || !cplan->expert_lease_user_data) return;
+    int layer = -1;
+    int comp1 = -1;
+    if (!ggml_cpu_expert_tensor_identity(src0_1, &layer, &comp1)) return;
+    int mask = (1 << comp1);
+    if (src0_2) {
+        int layer2 = -1, comp2 = -1;
+        if (ggml_cpu_expert_tensor_identity(src0_2, &layer2, &comp2) && layer2 == layer) {
+            mask |= (1 << comp2);
+        }
+    }
+    int active[512];
+    int n_active = 0;
+    for (int a = 0; a < n_as && n_active < 512; ++a) {
+        if (matrix_row_counts[a] > 0) {
+            active[n_active++] = a;
+        }
+    }
+    if (include_down && n_active <= 24) {
+        mask |= (1 << 2); // ffn_down_exps for the same MoE layer (decode/small batch)
+    }
+    if (n_active > 0) {
+        cplan->expert_lease_prefetch(cplan->expert_lease_user_data, layer, active, n_active, mask);
+    }
+}
+
 static void ggml_cpu_expert_up_gate_acquire(
         const struct ggml_compute_params * params,
         const struct ggml_tensor * src0_1,
@@ -20062,6 +20103,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     if (ith == 0) {
         ggml_mmid_build_row_mapping(ids, n_as, matrix_row_counts, matrix_row_offsets, matrix_rows);
+        ggml_cpu_expert_prefetch_active(params, src0, NULL, false, matrix_row_counts, n_as);
     }
 
     if (ith == 0) {
@@ -20490,6 +20532,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     if (ith == 0) {
         ggml_mmid_build_row_mapping(ids, n_as, matrix_row_counts, matrix_row_offsets, matrix_rows);
+        ggml_cpu_expert_prefetch_active(params, src0_1, src0_2, true, matrix_row_counts, n_as);
     }
 
 #if defined GGML_EXPERT_CHUNKING
@@ -30988,6 +31031,8 @@ typedef int ggml_lock_t;
 #define ggml_lock_destroy(x) UNUSED(x)
 #if defined(__x86_64__) || (defined(_MSC_VER) && defined(_M_AMD64))
 #define ggml_lock_lock(x)    _mm_pause()
+#elif defined(__aarch64__)
+#define ggml_lock_lock(x)    __asm__ __volatile__("yield" ::: "memory")
 #else
 #define ggml_lock_lock(x)    UNUSED(x)
 #endif
@@ -31095,6 +31140,111 @@ static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
     const int rv = pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
     if (rv) {
         fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
+    }
+}
+#elif defined(__ANDROID__)
+
+// Auto-detected heterogeneous big.LITTLE / Qualcomm Oryon CPU topology (sorted Prime-first by cpuinfo_max_freq)
+struct ggml_android_cpu_topo {
+    int n_cpus;
+    int cpu_ids[256];
+    int64_t max_freq[256];
+    bool heterogeneous;
+    bool initialized;
+};
+
+static struct ggml_android_cpu_topo g_android_topo = { 0, {0}, {0}, false, false };
+static pthread_once_t g_android_topo_once = PTHREAD_ONCE_INIT;
+
+static void ggml_android_init_cpu_topo(void) {
+    int n = 0;
+    int64_t min_f = 0, max_f = 0;
+    for (int cpu = 0; cpu < 256; ++cpu) {
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+        FILE * fp = fopen(path, "r");
+        if (!fp) {
+            if (cpu >= 8 && n > 0) break;
+            continue;
+        }
+        long freq = 0;
+        if (fscanf(fp, "%ld", &freq) == 1 && freq > 0) {
+            g_android_topo.cpu_ids[n]  = cpu;
+            g_android_topo.max_freq[n] = (int64_t) freq;
+            if (n == 0 || freq < min_f) min_f = freq;
+            if (n == 0 || freq > max_f) max_f = freq;
+            ++n;
+        }
+        fclose(fp);
+    }
+    // Insertion sort descending by max_freq, tie-breaking by higher CPU ID first (Prime cores first)
+    for (int i = 1; i < n; ++i) {
+        int cid = g_android_topo.cpu_ids[i];
+        int64_t cf = g_android_topo.max_freq[i];
+        int j = i - 1;
+        while (j >= 0 && (g_android_topo.max_freq[j] < cf ||
+                          (g_android_topo.max_freq[j] == cf && g_android_topo.cpu_ids[j] < cid))) {
+            g_android_topo.cpu_ids[j + 1]  = g_android_topo.cpu_ids[j];
+            g_android_topo.max_freq[j + 1] = g_android_topo.max_freq[j];
+            --j;
+        }
+        g_android_topo.cpu_ids[j + 1]  = cid;
+        g_android_topo.max_freq[j + 1] = cf;
+    }
+    g_android_topo.n_cpus        = n;
+    g_android_topo.heterogeneous = (n > 1 && max_f > min_f);
+    g_android_topo.initialized   = true;
+}
+
+// Frequency-proportional work split across Android Prime/Perf cores so faster Prime cores finish
+// simultaneously with Perf cores instead of stalling at barriers.
+void ggml_android_weighted_range(int ith, int nth, int64_t total, int64_t * out_beg, int64_t * out_end);
+void ggml_android_weighted_range(int ith, int nth, int64_t total, int64_t * out_beg, int64_t * out_end) {
+    pthread_once(&g_android_topo_once, ggml_android_init_cpu_topo);
+    if (!g_android_topo.heterogeneous || nth <= 1 || nth > g_android_topo.n_cpus ||
+        getenv("GGML_ANDROID_NO_AFFINITY") != NULL) {
+        *out_beg = total * ith / nth;
+        *out_end = total * (ith + 1) / nth;
+        return;
+    }
+    int64_t w_sum = 0;
+    int64_t w_before = 0;
+    int64_t w_after = 0;
+    for (int i = 0; i < nth; ++i) {
+        int64_t w = g_android_topo.max_freq[i];
+        if (i < ith) w_before += w;
+        w_sum += w;
+        if (i <= ith) w_after += w;
+    }
+    *out_beg = (w_sum > 0) ? (total * w_before / w_sum) : (total * ith / nth);
+    *out_end = (w_sum > 0) ? (total * w_after  / w_sum) : (total * (ith + 1) / nth);
+}
+
+static void set_numa_thread_affinity(int thread_n) { UNUSED(thread_n); }
+static void clear_numa_thread_affinity(void) {}
+static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) {
+    if (cplan != NULL && cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0) {
+        const int cpu = cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity];
+        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            CPU_SET(cpu, &mask);
+            sched_setaffinity(0, sizeof(mask), &mask);
+        }
+        return;
+    }
+    if (getenv("GGML_ANDROID_NO_AFFINITY") != NULL) {
+        return;
+    }
+    pthread_once(&g_android_topo_once, ggml_android_init_cpu_topo);
+    if (g_android_topo.n_cpus > 0 && cplan != NULL && cplan->n_threads <= g_android_topo.n_cpus) {
+        const int cpu = g_android_topo.cpu_ids[thread_n % g_android_topo.n_cpus];
+        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            CPU_SET(cpu, &mask);
+            sched_setaffinity(0, sizeof(mask), &mask);
+        }
     }
 }
 #else
@@ -31689,6 +31839,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     const bool restore_affinity =
         cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0 &&
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
+#elif defined(__ANDROID__)
+    cpu_set_t saved_affinity;
+    const bool restore_affinity = sched_getaffinity(0, sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
 
     struct ggml_compute_state_shared state_shared = {
@@ -31776,6 +31929,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #if defined(__gnu_linux__)
     if (restore_affinity) {
         pthread_setaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity);
+    }
+#elif defined(__ANDROID__)
+    if (restore_affinity) {
+        sched_setaffinity(0, sizeof(saved_affinity), &saved_affinity);
     }
 #endif
 

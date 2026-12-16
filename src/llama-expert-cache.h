@@ -78,6 +78,7 @@ struct descriptor_spec {
     uint8_t quant_axis = 0;
     uint32_t block_elements = 1;
     uint32_t block_bytes = 1;
+    uint32_t row_meta_bytes = 0;
     uint32_t source_alignment = 1;
     std::array<uint64_t, 4> dimensions = {{ 0, 0, 0, 0 }};
     std::array<uint64_t, 4> strides = {{ 0, 0, 0, 0 }};
@@ -246,6 +247,9 @@ public:
     lease acquire(std::shared_ptr<const descriptor> value);
     // Return an empty lease on a miss without starting storage work.
     lease try_acquire(std::shared_ptr<const descriptor> value);
+    // Best-effort batched prefetch into the RAM cache using source::read_many
+    // (single io_uring_enter or parallel pread pool) without holding leases.
+    void prefetch_batch(const std::vector<std::shared_ptr<const descriptor>> & values);
     // Advise absent exact ranges without changing retention, pins or demand
     // counters. Already resident/in-flight components need no extra advice.
     uint64_t advise_will_need(std::shared_ptr<const descriptor> value) const;
