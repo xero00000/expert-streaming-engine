@@ -209,7 +209,7 @@ struct llama_expert_prefetch_worker {
     }
 
     uint64_t failure_count() const {
-        return failures;
+        return failures.load(std::memory_order_relaxed);
     }
 
     bool submit(void * address, size_t size) {
@@ -243,7 +243,7 @@ private:
 
 #if defined(__linux__)
             if (::madvise(next.address, next.size, MADV_WILLNEED) != 0) {
-                ++failures;
+                failures.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
 
@@ -258,11 +258,11 @@ private:
             }
             checksum ^= data[next.size - 1];
             touch_checksum ^= checksum;
-            ++lctx.expert_prefetch_slices;
-            lctx.expert_prefetch_bytes += next.size;
+            lctx.expert_prefetch_slices.fetch_add(1, std::memory_order_relaxed);
+            lctx.expert_prefetch_bytes.fetch_add(next.size, std::memory_order_relaxed);
 #else
             (void) next;
-            ++failures;
+            failures.fetch_add(1, std::memory_order_relaxed);
 #endif
         }
     }
@@ -274,7 +274,7 @@ private:
     bool stopping = false;
     std::thread worker;
     uint8_t touch_checksum = 0;
-    uint64_t failures = 0;
+    std::atomic<uint64_t> failures{0};
 };
 
 namespace {
@@ -304,8 +304,8 @@ void expert_prefetch_slice(llama_context & lctx, ggml_tensor * tensor, int32_t e
 
 #if defined(__linux__)
     if (::madvise(reinterpret_cast<void *>(first), last - first, MADV_WILLNEED) == 0) {
-        ++lctx.expert_prefetch_slices;
-        lctx.expert_prefetch_bytes += last - first;
+        lctx.expert_prefetch_slices.fetch_add(1, std::memory_order_relaxed);
+        lctx.expert_prefetch_bytes.fetch_add(last - first, std::memory_order_relaxed);
     } else {
         ++lctx.expert_prefetch_failures;
     }
@@ -1463,42 +1463,6 @@ struct llama_expert_policy_scope {
     ~llama_expert_policy_scope() { llama_set_expert_decode_policy(ctx, previous); }
 };
 
-static void why_not_reuse_previous(const llama_batch & u_batch, const llama_context & ctx, const llama_context::Prev * the_prev,
-        uint64_t seq_fingerprint, uint64_t model_state_hash) {
-    if (!the_prev) { printf("    previous is null\n"); return; }
-    if (!the_prev->graph) { printf("    previous graph is null\n"); return; }
-    if (u_batch.embd) { printf("    ubatch.embd is not null\n"); return; }
-    if (seq_fingerprint != the_prev->seq_fingerprint) { printf("    fingerprint is not the same\n"); return; }
-    if (model_state_hash != the_prev->model_state_hash) { printf("    model state hash is not the same\n"); return; }
-    if (u_batch.all_seq_id != the_prev->all_seq_id) { printf("    all_seq_id is not the same\n"); return; }
-    auto & kv_self_used = (ctx.model.arch == LLM_ARCH_GEMMA4_MTP || ctx.model.arch == LLM_ARCH_GEMMA4_ASSISTANT) &&
-        ctx.mtp_target_ctx != nullptr ? ctx.mtp_target_ctx->kv_self : ctx.kv_self;
-    if (the_prev->save_per_step_ssm != kv_self_used.save_per_step_ssm ||
-        the_prev->per_step_max_allocated != kv_self_used.ckpt.per_step_max_allocated) { printf("    ssm not the same\n"); return; }
-    if (kv_self_used.any_compacted()) {
-        const auto view = llama_swa_calc_window_view_compact(
-                (int64_t) kv_self_used.live_swa() + (&kv_self_used == &ctx.kv_self ? u_batch.n_tokens : 0), kv_self_used.sink_rows,
-                u_batch.n_tokens, kv_self_used.window_swa,
-                llama_kv_cache::get_padding(ctx.cparams.flash_attn));
-        if (view.w_view != the_prev->swa_w_view || view.win_off != the_prev->swa_win_off) {
-            printf("    SWA view is not the same\n"); return;
-        }
-    }
-    if (kv_self_used.head == 0) { printf("    kv_self.head = 0\n"); return; }
-    if (kv_self_used.n != the_prev->n_kv) { printf("    kv_self.n is not the same\n"); return; }
-    if (ctx.n_outputs != the_prev->n_outputs) { printf("    n_outputs is not the same\n"); return; }
-    if (u_batch.n_tokens != the_prev->n_tokens) { printf("    n_tokens is not the same\n"); return; }
-    if (ctx.cparams.mtp_op_type != the_prev->mtp_op_type) { printf("    mtp_op_type is not the same\n"); return; }
-    if (ctx.mtp_step_idx != the_prev->mtp_step_idx) { printf("    mtp_step_idx is not the same\n"); return; }
-    if (ctx.mtp_n_heads != the_prev->mtp_n_heads) { printf("    mtp_n_heads is not the same\n"); return; }
-    if (ggml_backend_sched_get_expert_hybrid_guard_status(ctx.sched) !=
-            the_prev->expert_hybrid_guard_status) {
-        printf("    expert hybrid guard status changed\n");
-        return;
-    }
-    printf("    update_cache_copies() must have failed\n");
-}
-
 bool llama_context::implicit_causal_mask_eligible(const llama_kv_cache & kv, const llama_batch * batch,
         int64_t n_kv, bool causal, bool worst_case) const {
 #ifndef GGML_USE_CUDA
@@ -1726,10 +1690,8 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            ggml_backend_sched_get_expert_hybrid_guard_status(sched) ==
                    the_prev->expert_hybrid_guard_status &&
            update_cache_copies();
-    if (false && !result) {
-        printf("%s(%d):", __func__, cparams.mtp_op_type);
-        why_not_reuse_previous(u_batch, *this, the_prev, seq_fingerprint, model_state_hash);
-    }
+    GGML_UNUSED(seq_fingerprint);
+    GGML_UNUSED(model_state_hash);
     return result;
 }
 
@@ -1902,7 +1864,7 @@ bool llama_context::update_cache_copies() {
         const uint32_t compact_store = (multi_seq_sp || tpages <= pool_k)
             ? kv_self.head
             : ((pool_k - 1u) * ptoks + (kv_self.head % ptoks));
-        if (!multi_seq_sp && tpages > pool_k && batch_nt > 1u && ((kv_self.head % ptoks) + batch_nt > ptoks)) {
+        if (!multi_seq_sp && tpages > pool_k && batch_nt > 1u && ((kv_self.head % ptoks) + batch_nt >= ptoks)) {
             return false;
         }
         if (inp_KQ_mask_flash_kv_sparse != nullptr) {
@@ -2251,8 +2213,8 @@ llama_context::~llama_context() {
                 expert_prefetch_predictor && expert_prefetch_current_route ? "hybrid-current-route-plus-layer-0-predictor" :
                 expert_prefetch_predictor ? "layer-0-predictor" : "current-route-oracle",
                 expert_prefetch_callbacks,
-                expert_prefetch_slices,
-                expert_prefetch_bytes / 1024.0 / 1024.0,
+                expert_prefetch_slices.load(std::memory_order_relaxed),
+                expert_prefetch_bytes.load(std::memory_order_relaxed) / 1024.0 / 1024.0,
                 expert_prefetch_failures);
         if (expert_prefetch_predictor && expert_prefetch_prediction_requests) {
             LLAMA_LOG_INFO("%s: predictor requests=%" PRIu64 ", observed actual routes=%" PRIu64 ", matches=%" PRIu64 ", precision=%.2f%%, recall=%.2f%%\n",
@@ -4228,15 +4190,24 @@ static void llama_kv_cache_swap_storage(llama_kv_cache & left, llama_kv_cache & 
     swap(left.has_shift, right.has_shift);
     swap(left.do_defrag, right.do_defrag);
     swap(left.do_copy, right.do_copy);
+    swap(left.cells_disordered, right.cells_disordered);
     swap(left.recurrent, right.recurrent);
     swap(left.hybrid, right.hybrid);
     swap(left.qwen4exp_ordered, right.qwen4exp_ordered);
     swap(left.v_trans, right.v_trans);
     swap(left.s_l_position_strict, right.s_l_position_strict);
+    swap(left.conv_state_position_strict, right.conv_state_position_strict);
+    swap(left.conv_state_width, right.conv_state_width);
     swap(left.head, right.head);
     swap(left.size, right.size);
     swap(left.used, right.used);
     swap(left.n, right.n);
+    swap(left.row_count, right.row_count);
+    swap(left.size_swa, right.size_swa);
+    swap(left.sink_rows, right.sink_rows);
+    swap(left.window_swa, right.window_swa);
+    swap(left.head_swa, right.head_swa);
+    swap(left.pos_base_swa, right.pos_base_swa);
     swap(left.type_k, right.type_k);
     swap(left.type_v, right.type_v);
     swap(left.cells, right.cells);
@@ -4443,7 +4414,7 @@ static bool llama_kv_cache_find_slot(
             cell.qwen4exp_order = -1;
         }
         cell.pos = batch.pos[i];
-        if (batch.pos[i] < 0) all_pos_nonneg = false;
+        if (batch.pos[i] != (llama_pos) (cache.head + i)) all_pos_nonneg = false;
 
         for (int32_t j = 0; j < batch.n_seq_id[i]; j++) {
             cache.cells[cache.head + i].seq_id.insert(batch.seq_id[i][j]);
@@ -5214,6 +5185,9 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     }
     cache.head = 0;
     cache.used = 0;
+    cache.cells_disordered = false;
+    cache.head_swa = cache.sink_rows;
+    cache.pos_base_swa = 0;
     cache.qwen4exp_kp_tail_base = 0;
     cache.qwen4exp_identity_len = 0;
     cache.qwen4exp_identity_seq = -1;
@@ -5305,6 +5279,7 @@ static bool llama_kv_cache_seq_rm(
                 cache.cells[i].seq_id.clear();
                 if (cache.cells[i].pos >= 0) cache.used--;
                 cache.cells[i].pos = -1;
+                cache.cells[i].qwen4exp_order = -1;
                 if (has_qnext_state) {
                     cache.cells[i].src = i;
                 }
@@ -5312,6 +5287,10 @@ static bool llama_kv_cache_seq_rm(
             new_head = cut;
             if (new_head < cache.head) cache.head = new_head;
             cache.qwen4exp_identity_len = cut;
+            cache.qwen4exp_identity_max_order = cut > 0 ? cache.cells[cut - 1].qwen4exp_order : -1;
+            if (cut == 0) {
+                cache.qwen4exp_identity_seq = -1;
+            }
         }
     } else {
         uint32_t seen = 0;
@@ -5464,6 +5443,13 @@ static void llama_kv_cache_seq_keep(struct llama_kv_cache & cache, llama_seq_id 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
     cache.qwen4exp_identity_len = 0;
+    cache.qwen4exp_identity_seq = -1;
+    cache.qwen4exp_identity_max_order = -1;
+#ifdef GGML_USE_CUDA
+    if (new_head != cache.size && cache.stream.gpu_sparse != nullptr) {
+        ggml_backend_cuda_flash_kv_sparse_invalidate_vram(cache.stream.gpu_sparse, -1);
+    }
+#endif
 
     if (cache.qwen4exp_kp_tail_base > 0 && cache.qwen4exp_kp_ratio > 0) {
         if (cache.used == 0) {
@@ -10553,8 +10539,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             if (data_swa_win || data_swa_win_f16) {
                 const auto & built = lctx.swa_window_view;
                 const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
+                const int64_t n_stored = &mask_kv_self == &kv_self ? n_tokens : 0;
                 const int64_t live = built.compacted
-                    ? (int64_t) mask_kv_self.live_swa() + n_tokens : 0;
+                    ? (int64_t) mask_kv_self.live_swa() + n_stored : 0;
                 const llama_swa_window_view view = built.compacted
                     ? llama_swa_calc_window_view_compact(live, mask_kv_self.sink_rows,
                                                          n_tokens, built.window, pad)
@@ -10570,6 +10557,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 const int64_t win_off = built.win_off;
                 const bool      compacted    = built.compacted;
                 const int64_t   row_base     = mask_kv_self.sink_rows;
+                const int64_t   row_end      = row_base + live;
                 const llama_pos pos_base     = mask_kv_self.pos_base_swa;
                 for (int j = 0; j < n_tokens; ++j) {
                     const llama_pos    pos    = batch.pos[j];
@@ -10581,9 +10569,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                         const llama_pos cell_pos = compacted
                             ? pos_base + (llama_pos) (i - row_base) : mask_kv_self.cells[i].pos;
                         const bool in_seq = compacted
-                            ? cell_pos >= pos_base : mask_kv_self.cells[i].has_seq_id(seq_id);
+                            ? (i >= row_base && i < row_end) : mask_kv_self.cells[i].has_seq_id(seq_id);
                         float f;
-                        if (!in_seq || cell_pos > pos) {
+                        if (!in_seq) {
                             f = -INFINITY;
                         } else {
                             f = hparams.use_alibi ? -std::abs(cell_pos - pos) : 0.0f;
@@ -11372,13 +11360,21 @@ static bool llama_flash_kv_restore_staging(llama_kv_cache & kv) {
     if (!kv.stream.active || !kv.stream.stage_reclaimed) {
         return true;
     }
-    for (auto & sd : kv.stream.stage_devs) {
+    for (size_t d_idx = 0; d_idx < kv.stream.stage_devs.size(); ++d_idx) {
+        auto & sd = kv.stream.stage_devs[d_idx];
         if (sd.device < 0 || sd.total_bytes == 0) continue;
         ggml_backend_buffer_t sbuf = ggml_backend_buft_alloc_buffer(
                 ggml_backend_cuda_buffer_type(sd.device), sd.total_bytes);
         if (!sbuf) {
             LLAMA_LOG_ERROR("%s: failed to restore %.2f MiB FlashKV VRAM staging buffer on CUDA%d\n",
                     __func__, sd.total_bytes / (1024.0 * 1024.0), sd.device);
+            for (size_t prev = 0; prev < d_idx; ++prev) {
+                auto & psd = kv.stream.stage_devs[prev];
+                if (psd.buf) {
+                    ggml_backend_buffer_free(psd.buf);
+                    psd.buf = nullptr;
+                }
+            }
             return false;
         }
         ggml_backend_buffer_clear(sbuf, 0);
@@ -12790,6 +12786,7 @@ static int llama_decode_internal(
         if (graph_status != GGML_STATUS_SUCCESS) {
             // An aborted/failed graph has no completed outputs or PLE history
             // to commit. The caller must restore its checkpoint before replay.
+            lctx.qwen4exp_kp_pending_commit = false;
             lctx.qwen4exp_ple_sequences_pending.reset();
             if (lctx.qwen4exp_ple_sequences) {
                 lctx.qwen4exp_ple_sequences->stage_abort();
@@ -14919,6 +14916,8 @@ static struct llama_context * llama_init_from_model(
                     auto * type = ggml_backend_cuda_buffer_type(device);
                     if (std::strcmp(ggml_backend_buft_name(type), requested) == 0) cache_type = type;
                 }
+#else
+                (void) requested;
 #endif
                 if (!cache_type || ggml_backend_buft_is_host(cache_type))
                     throw std::invalid_argument("requested V4.1 GPU cache backend is unavailable");
@@ -16781,9 +16780,11 @@ void llama_free(struct llama_context * ctx) {
     if (ctx && ctx->expert_prefetch_enabled) {
         LLAMA_LOG_INFO("%s: expert prefetch stats: callbacks=%" PRIu64 " slices=%" PRIu64
                 " tail_slices=%" PRIu64 " bytes=%.1f MiB failures=%" PRIu64 "\n",
-                __func__, ctx->expert_prefetch_callbacks, ctx->expert_prefetch_slices,
+                __func__, ctx->expert_prefetch_callbacks,
+                ctx->expert_prefetch_slices.load(std::memory_order_relaxed),
                 ctx->expert_prefetch_tail_slices,
-                ctx->expert_prefetch_bytes / (1024.0 * 1024.0), ctx->expert_prefetch_failures);
+                ctx->expert_prefetch_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0),
+                ctx->expert_prefetch_failures);
     }
 #ifdef GGML_USE_CUDA
     if (ctx && ctx->gpu_expert_cache.handle) {
@@ -17164,6 +17165,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_GLM5NEXT_DASHED:
         case LLM_ARCH_RAON1_NANO:
         case LLM_ARCH_RAON1:
+        case LLM_ARCH_INKLING2_LOOP:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
@@ -18607,6 +18609,7 @@ bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bo
     switch (kv.ckpt.selected_spec_mode) {
         case LLAMA_SPEC_CKPT_PER_STEP:
             if (llm_arch_is_dsv4(ctx->model.arch)) {
+                llama_synchronize(ctx);
                 return llama_dsv4_spec_ckpt_save(ctx, true);
             }
             if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
@@ -18658,6 +18661,7 @@ bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bo
 
         case LLAMA_SPEC_CKPT_GPU_FALLBACK:
             if (llm_arch_is_dsv4(ctx->model.arch)) {
+                llama_synchronize(ctx);
                 return llama_dsv4_spec_ckpt_save(ctx, true);
             }
             llama_synchronize(ctx);
@@ -19084,7 +19088,20 @@ static void llama_qwen4exp_transform_positions(llama_context & ctx, llama_seq_id
         cache.n = std::min(cache.size, std::max(cache.n,
                 uint32_t(GGML_PAD(extent, llama_kv_cache_get_padding(ctx.cparams)))));
     }
-    if (!changes.empty()) { cache.has_shift = true; cache.head = 0; }
+    if (!changes.empty()) {
+        cache.has_shift = true;
+        cache.head = 0;
+        cache.cells_disordered = true;
+        cache.qwen4exp_identity_len = 0;
+        cache.qwen4exp_identity_seq = -1;
+        cache.qwen4exp_identity_max_order = -1;
+        cache.qwen4exp_kp_tail_base = 0;
+#ifdef GGML_USE_CUDA
+        if (cache.stream.gpu_sparse != nullptr) {
+            ggml_backend_cuda_flash_kv_sparse_invalidate_vram(cache.stream.gpu_sparse, -1);
+        }
+#endif
+    }
     if (prepared) ctx.qwen4exp_ple_sequences = std::move(prepared);
     ctx.qwen4exp_last_logit_pos = std::move(positions);
 }
@@ -20437,6 +20454,14 @@ bool llama_flash_kv_restore_prefix(
     }
 
     llama_spec_ckpt_discard_seq(ctx, seq_id);
+    if (seq_id >= 0 && size_t(seq_id) < ctx->qwen4exp_last_logit_pos.size()) {
+        ctx->qwen4exp_last_logit_pos[seq_id] = -1;
+    }
+#ifdef GGML_USE_CUDA
+    if (kv.stream.gpu_sparse != nullptr) {
+        ggml_backend_cuda_flash_kv_sparse_invalidate_vram(kv.stream.gpu_sparse, -1);
+    }
+#endif
 
     if (!ctx->flash_kv->restore_to_tensors(match, start_page, dst_cell_base, recurrent_slot)) {
         llama_kv_cache_seq_rm(kv, seq_id, llama_pos(pos_base), -1);
@@ -21505,7 +21530,6 @@ struct llama_data_write {
 
         if (v_state == 0) {
             for (uint32_t il = 0; il < n_layer; ++il) {
-                const uint32_t n_embd_v_gqa = llama_kv_v_row_embd(ctx->model, hparams, il);
                 const bool has_v_cache = kv_self.v_l[il] != nullptr && (need_kv || kv_self.is_compacted((int) il));
 
                 // Write value type
@@ -22453,7 +22477,6 @@ struct llama_data_read {
 
         if (v_state == 0) {
             for (uint32_t il = 0; il < n_layer; ++il) {
-                const uint32_t n_embd_v_gqa = llama_kv_v_row_embd(ctx->model, hparams, il);
                 const bool has_v_cache = kv_self.v_l[il] != nullptr && (need_kv || kv_self.is_compacted((int) il));
 
                 // Read type of value

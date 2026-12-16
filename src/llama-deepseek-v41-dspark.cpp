@@ -183,6 +183,7 @@ struct dspark::impl {
         check(position == end && count > 0 && count <= 8 && position <= int(c.context) - count &&
               features.size() == size_t(count) * c.hidden * layers.size(), "invalid DSpark accepted feature batch");
         if (ingest_cache.count != count) {
+            ingest_cache.count = -1;
             ggml_backend_sched_reset(sched_ingest.get());
             ingest_cache.ctx.reset(ggml_init({ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(4096, false), nullptr, true}));
             check(bool(ingest_cache.ctx), "DSpark ingest graph metadata allocation failed");
@@ -218,6 +219,7 @@ struct dspark::impl {
         const int n = block, d = c.hidden, hd = c.attention.head_dim;
         const int cached = (int)(windows[0].size() / hd);
         if (propose_cache.cached_len != cached) {
+            propose_cache.cached_len = -1;
             ggml_backend_sched_reset(sched.get());
             propose_cache.ctx.reset(ggml_init({ggml_tensor_overhead() * 16384 + ggml_graph_overhead_custom(16384, false), nullptr, true}));
             check(bool(propose_cache.ctx), "DSpark propose graph metadata allocation failed");

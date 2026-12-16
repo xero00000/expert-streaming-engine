@@ -33,8 +33,6 @@
 #include <mutex>
 #include <vector>
 
-static __device__ float d_turbo_rotation_forward[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
-static __device__ float d_turbo_rotation_inverse[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
 static __device__ float d_turbo_rotation_forward_T[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
 static __device__ float d_turbo_rotation_inverse_T[GGML_TURBO_KV_BLOCK_ELEMENTS * GGML_TURBO_KV_BLOCK_ELEMENTS];
 static __constant__ float d_turbo_centroids2[4];
@@ -73,8 +71,6 @@ static void ggml_cuda_turbo_kv_ensure_tables() {
         }
     }
 
-    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_forward, fwd, matrix_bytes));
-    CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_inverse, inv, matrix_bytes));
     CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_forward_T, fwd_T.data(), matrix_bytes));
     CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_rotation_inverse_T, inv_T.data(), matrix_bytes));
     CUDA_CHECK(cudaMemcpyToSymbol(d_turbo_centroids2, ggml_turbo_kv_centroids2(), 4 * sizeof(float)));
@@ -567,9 +563,7 @@ static __global__ void k_turbo_set_rows(
     const int64_t i02 = (base / (ne00 * ne01)) % ne02;
     const int64_t i01 = (base / ne00) % ne01;
     const int64_t i00 = base % ne00;
-    const int64_t i12 = i03 % ne12;
-    const int64_t i11 = i02 % ne11;
-    const int64_t dst_row = src1 ? src1[i01 * s10 + i11 * s11 + i12 * s12] : i01;
+    const int64_t dst_row = src1 ? src1[i01 * s10 + (i02 % ne11) * s11 + (i03 % ne12) * s12] : i01;
     if (dst_row < 0) return;
 
     char * dst_base = (cdst_indirect != nullptr && graph_cpynode_index >= 0)
@@ -707,9 +701,7 @@ k_turbo_tcq_set_rows(
     const int64_t i02 = (base / (ne00 * ne01)) % ne02;
     const int64_t i01 = (base / ne00) % ne01;
     const int64_t i00 = base % ne00;
-    const int64_t i12 = i03 % ne12;
-    const int64_t i11 = i02 % ne11;
-    const int64_t dst_row = src1 ? src1[i01 * s10 + i11 * s11 + i12 * s12] : i01;
+    const int64_t dst_row = src1 ? src1[i01 * s10 + (i02 % ne11) * s11 + (i03 % ne12) * s12] : i01;
     if (dst_row < 0) return;
 
     char * dst_base = (cdst_indirect != nullptr && graph_cpynode_index >= 0)
@@ -1104,7 +1096,7 @@ static void launch_quantize(
     if constexpr (format <= 8) {
         k_turbo_set_rows<format, int32_t><<<static_cast<int>(total_blocks), qk, 0, stream>>>(
             static_cast<const float *>(src->data), nullptr, dst->data,
-            src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
+            src->ne[0], src->ne[1], src->ne[2], src->ne[3], 1, 1,
             src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
             0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
             cdst_indirect, graph_cpynode_index);
@@ -1112,7 +1104,7 @@ static void launch_quantize(
         k_turbo_tcq_set_rows<11, 1, 8, ggml_turbo1_tcq_block, int32_t>
             <<<static_cast<int>(total_blocks), 1 << (8 - 1), 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
-                src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
+                src->ne[0], src->ne[1], src->ne[2], src->ne[3], 1, 1,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
                 0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
                 cdst_indirect, graph_cpynode_index);
@@ -1120,7 +1112,7 @@ static void launch_quantize(
         k_turbo_tcq_set_rows<12, 2, 8, ggml_turbo2_tcq_block, int32_t>
             <<<static_cast<int>(total_blocks), 1 << (8 - 2), 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
-                src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
+                src->ne[0], src->ne[1], src->ne[2], src->ne[3], 1, 1,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
                 0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
                 cdst_indirect, graph_cpynode_index);
@@ -1128,7 +1120,7 @@ static void launch_quantize(
         k_turbo_tcq_set_rows<13, 3, 9, ggml_turbo3_tcq_block, int32_t>
             <<<static_cast<int>(total_blocks), 1 << (9 - 3), 0, stream>>>(
                 static_cast<const float *>(src->data), nullptr, dst->data,
-                src->ne[0], src->ne[1], src->ne[2], src->ne[3], 0, 0,
+                src->ne[0], src->ne[1], src->ne[2], src->ne[3], 1, 1,
                 src->nb[1] / sizeof(float), src->nb[2] / sizeof(float), src->nb[3] / sizeof(float),
                 0, 0, 0, dst->nb[1], dst->nb[2], dst->nb[3],
                 cdst_indirect, graph_cpynode_index);

@@ -512,6 +512,10 @@ struct common_speculative_state_draft : public common_speculative_state {
 
 
             int32_t n_chars = llama_detokenize(vocab_tgt, &id_last, 1, nullptr, 0, false, false);
+            if (n_chars == 0) {
+                result.clear();
+                return;
+            }
             GGML_ASSERT(n_chars < 0 && "failed to detokenize id_last");
 
             text.resize(-n_chars);
@@ -519,7 +523,12 @@ struct common_speculative_state_draft : public common_speculative_state {
             text = replace_to_dft(text);
 
             LOG_DBG("main->draft detokenized id_last(%d): '%s'\n", id_last, text.c_str());
-            id_last = common_tokenize(ctx_dft, text, false, true)[0];
+            const llama_tokens id_last_dft = common_tokenize(ctx_dft, text, false, true);
+            if (id_last_dft.empty()) {
+                result.clear();
+                return;
+            }
+            id_last = id_last_dft[0];
         }
 
         const llama_tokens & prompt_cur = spec->vocab_cmpt ? prompt_tgt : prompt_cnv;
@@ -592,7 +601,9 @@ struct common_speculative_state_draft : public common_speculative_state {
         if (batch.n_tokens > 0) {
             //LOG_DBG("%s: draft prompt batch: %s\n", __func__, string_from(ctx, batch).c_str());
 
-            llama_decode(ctx_dft, batch);
+            if (llama_decode(ctx_dft, batch) != 0) {
+                return;
+            }
         }
 
         const llama_pos n_past = prompt_dft.size();
@@ -606,7 +617,9 @@ struct common_speculative_state_draft : public common_speculative_state {
 
         //LOG_DBG("%s: draft prompt: %s\n", __func__, string_from(ctx_dft, prompt_dft).c_str());
 
-        llama_decode(ctx_dft, batch);
+        if (llama_decode(ctx_dft, batch) != 0) {
+            return;
+        }
 
         common_sampler_reset(smpl);
 
@@ -646,7 +659,9 @@ struct common_speculative_state_draft : public common_speculative_state {
             common_batch_add(batch, id, n_past + i + 1, { 0 }, true);
 
             // evaluate the drafted tokens on the draft model
-            llama_decode(ctx_dft, batch);
+            if (llama_decode(ctx_dft, batch) != 0) {
+                break;
+            }
 
             prompt_dft.push_back(id);
         }
@@ -1012,6 +1027,7 @@ struct common_speculative_state_suffix : public common_speculative_state {
     int    n_low         = 0;
     float  base_p_min    = 0.1f;
     float  eff_p_min     = 0.1f;
+    bool   eff_p_min_init = false;
 
     static std::shared_ptr<const common_suffix_tree> load_shared_corpus(
             int max_depth,
@@ -1075,10 +1091,12 @@ struct common_speculative_state_suffix : public common_speculative_state {
     }
 
     void begin(const llama_tokens & prompt) override {
-        cache_size   = 0;
-        n_draft_last = 0;
-        had_accept   = false;
-        n_low        = 0;
+        tree.clear();
+        cache_size     = 0;
+        n_draft_last   = 0;
+        had_accept     = false;
+        n_low          = 0;
+        eff_p_min_init = false;
         GGML_UNUSED(prompt);
     }
 
@@ -1088,10 +1106,14 @@ struct common_speculative_state_suffix : public common_speculative_state {
             llama_token id_last,
             llama_tokens & result) override {
 
-        base_p_min = params.p_min;
+        if (!eff_p_min_init || params.p_min != base_p_min) {
+            base_p_min     = params.p_min;
+            eff_p_min      = params.p_min;
+            eff_p_min_init = true;
+        }
         if (n_draft_last > 0 && !had_accept) {
             if (++n_low >= 3) {
-                eff_p_min = std::min(eff_p_min + 0.1f, 0.5f);
+                eff_p_min = std::min(eff_p_min + 0.1f, std::max(0.5f, base_p_min));
                 n_low     = 0;
             }
         }
@@ -1817,14 +1839,15 @@ llama_tokens common_speculative_draft(
 }
 
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
-    if (spec != nullptr) {
-        if (spec->ema_accept_len < 0.0) {
-            spec->ema_accept_len = (double) n_accepted;
-        } else {
-            spec->ema_accept_len = 0.85 * spec->ema_accept_len + 0.15 * (double) n_accepted;
-        }
-        spec->ema_accept_steps++;
+    if (spec == nullptr) {
+        return;
     }
+    if (spec->ema_accept_len < 0.0) {
+        spec->ema_accept_len = (double) n_accepted;
+    } else {
+        spec->ema_accept_len = 0.85 * spec->ema_accept_len + 0.15 * (double) n_accepted;
+    }
+    spec->ema_accept_steps++;
     if (spec->tuner && spec->tuner->enabled && spec->t_step_start_us > 0) {
         int64_t step_time_us = ggml_time_us() - spec->t_step_start_us;
         double step_tps = (step_time_us > 100)
@@ -2897,7 +2920,6 @@ bool common_speculative_checkpoint_restore(
     } else {
         if (!ids.empty()) {
             const int n_re = (int) ids.size();
-            std::vector<float> redecoded_hidden;
             llama_batch re_batch = llama_batch_init(n_re, 0, 1);
             common_batch_add(re_batch, ckpt.sampled, ckpt.n_past, { seq_id }, n_re == 1);
             for (int j = 0; j < n_re - 1; ++j) {
@@ -3785,6 +3807,9 @@ void common_speculative_context_shift(
         }
         llama_kv_cache_seq_rm (ctx_mtp, seq_id, kv_keep, kv_keep + kv_discard);
         llama_kv_cache_seq_add(ctx_mtp, seq_id, kv_keep + kv_discard, kv_past, -kv_discard);
+        if (auto * mtp_state = common_speculative_get_mtp_state(spec); mtp_state != nullptr) {
+            mtp_invalidate_cached_draft(*mtp_state, seq_id);
+        }
     }
 
     if (dflash_state != nullptr) {
@@ -4099,6 +4124,9 @@ common_speculative_round_result common_speculative_run_round(
     }
 
     if (llama_decode(ctx, verify_batch) != 0) {
+        if (spec != nullptr) {
+            spec->checkpoint.clear();
+        }
         llama_batch_free(verify_batch);
         result.failed = true;
         result.error = "speculative verify decode failed";
@@ -4110,6 +4138,9 @@ common_speculative_round_result common_speculative_run_round(
             ? common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft)
             : common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft, proposal_dists);
     } catch (const std::exception & e) {
+        if (spec != nullptr) {
+            spec->checkpoint.clear();
+        }
         llama_batch_free(verify_batch);
         result.failed = true;
         result.error = e.what();
@@ -4122,16 +4153,21 @@ common_speculative_round_result common_speculative_run_round(
     }
 
     if (!ids.empty()) {
-        common_speculative_commit(
-            spec,
-            ctx,
-            sampler,
-            seq_id,
-            result.sampled_before,
-            ids,
-            (int) draft.size(),
-            n_past + 1,
-            accepted_output_indices);
+        if (!common_speculative_commit(
+                spec,
+                ctx,
+                sampler,
+                seq_id,
+                result.sampled_before,
+                ids,
+                (int) draft.size(),
+                n_past + 1,
+                accepted_output_indices)) {
+            llama_batch_free(verify_batch);
+            result.failed = true;
+            result.error = "speculative commit failed";
+            return result;
+        }
         result.ids = std::move(ids);
         result.used_speculative = true;
     }

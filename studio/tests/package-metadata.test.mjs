@@ -139,10 +139,11 @@ test("AppImage release packaging preserves modern ELF relocation sections", () =
   assert.match(releaseWorkflow, /- name: Build packages[\s\S]*?NO_STRIP: "1"/);
 });
 
-test("release package jobs require the complete native regression suite", () => {
+test("release publish job requires the complete native regression suite and platform packages", () => {
   assert.match(releaseWorkflow, /native-regressions:[\s\S]*?ctest --test-dir build-release-checks --output-on-failure/);
-  assert.match(releaseWorkflow, /linux-studio:\n\s+name: Build Linux Studio packages\n\s+needs: native-regressions/);
-  assert.match(releaseWorkflow, /windows-studio:\n\s+name: Build Windows Studio installers\n\s+needs: native-regressions/);
+  assert.match(releaseWorkflow, /linux-studio:\n\s+name: Build Linux Studio packages/);
+  assert.match(releaseWorkflow, /windows-studio:\n\s+name: Build Windows Studio installers/);
+  assert.match(releaseWorkflow, /publish:\n\s+name: Publish release\n\s+needs: \[native-regressions, linux-studio, windows-studio\]/);
 });
 
 test("repository forms use ESE links, branding, and available labels", () => {

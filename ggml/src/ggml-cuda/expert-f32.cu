@@ -26,15 +26,16 @@ static __global__ void expert_f32_indexed(expert_f32_indexed_args args) {
     const float * input = (const float *)(args.input +
             (slot % args.input_slots) * args.input_slot + token * args.input_token);
     const char * up = args.up + expert * args.up_plane + row * args.up_row;
-    const char * gate = fused ? args.gate + expert * args.gate_plane + row * args.gate_row : nullptr;
-    double partial_up = 0, partial_gate = 0;
+    [[maybe_unused]] const char * gate = fused ? args.gate + expert * args.gate_plane + row * args.gate_row : nullptr;
+    double partial_up = 0;
+    [[maybe_unused]] double partial_gate = 0;
     for (int column = lane; column < args.columns; column += 32) {
         const double x = expert_f32_to_double(input[column]);
         partial_up += expert_f32_to_double(expert_f32_weight<type>(up, column)) * x;
         if constexpr (fused) partial_gate += expert_f32_to_double(expert_f32_weight<type>(gate, column)) * x;
     }
     const double sum_up = expert_f32_reduce(partial_up);
-    double sum_gate = 0;
+    [[maybe_unused]] double sum_gate = 0;
     if constexpr (fused) sum_gate = expert_f32_reduce(partial_gate);
     if (lane == 0) {
         const float u = expert_f64_to_float(sum_up);

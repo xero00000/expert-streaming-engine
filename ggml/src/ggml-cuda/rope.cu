@@ -701,8 +701,8 @@ static void rope_multi_fast_cuda(const float * src0, const float * src1, float *
     const dim3 block_dims(CUDA_ROPE_BLOCK_SIZE, 1, 1);
     const int n_blocks = (ne00*ne01*ne02 + 2*CUDA_ROPE_BLOCK_SIZE - 1) / (2*CUDA_ROPE_BLOCK_SIZE);
     const dim3 block_nums(n_blocks, 1, 1);
-    // TODO
-    rope_neox_fast<<<block_nums, block_dims, 0, stream>>>(src0, src1, dst, ne00, ne01, ne02, s01, s02, n_dims);
+    // TODO: dedicated multi/vision rope fast kernel
+    rope_neox_fast<<<block_nums, block_dims, 0, stream>>>(src0, src1, dst, ne00, ne01, ne00*ne01*ne02, s01, s02, n_dims);
 }
 
 static void rope_vision_fast_cuda(const float * src0, const float * src1, float * dst, int ne00, int ne01, int ne02, int s01, int s02,
@@ -711,8 +711,8 @@ static void rope_vision_fast_cuda(const float * src0, const float * src1, float 
     const dim3 block_dims(CUDA_ROPE_BLOCK_SIZE, 1, 1);
     const int n_blocks = (ne00*ne01*ne02 + 2*CUDA_ROPE_BLOCK_SIZE - 1) / (2*CUDA_ROPE_BLOCK_SIZE);
     const dim3 block_nums(n_blocks, 1, 1);
-    // TODO
-    rope_neox_fast<<<block_nums, block_dims, 0, stream>>>(src0, src1, dst, ne00, ne01, ne02, s01, s02, n_dims);
+    // TODO: dedicated multi/vision rope fast kernel
+    rope_neox_fast<<<block_nums, block_dims, 0, stream>>>(src0, src1, dst, ne00, ne01, ne00*ne01*ne02, s01, s02, n_dims);
 }
 
 template<bool forward, typename T>
@@ -940,9 +940,6 @@ static __global__ void k_rope_cache(int nelem, int ne0, float * dst, const int *
     const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
 
     rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, dst[i], dst[i+1]);
-    if constexpr (!forward) {
-        dst[i+1] *= -1;
-    }
 }
 
 template <bool forward>
@@ -999,18 +996,14 @@ void ggml_cuda_op_rope_cache_impl(ggml_backend_cuda_context & ctx, ggml_tensor *
 
     const int * pos = (const int *) dst->src[0]->data;
 
-    if (dst->src[1]!= nullptr) {
-        freq_factors = (const float *) dst->src[1]->data;
-    }
-
     int nelem = ggml_nelements(dst);
     int nblocks = (nelem + 2*CUDA_ROPE_BLOCK_SIZE - 1)/(2*CUDA_ROPE_BLOCK_SIZE);
 
     if (freq_factors) {
-        k_rope_cache<true, true ><<<nblocks, CUDA_ROPE_BLOCK_SIZE, 0, ctx.stream()>>>(ggml_nelements(dst), dst->ne[0],
+        k_rope_cache<forward, true ><<<nblocks, CUDA_ROPE_BLOCK_SIZE, 0, ctx.stream()>>>(ggml_nelements(dst), dst->ne[0],
                 (float *)dst->data, pos, freq_factors, theta_scale, freq_scale, corr_dims, ext_factor, attn_factor);
     } else {
-        k_rope_cache<true, false><<<nblocks, CUDA_ROPE_BLOCK_SIZE, 0, ctx.stream()>>>(ggml_nelements(dst), dst->ne[0],
+        k_rope_cache<forward, false><<<nblocks, CUDA_ROPE_BLOCK_SIZE, 0, ctx.stream()>>>(ggml_nelements(dst), dst->ne[0],
                 (float *)dst->data, pos, freq_factors, theta_scale, freq_scale, corr_dims, ext_factor, attn_factor);
     }
 }
@@ -1106,10 +1099,6 @@ bool ggml_cuda_op_fused_rope_fast(ggml_backend_cuda_context & ctx, ggml_tensor *
     const size_t s01_2 = src0_2->nb[1] / ggml_type_size(src0_2->type);
     const size_t s02_2 = src0_2->nb[2] / ggml_type_size(src0_2->type);
 
-    if (is_vision) {
-        GGML_ASSERT(n_dims == ne00/2);
-    }
-
     // compute
     if (is_neox) {
         fused_rope_neox_fast_cuda(
@@ -1126,7 +1115,7 @@ bool ggml_cuda_op_fused_rope_fast(ggml_backend_cuda_context & ctx, ggml_tensor *
 bool ggml_cuda_op_fused_rms_rope_fast(ggml_backend_cuda_context & ctx, ggml_tensor * dst1, ggml_tensor * dst2) {
 
     if (dst1->src[1] != dst2->src[1]) return false;
-    if (dst1->op_params[15] != 0) return false;
+    if (dst1->op_params[15] != 0 || dst2->op_params[15] != 0) return false;
 
     const auto rms_1 = dst1->src[0];
     const auto rms_2 = dst2->src[0];
@@ -1185,10 +1174,6 @@ bool ggml_cuda_op_fused_rms_rope_fast(ggml_backend_cuda_context & ctx, ggml_tens
     const size_t s02_1 = src0_1->nb[2] / ggml_type_size(src0_1->type);
     const size_t s01_2 = src0_2->nb[1] / ggml_type_size(src0_2->type);
     const size_t s02_2 = src0_2->nb[2] / ggml_type_size(src0_2->type);
-
-    if (is_vision) {
-        GGML_ASSERT(n_dims == ne00/2);
-    }
 
     // compute
     fused_rms_rope_neox_fast_cuda(
@@ -1661,73 +1646,4 @@ bool ggml_cuda_op_rope_rope_impl(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 bool ggml_cuda_op_rope_rope(ggml_backend_cuda_context & ctx, ggml_tensor * dst1, ggml_tensor * dst2) {
     return ggml_cuda_op_rope_rope_impl<true>(ctx, dst1, dst2);
-}
-
-// ESE v3.0 R8: Single-kernel fused inverse+forward Re-RoPE (1 pass, 0 intermediate VRAM traffic).
-// Because R(new_pos) * R(old_pos)^(-1) = R(new_pos - old_pos) = R(delta_pos), arbitrary KV chunk
-// position shifts execute in ONE kernel with a single sincosf() per rotary pair!
-template<typename T, bool IS_NEOX>
-static __global__ void k_ese_re_rope_delta_inplace(
-        T * __restrict__ x,
-        int ne1, int s1, int s2, int n_dims, int n_rows,
-        int32_t delta_pos, float freq_scale, float theta_scale) {
-    const int pair = (int) blockIdx.y * (int) blockDim.y + (int) threadIdx.y;
-    const int half_dims = n_dims >> 1;
-    if (pair >= half_dims) return;
-
-    const int row_idx = (int) blockIdx.x; // 0 .. n_rows * ne1 - 1
-    if (row_idx >= n_rows * ne1) return;
-
-    const int tok  = row_idx / ne1;
-    const int head = row_idx - tok * ne1;
-    T * base = x + (size_t) tok * (size_t) s2 + (size_t) head * (size_t) s1;
-
-    const float theta = (float) delta_pos * freq_scale * powf(theta_scale, (float) pair);
-    float sin_t, cos_t;
-    sincosf(theta, &sin_t, &cos_t);
-
-    const int idx0 = IS_NEOX ? pair : (2 * pair);
-    const int idx1 = IS_NEOX ? (pair + half_dims) : (2 * pair + 1);
-    const float x0 = (float) base[idx0];
-    const float x1 = (float) base[idx1];
-    base[idx0] = (T) (x0 * cos_t - x1 * sin_t);
-    base[idx1] = (T) (x0 * sin_t + x1 * cos_t);
-}
-
-void ggml_cuda_re_rope_delta_f32(
-        float * data, int ne0, int ne1, int n_rows, int s1, int s2, int n_dims,
-        int32_t delta_pos, float freq_base, float freq_scale, bool is_neox, cudaStream_t stream) {
-    if (!data || delta_pos == 0 || n_rows <= 0 || ne1 <= 0 || n_dims <= 0 || n_dims > ne0) {
-        return;
-    }
-    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
-    const int half_dims = n_dims >> 1;
-    const dim3 block_dims(1, std::min<int>(CUDA_ROPE_BLOCK_SIZE, std::max<int>(32, half_dims)), 1);
-    const dim3 grid_dims(n_rows * ne1, (half_dims + (int) block_dims.y - 1) / (int) block_dims.y, 1);
-    if (is_neox) {
-        k_ese_re_rope_delta_inplace<float, true><<<grid_dims, block_dims, 0, stream>>>(
-                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
-    } else {
-        k_ese_re_rope_delta_inplace<float, false><<<grid_dims, block_dims, 0, stream>>>(
-                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
-    }
-}
-
-void ggml_cuda_re_rope_delta_f16(
-        half * data, int ne0, int ne1, int n_rows, int s1, int s2, int n_dims,
-        int32_t delta_pos, float freq_base, float freq_scale, bool is_neox, cudaStream_t stream) {
-    if (!data || delta_pos == 0 || n_rows <= 0 || ne1 <= 0 || n_dims <= 0 || n_dims > ne0) {
-        return;
-    }
-    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
-    const int half_dims = n_dims >> 1;
-    const dim3 block_dims(1, std::min<int>(CUDA_ROPE_BLOCK_SIZE, std::max<int>(32, half_dims)), 1);
-    const dim3 grid_dims(n_rows * ne1, (half_dims + (int) block_dims.y - 1) / (int) block_dims.y, 1);
-    if (is_neox) {
-        k_ese_re_rope_delta_inplace<half, true><<<grid_dims, block_dims, 0, stream>>>(
-                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
-    } else {
-        k_ese_re_rope_delta_inplace<half, false><<<grid_dims, block_dims, 0, stream>>>(
-                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
-    }
 }

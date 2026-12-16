@@ -436,6 +436,9 @@ extern "C" void ggml_backend_cuda_invalidate_graphs(const void * model) {
     if (auto it = info.all_ctx.find(model); it != info.all_ctx.end()) {
         for (auto ctx : it->second) {
             if (ctx) {
+                for (const auto & entry : ctx->cuda_graphs) {
+                    ggml_cuda_graph_forget_bindings(entry.second.get());
+                }
                 ctx->cuda_graphs.clear();
             }
         }
@@ -8876,6 +8879,7 @@ static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & 
                     lru = it;
                 }
             }
+            ggml_cuda_graph_forget_bindings(lru->second.get());
             ctx.cuda_graphs.erase(lru);
         }
     }
@@ -8929,6 +8933,7 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
                 ((ggml_backend_cuda_buffer_context *) src1->buffer->context)->device == device_id &&
                 ((ggml_backend_cuda_buffer_context *) node->buffer->context)->device == device_id;
             const bool is_f8 = src0 && (src0->type == GGML_TYPE_F8_E4M3_KS || src0->type == GGML_TYPE_F8_E4M3_B128);
+            const bool is_f16_bf16 = src0 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16);
             const bool device_side_mmvq_batched = same_cuda_device && !is_f8 &&
                 src1->type == GGML_TYPE_F32 && (src1->ne[0] % QK8_1 == 0) &&
                 src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && src1->ne[3] == 1 &&
@@ -8939,7 +8944,14 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
                 src1->type == GGML_TYPE_F32 && (src1->ne[0] % QK8_1 == 0) &&
                 src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1 &&
                 ggml_is_quantized(src0->type);
-            if (!device_side_mmvq_batched && !device_side_mmvq_single) {
+            const bool device_side_f16_bf16 = same_cuda_device && is_f16_bf16 &&
+                src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                ids->type == GGML_TYPE_I32 && (src1->ne[0] % 8 == 0) &&
+                src1->ne[2] >= 1 && src1->ne[2] <= 8 && src1->ne[3] == 1 &&
+                (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+                ggml_is_contiguous(ids) && ggml_is_contiguous(node);
+            if (!device_side_mmvq_batched && !device_side_mmvq_single && !device_side_f16_bf16) {
                 use_cuda_graph = false; // This node type is not supported by CUDA graph capture
 #ifndef NDEBUG
                 GGML_CUDA_LOG_DEBUG("%s(%s): disabling CUDA graphs due to unsupported node type %ld %ld\n",
@@ -8951,43 +8963,27 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             auto src0_1 = node->src[0];
             auto src0_2 = node->src[1];
             auto src1   = node->src[2];
+            auto type_graph_ok = [](ggml_type t) -> bool {
+                return ggml_is_quantized(t) || t == GGML_TYPE_BF16 || t == GGML_TYPE_F16;
+            };
             if (src1->ne[1] != 1 || src1->ne[2] < 1 || src1->ne[2] > 8 || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32 ||
-                !ggml_is_quantized(src0_1->type) || (src0_2 && !ggml_is_quantized(src0_2->type))) {
+                !type_graph_ok(src0_1->type) || (src0_2 && !type_graph_ok(src0_2->type))) {
                 use_cuda_graph = false;
             } else {
                 if (i < cgraph->n_nodes-1) {
                     auto next = cgraph->nodes[i+1];
                     if (next->op == GGML_OP_MUL_MAT_ID && !ggml_expert_f32_enabled(next) &&
-                        ggml_is_quantized(next->src[0]->type)) {
+                        type_graph_ok(next->src[0]->type)) {
                         ++i;
                     }
                     else if (next->op == GGML_OP_HADAMARD && i < cgraph->n_nodes-2) {
                         next = cgraph->nodes[i+2];
-                        if (next->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(next->src[0]->type)) {
+                        if (next->op == GGML_OP_MUL_MAT_ID && type_graph_ok(next->src[0]->type)) {
                             i += 2;
                         }
                     }
                 }
             }
-        }
-
-        // Why was this needed? Leaving it in place but disabled in case it is actually needed.
-        if (false && node->op == GGML_OP_ADD &&
-            node->src[1] && node->src[1]->ne[1] > 1 &&
-            (node->src[0] ? node->src[0]->name != gemma3n_per_layer_proj_src0_name : true) &&
-            (node->src[1] ? node->src[1]->name != gemma3n_per_layer_proj_src1_name : true) &&
-            strncmp(node->name, ffn_moe_gate_bias_prefix.c_str(), ffn_moe_gate_bias_prefix.size()) != 0 &&
-            strncmp(node->name, ffn_moe_up_bias_prefix.c_str(), ffn_moe_up_bias_prefix.size()) != 0 &&
-            strncmp(node->name, ffn_moe_down_bias_prefix.c_str(), ffn_moe_down_bias_prefix.size()) != 0) {
-            // disable CUDA graphs for batch size > 1 for now while excluding the matrix-matrix addition as part of Gemma3n's `project_per_layer_input` operation
-            // by means of matching node names. See
-            // https://github.com/ggml-org/llama.cpp/blob/f9a31eea06a859e34cecb88b4d020c7f03d86cc4/src/llama-model.cpp#L10199-L10241 and
-            // https://github.com/huggingface/transformers/blob/bda75b4011239d065de84aa3e744b67ebfa7b245/src/transformers/models/gemma3n/modeling_gemma3n.py#L1773,
-            // Generally, changes in batch size or context size can cause changes to the grid size of some kernels.
-            use_cuda_graph = false;
-#ifndef NDEBUG
-            GGML_CUDA_LOG_DEBUG("%s: disabling CUDA graphs due to batch size > 1 [%s] [%ld %ld %ld %ld]\n", __func__, node->name, node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
-#endif
         }
 
         if (node->op == GGML_OP_CPY) {
@@ -9310,8 +9306,6 @@ struct ggml_cuda_flash_kv_state {
     cudaEvent_t ge_gather_done          = nullptr;
     cudaEvent_t ge_pf_ready             = nullptr;
     cudaEvent_t ge_pf_done              = nullptr;
-    cudaEvent_t ge_pp_h2d_done[2]       = { nullptr, nullptr };
-    cudaEvent_t ge_pp_comp_done[2]      = { nullptr, nullptr };
 };
 
 struct ggml_cuda_flash_kv_d2h_cb_ctx {
@@ -9372,16 +9366,6 @@ static void ggml_cuda_flash_kv_destroy_state(ggml_backend_cuda_context * cuda_ct
     if (st->ge_pf_done != nullptr) {
         CUDA_CHECK(cudaEventDestroy(st->ge_pf_done));
         st->ge_pf_done = nullptr;
-    }
-    for (int s = 0; s < 2; ++s) {
-        if (st->ge_pp_h2d_done[s] != nullptr) {
-            CUDA_CHECK(cudaEventDestroy(st->ge_pp_h2d_done[s]));
-            st->ge_pp_h2d_done[s] = nullptr;
-        }
-        if (st->ge_pp_comp_done[s] != nullptr) {
-            CUDA_CHECK(cudaEventDestroy(st->ge_pp_comp_done[s]));
-            st->ge_pp_comp_done[s] = nullptr;
-        }
     }
     if (st->sparse_q_host != nullptr) {
         CUDA_CHECK(cudaFreeHost(st->sparse_q_host));
@@ -9617,14 +9601,6 @@ static void ggml_cuda_gpu_expert_ensure_sync_resources(ggml_backend_cuda_context
     }
     if (st->ge_pf_done == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&st->ge_pf_done, cudaEventDisableTiming));
-    }
-    for (int s = 0; s < 2; ++s) {
-        if (st->ge_pp_h2d_done[s] == nullptr) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&st->ge_pp_h2d_done[s], cudaEventDisableTiming));
-        }
-        if (st->ge_pp_comp_done[s] == nullptr) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&st->ge_pp_comp_done[s], cudaEventDisableTiming));
-        }
     }
     // Pre-create auxiliary overlap stream BEFORE any cudaStreamBeginCapture.
     (void) cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_GPU_EXPERT_STREAM);
@@ -11445,6 +11421,9 @@ GGML_CALL size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
     ggml_cuda_set_device(cuda_ctx->device);
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 #ifdef USE_CUDA_GRAPH
+    for (const auto & entry : cuda_ctx->cuda_graphs) {
+        ggml_cuda_graph_forget_bindings(entry.second.get());
+    }
     cuda_ctx->cuda_graphs.clear();
     cuda_ctx->cur_graph = nullptr;
 #endif

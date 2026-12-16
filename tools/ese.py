@@ -58,7 +58,6 @@ from tools.hardware_profile import (
 
 GIB = 1024**3
 MIB = 1024**2
-DEFAULT_SERVER = Path("build/bin") / ("llama-server.exe" if os.name == "nt" else "llama-server")
 DEFAULT_HARDWARE_BENCH = Path("build/bin") / (
     "ese-hardware-bench.exe" if os.name == "nt" else "ese-hardware-bench"
 )
@@ -840,7 +839,9 @@ def discover_model_shards(path: Path) -> tuple[Path, ...]:
     if not match:
         return (requested,)
     expected = int(match.group("count"))
-    pattern = str(requested.with_name(f"{match.group('prefix')}-?????-of-{expected:05d}.gguf"))
+    escaped_parent = glob.escape(str(requested.parent))
+    escaped_prefix = glob.escape(match.group("prefix"))
+    pattern = os.path.join(escaped_parent, f"{escaped_prefix}-?????-of-{expected:05d}.gguf")
     candidates = sorted(Path(item).resolve() for item in glob.glob(pattern))
     if len(candidates) != expected:
         raise ESEError(
@@ -2021,11 +2022,19 @@ def _execution_environment(plan: LaunchPlan) -> dict[str, str]:
 
 def _plan_with_port(plan: LaunchPlan, port: int) -> LaunchPlan:
     arguments = list(plan.arguments)
-    try:
-        position = arguments.index("--port")
-        arguments[position + 1] = str(port)
-    except (ValueError, IndexError) as exc:
-        raise ESEError("planned server command has no valid --port option") from exc
+    replaced = False
+    idx = 0
+    while idx < len(arguments):
+        if arguments[idx] == "--port":
+            if idx + 1 >= len(arguments):
+                raise ESEError("planned server command has no valid --port option")
+            arguments[idx + 1] = str(port)
+            replaced = True
+            idx += 2
+        else:
+            idx += 1
+    if not replaced:
+        raise ESEError("planned server command has no valid --port option")
     return dataclasses.replace(plan, arguments=tuple(arguments))
 
 
@@ -2435,7 +2444,10 @@ def _validate_hybrid(args: argparse.Namespace) -> int:
     )
     if args.evidence_dir is not None:
         args.evidence_dir = args.evidence_dir.expanduser().resolve()
-        args.evidence_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            args.evidence_dir.mkdir(parents=True, exist_ok=False)
+        except OSError as exc:
+            raise ESEError(f"cannot create evidence directory {args.evidence_dir}: {exc}") from exc
         evidence_context = contextlib.nullcontext(str(args.evidence_dir))
     else:
         evidence_context = tempfile.TemporaryDirectory(prefix="ese-hybrid-validation-")
@@ -3025,7 +3037,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 2.1.0")
+    parser.add_argument("--version", action="version", version="ese 2.1.1")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

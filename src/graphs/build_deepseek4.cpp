@@ -2400,7 +2400,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         ggml_tensor * kq_mask = nullptr;
         ggml_tensor * kv_idx  = nullptr;
         const int n_idx = GGML_PAD(n_swa_eff, 256);
-        if (cparams.flash_attn && top_k && extra_k->ne[3] == 1 && n_idx < raw_mask->ne[0] + extra_mask->ne[0]) {
+        if (cparams.flash_attn && top_k && n_visible && extra_k->ne[3] == 1 && n_idx < raw_mask->ne[0] + extra_mask->ne[0]) {
             kv_idx = ggml_mask_to_index_topk(ctx0, raw_mask, top_k, n_visible, n_idx);
             cb(kv_idx, (tag + "_kv_idx").c_str(), il);
         } else {
@@ -2682,24 +2682,24 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
     llm.cb(indexer_k, "lid_k_stream", il);
 
     ggml_tensor * lid_mask = dsv4_build_raw_mask_view(llm, mask_views,
-            kq_mask, nullptr, n_lid, n_tokens, n_stream, cb, il);
+            kq_mask, nullptr, n_lid_use, n_tokens, n_stream, cb, il);
 
     const bool is_cand_source = cand_carry != nullptr && cand_pin != nullptr &&
             hparams.dsv4_candidate_source_layer >= 0 && il == hparams.dsv4_candidate_source_layer;
     if (cand_carry != nullptr && *cand_carry != nullptr && !is_cand_source) {
-        lid_mask = ggml_add(ctx0, lid_mask, dsv4_expand_cand_keep(ctx0, *cand_carry, n_lid, cb, il));
+        lid_mask = ggml_add(ctx0, lid_mask, dsv4_expand_cand_keep(ctx0, *cand_carry, n_lid_use, cb, il));
         llm.cb(lid_mask, "lid_mask_cand", il);
         n_visible = nullptr;
     }
 
-    const uint32_t n_top_k = (uint32_t) std::min<int64_t>(n_lid, hparams.indexer_top_k);
+    const uint32_t n_top_k = (uint32_t) std::min<int64_t>(n_lid_use, hparams.indexer_top_k);
 
     const bool use_fused_block = is_cand_source && llm.cparams.fused_idx_topk &&
-            n_lid > n_top_k && n_stream == 1;
+            n_lid_use > n_top_k && n_stream == 1;
     if (use_fused_block) {
         const int64_t n_b = cand_pin->ne[0];
-        GGML_ASSERT(n_b > 0 && n_lid % n_b == 0);
-        const int64_t cand_block = n_lid/n_b;
+        GGML_ASSERT(n_b > 0 && n_lid_use % n_b == 0);
+        const int64_t cand_block = n_lid_use/n_b;
         GGML_ASSERT(llm.lctx.dsv4.cache.cand_topk != nullptr &&
                 llm.lctx.dsv4.cache.cand_topk->ne[0] >= (int64_t) n_top_k &&
                 llm.lctx.dsv4.cache.cand_topk->ne[1] >= n_tokens);
@@ -2717,15 +2717,13 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
         return top_k_out;
     }
 
-    if ((!is_cand_source || use_fused_block) && llm.cparams.fused_idx_topk && n_lid > n_top_k) {
+    if (!is_cand_source && llm.cparams.fused_idx_topk && n_lid_use > n_top_k) {
         ggml_tensor * lid_visible = n_visible ? dsv4_get_mask_view(ctx0, mask_views, n_visible, 1, n_tokens, n_stream) : lid_mask;
         if (ggml_tensor * selected = dsv4_build_lid_top_k_shared(ctx0,
                     indexer_k, indexer_q, indexer_weights, lid_visible, mask_views, (int) n_top_k, cb)) {
-            if (selected) {
-                ggml_build_forward_expand(gf, selected);
-                llm.cb(selected, "lid_top_k", il);
-                return selected;
-            }
+            ggml_build_forward_expand(gf, selected);
+            llm.cb(selected, "lid_top_k", il);
+            return selected;
         }
     }
 
@@ -2898,7 +2896,7 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         const int64_t col_floor = keep_from - ((int64_t) kv_self.pos_base_swa + wv.win_off - (int64_t) kv_self.sink_rows);
         const int64_t c0 = std::max<int64_t>(0, std::min<int64_t>(wv.w_view, col_floor));
         GGML_ASSERT(wv.w_view - c0 > 0);
-        lctx.dsv41_replay = { true, replay_keep };
+        lctx.dsv41_replay = { true, false, replay_keep };
         // full width: the f16 concat takes only a contiguous source of even width
         ggml_tensor * keep = ggml_view_2d(ctx0, KQ_mask_swa_win, KQ_mask_swa_win->ne[0], replay_keep,
                 KQ_mask_swa_win->nb[1], (size_t) keep_off*KQ_mask_swa_win->nb[1]);
@@ -2993,7 +2991,12 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
             if (engram_gate_mask == nullptr) {
                 engram_gate_mask = ds4_build_engram_gate_mask(ctx0, *this, n_tokens);
             }
-            inpL = ds4_build_engram(ctx0, *this, inpL, il, eg, engram_gate_mask);
+            ggml_tensor * gate_mask_use = engram_gate_mask;
+            if (seg && gate_mask_use != nullptr && gate_mask_use->ne[0] == n_tokens) {
+                gate_mask_use = ggml_view_1d(ctx0, gate_mask_use, replay_keep,
+                        (size_t) keep_off * gate_mask_use->nb[0]);
+            }
+            inpL = ds4_build_engram(ctx0, *this, inpL, il, eg, gate_mask_use);
         }
 
         if (lctx.dflash.capture) {

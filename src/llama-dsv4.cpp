@@ -1566,9 +1566,10 @@ static enum llama_spec_ckpt_restore_result dsv4_per_step_restore_rows(
             }
             // Reject invalid mappings instead of leaving stale compressor state.
             if (src_idxs[row] < 0 || dst_idxs[row] < 0 ||
+                (uint64_t) src_idxs[row] >= (uint64_t) delta->ne[1] ||
                 (uint64_t) dst_idxs[row] >= (uint64_t) state->ne[1]) {
-                LLAMA_LOG_ERROR("%s: invalid visible DSV4 state row src=%d dst=%d accepted_step=%d state_rows=%lld\n",
-                        __func__, src_idxs[row], dst_idxs[row], accepted_step, (long long) state->ne[1]);
+                LLAMA_LOG_ERROR("%s: invalid visible DSV4 state row src=%d dst=%d accepted_step=%d delta_rows=%lld state_rows=%lld\n",
+                        __func__, src_idxs[row], dst_idxs[row], accepted_step, (long long) delta->ne[1], (long long) state->ne[1]);
                 return LLAMA_SPEC_CKPT_RESTORE_FAILED;
             }
             ggml_tensor src_view = *delta;
@@ -1631,21 +1632,18 @@ enum llama_spec_ckpt_restore_result llama_dsv4_spec_ckpt_restore(llama_context *
         }
 
         std::vector<ggml_backend_t> backends;
-        const auto restore_group = [&](const std::vector<ggml_tensor *> & states, size_t offset) {
+        const auto restore_group = [&](const std::vector<ggml_tensor *> & states, size_t offset,
+                const std::vector<int32_t> & src_idxs, const std::vector<int32_t> & dst_idxs) {
             return dsv4_per_step_restore_rows(*ctx, states, offset, ckpt.dsv4_per_step_delta,
-                    offset == csa_kv_off || offset == csa_score_off ? ckpt.dsv4_per_step_csa_src :
-                    offset == hca_kv_off || offset == hca_score_off ? ckpt.dsv4_per_step_hca_src : ckpt.dsv4_per_step_lid_src,
-                    offset == csa_kv_off || offset == csa_score_off ? ckpt.dsv4_per_step_csa_dst :
-                    offset == hca_kv_off || offset == hca_score_off ? ckpt.dsv4_per_step_hca_dst : ckpt.dsv4_per_step_lid_dst,
-                    accepted_step, backends);
+                    src_idxs, dst_idxs, accepted_step, backends);
         };
 
-        if (restore_group(csa_kv, csa_kv_off) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
-            restore_group(csa_score, csa_score_off) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
-            restore_group(hca_kv, hca_kv_off) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
-            restore_group(hca_score, hca_score_off) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
-            restore_group(lid_kv, lid_kv_off) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
-            restore_group(lid_score, lid_score_off) == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
+        if (restore_group(csa_kv, csa_kv_off, ckpt.dsv4_per_step_csa_src, ckpt.dsv4_per_step_csa_dst) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
+            restore_group(csa_score, csa_score_off, ckpt.dsv4_per_step_csa_src, ckpt.dsv4_per_step_csa_dst) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
+            restore_group(hca_kv, hca_kv_off, ckpt.dsv4_per_step_hca_src, ckpt.dsv4_per_step_hca_dst) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
+            restore_group(hca_score, hca_score_off, ckpt.dsv4_per_step_hca_src, ckpt.dsv4_per_step_hca_dst) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
+            restore_group(lid_kv, lid_kv_off, ckpt.dsv4_per_step_lid_src, ckpt.dsv4_per_step_lid_dst) == LLAMA_SPEC_CKPT_RESTORE_FAILED ||
+            restore_group(lid_score, lid_score_off, ckpt.dsv4_per_step_lid_src, ckpt.dsv4_per_step_lid_dst) == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
             return LLAMA_SPEC_CKPT_RESTORE_FAILED;
         }
         for (ggml_backend_t backend : backends) {

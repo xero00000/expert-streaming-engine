@@ -173,6 +173,7 @@ struct server_slot {
 
     // expiring logit bias
     std::vector<common_sampler::elb_state> prev_elb_states;
+    decltype(common_params_sampling::elb_params) prev_elb_params;
 
     bool spec_prompt_warmup_failed = false;
     // speculative decoding stats
@@ -297,7 +298,6 @@ struct server_context {
 
     server_metrics metrics;
 
-    common_chat_templates_ptr chat_templates;
     server_chat_params  chat_params;
     std::map<std::string, bool> chat_template_caps;
 
@@ -368,9 +368,6 @@ struct server_context {
 
     void send_error(const int id_task, const int id_multi, const std::string& error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0);
 
-    // if multimodal is enabled, send an error and return false
-    bool check_no_mtmd(const int id_task);
-
     void send_partial_response(server_slot& slot, completion_token_output tkn);
 
     void send_final_response(server_slot& slot);
@@ -380,12 +377,6 @@ struct server_context {
     void send_decision(const server_slot& slot, int32_t i_batch);
 
     void apply_server_biases(server_slot& slot);
-
-    void request_completion(int id_task, int id_multi, json data, bool infill, bool embedding, server_tokens & inputs);
-
-    void request_cancel(int id_task);
-
-    void split_multiprompt_task(int id_multi, server_task& multiprompt_task);
 
     void process_single_task(server_task&& task);
 

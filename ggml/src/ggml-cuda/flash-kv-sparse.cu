@@ -64,25 +64,32 @@ static __device__ __forceinline__ void fkv_set_graph_conditional(fkv_cond_handle
 
 static bool fkv_cuda_graph_conditional_enabled() {
 #if ESE_FKV_GRAPH_CONDITIONAL
-    static const bool enabled = []() {
+    static const int env_mode = []() {
         const char * dis = std::getenv("ESE_DISABLE_GRAPH_CONDITIONAL");
         if (dis != nullptr && std::strcmp(dis, "1") == 0) {
-            return false;
+            return -1;
         }
         int driver_ver = 0;
         if (cudaDriverGetVersion(&driver_ver) != cudaSuccess || driver_ver < 12040) {
-            return false;
+            return -1;
         }
         const char * en = std::getenv("ESE_GRAPH_CONDITIONAL");
         if (en != nullptr) {
-            return std::strcmp(en, "1") == 0;
+            return std::strcmp(en, "1") == 0 ? 1 : -1;
         }
-        // Default ON for Hopper/Blackwell (sm_90+); opt-in via ESE_GRAPH_CONDITIONAL=1 on sm_8x
-        // where Ampere sub-graph dispatch (~6-8 us) exceeds flat early-exit gather (~1.5 us).
-        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900;
+        return 0;
     }();
-    return enabled;
+    if (env_mode != 0) {
+        return env_mode > 0;
+    }
+    const int dev = ggml_cuda_get_device();
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    // Default ON for Hopper/Blackwell (sm_90+); opt-in via ESE_GRAPH_CONDITIONAL=1 on sm_8x
+    // where Ampere sub-graph dispatch (~6-8 us) exceeds flat early-exit gather (~1.5 us).
+    const int cc = ggml_cuda_info().devices[dev].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900;
 #else
     return false;
 #endif
@@ -239,7 +246,7 @@ static uint32_t flash_kv_super_threshold() {
         if (env && env[0] != '\0') {
             const int v = std::atoi(env);
             if (v >= 32) {
-                return std::min<uint32_t>((uint32_t) v, k_super_max_cand);
+                return std::min<uint32_t>((uint32_t) v, 65536u);
             }
         }
         return k_super_default_thr;
@@ -1961,6 +1968,11 @@ static __device__ __forceinline__ void flash_kv_sparse_finish_lru_block(
                 if (old_p >= 0 && old_p < (int32_t) n_pages && d_page_to_slot[old_p] == (int32_t) dst_slot) {
                     d_page_to_slot[old_p] = -1;
                 }
+                const int32_t prev_slot = d_page_to_slot[p];
+                if (prev_slot >= 0 && prev_slot != (int32_t) dst_slot && prev_slot < (int32_t) top_k_pages &&
+                    d_slot_to_page[prev_slot] == (int32_t) p) {
+                    d_slot_to_page[prev_slot] = -1;
+                }
                 d_slot_to_page[dst_slot]   = (int32_t) p;
                 d_page_to_slot[p]          = (int32_t) dst_slot;
                 d_slot_last_used[dst_slot] = step;
@@ -3552,7 +3564,9 @@ static void launch_resolve_cache(
         cudaStream_t stream,
         bool use_cand = false,
         fkv_cond_handle_t cond_handle = 0ULL) {
-    if (!use_cand && ds.d_agg != nullptr && ly.desc.n_pages > k_mb_page_threshold) {
+    if (!use_cand && ds.d_agg != nullptr && ds.d_hist != nullptr &&
+        ds.d_cut_info != nullptr && ds.d_tie_pages != nullptr &&
+        ly.desc.n_pages > k_mb_page_threshold) {
         flash_kv_sparse_mb_agg_kernel<<<k_mb_blocks, k_block_threads, 0, stream>>>(
                 d_arg, ds.d_scores, ds.d_head_max, ds.d_head_sum,
                 ds.d_wanted_flags, ds.d_wanted_pages,
@@ -3994,8 +4008,20 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
                 ok = false;
                 break;
             }
+            bool has_medium_non_super = false;
+            for (const auto & ly_chk : cache->layers) {
+                if (ly_chk.desc.device == ds.device &&
+                    ly_chk.desc.n_pages > k_mb_page_threshold &&
+                    ly_chk.n_super == 0u) {
+                    has_medium_non_super = true;
+                    break;
+                }
+            }
+            const bool need_full_agg = has_medium_non_super || (ds.max_n_super > 8192u);
             if (ds.max_n_super > 0u) {
-                const size_t fast_agg_elems = std::max<size_t>(
+                const size_t fast_agg_elems = need_full_agg
+                    ? (size_t) ds.max_n_pages
+                    : std::max<size_t>(
                         std::max<size_t>(k_super_max_cand, ds.max_n_super),
                         flash_kv_super_threshold());
                 if (!alloc_buf(&ds.d_cand_pages, (size_t) k_super_max_cand * sizeof(int32_t)) ||
@@ -4006,9 +4032,9 @@ GGML_CALL struct ggml_cuda_flash_kv_sparse_cache * ggml_backend_cuda_flash_kv_sp
                     break;
                 }
             }
-            if (ds.max_n_pages > k_mb_page_threshold && ds.max_n_super == 0u) {
-                if (!alloc_buf(&ds.d_agg, (size_t) ds.max_n_pages * sizeof(float)) ||
-                    !alloc_buf(&ds.d_agg_minmax, 2u * sizeof(int32_t)) ||
+            if (has_medium_non_super) {
+                if ((ds.d_agg == nullptr && !alloc_buf(&ds.d_agg, (size_t) ds.max_n_pages * sizeof(float))) ||
+                    (ds.d_agg_minmax == nullptr && !alloc_buf(&ds.d_agg_minmax, 2u * sizeof(int32_t))) ||
                     !alloc_buf(&ds.d_hist, k_hist_bins * sizeof(uint32_t)) ||
                     !alloc_buf(&ds.d_cut_info, 5u * sizeof(uint32_t)) ||
                     !alloc_buf(&ds.d_tie_pages, (size_t) ds.max_n_pages * sizeof(int32_t))) {

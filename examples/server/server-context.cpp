@@ -589,8 +589,10 @@ void server_context::init() {
             switch (common_speculative_try_init(params_base.speculative, slot.ctx, &slot.spec)) {
             case COMMON_SPECULATIVE_INIT_READY:
                 if (mctx && !server_speculative_multimodal_supported(slot.params.speculative)) {
+                    common_speculative_free(slot.spec);
+                    slot.spec = nullptr;
                     SRV_ERR("%s\n", "speculative decoding is not supported with multimodal");
-                    return;
+                    throw std::runtime_error("speculative decoding is not supported with multimodal");
                 }
                 SLT_INF(slot, "%s", "speculative decoding context initialized\n");
                 break;
@@ -2721,6 +2723,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         {
             if (slot.ctx_sampling != nullptr) {
                 common_sampler_free(slot.ctx_sampling);
+                slot.ctx_sampling = nullptr;
             }
             slot.ctx_sampling = common_sampler_init(model, slot.sparams);
         }
@@ -2738,7 +2741,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
 
     do  // populate expiring logit bias
     {
-        const auto prev_elb_params = slot.sparams.elb_params;
+        const auto & prev_elb_params = slot.prev_elb_params;
 
         const auto& expiring_logit_bias = data.find("expiring_logit_bias");
         if (expiring_logit_bias != data.end() && expiring_logit_bias->is_array()) {
@@ -2868,6 +2871,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         }
     } while (false);
     slot.prev_elb_states = slot.ctx_sampling->elb_states;
+    slot.prev_elb_params = slot.sparams.elb_params;
 
     slot.command = SLOT_COMMAND_LOAD_PROMPT;
     // slot.prompt_tokens.clear();
@@ -2928,6 +2932,7 @@ void server_context::invalidate_failed_decode_context() {
         slot.n_kept_prompt = 0;
         slot.n_prompt_tokens_cache = 0;
         slot.ga_i = 0;
+        clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
         slot.server_cached_prompt = server_prompt{};
         slot.checkpoint_pos = -1;
         slot.do_checkpoint = false;
@@ -3136,7 +3141,8 @@ bool server_context::process_token(completion_token_output& result, server_slot&
     if (is_eog) {
         slot.stopped_eos = true;
         slot.has_next_token = false;
-        result.text_to_send.clear();
+        // Preserve any previously held-back partial-stop text copied into result.text_to_send
+        // above (token_str is already empty for EOG tokens).
 
         LOG_VERBOSE("eos token found", {});
     }
@@ -3389,16 +3395,6 @@ void server_context::send_error(const int id_task, const int id_multi, const std
     queue_results.send(std::move(res));
 }
 
-// if multimodal is enabled, send an error and return false
-bool server_context::check_no_mtmd(const int id_task) {
-    if (mctx) {
-        int id_multi = 0;
-        send_error(id_task, id_multi, "This feature is not supported by multimodal", ERROR_TYPE_NOT_SUPPORTED);
-        return false;
-    }
-    return true;
-}
-
 void server_context::send_partial_response(server_slot& slot, completion_token_output tkn) {
     if (slot.task == nullptr) {
         return;
@@ -3618,83 +3614,6 @@ void server_context::apply_server_biases(server_slot& slot) {
     }
 }
 
-void server_context::request_completion(int id_task, int id_multi, json data, bool infill, bool embedding, server_tokens & inputs) {
-    server_task task;
-    task.id = id_task;
-    task.id_multi = id_multi;
-    task.id_target = 0;
-    task.data = std::move(data);
-    task.infill = infill;
-    task.embedding = embedding;
-    task.type = SERVER_TASK_TYPE_COMPLETION;
-    task.tokens = inputs.clone();
-    // when a completion task's prompt array is not a singleton, we split it into multiple requests
-    // otherwise, it's a single-prompt task, we actually queue it
-    // if there's numbers in the prompt array it will be treated as an array of tokens
-    if (task.data.count("prompt") != 0 && task.data.at("prompt").size() > 1) {
-        bool numbers = false;
-        for (const auto& e : task.data.at("prompt")) {
-            if (e.is_number()) {
-                numbers = true;
-                break;
-            }
-        }
-
-        // NOTE: split_multiprompt_task() does not handle a mix of strings and numbers,
-        // it will completely stall the server. I don't know where the bug for this is.
-        //
-        // if there are numbers, it needs to be treated like a single prompt,
-        // queue_tasks handles a mix of strings and numbers just fine.
-        if (numbers) {
-            queue_tasks.post(std::move(task));
-        }
-        else {
-            split_multiprompt_task(id_task, task);
-        }
-    }
-    else {
-        queue_tasks.post(std::move(task));
-    }
-}
-
-void server_context::request_cancel(int id_task) {
-    server_task task;
-    task.type = SERVER_TASK_TYPE_CANCEL;
-    task.id_target = id_task;
-
-    queue_tasks.post(std::move(task));
-}
-
-void server_context::split_multiprompt_task(int id_multi, server_task& multiprompt_task) {
-    auto prompts = multiprompt_task.data.at("prompt");
-    const int prompt_count = prompts.size();
-    if (prompt_count <= 1) {
-        send_error(multiprompt_task, "error while handling multiple prompts");
-        return;
-    }
-
-    // generate all the ID for subtask
-    std::vector<int> subtask_ids(prompt_count);
-    for (int i = 0; i < prompt_count; i++) {
-        subtask_ids[i] = queue_tasks.get_new_id();
-    }
-
-    // queue up the multitask so we can track its subtask progression
-    queue_tasks.add_multitask(id_multi, subtask_ids);
-
-    // add subtasks
-    for (int i = 0; i < prompt_count; i++) {
-        json subtask_data = multiprompt_task.data;
-        subtask_data["prompt"] = prompts[i];
-
-        // subtasks inherit everything else (infill mode, embedding mode, etc.)
-        request_completion(subtask_ids[i], id_multi, subtask_data, multiprompt_task.infill, multiprompt_task.embedding,
-            multiprompt_task.tokens);
-    }
-}
-
-
-
 static size_t save_checkpoints_to_file(const std::string & filename, const std::list<server_prompt_checkpoint> & checkpoints) {
     if (checkpoints.size() == 0) {
         return 0;
@@ -3792,6 +3711,7 @@ static bool spill_checkpoint(int slot_id, server_prompt_checkpoint & ckpt, const
         && loaded.front().pos_min == ckpt.pos_min && loaded.front().pos_max == ckpt.pos_max;
     if (!ok) {
         remove(path.c_str());
+        ckpt = std::move(out.front());
         return false;
     }
     ckpt.spill_path = path;
@@ -3810,7 +3730,7 @@ static bool load_spilled_checkpoint(server_prompt_checkpoint & ckpt) {
     if (loaded.size() != 1) {
         return false;
     }
-    const auto & e = loaded.front();
+    auto & e = loaded.front();
     if (e.pos_min != ckpt.pos_min || e.pos_max != ckpt.pos_max || e.data.empty()) {
         remove(ckpt.spill_path.c_str()); // stale or corrupt blob
         return false;
@@ -3907,9 +3827,14 @@ void server_context::process_single_task(server_task&& task) {
         if (task.data.contains("system_prompt")) {
             std::string sys_prompt = json_value(task.data, "system_prompt", std::string());
             if (!system_prompt_set(sys_prompt)) {
-                server_complete_transient_lease_group(
-                    transient_manager.get(), task.transient_lease_group, false);
-                task.transient_lease_group.reset();
+                if (task.transient_lease_group != nullptr) {
+                    server_complete_transient_lease_group(
+                        transient_manager.get(), task.transient_lease_group, false);
+                    task.transient_lease_group.reset();
+                } else {
+                    release_transient(task.transient_lease, false);
+                    task.transient_lease = 0;
+                }
                 queue_tasks.notify_slot_changed();
                 send_error(task, "server system prompts are unsupported for openPangu and DeepSeek4", ERROR_TYPE_INVALID_REQUEST);
                 break;
@@ -3931,9 +3856,14 @@ void server_context::process_single_task(server_task&& task) {
             const bool multimodal = task.tokens.has_mtmd_data();
             const bool module_enabled = transient_supports(multimodal);
             if (multimodal && !module_enabled) {
-                server_complete_transient_lease_group(
-                    transient_manager.get(), task.transient_lease_group, false);
-                task.transient_lease_group.reset();
+                if (task.transient_lease_group != nullptr) {
+                    server_complete_transient_lease_group(
+                        transient_manager.get(), task.transient_lease_group, false);
+                    task.transient_lease_group.reset();
+                } else {
+                    release_transient(task.transient_lease, false);
+                    task.transient_lease = 0;
+                }
                 queue_tasks.notify_slot_changed();
                 send_error(
                     task,
@@ -5108,6 +5038,8 @@ bool server_context::apply_control_vectors_internal() {
         if (combined_cv.n_embd == -1) {
             combined_cv.n_embd = cv.data.n_embd;
             combined_cv.data.resize(cv.data.data.size(), 0.0f);
+        } else if (cv.data.data.size() > combined_cv.data.size()) {
+            combined_cv.data.resize(cv.data.data.size(), 0.0f);
         }
 
         for (size_t i = 0; i < cv.data.data.size(); i++) {
@@ -5150,7 +5082,7 @@ void server_context::on_finish_multitask(const server_task_multi& multitask) {
     std::vector<json> result_jsons;
     for (const auto& subres : multitask.results) {
         result_jsons.push_back(subres.data);
-        result.error = result.error && subres.error;
+        result.error = result.error || subres.error;
     }
     result.data = json{
         { "results", result_jsons }
@@ -5173,9 +5105,7 @@ void server_context::discard_n_kv_and_cache_tokens(llama_context* ctx, server_sl
     auto kv_keep = slot.cache_tokens.pos_next(n_keep);
     auto kv_discard = slot.cache_tokens.pos_next(n_keep + n_discard) - kv_keep;
     auto kv_past = slot.cache_tokens.pos_next(slot.n_past);
-    int32_t pos_min = llama_kv_cache_seq_pos_min(slot.ctx, slot.id);
-    const auto pos_max = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
-    llama_kv_cache_seq_rm(ctx, slot.id, slot.cache_tokens.pos_next(kv_keep), slot.cache_tokens.pos_next(kv_keep + kv_discard));
+    llama_kv_cache_seq_rm(ctx, slot.id, kv_keep, kv_keep + kv_discard);
     llama_kv_cache_seq_add(ctx, slot.id, kv_keep + kv_discard, kv_past, -kv_discard);
     if (slot.spec) {
         common_speculative_context_shift(slot.spec, slot.id, kv_keep, kv_discard, kv_past);
@@ -6084,9 +6014,12 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     if (slot.infill) {
                         const bool add_bos = llama_should_add_bos_token(model);
                         bool suff_rm_leading_spc = true;
-                        if (params_base.input_suffix.find_first_of(' ') == 0 && params_base.input_suffix.size() > 1) {
-                            params_base.input_suffix.erase(0, 1);
-                            suff_rm_leading_spc = false;
+                        if (slot.params.input_suffix.is_string()) {
+                            auto & suffix_str = slot.params.input_suffix.get_ref<std::string &>();
+                            if (suffix_str.find_first_of(' ') == 0 && suffix_str.size() > 1) {
+                                suffix_str.erase(0, 1);
+                                suff_rm_leading_spc = false;
+                            }
                         }
 
                         auto prefix_tokens = tokenize(slot.params.input_prefix, false);
@@ -6160,6 +6093,8 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         // context shift for prompt processing
                         if (slot.ga_n == 1 && slot.n_prompt_tokens >= slot.n_ctx) {
                             if (!params_base.ctx_shift) {
+                                slot.state = SLOT_STATE_PROCESSING;
+                                slot.command = SLOT_COMMAND_NONE;
                                 send_error(slot,
                                         string_format("request (%d tokens) exceeds the available context size (%d tokens), try increasing it",
                                             slot.n_prompt_tokens, slot.n_ctx),
@@ -6356,8 +6291,10 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                             mtp_media_callback, &mtp_media_warmup);
                     if (res != 0) {
                         LLAMA_LOG_ERROR("failed to process image, res = %d\n", res);
-                        slot.release();
+                        slot.state = SLOT_STATE_PROCESSING;
+                        slot.command = SLOT_COMMAND_NONE;
                         send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
+                        slot.release();
                         continue;
                     }
 

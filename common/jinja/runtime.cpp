@@ -174,7 +174,12 @@ value binary_expression::execute_impl(context & ctx) {
                 return res;
             }
         }
-        throw std::runtime_error("Cannot perform operation on null values");
+        const bool allow_none_membership = is_val<value_none>(left_val) &&
+            (op.value == "in" || op.value == "not in") &&
+            (is_val<value_array>(right_val) || is_val<value_object>(right_val));
+        if (!allow_none_membership) {
+            throw std::runtime_error("Cannot perform operation on null values");
+        }
     }
 
     // Integer arithmetic must not round through double or overflow signed storage.
@@ -255,21 +260,20 @@ value binary_expression::execute_impl(context & ctx) {
     }
 
     // Array operations
-    if (is_val<value_array>(left_val) && is_val<value_array>(right_val)) {
-        if (op.value == "+") {
-            auto & left_arr = left_val->as_array();
-            auto & right_arr = right_val->as_array();
-            auto result = mk_val<value_array>();
-            for (const auto & item : left_arr) {
-                result->push_back(item);
-            }
-            for (const auto & item : right_arr) {
-                result->push_back(item);
-            }
-            return result;
+    if (is_val<value_array>(left_val) && is_val<value_array>(right_val) && op.value == "+") {
+        auto & left_arr = left_val->as_array();
+        auto & right_arr = right_val->as_array();
+        auto result = mk_val<value_array>();
+        for (const auto & item : left_arr) {
+            result->push_back(item);
         }
-    } else if (is_val<value_array>(right_val)) {
-        // case: 1 in [0, 1, 2]
+        for (const auto & item : right_arr) {
+            result->push_back(item);
+        }
+        return result;
+    }
+    if (is_val<value_array>(right_val)) {
+        // case: 1 in [0, 1, 2] or [1] in [[1], [2]]
         bool member = test_is_in();
         if (op.value == "in") {
             return mk_val<value_bool>(member);
@@ -391,19 +395,21 @@ value filter_expression::execute_impl(context & ctx) {
             filter_id = "strip"; // alias
         }
         JJ_DEBUG("Applying filter '%s' to %s", filter_id.c_str(), input->type().c_str());
-        // TODO: Refactor filters so this coercion can be done automatically
-        if (!input->is_undefined() && !is_val<value_string>(input) && (
-            filter_id == "capitalize" ||
-            filter_id == "lower" ||
-            filter_id == "replace" ||
-            filter_id == "strip" ||
-            filter_id == "title" ||
-            filter_id == "upper" ||
-            filter_id == "wordcount"
-        )) {
-            JJ_DEBUG("Coercing %s to String for '%s' filter", input->type().c_str(), filter_id.c_str());
-            input = mk_val<value_string>(input->as_string());
-        }
+        auto maybe_coerce_string_filter = [&](const std::string & fid) {
+            if (!input->is_undefined() && !is_val<value_string>(input) && (
+                fid == "capitalize" ||
+                fid == "lower" ||
+                fid == "replace" ||
+                fid == "strip" ||
+                fid == "title" ||
+                fid == "upper" ||
+                fid == "wordcount"
+            )) {
+                JJ_DEBUG("Coercing %s to String for '%s' filter", input->type().c_str(), fid.c_str());
+                input = mk_val<value_string>(input->as_string());
+            }
+        };
+        maybe_coerce_string_filter(filter_id);
         return try_builtin_func(ctx, filter_id, input)->invoke(func_args(ctx));
 
     } else if (is_stmt<call_expression>(filter)) {
@@ -417,6 +423,18 @@ value filter_expression::execute_impl(context & ctx) {
             filter_id = "strip"; // alias
         }
         JJ_DEBUG("Applying filter '%s' with arguments to %s", filter_id.c_str(), input->type().c_str());
+        if (!input->is_undefined() && !is_val<value_string>(input) && (
+            filter_id == "capitalize" ||
+            filter_id == "lower" ||
+            filter_id == "replace" ||
+            filter_id == "strip" ||
+            filter_id == "title" ||
+            filter_id == "upper" ||
+            filter_id == "wordcount"
+        )) {
+            JJ_DEBUG("Coercing %s to String for '%s' filter", input->type().c_str(), filter_id.c_str());
+            input = mk_val<value_string>(input->as_string());
+        }
         func_args args(ctx);
         exec_call_args_expanded(ctx, call->args, args);
 
@@ -435,11 +453,13 @@ value filter_statement::execute_impl(context & ctx) {
 
     JJ_DEBUG("FilterStatement: applying filter to body string of length %zu", parts->val_str.length());
     filter_expression filter_expr(std::move(parts), std::move(filter));
-    value out = filter_expr.execute(ctx);
-
-    // this node can be reused later, make sure filter is preserved
-    this->filter = std::move(filter_expr.filter);
-    return out;
+    filter_expr.pos = this->pos;
+    struct filter_restore_guard {
+        statement_ptr & dst;
+        statement_ptr & src;
+        ~filter_restore_guard() { dst = std::move(src); }
+    } restore_guard{ this->filter, filter_expr.filter };
+    return filter_expr.execute(ctx);
 }
 
 value test_expression::execute_impl(context & ctx) {
@@ -648,7 +668,7 @@ value for_statement::execute_impl(context & ctx) {
 
     auto result = mk_val<value_array>();
 
-    bool noIteration = true;
+    bool noIteration = filtered_items.empty();
     for (size_t i = 0; i < filtered_items.size(); i++) {
         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
         value_object loop_obj = mk_val<value_object>();
@@ -681,7 +701,6 @@ value for_statement::execute_impl(context & ctx) {
         } catch (const break_statement::signal &) {
             break;
         }
-        noIteration = false;
     }
 
     JJ_DEBUG("For loop complete, total iterations: %zu", filtered_items.size());
@@ -766,42 +785,28 @@ value macro_statement::execute_impl(context & ctx) {
 
         // bind parameters
         for (size_t i = 0; i < expected_count; ++i) {
-            if (i < input_count) {
-                if (is_stmt<identifier>(this->args[i])) {
-                    // normal parameter
-                    std::string param_name = cast_stmt<identifier>(this->args[i])->val;
-                    value param_value = args.get_kwarg_or_pos(param_name, i);
-                    JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
-                    macro_ctx.set_val(param_name, param_value);
-                } else if (is_stmt<keyword_argument_expression>(this->args[i])) {
-                    // default argument used as normal parameter
-                    auto kwarg = cast_stmt<keyword_argument_expression>(this->args[i]);
-                    if (!is_stmt<identifier>(kwarg->key)) {
-                        throw std::runtime_error("Keyword argument key must be an identifier in macro '" + name + "'");
-                    }
-                    std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
-                    value param_value = args.get_kwarg_or_pos(param_name, i);
-                    JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
-                    macro_ctx.set_val(param_name, param_value);
-                } else {
-                    throw std::runtime_error("Invalid parameter type in macro '" + name + "'");
-                }
-            } else {
-                auto & default_arg = this->args[i];
-                if (is_stmt<keyword_argument_expression>(default_arg)) {
-                    auto kwarg = cast_stmt<keyword_argument_expression>(default_arg);
-                    if (!is_stmt<identifier>(kwarg->key)) {
-                        throw std::runtime_error("Keyword argument key must be an identifier in macro '" + name + "'");
-                    }
-                    std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
-                    JJ_DEBUG("  Binding parameter '%s' to default argument of type %s", param_name.c_str(), kwarg->val->type().c_str());
-                    macro_ctx.set_val(param_name, kwarg->val->execute(ctx));
-                } else {
+            if (is_stmt<identifier>(this->args[i])) {
+                std::string param_name = cast_stmt<identifier>(this->args[i])->val;
+                value param_value = args.get_kwarg_or_pos(param_name, i);
+                if (param_value->is_undefined() && i >= input_count) {
                     throw std::runtime_error("Not enough arguments provided to macro '" + name + "'");
                 }
-                //std::string param_name = cast_stmt<identifier>(default_args[i])->val;
-                //JJ_DEBUG("  Binding parameter '%s' to default", param_name.c_str());
-                //macro_ctx.var[param_name] = default_args[i]->execute(ctx);
+                JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
+                macro_ctx.set_val(param_name, param_value);
+            } else if (is_stmt<keyword_argument_expression>(this->args[i])) {
+                auto kwarg = cast_stmt<keyword_argument_expression>(this->args[i]);
+                if (!is_stmt<identifier>(kwarg->key)) {
+                    throw std::runtime_error("Keyword argument key must be an identifier in macro '" + name + "'");
+                }
+                std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
+                value param_value = args.get_kwarg_or_pos(param_name, i);
+                if (param_value->is_undefined()) {
+                    param_value = kwarg->val->execute(ctx);
+                }
+                JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
+                macro_ctx.set_val(param_name, param_value);
+            } else {
+                throw std::runtime_error("Invalid parameter type in macro '" + name + "'");
             }
         }
 
@@ -912,6 +917,9 @@ value member_expression::execute_impl(context & ctx) {
                 }
             } else { // value_string
                 auto str = object->as_string().str();
+                if (index < 0) {
+                    index += static_cast<int64_t>(str.size());
+                }
                 if (index >= 0 && index < static_cast<int64_t>(str.size())) {
                     val = mk_val<value_string>(std::string(1, str[index]));
                 }

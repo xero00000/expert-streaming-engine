@@ -3,7 +3,7 @@
   <img src="docs/brand/ese-hero.svg" alt="ESE — Bigger AI. The PC you already own. Put your SSD, RAM and GPU to work together." width="1280">
 </picture>
 
-# ESE v2.1.0 · Bigger AI. Million-Token Context. Fits a 16 GB PC.
+# ESE v2.1.1 · Bigger AI. Million-Token Context. Fits a 16 GB PC.
 
 **Run 26B–56 GiB MoE models up to 1M-token contexts — at up to `4.84×` stock speed, `+42.8%` faster 120K 16 GB PC decode, and `+19.6%` faster slow-PCIe decode — on consumer GPUs.**
 
@@ -145,16 +145,16 @@ These are actual interface captures.
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.1.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.1.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.1.1 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.1.1) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.1.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.1.0). Always verify checksums for the exact version you download.
+**Release:** the v2.1.1 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.1.1). Always verify checksums for the exact version you download.
 
-| Your system | v2.1.0 package |
+| Your system | v2.1.1 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.1.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_2.1.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_2.1.1_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_2.1.1_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -210,6 +210,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 ## Go Deeper
 
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.1.1 Release Notes](docs/releases/v2.1.1.md) ·
 [v2.1.0 Release Notes](docs/releases/v2.1.0.md) ·
 [v2.0.0 Release Notes](docs/releases/v2.0.0.md) ·
 [v1.9.0 Release Notes](docs/releases/v1.9.0.md) ·

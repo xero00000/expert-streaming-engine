@@ -444,6 +444,7 @@ struct llama_kv_cache {
             s_l_shadow.clear();
             k_l_shadow.clear();
             split_s_l_shadow.clear();
+            shadow_conv_only = false;
             allocated = false;
         }
 
@@ -451,16 +452,9 @@ struct llama_kv_cache {
             release_dsv4_per_step();
             release_dsv4_snapshot();
             release_shadows();
+            release_per_step();
             sequences.clear();
 
-            for (struct ggml_context * ctx : per_step_ctxs) {
-                ggml_free(ctx);
-            }
-            per_step_ctxs.clear();
-            for (ggml_backend_buffer_t buf : per_step_bufs) {
-                ggml_backend_buffer_free(buf);
-            }
-            per_step_bufs.clear();
             qwen4exp_prefix_state.clear();
             qwen4exp_prefix_ssm.clear();
             qwen4exp_prefix_conv.clear();
@@ -472,9 +466,6 @@ struct llama_kv_cache {
             qwen4exp_prefix_argmax_only.clear();
             qwen4exp_prefix_logits_in_ctx_seq = -1;
             qwen4exp_prefix_logits_in_ctx_n = 0;
-            per_step_ssm.clear();
-            per_step_conv.clear();
-            per_step_max_allocated = 0;
         }
 
         ~gpu_checkpoint() {
@@ -684,8 +675,8 @@ struct llama_context {
     llama_expert_prefetch_model expert_prefetch_model;
     std::unique_ptr<llama_expert_prefetch_worker> expert_prefetch_worker;
     uint64_t expert_prefetch_callbacks = 0;
-    uint64_t expert_prefetch_slices = 0;
-    uint64_t expert_prefetch_bytes = 0;
+    std::atomic<uint64_t> expert_prefetch_slices{0};
+    std::atomic<uint64_t> expert_prefetch_bytes{0};
     uint64_t expert_prefetch_failures = 0;
     uint64_t expert_prefetch_tail_slices = 0;
     uint64_t expert_prefetch_prediction_requests = 0;
@@ -919,9 +910,6 @@ struct llama_context {
         std::map<const ggml_tensor *, ggml_tensor *> capture_rows;
         // compressor state rings the current graph persists into
         std::set<const ggml_tensor *> persisted_rings;
-
-        std::vector<float> csa_mask_data;
-        std::vector<float> hca_mask_data;
 
         // the indexer top-k an index source picked, reused by its stream; one graph build only
         struct ggml_tensor * top_k_a = nullptr;

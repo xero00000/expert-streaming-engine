@@ -24,6 +24,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -53,12 +56,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <mma.h>
 #include <cstring>
 #include <string>
@@ -966,6 +971,7 @@ struct gpu_expert_layer_state {
     bool     prefill_freq_d2h_inflight = false;
     bool     cache_dirty_from_prefill  = false;
     bool     vram_preloaded_full       = false;
+    bool     last_step_used_hybrid     = false;
 
     std::vector<int32_t> prefill_res_experts;    // [R], sorted ascending
     std::vector<int32_t> prefill_stream_experts; // [E - R], sorted ascending
@@ -1923,7 +1929,7 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
         }
         if (lane == 0) {
             if (best_e >= 0) {
-                s_logits[best_e] = -INFINITY;
+                s_logits[best_e] = -FLT_MAX;
             }
             if (k < eff_k) {
                 s_pred[k]     = best_e;
@@ -3724,8 +3730,8 @@ struct direct_io_uring_ctx {
                 // (e.g., absorbing evicted L1 victims into L2 RAM) concurrently with NVMe DMA!
                 if (to_submit > 0) {
                     long sret = ::syscall(__NR_io_uring_enter, ring_fd, to_submit, 0u, 0u, nullptr, 0);
-                    if (sret >= 0) {
-                        to_submit = 0u;
+                    if (sret > 0) {
+                        to_submit = ((unsigned) sret < to_submit) ? (to_submit - (unsigned) sret) : 0u;
                     }
                 }
                 overlap_fn();
@@ -3754,7 +3760,9 @@ struct direct_io_uring_ctx {
                         }
                         return false;
                     }
-                    to_submit = 0;
+                    if (ret > 0 && to_submit > 0) {
+                        to_submit = ((unsigned) ret < to_submit) ? (to_submit - (unsigned) ret) : 0u;
+                    }
                     chead = *cq_head;
                     ctail = *cq_tail;
                     std::atomic_thread_fence(std::memory_order_acquire);
@@ -4441,11 +4449,41 @@ __global__ void gpu_expert_gather_mailbox_uva_kernel(
     }
 }
 
+static inline void ese_cpu_pause() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+static inline uint32_t ese_atomic_load_u32_acquire(const volatile uint32_t * p) {
+#if defined(_MSC_VER)
+    const uint32_t v = *p;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void ese_atomic_store_u32_release(volatile uint32_t * p, uint32_t v) {
+#if defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_release);
+    _InterlockedExchange(reinterpret_cast<volatile long *>(p), static_cast<long>(v));
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
 struct bounce_mailbox_worker {
     struct deferred_l2_release {
-        l2_ram_pool * pool = nullptr;
-        int32_t       slot = -1;
-        int32_t       expert = -1;
+        l2_ram_pool * pool             = nullptr;
+        int32_t       slot             = -1;
+        int32_t       expert           = -1;
+        bool          exclusive_detach = false;
     };
 
     struct dev_state {
@@ -4638,9 +4676,21 @@ struct bounce_mailbox_worker {
     }
 
     void clear_pending_releases() {
-        std::lock_guard<std::mutex> lk(pending_mu);
-        for (int dev : active_devs) {
-            devs[dev].pending_l2_releases.clear();
+        std::vector<deferred_l2_release> rels;
+        {
+            std::lock_guard<std::mutex> lk(pending_mu);
+            for (int dev : active_devs) {
+                auto & v = devs[dev].pending_l2_releases;
+                rels.insert(rels.end(), v.begin(), v.end());
+                v.clear();
+            }
+        }
+        for (const auto & r : rels) {
+            if (!r.pool || r.slot < 0) continue;
+            std::lock_guard<std::mutex> plk(r.pool->mu);
+            if ((uint32_t) r.slot < r.pool->slot_cpu_pin.size() && r.pool->slot_cpu_pin[(size_t) r.slot] > 0u) {
+                r.pool->slot_cpu_pin[(size_t) r.slot]--;
+            }
         }
     }
 
@@ -4654,8 +4704,13 @@ struct bounce_mailbox_worker {
         for (const auto & r : rels) {
             if (!r.pool || r.slot < 0) continue;
             std::lock_guard<std::mutex> plk(r.pool->mu);
-            if ((uint32_t) r.slot < r.pool->n_slots &&
-                r.pool->slot_to_expert[(size_t) r.slot] == r.expert) {
+            if ((uint32_t) r.slot < r.pool->slot_cpu_pin.size() && r.pool->slot_cpu_pin[(size_t) r.slot] > 0u) {
+                r.pool->slot_cpu_pin[(size_t) r.slot]--;
+            }
+            if (r.exclusive_detach &&
+                (uint32_t) r.slot < r.pool->n_slots &&
+                r.pool->slot_to_expert[(size_t) r.slot] == r.expert &&
+                ((uint32_t) r.slot >= r.pool->slot_cpu_pin.size() || r.pool->slot_cpu_pin[(size_t) r.slot] == 0u)) {
                 r.pool->detach_slot_locked(r.slot);
             }
         }
@@ -4669,7 +4724,7 @@ struct bounce_mailbox_worker {
             slot->gather_count = 0u;
             slot->has_more     = 0u;
             std::atomic_thread_fence(std::memory_order_release);
-            __atomic_store_n(&slot->done_flag, 1u, __ATOMIC_RELEASE);
+            ese_atomic_store_u32_release(&slot->done_flag, 1u);
             return;
         }
 
@@ -4726,6 +4781,9 @@ struct bounce_mailbox_worker {
                 {
                     std::lock_guard<std::mutex> lk(*st.l2.mu);
                     hit = st.l2.try_hit_uva_devptr_locked(e, st.desc, l2_s, devptrs);
+                    if (hit && l2_s >= 0 && (uint32_t) l2_s < st.l2.pool->slot_cpu_pin.size()) {
+                        st.l2.pool->slot_cpu_pin[(size_t) l2_s]++;
+                    }
                 }
                 if (hit) {
                     slot->gather_slot[g_cnt] = sl;
@@ -4733,9 +4791,9 @@ struct bounce_mailbox_worker {
                         slot->gather_src_devptr[g_cnt][c] = devptrs[c];
                     }
                     g_cnt++;
-                    if (excl_l2 && l2_s >= 0) {
+                    if (l2_s >= 0) {
                         std::lock_guard<std::mutex> plk(pending_mu);
-                        ds.pending_l2_releases.push_back({ st.l2.pool, l2_s, e });
+                        ds.pending_l2_releases.push_back({ st.l2.pool, l2_s, e, excl_l2 });
                     }
                     if (p_l2_hits)      p_l2_hits->fetch_add(1u, std::memory_order_relaxed);
                     if (p_l2_hit_bytes) p_l2_hit_bytes->fetch_add(st.expert_total_bytes, std::memory_order_relaxed);
@@ -4755,11 +4813,9 @@ struct bounce_mailbox_worker {
             }
             // Wait for GPU's overlapped evict_to_staging kernel (launched right after doorbell!)
             // to finish writing victims into h_evict_staging (~40-50 us, already overlapped with NVMe I/O!).
-            while (__atomic_load_n(&slot->evict_done_seq, __ATOMIC_ACQUIRE) != cur_req_seq) {
+            while (ese_atomic_load_u32_acquire(&slot->evict_done_seq) != cur_req_seq) {
                 if (stop.load(std::memory_order_acquire)) return;
-#if defined(__x86_64__) || defined(_M_X64)
-                __builtin_ia32_pause();
-#endif
+                ese_cpu_pause();
             }
             size_t comp_off[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
             size_t cur_off = 0;
@@ -4791,7 +4847,7 @@ struct bounce_mailbox_worker {
             slot->gather_count = g_cnt;
             slot->has_more     = 0u;
             std::atomic_thread_fence(std::memory_order_release);
-            __atomic_store_n(&slot->done_flag, 1u, __ATOMIC_RELEASE);
+            ese_atomic_store_u32_release(&slot->done_flag, 1u);
             return;
         }
 
@@ -4874,6 +4930,14 @@ struct bounce_mailbox_worker {
                 }
             }
             if (s_cnt == 0) {
+                if (!victims_absorbed) {
+                    absorb_victims();
+                    victims_absorbed = true;
+                }
+                slot->gather_count = first_batch ? g_cnt : 0u;
+                slot->has_more     = 0u;
+                std::atomic_thread_fence(std::memory_order_release);
+                ese_atomic_store_u32_release(&slot->done_flag, 1u);
                 break;
             }
 
@@ -4934,15 +4998,13 @@ struct bounce_mailbox_worker {
             slot->has_more     = has_more_batches ? 1u : 0u;
             slot->chunk_seq    = this_chunk;
             std::atomic_thread_fence(std::memory_order_release);
-            __atomic_store_n(&slot->done_flag, 1u, __ATOMIC_RELEASE);
+            ese_atomic_store_u32_release(&slot->done_flag, 1u);
 
             if (has_more_batches) {
                 // Wait for GPU gather kernel to finish reading this staging chunk before refilling!
-                while (__atomic_load_n(&slot->chunk_ack, __ATOMIC_ACQUIRE) != this_chunk) {
+                while (ese_atomic_load_u32_acquire(&slot->chunk_ack) != this_chunk) {
                     if (stop.load(std::memory_order_acquire)) return;
-#if defined(__x86_64__) || defined(_M_X64)
-                    __builtin_ia32_pause();
-#endif
+                    ese_cpu_pause();
                 }
             }
             m_idx = batch_end;
@@ -4971,7 +5033,7 @@ struct bounce_mailbox_worker {
             bool did_work = false;
             for (int dev : active_devs) {
                 dev_state & ds = devs[dev];
-                const uint32_t cur_seq = __atomic_load_n(&ds.h_slot->req_seq, __ATOMIC_ACQUIRE);
+                const uint32_t cur_seq = ese_atomic_load_u32_acquire(&ds.h_slot->req_seq);
                 if (cur_seq != ds.last_seq) {
                     ds.last_seq = cur_seq;
                     service_request(ds);
@@ -4984,9 +5046,7 @@ struct bounce_mailbox_worker {
                 idle_spins++;
                 if (idle_spins < 4000) {
                     // ~200 us hot spin during active token generation for <2 us doorbell latency
-#if defined(__x86_64__) || defined(_M_X64)
-                    __builtin_ia32_pause();
-#endif
+                    ese_cpu_pause();
                 } else if (idle_spins < 6000) {
 #ifdef __linux__
                     ::sched_yield();
@@ -5008,9 +5068,10 @@ struct bounce_mailbox_worker {
 #ifdef __linux__
         dio_ring.reset();
 #endif
-        for (int dev : active_devs) {
+        for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
             dev_state & ds = devs[dev];
-            ggml_cuda_set_device(dev);
+            if (ds.device < 0) continue;
+            ggml_cuda_set_device(ds.device);
             if (ds.d_gather_barrier != nullptr) {
                 (void) cudaFree(ds.d_gather_barrier);
                 ds.d_gather_barrier = nullptr;
@@ -5462,9 +5523,7 @@ struct hybrid_cpu_worker {
         // Master executes slice 0 while helpers execute slices 1..n_threads-1!
         pool_fn(0, n_threads);
         while (pool_done.load(std::memory_order_acquire) < n_threads - 1) {
-#if defined(__x86_64__) || defined(_M_X64)
-            __builtin_ia32_pause();
-#endif
+            ese_cpu_pause();
         }
     }
 
@@ -5484,9 +5543,7 @@ struct hybrid_cpu_worker {
             } else {
                 idle++;
                 if (idle < 4000) {
-#if defined(__x86_64__) || defined(_M_X64)
-                    __builtin_ia32_pause();
-#endif
+                    ese_cpu_pause();
                 } else if (idle < 6000) {
 #ifdef __linux__
                     ::sched_yield();
@@ -5566,6 +5623,7 @@ struct hybrid_cpu_worker {
             active_devs.push_back(dev);
         }
 
+#ifdef __linux__
         if (direct_io_on && dio_fds != nullptr && !dio_fds->empty()) {
             const size_t per_e = max_expert_bytes + GGML_GPU_EXPERT_MAX_COMPONENTS * 2u * k_dio_align;
             l3_buf_bytes = (std::max<size_t>(per_e * 8u, 16ULL << 20) + k_dio_align - 1u) & ~(k_dio_align - 1u);
@@ -5573,14 +5631,16 @@ struct hybrid_cpu_worker {
                 h_l3_buf = nullptr;
                 direct_io_on = false;
             }
-#ifdef __linux__
             if (direct_io_on) {
                 worker_dio_fds = *dio_fds;
             }
-#endif
         } else {
             direct_io_on = false;
         }
+#else
+        (void) dio_fds;
+        direct_io_on = false;
+#endif
 
         stop.store(false, std::memory_order_release);
         master_ready.store(false, std::memory_order_release);
@@ -5612,7 +5672,7 @@ struct hybrid_cpu_worker {
         const int32_t entry = slot->layer_entry;
         if (n_cpu <= 0 || entry < 0 || !layers_vec || (size_t) entry >= layers_vec->size()) {
             std::atomic_thread_fence(std::memory_order_release);
-            __atomic_store_n(&slot->done_flag, 1u, __ATOMIC_RELEASE);
+            ese_atomic_store_u32_release(&slot->done_flag, 1u);
             return;
         }
 
@@ -5798,9 +5858,15 @@ struct hybrid_cpu_worker {
             });
         }
 
+        // Snapshot expert IDs BEFORE releasing the GPU so the next layer cannot overwrite slot->cpu_expert!
+        int32_t cpu_experts_snap[k_hybrid_max_k] = {};
+        for (int32_t m = 0; m < n_cpu; ++m) {
+            cpu_experts_snap[m] = slot->cpu_expert[m];
+        }
+
         // Release GPU FIRST (minimum critical-path latency!), then unpin L2 slots / opportunistically cache L3!
         std::atomic_thread_fence(std::memory_order_release);
-        __atomic_store_n(&slot->done_flag, 1u, __ATOMIC_RELEASE);
+        ese_atomic_store_u32_release(&slot->done_flag, 1u);
 
         cpu_experts_run.fetch_add((uint64_t) n_cpu, std::memory_order_relaxed);
         cpu_bytes_saved.fetch_add((uint64_t) n_cpu * st.expert_total_bytes, std::memory_order_relaxed);
@@ -5813,7 +5879,7 @@ struct hybrid_cpu_worker {
                     st.l2.pool->slot_cpu_pin[(size_t) s2]--;
                 } else if (eptrs[m].from_l3 && st.l2.pool->used_slots < st.l2.pool->n_slots) {
                     // Populate empty L2 slots with freshly read L3 cold experts so repeat hits stay in RAM!
-                    (void) st.l2.insert_locked(slot->cpu_expert[m], eptrs[m].comp, st.desc.slice_bytes,
+                    (void) st.l2.insert_locked(cpu_experts_snap[m], eptrs[m].comp, st.desc.slice_bytes,
                                                st.desc.n_components, /*allow_sync=*/false, ds.device, nullptr, false);
                 }
             }
@@ -5840,7 +5906,7 @@ struct hybrid_cpu_worker {
             bool did_work = false;
             for (int dev : active_devs) {
                 dev_state & ds = devs[dev];
-                const uint32_t cur_seq = __atomic_load_n(&ds.h_slot->req_seq, __ATOMIC_ACQUIRE);
+                const uint32_t cur_seq = ese_atomic_load_u32_acquire(&ds.h_slot->req_seq);
                 if (cur_seq != ds.last_seq) {
                     ds.last_seq = cur_seq;
                     service_hybrid(ds);
@@ -5852,9 +5918,7 @@ struct hybrid_cpu_worker {
             } else {
                 idle++;
                 if (idle < 4000) {
-#if defined(__x86_64__) || defined(_M_X64)
-                    __builtin_ia32_pause();
-#endif
+                    ese_cpu_pause();
                 } else if (idle < 6000) {
 #ifdef __linux__
                     ::sched_yield();
@@ -5881,9 +5945,10 @@ struct hybrid_cpu_worker {
             std::free(h_l3_buf);
             h_l3_buf = nullptr;
         }
-        for (int dev : active_devs) {
+        for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
             dev_state & ds = devs[dev];
-            ggml_cuda_set_device(dev);
+            if (ds.device < 0) continue;
+            ggml_cuda_set_device(ds.device);
             if (ds.d_req_seq != nullptr) {
                 (void) cudaFree(ds.d_req_seq);
                 ds.d_req_seq = nullptr;
@@ -6497,7 +6562,8 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
     gpu_expert_layer_state & st = cache->layers[(size_t) entry];
     // DDR bandwidth guardrail: when hybrid GPU+CPU miss-compute actively serves this layer,
     // skip speculative lookahead prefetching so PCIe DMA does not contend with AVX2 CPU GEMV.
-    if (cache->hybrid_worker != nullptr &&
+    if (st.last_step_used_hybrid &&
+        cache->hybrid_worker != nullptr &&
         st.desc.n_components == 3u &&
         step.device >= 0 && step.device < GGML_CUDA_MAX_DEVICES &&
         cache->hybrid_worker->devs[step.device].active) {
@@ -6609,6 +6675,7 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
 bool ggml_cuda_gpu_expert_is_hybrid_step(const ggml_gpu_expert_step & step) {
     if (step.mode != GGML_GPU_EXPERT_STEP_DECODE ||
         step.n_tokens != 1u ||
+        (step.flags & GGML_GPU_EXPERT_STEP_FLAG_DSV41_QAT) != 0u ||
         !step.cache ||
         step.cache->hybrid_worker == nullptr ||
         !step.first_moe_node ||
@@ -6643,6 +6710,13 @@ bool ggml_cuda_gpu_expert_is_hybrid_step(const ggml_gpu_expert_step & step) {
     if (x_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_in) || x_in->data == nullptr) {
         return false;
     }
+    const int32_t unary_op = (int32_t) fnode->op_params[0];
+    if (unary_op != GGML_UNARY_OP_SILU &&
+        unary_op != GGML_UNARY_OP_GELU &&
+        unary_op != GGML_UNARY_OP_RELU &&
+        unary_op != GGML_UNARY_OP_SWIGLU_OAI) {
+        return false;
+    }
     const int32_t k_used = (int32_t) std::min<uint32_t>(
             step.n_expert_used > 0 ? step.n_expert_used : st.desc.n_expert_used,
             st.desc.n_expert_used);
@@ -6675,8 +6749,10 @@ static bool dispatch_hybrid_resolve(
         int32_t                      k_used,
         cudaStream_t                 compute_stream) {
     if (!ggml_cuda_gpu_expert_is_hybrid_step(step)) {
+        st.last_step_used_hybrid = false;
         return false;
     }
+    st.last_step_used_hybrid = true;
     hybrid_cpu_worker::dev_state & hds = cache->hybrid_worker->devs[st.desc.device];
     const ggml_tensor * fnode = step.first_moe_node;
     const ggml_tensor * dnode = step.second_moe_node;
@@ -6687,7 +6763,7 @@ static bool dispatch_hybrid_resolve(
     float swiglu_limit        = 0.0f;
     std::memcpy(&swiglu_limit, fnode->op_params + 1, sizeof(float));
     if (swiglu_limit <= 1e-6f) {
-        swiglu_limit = INFINITY;
+        swiglu_limit = std::numeric_limits<float>::infinity();
     }
     const ggml_type up_t     = fnode->src[0]->type;
     const ggml_type gate_t   = (fnode->src[1] != nullptr) ? fnode->src[1]->type : up_t;
@@ -9008,6 +9084,8 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
                         ok = false;
                         break;
                     }
+                    ggml_cuda_set_device(st.desc.device);
+                    break;
                 }
             }
         }
@@ -9219,12 +9297,16 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
     if (cache->mailbox_worker != nullptr) {
         cache->mailbox_worker->clear_pending_releases();
     }
+    cache->host_p2p_hits.store(0u, std::memory_order_relaxed);
     cache->host_p2p_bytes.store(0u, std::memory_order_relaxed);
     cache->direct_io_reads.store(0u, std::memory_order_relaxed);
     cache->direct_io_bytes.store(0u, std::memory_order_relaxed);
     cache->l2_ram_hits.store(0u, std::memory_order_relaxed);
     cache->l2_ram_hit_bytes.store(0u, std::memory_order_relaxed);
     cache->l2_ram_misses.store(0u, std::memory_order_relaxed);
+    cache->prefill_chunks               = 0;
+    cache->prefill_stream_bytes         = 0;
+    cache->prefill_resident_saved_bytes = 0;
     for (auto & st : cache->layers) {
         reset_layer_device_state(st);
     }
@@ -9430,10 +9512,12 @@ GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
         }
     }
 
-    ggml_cuda_set_device(st.desc.device);
-    if (!all_same_ptrs) {
-        CUDA_CHECK(cudaDeviceSynchronize());
+    if (new_desc->n_slots < st.desc.n_expert && st.vram_preloaded_full &&
+        cache->uva_mode && st.dev_host_ptr[0] == nullptr) {
+        return false;
     }
+    ggml_cuda_set_device(st.desc.device);
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     const uint32_t old_slots  = st.desc.n_slots;
     const uint32_t new_slots  = new_desc->n_slots;
@@ -9468,6 +9552,7 @@ GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
         const uint32_t inv_blocks = (st.desc.n_expert + 255u) / 256u;
         gpu_expert_invalidate_dropped_slots_kernel<<<inv_blocks, 256, 0, 0>>>(
                 st.d_expert_to_slot, st.desc.n_expert, (int32_t) new_slots);
+        st.vram_preloaded_full    = false;
         st.prefill_layout_ready   = false;
         st.prefill_resident_valid = false;
         st.prefill_res_in_flight  = false;

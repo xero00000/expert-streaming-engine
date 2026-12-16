@@ -98,7 +98,7 @@ done
 
 IFS=',' read -r -a POLICY_ARRAY <<< "$POLICIES"
 for policy in "${POLICY_ARRAY[@]}"; do
-  case "$policy" in auto|resident|hybrid|stream) ;; *) echo "ERROR: invalid policy '$policy'" >&2; exit 2 ;; esac
+  case "$policy" in auto|resident|cache|hybrid|stream) ;; *) echo "ERROR: invalid policy '$policy'" >&2; exit 2 ;; esac
 done
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -329,7 +329,7 @@ server_ready() {
     if ! kill -0 "$CURRENT_SERVER_PID" 2>/dev/null; then
       return 2
     fi
-    if curl --silent --show-error --max-time 2 "http://127.0.0.1:${port}/health" > /dev/null 2>&1; then
+    if curl --fail --silent --show-error --max-time 2 "http://127.0.0.1:${port}/health" > /dev/null 2>&1; then
       return 0
     fi
     sleep 2

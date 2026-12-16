@@ -631,7 +631,7 @@ ggml_tensor * delta_net::build_gated_output(llama_context & lctx, ggml_context *
     cb(attn_out_norm, "attn_rms_norm", il);
     attn_out_norm = lctx.model.arch == LLM_ARCH_QWEN4EXP
         ? qwen4exp_build_recurrent_output_gate(ctx0, attn_out_norm, z_2d)
-        : ggml_fused_mul_unary(ctx0, z_2d, attn_out_norm, GGML_UNARY_OP_SILU);
+        : ggml_fused_mul_unary(ctx0, z_2d, attn_out_norm, gate_op);
     cb(attn_out_norm, "attn_out_norm", il);
 
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim*num_v_heads, n_tok);

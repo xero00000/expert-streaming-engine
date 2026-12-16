@@ -315,8 +315,6 @@ ggml_cgraph * llm_build_context::build_k_shift() {
             GGML_ASSERT((head_size & ~(head_size-1)) == head_size);
             do_hadamard = true;
         }
-        int64_t nrot = 1;
-        while ((nrot * 2) <= head_size && head_size % (nrot * 2) == 0) nrot *= 2;
 
         for (int il = 0; il < n_layer; ++il) {
             if ((size_t) il >= kv_self.kr_l.size() || kv_self.kr_l[il] == nullptr) {
@@ -750,59 +748,10 @@ ggml_tensor * llm_build_context::build_mhc_post(
         int64_t n_embd,
         int64_t n_stream,
         bool comb_output_dim0) {
-    const int64_t n_tokens = x->ne[1];
-    ggml_tensor * out = nullptr;
-
-    //ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens);
-    //ggml_tensor * post3 = ggml_reshape_3d(ctx0, post, 1, n_stream, n_tokens);
-    //ggml_tensor repeater;
-    //repeater.ne[0] = n_embd; repeater.ne[1] = n_stream; repeater.ne[2] = n_tokens; repeater.ne[3] = 1;
-    //ggml_tensor * term1 = ggml_mul(ctx0, ggml_repeat(ctx0, x3, &repeater), post3);
-
-    //ggml_tensor * term2 = nullptr;
-    //for (int s = 0; s < n_stream; ++s) {
-    //    ggml_tensor * m_s = ggml_cont(ctx0, ggml_view_2d(ctx0, comb, n_stream, n_tokens, comb->nb[2], s*comb->nb[1]));
-    //    ggml_tensor * m_s3 = ggml_reshape_3d(ctx0, m_s, 1, n_stream, n_tokens);
-    //    ggml_tensor * acc = ggml_mul(ctx0, residual, m_s3);
-    //    ggml_tensor * summed = ggml_sum_rows_ext(ctx0, acc, 1);
-    //    term2 = term2 ? ggml_concat(ctx0, term2, summed, 1) : summed;
-    //}
-    //return ggml_add(ctx0, term1, term2);
-    //printf("%s: x = %ld x %ld x %ld x %ld, post = %ld x %ld x %ld x %ld, residual = %ld x %ld x %ld x %ld, comb = %ld x %ld x %ld x %ld\n",
-    //        __func__, x->ne[0], x->ne[1], x->ne[2], x->ne[3], post->ne[0], post->ne[1], post->ne[2], post->ne[3],
-    //        residual->ne[0], residual->ne[1], residual->ne[2], residual->ne[3],
-    //        comb->ne[0], comb->ne[1], comb->ne[2], comb->ne[3]);
-
+    GGML_UNUSED(n_embd);
+    GGML_UNUSED(n_stream);
+    GGML_UNUSED(comb_output_dim0);
     return ggml_hc_post(ctx0, x, post, residual, comb);
-
-    for (int64_t dst = 0; dst < n_stream; ++dst) {
-        ggml_tensor * post_dst = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, post, 1, n_tokens, post->nb[1], dst*post->nb[0]));
-        ggml_tensor * cur = ggml_mul(ctx0, x, post_dst);
-
-        for (int64_t src = 0; src < n_stream; ++src) {
-            ggml_tensor * res_src = ggml_cont(ctx0,
-                    ggml_view_2d(ctx0, residual, n_embd, n_tokens,
-                            residual->nb[2], src*residual->nb[1]));
-            const size_t comb_offset = comb_output_dim0
-                    ? dst*comb->nb[0] + src*comb->nb[1]
-                    : src*comb->nb[0] + dst*comb->nb[1];
-            ggml_tensor * comb_dst_src = ggml_cont(ctx0,
-                    ggml_view_2d(ctx0, comb, 1, n_tokens, comb->nb[2], comb_offset));
-            cur = ggml_add(ctx0, cur, ggml_mul(ctx0, res_src, comb_dst_src));
-        }
-
-        cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-        if (out) {
-            out = ggml_concat(ctx0, out, cur, 1);
-            cb(out, "mhc_post", dst);
-        } else {
-            out = cur;
-        }
-        //out = out ? ggml_concat(ctx0, out, cur, 1) : cur;
-    }
-
-    return out;
 }
 
 ggml_tensor * llm_build_context::build_mhc_weighted_sum(
@@ -1610,7 +1559,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     if (ffn_norm) {
         auto the_ffn_norm = ffn_norm->extra ? ((ggml_split_tensor_t *)ffn_norm->extra)->splits[lctx.model.main_gpu] : ffn_norm;
         cur = llm_build_norm(ctx, cur, lctx.model.hparams, the_ffn_norm, NULL, is_norm ? LLM_NORM : LLM_NORM_RMS, cb, il);
-        cb(input, "ffn_norm", il);
+        cb(cur, "ffn_norm", il);
     }
     if (cur->type != GGML_TYPE_F32) {
         cur = ggml_cast(ctx, cur, GGML_TYPE_F32);
@@ -1755,7 +1704,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         case LLM_FFN_SILU:
             {
                 if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_BAILINGMOE3) {
-                    cur = ggml_fused_mul_unary(ctx, cur, up, GGML_UNARY_OP_SILU);
+                    cur = ggml_fused_mul_unary(ctx, cur, tmp, GGML_UNARY_OP_SILU);
                     *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, true);
                     type_gate = LLM_FFN_SEQ;
                     break;
@@ -3345,7 +3294,7 @@ static ggml_tensor * llm_build_kqv(
                     cache_head_k, n_kv, n_head_kv,
                     ggml_row_size(k_cache->type, cache_head_k)*n_head_kv,
                     ggml_row_size(k_cache->type, cache_head_k),
-                    0);
+                    (size_t) kv_view_offset * ggml_row_size(k_cache->type, cache_head_k) * n_head_kv);
         if (k_cache_view) {
             *k_cache_view = k;
         }
@@ -3389,7 +3338,7 @@ static ggml_tensor * llm_build_kqv(
                         cache_head_v, n_kv, n_head_kv,
                         ggml_row_size(v_cache->type, cache_v_gqa),
                         ggml_row_size(v_cache->type, cache_head_v),
-                        0);
+                        (size_t) kv_view_offset * ggml_row_size(v_cache->type, cache_v_gqa));
             if (v_cache_view) {
                 *v_cache_view = v;
             }
@@ -3455,7 +3404,7 @@ static ggml_tensor * llm_build_kqv(
                         n_embd_head_v, n_kv, n_head_kv,
                         ggml_row_size(v_cache->type, n_embd_v_gqa),
                         ggml_row_size(v_cache->type, n_embd_head_v),
-                        0);
+                        (size_t) kv_view_offset * ggml_row_size(v_cache->type, n_embd_v_gqa));
                 v = ggml_cont(ctx, ggml_transpose(ctx, v));
             }
             if (v_cache_view) {
@@ -4236,10 +4185,14 @@ ggml_tensor * llm_build_context::build_output(llama_context & lctx, ggml_context
             o.push_back(llm_build_context::llm_build_lora_mm(lctx, ctx, split, cur));
             cb(o.back(), "output", id);
         }
-        if (o.size() == 1) cur = o.front();
-        cur = ggml_concat(ctx, o[0], o[1], 0);
-        for (int id = 2; id < int(o.size()); ++id) {
-            cur = ggml_concat(ctx, cur, o[id], 0);
+        GGML_ASSERT(!o.empty());
+        if (o.size() == 1) {
+            cur = o.front();
+        } else {
+            cur = ggml_concat(ctx, o[0], o[1], 0);
+            for (int id = 2; id < int(o.size()); ++id) {
+                cur = ggml_concat(ctx, cur, o[id], 0);
+            }
         }
     } else {
         cur = llm_build_context::llm_build_lora_mm(lctx, ctx, output, cur);
@@ -4864,6 +4817,7 @@ ggml_cgraph * llm_build_context::llama_build_graph(
 
     if (result == nullptr) {
         lctx.flash_kv_stream_steps.clear();
+        lctx.flash_kv_sparse_steps.clear();
         lctx.flash_kv_stream_graph = nullptr;
         lctx.gpu_expert_steps.clear();
         lctx.gpu_expert_graph = nullptr;
@@ -4933,6 +4887,7 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         lctx.flash_kv_stream_graph = result;
     } else {
         lctx.flash_kv_stream_steps.clear();
+        lctx.flash_kv_sparse_steps.clear();
         lctx.flash_kv_stream_graph = nullptr;
     }
 
@@ -4999,12 +4954,6 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
     if (!model.layers[il].wqkv && !model.layers[il].wqk && cparams.flash_attn &&
          model.layers[il].wq->extra && model.layers[il].wk->extra && model.layers[il].wv->extra && model.layers[il].wo->extra) {
         if (kv_self.k_l[il]->extra && kv_self.v_l[il]->extra) {
-
-            const bool compacted = kv_self.is_compacted(il);
-            const bool use_swa_window = compacted && lctx.swa_window_view.active;
-            const int32_t store_head = compacted ? swa_head : kv_head;
-            const int32_t n_kv_view = use_swa_window ? (int32_t) lctx.swa_window_view.w_view : n_kv;
-            const int32_t kv_view_offset = use_swa_window ? (int32_t) lctx.swa_window_view.win_off : 0;
 
             auto wq = (ggml_split_tensor_t *)model.layers[il].wq->extra;
             auto wk = (ggml_split_tensor_t *)model.layers[il].wk->extra;
@@ -5266,7 +5215,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                             cur = ggml_fused_mul_unary(ctx0, gate_3d, attn_3d, GGML_UNARY_OP_SIGMOID);
                         }
                     }
-                    cb(attn_3d, "attn_gated_3d", il_cb);
+                    cb(cur, "attn_gated_3d", il_cb);
                 }
 
                 cur = ggml_reshape_2d(ctx0, cur, split_wo->ne[0], n_tokens);

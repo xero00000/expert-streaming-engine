@@ -1133,8 +1133,6 @@ row_store_stats row_store::stats() const {
 
 namespace {
 constexpr size_t ple_page_size = 4096;
-constexpr size_t ple_quantized_row_size = 90;
-constexpr size_t ple_values_per_row = 160;
 }
 
 struct page_store::impl {

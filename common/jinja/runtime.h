@@ -22,14 +22,6 @@ using statements = std::vector<statement_ptr>;
 
 // Helpers for dynamic casting and type checking
 template<typename T>
-struct extract_pointee_unique {
-    using type = T;
-};
-template<typename U>
-struct extract_pointee_unique<std::unique_ptr<U>> {
-    using type = U;
-};
-template<typename T>
 bool is_stmt(const statement_ptr & ptr) {
     return dynamic_cast<const T*>(ptr.get()) != nullptr;
 }
@@ -103,7 +95,7 @@ private:
  * Base class for all nodes in the AST.
  */
 struct statement {
-    size_t pos; // position in source, for debugging
+    size_t pos = 0; // position in source, for debugging
     virtual ~statement() = default;
     virtual std::string type() const { return "Statement"; }
 
@@ -611,14 +603,6 @@ static void gather_string_parts_recursive(const value & val, value_string & part
             gather_string_parts_recursive(item, parts);
         }
     }
-}
-
-static std::string render_string_parts(const value_string & parts) {
-    std::ostringstream oss;
-    for (const auto & part : parts->val_str.parts) {
-        oss << part.val;
-    }
-    return oss.str();
 }
 
 struct runtime {

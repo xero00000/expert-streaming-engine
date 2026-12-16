@@ -6,6 +6,29 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-16
+
+### Fixed
+
+- **Windows MSVC CUDA, Clang ASAN/UBSAN & Studio CI**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `ggml/src/ggml-cuda/expert-f32.cu`, `src/graphs/build_deepseek4.cpp`, `src/llama-delta-net.cpp`, `studio/tests/package-metadata.test.mjs`):
+  - Replaced GCC/POSIX-only `__atomic_*`, `__builtin_ia32_pause()`, and `posix_memalign()` in `expert-cache-gpu.cu` with portable MSVC/GCC helpers (`_InterlockedExchange`, `_mm_pause()`, `#ifdef __linux__`) and resolved NVCC/MSVC `#221-D` / `#177-D` warnings.
+  - Fixed DeepSeek-V4.1 `dsv41_replay` struct-initializer bug (`{ true, false, replay_keep }`) caught by Clang `-Wc++11-narrowing`, wired `gate_op` in `delta_net::build_gated_output()`, and updated Studio `package-metadata.test.mjs` for the parallelized `publish` release gate.
+- **CUDA & Expert Streaming Hardening**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `flash-kv-sparse.cu`, `turbo-kv.cu`, `rope.cu`, `ggml-cuda.cu`):
+  - Fixed hybrid CPU `slot->cpu_expert[]` post-`done_flag` overwrite race, multi-GPU UVA L2 slot pinning (`slot_cpu_pin`), mid-init UVA→Bounce device restore, partial `io_uring_enter` `to_submit` hang, `s_cnt == 0` missing `done_flag`, elastic VMM resize stream sync + `vram_preloaded_full` handling, `is_hybrid_step` QAT/unary guards, per-layer `last_step_used_hybrid` lookahead guardrail, partial init leaks, and stat reset completeness.
+  - Fixed FlashKV mixed super-page/medium-page null-deref, `n_super > 8192` OOB `d_agg`, `ESE_FLASH_KV_SUPER_THRESHOLD` upper clamp (`4096 -> 65536`), per-device graph conditional check, and warm-tail rollback `d_slot_to_page`; fixed TurboKV `% 0` UB; fixed RoPE `nelem`, `dst2->op_params[15]`, and `k_rope_cache` double negation; enabled CUDA Graphs for zero-sync `BF16`/`F16` MoE decode and fixed `ggml_cuda_graph_forget_bindings` leaks.
+- **Core Runtime, Server, Speculative, Jinja & CLI Hardening**
+  (`src/llama.cpp`, `src/llama-context.h`, `src/llama-build-context.cpp`, `src/llama-dsv4.cpp`, `src/graphs/build_deepseek4.cpp`, `src/llama-deepseek-v41-dspark.cpp`, `examples/server/server-context.{h,cpp}`, `common/speculative.cpp`, `common/jinja/*`, `tools/ese.py`, `scripts/premerge-test.sh`):
+  - Made `expert_prefetch_slices`/`bytes`/`failures` atomic; added `LLM_ARCH_INKLING2_LOOP` to `llama_rope_type()`; hardened KV cache clear/swap/seq_keep/transform/restore invalidation, non-causal SWA masks, `llm_build_ffn` `up -> tmp` (Step35/BailingMoE3), 5-arg `build_output` `else`, compacted SWA `kv_view_offset`, DSV4 per-step restore & `engram_gate_mask` replay slicing, and DSpark alloc cache invalidation.
+  - Fixed server `SLOT_COMMAND_LOAD_PROMPT` `slot.release()`, dangling `ctx_sampling`, `combined_cv` resize, EOG partial-stop text drop, `spill_checkpoint` failure recovery & move reload, double `pos_next()`, `on_finish_multitask` `&& -> ||`, single `transient_lease` leaks, `init()` multimodal spec leak, `prev_elb_params`, `input_suffix` mutation, and decode-fail spill cleanup.
+  - Fixed speculative `common_speculative_accept` null deref, `run_round` commit check & checkpoint cleanup, suffix `tree.clear()` + `p_min`, draft detokenize/decode guards, MTP context-shift invalidation; fixed Jinja `for ... else`, macro kwargs, exception-safe `filter_statement`, negative string indexing, array/none `in`, and argumented filter coercion; fixed `ese.py` split-GGUF glob escaping, `_plan_with_port`, `mkdir` error handling, and `premerge-test.sh` `--fail` + `cache` policy.
+
+### Removed
+
+- Deleted 0-byte stray `llama-mmap.h` at repo root and 5 orphaned upstream Makefile/llama.cpp scripts (`scripts/build-info.sh`, `scripts/get-flags.mk`, `scripts/pod-llama.sh`, `scripts/server-llm.sh`, `scripts/sync_vendor.py`).
+- Removed dead symbols and unreachable helpers across CUDA (`d_turbo_rotation_forward`/`inverse`, unused `ggml_cuda_re_rope_delta_*`, unused `ge_pp_*` events), runtime (`why_not_reuse_previous`, unreachable `build_mhc_post` body, `csa_mask_data`/`hca_mask_data`), server (`chat_templates`, `check_no_mtmd`, `request_completion`, `request_cancel`, `split_multiprompt_task`), speculative (`redecoded_hidden`), Jinja (`type_to_string`, `extract_pointee_unique`, `render_string_parts`), and CLI (`DEFAULT_SERVER`).
+
 ## [2.1.0] - 2026-12-16
 
 ### Added
@@ -24,7 +47,7 @@ authoritative historical record for each tag.
 - **Zero-Sync Persistent WMMA BF16/F16 Grouped MoE Prefill, Graph-Safe Zero Fill & Self-Healing Graphs**
   (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/{graph.cuh,common.cuh,rope.cuh,rope.cu}`):
   - Replaces per-chunk host `cudaStreamSynchronize` + serial `cublasGemmEx` loops in BF16/F16 MoE prefill with persistent device-side WMMA grouped GEMM (`gpu_expert_grouped_gemm_wmma_kernel<IS_BF16>`, opt-out `ESE_EXPERT_PREFILL_CUBLAS=1`).
-  - Adds 128-bit graph-safe `ese_zero_bytes_cuda`, safely guarded `ggml_cuda_op_fused_rms_rope_fast` (+ single-head variant), single-kernel fused inverse+forward Re-RoPE (`ggml_cuda_re_rope_delta_f32`/`f16`), blocking-sync event mode (`ESE_CUDA_SYNC_MODE=auto|block|spin`), and self-healing CUDA graph cooldown (`>= 32` steps, update threshold `4 -> 8`).
+  - Adds 128-bit graph-safe `ese_zero_bytes_cuda`, safely guarded `ggml_cuda_op_fused_rms_rope_fast` (+ single-head variant), blocking-sync event mode (`ESE_CUDA_SYNC_MODE=auto|block|spin`), and self-healing CUDA graph cooldown (`>= 32` steps, update threshold `4 -> 8`).
 - **TurboKV 3.0, N-GPU Peer VRAM Directory, Cache Intelligence & Engine Quick Wins**
   (`ggml/src/ggml-cuda/turbo-kv.cu`, `ggml/src/ggml-cuda/quantize.cu`, `src/llama.cpp`, `examples/server/server-context.cpp`, `common/speculative.cpp`, `common/jinja/*`, `src/llama-deepseek-v41-dspark.cpp`):
   - Warp-shuffle in-register `turbo_fwht_128<64|128>`, automatic boundary-layer `Q8_0` protection (`[0, 1, L-2, L-1]`) for ultra-low-bit formats, and VRAM-aware zero-scratch MMA threshold (`min(128 MiB, free_vram/8)`).
