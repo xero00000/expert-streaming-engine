@@ -2083,23 +2083,73 @@ llm_expert_gating_func_type   gating_op,
             const auto bf16 = [&](ggml_tensor * x) {
                 return ggml_cast(ctx, ggml_cast(ctx, x, GGML_TYPE_BF16), GGML_TYPE_F32);
             };
+            const float dsv41_limit = (il >= 0 && il < (int) lctx.model.hparams.swiglu_limits.size() &&
+                    lctx.model.hparams.swiglu_limits[il] >= 1e-6f)
+                    ? lctx.model.hparams.swiglu_limits[il]
+                    : 10.0f;
             branch_cur = ggml_qat(ctx, ggml_cont(ctx, branch_cur), GGML_QAT_FP8_E8M0);
-            auto up = llm_build_lora_mm_id(lctx, ctx, w_up, branch_cur, w_ids);
-            auto gate = llm_build_lora_mm_id(lctx, ctx, w_gate, branch_cur, w_ids);
-            if (graph) {
-                ggml_build_forward_expand(graph, up);
-                ggml_build_forward_expand(graph, gate);
+            ggml_tensor * ge_weights = ggml_is_contiguous(branch_weights)
+                    ? branch_weights
+                    : ggml_cont(ctx, branch_weights);
+
+            ggml_tensor * experts = nullptr;
+            if (ge_prefill_stream) {
+                if (graph) {
+                    ggml_build_forward_expand(graph, ge_weights);
+                }
+                ggml_tensor * par = ggml_moe_up_gate(ctx, w_up, w_gate, branch_cur, w_ids, GGML_UNARY_OP_SILU);
+                *(float *)(par->op_params + 1) = dsv41_limit;
+                cb(par, "ffn_moe_gate_par", il);
+                experts = llm_build_lora_mm_id(lctx, ctx, w_down, par, w_ids);
+                if (graph) {
+                    ggml_build_forward_expand(graph, par);
+                    ggml_build_forward_expand(graph, experts);
+                }
+                ggml_gpu_expert_step step = {};
+                step.cache                = lctx.gpu_expert_cache.handle;
+                step.layer_idx            = il;
+                step.device               = ge_layer->device;
+                step.n_expert_used        = (uint32_t) n_expert_used;
+                step.n_tokens             = (uint32_t) n_tokens;
+                step.ids_row_stride_elems = (uint32_t) (ge_ids->nb[1] / sizeof(int32_t));
+                step.mode                 = (lctx.n_outputs > 0)
+                    ? GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED
+                    : GGML_GPU_EXPERT_STEP_PREFILL_STREAM;
+                step.first_moe_node       = par;
+                step.second_moe_node      = experts;
+                step.ids_tensor           = ge_ids;
+                step.remap_ids_tensor     = ge_layer->vram_remap_ids;
+                step.route_ready_node     = ge_route_prod;
+                step.weights_tensor       = ge_weights;
+                step.flags                = GGML_GPU_EXPERT_STEP_FLAG_DSV41_QAT;
+                lctx.gpu_expert_steps.push_back(step);
+            } else {
+                auto up = llm_build_lora_mm_id(lctx, ctx, w_up, branch_cur, w_ids);
+                auto gate = llm_build_lora_mm_id(lctx, ctx, w_gate, branch_cur, w_ids);
+                if (graph) {
+                    ggml_build_forward_expand(graph, up);
+                    ggml_build_forward_expand(graph, gate);
+                }
+                emit_gpu_expert_step(up);
+                cb(up, "ffn_moe_up", il);
+                cb(gate, "ffn_moe_gate", il);
+                ggml_tensor * hidden = nullptr;
+                if (gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
+                    ge_weights->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(gate) && ggml_is_contiguous(up) &&
+                    (gate->ne[0] % 32) == 0 &&
+                    ggml_nelements(ge_weights) == ggml_nelements(gate) / gate->ne[0]) {
+                    hidden = ggml_dsv41_swiglu_qat(ctx, gate, up, ge_weights, dsv41_limit);
+                } else {
+                    up = ggml_clamp(ctx, bf16(up), -dsv41_limit, dsv41_limit);
+                    gate = ggml_clamp(ctx, bf16(gate), -INFINITY, dsv41_limit);
+                    hidden = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+                    hidden = ggml_mul(ctx, hidden, branch_weights);
+                    hidden = ggml_qat(ctx, ggml_cont(ctx, bf16(hidden)), GGML_QAT_FP8_E8M0);
+                }
+                cb(hidden, "ffn_moe_gate_par", il);
+                experts = llm_build_lora_mm_id(lctx, ctx, w_down, hidden, w_ids);
             }
-            emit_gpu_expert_step(up);
-            cb(up, "ffn_moe_up", il);
-            cb(gate, "ffn_moe_gate", il);
-            up = ggml_clamp(ctx, bf16(up), -10.0f, 10.0f);
-            gate = ggml_clamp(ctx, bf16(gate), -INFINITY, 10.0f);
-            auto hidden = ggml_mul(ctx, ggml_silu(ctx, gate), up);
-            hidden = ggml_mul(ctx, hidden, branch_weights);
-            hidden = ggml_qat(ctx, ggml_cont(ctx, bf16(hidden)), GGML_QAT_FP8_E8M0);
-            cb(hidden, "ffn_moe_gate_par", il);
-            auto experts = llm_build_lora_mm_id(lctx, ctx, w_down, hidden, w_ids);
             cb(experts, "ffn_moe_down", il);
             experts = bf16(experts);
             auto result = ggml_multi_add(ctx,
@@ -2153,7 +2203,7 @@ llm_expert_gating_func_type   gating_op,
                     ggml_backend_sched_expert_cache_get_policy(lctx.sched, &cache_policy) && cache_policy.slots > 0 &&
                     ((up_exps->buffer && ggml_backend_buffer_is_host(up_exps->buffer)) ||
                      (gate_exps->buffer && ggml_backend_buffer_is_host(gate_exps->buffer))));
-            if (can_use_fmoe && (lctx.cparams.fused_moe_up_gate || expert_f32 || ge_prefill_stream) && !cache_bias_lookup && w_up->type == w_gate->type) {
+            if (can_use_fmoe && w_gate && (lctx.cparams.fused_moe_up_gate || expert_f32 || ge_prefill_stream) && !cache_bias_lookup && w_up->type == w_gate->type) {
                 if (up_exps_b || gate_exps_b || type_op == LLM_FFN_SWIGLU_OAI) {
                     par = ggml_moe_up_gate_ext(ctx, w_up, w_gate, branch_cur, w_ids, up_exps_b, gate_exps_b,
                             type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
@@ -2167,6 +2217,30 @@ llm_expert_gating_func_type   gating_op,
                     *(float *)(par->op_params + 1) = lctx.model.hparams.swiglu_limits[il];
                 }
                 emit_gpu_expert_step(par);
+            } else if (!w_gate) {
+                ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, w_up, branch_cur, w_ids); // [n_ff, n_expert_used, n_tokens]
+                if (graph) {
+                    ggml_build_forward_expand(graph, up);
+                }
+                emit_gpu_expert_step(up);
+                cb(up, "ffn_moe_up", il);
+
+                if (up_exps_b) {
+                    up = ggml_add_id(ctx, up, up_exps_b, branch_ids);
+                    cb(up, "ffn_moe_up_biased", il);
+                }
+
+                if (type_op == LLM_FFN_RELU_SQR) {
+                    par = ggml_fused_mul_unary(ctx, up, up, GGML_UNARY_OP_RELU);
+                } else if (type_op == LLM_FFN_RELU) {
+                    par = ggml_relu(ctx, up);
+                } else if (type_op == LLM_FFN_SILU) {
+                    par = ggml_silu(ctx, up);
+                } else if (type_op == LLM_FFN_GELU) {
+                    par = ggml_gelu(ctx, up);
+                } else {
+                    GGML_ABORT("fatal error");
+                }
             } else {
                 ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, w_up, branch_cur, w_ids); // [n_ff, n_expert_used, n_tokens]
                 cb(up, "ffn_moe_up", il);
@@ -2214,6 +2288,17 @@ llm_expert_gating_func_type   gating_op,
         cb(par, "ffn_moe_gate_par", il);
 
         ggml_tensor * experts = llm_build_lora_mm_id(lctx, ctx, w_down, par, w_ids); // [n_embd, n_expert_used, n_tokens]
+        if (use_gpu_decode && !expert_f32 && !weight_before_ffn &&
+            !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b && !w_down_s &&
+            lctx.model.hadamard_rotation(up_exps) == nullptr &&
+            lctx.model.hadamard_rotation(gate_exps) == nullptr &&
+            lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
+            lctx.model.hadamard_rotation(down_exps) == nullptr &&
+            !lctx.gpu_expert_steps.empty() &&
+            lctx.gpu_expert_steps.back().mode == GGML_GPU_EXPERT_STEP_DECODE &&
+            lctx.gpu_expert_steps.back().layer_idx == il) {
+            lctx.gpu_expert_steps.back().second_moe_node = experts;
+        }
         if (ge_prefill_stream) {
             if (graph) {
                 ggml_build_forward_expand(graph, par);
@@ -2642,8 +2727,11 @@ llm_expert_gating_func_type   gating_op,
                 cand.orig_down == down_exps &&
                 (up_gate_exps != nullptr
                     ? (cand.orig_up_gate == up_gate_exps && cand.vram_up_gate != nullptr && up_gate_exps_b == nullptr)
-                    : (cand.orig_up == up_exps && cand.orig_gate == gate_exps &&
-                       cand.vram_up != nullptr && cand.vram_gate != nullptr));
+                    : (gate_exps == nullptr
+                        ? (cand.orig_up == up_exps && cand.orig_gate == nullptr &&
+                           cand.vram_up != nullptr && cand.vram_gate == nullptr)
+                        : (cand.orig_up == up_exps && cand.orig_gate == gate_exps &&
+                           cand.vram_up != nullptr && cand.vram_gate != nullptr)));
             if (weights_match) {
                 const bool can_gpu_decode =
                     n_tokens >= 1 &&
@@ -2656,9 +2744,14 @@ llm_expert_gating_func_type   gating_op,
 #ifdef GGML_USE_CUDA
                     const bool prefill_graph_ok =
                         cand.n_slots >= 2u &&
+                        (up_gate_exps != nullptr || gate_exps != nullptr) &&
                         !expert_f32 &&
                         !weight_before_ffn &&
-                        lctx.model.arch != LLM_ARCH_DEEPSEEK41 &&
+                        (lctx.model.arch != LLM_ARCH_DEEPSEEK41 ||
+                         (up_exps != nullptr && gate_exps != nullptr && up_gate_exps == nullptr &&
+                          up_exps->type == gate_exps->type && ggml_is_quantized(up_exps->type) &&
+                          !down_exps_b && !down_exps_s && type_op == LLM_FFN_SILU &&
+                          (up_exps->ne[1] % 32) == 0)) &&
                         (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || type_op == LLM_FFN_SWIGLU_OAI) &&
                         !up_gate_exps_b && !up_exps_b && !gate_exps_b &&
                         lctx.model.hadamard_rotation(up_exps) == nullptr &&

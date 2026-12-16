@@ -20,6 +20,21 @@ GGML_API struct ggml_tensor * ggml_qat(struct ggml_context * ctx, struct ggml_te
 // remain ineligible for the dedicated accelerator kernel. Returns -1 otherwise.
 GGML_API int ggml_qat_mode(const struct ggml_tensor * tensor);
 
+// Fused DeepSeek-V4.1 MoE activation + routing-weight scale + BF16 rounding + FP8_E8M0 QAT:
+//   up_c   = clamp(bf16(up),   -limit, limit)
+//   gate_c = clamp(bf16(gate), -INF,   limit)
+//   out    = qat_fp8_e8m0(bf16(silu(gate_c) * up_c * weights))
+// Replaces 13 separate per-layer ops/kernels with one warp-parallel pass.
+GGML_API struct ggml_tensor * ggml_dsv41_swiglu_qat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * up,
+        struct ggml_tensor  * weights,
+        float                 limit);
+
+// Returns true and writes clamp limit when tensor was created by ggml_dsv41_swiglu_qat.
+GGML_API bool ggml_dsv41_swiglu_qat_limit(const struct ggml_tensor * tensor, float * out_limit);
+
 // Canonical packed row: value bytes first (low nibble is the earlier FP4
 // element), then one scale byte per group. Returns 0 for invalid geometry.
 GGML_API size_t ggml_qat_row_size(int64_t width, enum ggml_qat_format format);

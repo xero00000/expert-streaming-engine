@@ -3785,6 +3785,25 @@ bool create_tensors_helper::create_nemotron_h_tensors(const LLM_TN & tn) {
             }
         }
     }
+    // Skip any appended NextN/MTP tail blocks trimmed from hparams.n_layer.
+    {
+        const int skip_flags = llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SKIP;
+        for (const auto & w : ml.weights) {
+            const std::string tname = ggml_get_name(w.tensor);
+            if (tname.compare(0, 4, "blk.") == 0) {
+                char * endp = nullptr;
+                const long blk_idx = std::strtol(tname.c_str() + 4, &endp, 10);
+                if (endp && *endp == '.' && blk_idx >= (long) n_layer) {
+                    std::vector<int64_t> ne;
+                    for (int d = 0; d < GGML_MAX_DIMS && w.tensor->ne[d] > 1; ++d) {
+                        ne.push_back(w.tensor->ne[d]);
+                    }
+                    if (ne.empty()) ne.push_back(w.tensor->ne[0]);
+                    create_tensor(ctx_input, tname, ne, skip_flags);
+                }
+            }
+        }
+    }
     return use_mmap_buffer;
 }
 
@@ -4206,6 +4225,14 @@ bool create_tensors_helper::create_deepseek4_tensors(const LLM_TN & tn) {
         return use_mmap_buffer;
     }
 
+    ggml_tensor * shared_engram_embd = nullptr;
+    if (hparams.engram_n_layer > 0) {
+        shared_engram_embd = create_tensor_from_meta(ctx_input, "per_layer_token_embd.weight", llama_model_loader::TENSOR_NOT_REQUIRED);
+    } else {
+        create_tensor_from_meta(ctx_input, "per_layer_token_embd.weight",
+                llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SKIP);
+    }
+
     for (int i = 0; i < n_layer; ++i) {
         ggml_context * ctx_split = ctx_for_layer_split(i);
         auto & layer = model.layers[i];
@@ -4296,12 +4323,39 @@ bool create_tensors_helper::create_deepseek4_tensors(const LLM_TN & tn) {
         // the engram table is hash-indexed and tens of GB: keep it in the input (host) context
         // so -ngl never moves it off the file mapping
         layer.engram_embd = create_tensor_from_meta(ctx_input, format("blk.%d.engram_embd.weight", i), llama_model_loader::TENSOR_NOT_REQUIRED);
+        if (!layer.engram_embd && shared_engram_embd && hparams.engram_index(i) >= 0) {
+            layer.engram_embd = shared_engram_embd;
+        }
         if (layer.engram_embd) {
-            layer.engram_wkv = create_tensor_from_meta(ctx_split, format("blk.%d.engram_wkv.weight", i));
-            layer.engram_k   = create_tensor_from_meta(ctx_split, format("blk.%d.engram_k.weight", i));
-            layer.engram_q   = create_tensor_from_meta(ctx_split, format("blk.%d.engram_q.weight", i));
+            layer.engram_wkv = create_tensor_from_meta(ctx_split, pick_tensor_name({
+                format("blk.%d.engram_wkv.weight", i),
+                format("blk.%d.engram_kv.weight",  i),
+            }));
+            if (ml.get_tensor_meta(format("blk.%d.engram_gate.weight", i).c_str()) != nullptr) {
+                layer.engram_k = create_tensor_from_meta(ctx_split, format("blk.%d.engram_gate.weight", i));
+                layer.engram_q = nullptr;
+            } else {
+                layer.engram_k = create_tensor_from_meta(ctx_split, format("blk.%d.engram_k.weight", i));
+                layer.engram_q = create_tensor_from_meta(ctx_split, format("blk.%d.engram_q.weight", i));
+            }
+        } else {
+            const int skip_flags = llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SKIP;
+            create_tensor_from_meta(ctx_input, format("blk.%d.engram_wkv.weight",  i), skip_flags);
+            create_tensor_from_meta(ctx_input, format("blk.%d.engram_kv.weight",   i), skip_flags);
+            create_tensor_from_meta(ctx_input, format("blk.%d.engram_gate.weight", i), skip_flags);
+            create_tensor_from_meta(ctx_input, format("blk.%d.engram_k.weight",    i), skip_flags);
+            create_tensor_from_meta(ctx_input, format("blk.%d.engram_q.weight",    i), skip_flags);
         }
 
+    }
+
+    // External-Engram GGUFs store hash tables as top-level tensors; skip when no Engram table is attached.
+    {
+        const int skip_flags = llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SKIP;
+        create_tensor_from_meta(ctx_input, "engram_token_map.weight",   skip_flags);
+        create_tensor_from_meta(ctx_input, "engram_primes.weight",      skip_flags);
+        create_tensor_from_meta(ctx_input, "engram_offsets.weight",     skip_flags);
+        create_tensor_from_meta(ctx_input, "engram_multipliers.weight", skip_flags);
     }
 
     return use_mmap_buffer;
@@ -7054,7 +7108,10 @@ bool create_tensors_helper::create_tensors() {
         case LLM_ARCH_DEEPSEEK4:
             use_mmap_buffer = create_deepseek4_tensors(tn); break;
         case LLM_ARCH_DEEPSEEK41:
-            use_mmap_buffer = create_deepseek41_tensors(tn); break;
+            use_mmap_buffer = !model.dsv41_config.attention.compress_ratios.empty()
+                ? create_deepseek41_tensors(tn)
+                : create_deepseek4_tensors(tn);
+            break;
         case LLM_ARCH_GLM_DSA:
             use_mmap_buffer = create_glm_dsa_tensors(tn); break;
         case LLM_ARCH_OPENPANGU:

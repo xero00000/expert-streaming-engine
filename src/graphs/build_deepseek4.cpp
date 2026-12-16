@@ -1149,8 +1149,15 @@ static ggml_tensor * ds4_build_engram(ggml_context * ctx0, llm_build_context & l
         t = ggml_mul(ctx0, t, w);
         return ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
     };
-    ggml_tensor * k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
-    ggml_tensor * q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    ggml_tensor * k = nullptr;
+    ggml_tensor * q = nullptr;
+    if (layer.engram_q != nullptr) {
+        k = grouped_norm(key, as_f32(layer.engram_k, "engram_k"));
+        q = grouped_norm(ggml_cont(ctx0, x), as_f32(layer.engram_q, "engram_q"));
+    } else {
+        k = grouped_norm(key, as_f32(layer.engram_k, "engram_gate"));
+        q = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, ggml_cont(ctx0, x), n_embd, hc, nt), hparams.f_norm_rms_eps);
+    }
 
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, k, q));                 // [1, hc, nt]
     s = ggml_scale(ctx0, s, 1.0f/sqrtf((float) n_embd));
@@ -2850,7 +2857,11 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
     ggml_tensor * inp_pos = build_inp_pos();
 
 
-    const int n_layer_end = n_layer - hparams.nextn_predict_layers;
+    const bool want_skip_decoder = lctx.dsv41_replay.skip_decoder;
+    const int full_layer_end = n_layer - hparams.nextn_predict_layers;
+    const bool skip_decoder = want_skip_decoder && !worst_case && n_outputs == 0 &&
+        replay_keep > 0 && replay_boundary >= 0 && replay_boundary + 1 < full_layer_end;
+    const int n_layer_end = skip_decoder ? (replay_boundary + 1) : full_layer_end;
 
     ggml_tensor * KQ_mask = nullptr;
     ggml_tensor * KQ_mask_swa_win = nullptr;
@@ -2872,7 +2883,8 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
     }
 
     lctx.dsv41_replay = {};
-    const bool replay = replay_keep > 0 && !worst_case && n_tokens > replay_keep &&
+    lctx.dsv41_replay.skip_decoder = skip_decoder;
+    const bool replay = !skip_decoder && replay_keep > 0 && !worst_case && n_tokens > replay_keep &&
         KQ_mask_swa_win != nullptr && lctx.swa_window_view.active && replay_outputs_are_tail();
     const int32_t keep_off = replay ? n_tokens - replay_keep : 0;
 
@@ -2992,12 +3004,75 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
             cb(inpL, "l_out", il);
         }
 
+        // Pre-attention lookahead router for GPU-resident expert prefetch (overlaps
+        // async io_uring O_DIRECT NVMe + L2 Pinned RAM loads with MLA + DSA + FlashAttention).
+        // Supports single-token decode (n_tokens_seg == 1) and speculative verify (e.g. DSpark block_size = 5).
+        if (n_tokens_seg >= 1 && n_tokens_seg <= 8 && lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
+            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
+            lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
+            (int64_t) n_tokens_seg * n_expert_used <= (int64_t) lctx.gpu_expert_cache.layers[(size_t) il].n_slots &&
+            lctx.gpu_expert_cache.layers[(size_t) il].n_slots < (uint32_t) n_expert &&
+            layer.ffn_gate_inp != nullptr &&
+            layer.ffn_gate_inp->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(layer.ffn_gate_inp->buffer) &&
+            layer.ffn_norm != nullptr &&
+            layer.ffn_norm->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(layer.ffn_norm->buffer)) {
+            static const int lookahead_mode = []() -> int {
+                const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD");
+                if (!e || !e[0] || std::strcmp(e, "auto") == 0) return -1;
+                if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
+                if (std::strcmp(e, "probe") == 0 || std::strcmp(e, "2") == 0) return 2;
+                if (std::strcmp(e, "full") == 0 || std::strcmp(e, "adaptive") == 0 || std::strcmp(e, "3") == 0) return 3;
+                return 1;
+            }();
+            const uint32_t layer_slots = lctx.gpu_expert_cache.layers[(size_t) il].n_slots;
+            const bool auto_profitable = (layer_slots * 100u < (uint32_t) n_expert * 35u);
+            const bool layer_want_la = (lookahead_mode == 1 || lookahead_mode == 2 || lookahead_mode == 3) ||
+                                       (lookahead_mode == -1 && auto_profitable);
+            if (layer_want_la) {
+                ggml_tensor * pred_in = build_mhc_weighted_sum(inpL, hc_pre_mix, n_embd, hc);
+                pred_in = llm_build_norm(ctx0, pred_in, hparams, layer.ffn_norm, nullptr, LLM_NORM_RMS, cb, il);
+                ggml_tensor * pred_logits = llm_build_lora_mm(lctx, ctx0, layer.ffn_gate_inp, pred_in);
+                ggml_tensor * pred_scores = ggml_sqrt_softplus(ctx0, pred_logits);
+                const bool is_media_la = lctx.inp_embd != nullptr;
+                ggml_tensor * la_bias = (is_media_la && layer.ffn_exp_probs_b_vl != nullptr)
+                    ? layer.ffn_exp_probs_b_vl
+                    : layer.ffn_exp_probs_b;
+                if (la_bias != nullptr && la_bias->buffer != nullptr && !ggml_backend_buffer_is_host(la_bias->buffer)) {
+                    pred_scores = ggml_add(ctx0, pred_scores, la_bias);
+                }
+                ggml_build_forward_expand(gf, pred_scores);
+
+                ggml_gpu_expert_step pf_step = {};
+                pf_step.cache                = lctx.gpu_expert_cache.handle;
+                pf_step.layer_idx            = il;
+                pf_step.device               = lctx.gpu_expert_cache.layers[(size_t) il].device;
+                pf_step.n_expert_used        = (uint32_t) n_expert_used;
+                pf_step.n_tokens             = (uint32_t) n_tokens_seg;
+                pf_step.ids_row_stride_elems = (n_tokens_seg > 1) ? 8u : 3u;
+                pf_step.mode                 = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
+                pf_step.ids_tensor           = pred_scores;
+                pf_step.route_ready_node     = pred_scores;
+                lctx.gpu_expert_steps.push_back(pf_step);
+            }
+        }
+
         ggml_tensor * hc_attn_pre = nullptr;
         inpL = ds4_attention_v41(gf, ctx0, *this, mask_views, inpL,
                 &append_csa_state, &append_csa_score,
                 inp_pos, KQ_mask, seg ? KQ_mask_swa_win_keep : KQ_mask_swa_win,
                 seg ? KQ_mask_hca_keep : nullptr, seg ? n_visible_hca_keep : nullptr,
                 il, &comp_kv, &comp_mask, &topk_carry, hc_pre_mix, &hc_attn_pre, cand_carry);
+
+        if (skip_decoder && il == replay_boundary) {
+            // All global CSA/HCA/indexer KV caches up through replay_boundary have been written;
+            // layer replay_boundary's MoE FFN and decoder layers (replay_boundary+1..end) are
+            // overwritten/masked out by the next ubatch's replay_keep tail -> exact skip!
+            ggml_build_forward_expand(gf, inpL);
+            break;
+        }
 
         // ---- MoE FFN ----
         ggml_tensor * residual = inpL;
@@ -3014,6 +3089,11 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
             ? layer.ffn_exp_probs_b_vl
             : layer.ffn_exp_probs_b;
         ggml_tensor * selected_experts = nullptr;
+        ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
+                layer.ffn_up_shexp, nullptr, nullptr,
+                layer.ffn_gate_shexp, nullptr, nullptr,
+                layer.ffn_down_shexp, nullptr, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
         ggml_tensor * moe_out = llm_build_moe_ffn(ctx0, lctx, cur,
                 layer.ffn_gate_inp, nullptr,
                 layer.ffn_up_exps, nullptr,
@@ -3025,16 +3105,20 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
                 true, hparams.expert_weights_scale,
                 (enum llm_expert_gating_func_type) hparams.expert_gating_func,
                 cb, il, gf, false, layer.ffn_up_gate_exps, nullptr, nullptr, nullptr,
-                selected_experts);
+                selected_experts, ffn_shexp);
         ggml_build_forward_expand(gf, moe_out);
-        ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         inpL = build_mhc_post(cur, post, residual, comb, n_embd, hc, true);
         cb(inpL, "hc_ffn_post", il);
+    }
+    if (skip_decoder) {
+        static bool logged_skip = false;
+        if (!logged_skip) {
+            logged_skip = true;
+            LLAMA_LOG_INFO("%s: multi-ubatch decoder skip active: non-tail ubatch skips layers %d..%d + layer %d FFN\n",
+                    __func__, replay_boundary + 1, full_layer_end - 1, replay_boundary);
+        }
+        return gf;
     }
     const int32_t n_out_rows = (int32_t) inpL->ne[2];
     ggml_tensor * inp_out_ids = nullptr;

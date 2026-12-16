@@ -1057,8 +1057,9 @@ struct llama_context {
 
     // keep slice chosen by the builder for this ubatch, read by the capture row accounting
     struct dsv41_replay_state {
-        bool    active = false;
-        int64_t keep   = 0;
+        bool    active       = false;
+        bool    skip_decoder = false;
+        int64_t keep         = 0;
     } dsv41_replay;
 
     // multi-head MTP chaining state: head k's output row at the last committed position,

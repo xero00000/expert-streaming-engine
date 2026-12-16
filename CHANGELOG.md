@@ -6,6 +6,40 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-16
+
+### Added
+
+- **Zero-SM-Occupancy Graphed 3-Tier Expert Engine**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Dynamic `cuStreamWaitValue32_v2` host-mailbox synchronization keeps 3-tier Over-RAM `io_uring O_DIRECT` streaming inside **1 unbroken executable CUDA Graph** (`0 -> 1` cached graph) with zero GPU busy-spin occupancy.
+  - Dedicated worker-owned `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` ring with `IORING_OP_READ_FIXED` registered staging buffers, 4×-unrolled SM80+ `ld/st.global.L1::no_allocate.v4.b32` UVA gather, and a lock-free multi-chunk GPU↔CPU `chunk_ack` overflow handshake (zero CUDA runtime API calls on the host worker).
+  - Smart `ESE_EXPERT_BOUNCE_GRAPH=auto` crossover automatically enables the Graphed Mailbox for `<= 2 MiB` experts (`IQ1..Q5`) and full-duplex hardware DMA copy engines for huge `> 2 MiB` experts (`Q8_0`/`BF16`).
+  - Lifts `Qwen4-35B` 120K `6 GiB` L2 `turbo3_tcq` 16 GB PC decode **`+42.8%` (`39.50 -> 56.40 tok/s`)** and prefill **`+10.8%` (`824.65 -> 913.46 tok/s`)** in `9.84 GiB` Peak RSS (**100% NIAH PASS**), and lifts 4K `4 GiB` L2 3-tier decode **`+11.5%` (`48.37 -> 53.93 tok/s`)** with bit-exact parity.
+- **Zero-Repack Hybrid GPU + CPU Miss-Compute (`ESE_EXPERT_HYBRID_CPU=auto|0|1`)**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.{cuh,cu}`, `ggml/src/ggml-cuda.cu`, `src/llama-build-context.cpp`):
+  - Auto-measures per-GPU PCIe H2D bandwidth at cache init (`< 8.0 GB/s` enables `mode=auto-pcie`; fast `21 GB/s` PCIe 4.0 x16 cards stay pure-GPU automatically).
+  - Evaluates cold misses (`freq < 4`) on 8 AVX2+FMA+F16C threads (`iqk_mul_mat` + `vec_dot`) directly on stock unrepacked GGUF weights concurrently with GPU Shared-FFN & L1-hit GPU experts inside 1 CUDA Graph, then scatters via `cuStreamWaitValue32_v2`.
+  - On RTX 3060 Ti (`2.87 GB/s` PCIe x4): lifts `Qwen4-35B` 2-tier UVA **`+19.6%` (`50.30 -> 60.15 tok/s`, hit `92.9% -> 97.3%`, `5.66 GiB` PCIe saved)** and 3-tier `O_DIRECT` **`+17.8%` (`26.86 -> 31.64 tok/s`, L2 hits `12.5% -> 46.4%`, `5.61 GiB` PCIe saved)**.
+- **Zero-Sync Persistent WMMA BF16/F16 Grouped MoE Prefill, Graph-Safe Zero Fill & Self-Healing Graphs**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/{graph.cuh,common.cuh,rope.cuh,rope.cu}`):
+  - Replaces per-chunk host `cudaStreamSynchronize` + serial `cublasGemmEx` loops in BF16/F16 MoE prefill with persistent device-side WMMA grouped GEMM (`gpu_expert_grouped_gemm_wmma_kernel<IS_BF16>`, opt-out `ESE_EXPERT_PREFILL_CUBLAS=1`).
+  - Adds 128-bit graph-safe `ese_zero_bytes_cuda`, safely guarded `ggml_cuda_op_fused_rms_rope_fast` (+ single-head variant), single-kernel fused inverse+forward Re-RoPE (`ggml_cuda_re_rope_delta_f32`/`f16`), blocking-sync event mode (`ESE_CUDA_SYNC_MODE=auto|block|spin`), and self-healing CUDA graph cooldown (`>= 32` steps, update threshold `4 -> 8`).
+- **TurboKV 3.0, N-GPU Peer VRAM Directory, Cache Intelligence & Engine Quick Wins**
+  (`ggml/src/ggml-cuda/turbo-kv.cu`, `ggml/src/ggml-cuda/quantize.cu`, `src/llama.cpp`, `examples/server/server-context.cpp`, `common/speculative.cpp`, `common/jinja/*`, `src/llama-deepseek-v41-dspark.cpp`):
+  - Warp-shuffle in-register `turbo_fwht_128<64|128>`, automatic boundary-layer `Q8_0` protection (`[0, 1, L-2, L-1]`) for ultra-low-bit formats, and VRAM-aware zero-scratch MMA threshold (`min(128 MiB, free_vram/8)`).
+  - Expands N-GPU Dynamic Peer VRAM Directory to up to 4 donor GPUs per layer (`Gemma-4-26B` 60K 3-GPU `--auto-vram` prefill **`+10.0%`**, `984.34 -> 1,082.24 tok/s`, `99.0%` L1 hit).
+  - Adds 64-bit SWAR 4-bit Count-Min Sketch 2nd-chance L2 admission (`ESE_EXPERT_L2_ADMIT_MIN=2`), Belady-approx `Cyclic-CRF-LCNU` eviction, 16-token chunk-hashed Radix CoW + quadratic position-weighted FlashStates checkpoint eviction (`Gemma-4 -np 4` med ITL `46.2 -> 44.6 ms`), EMA expert-union-aware speculative depth (`ESE_SPEC_EXPERT_AWARE=1`), Jinja `**`/`//`/`**kwargs` (`334/334` tests PASS), quantized-domain `Q8_1` sum precision fix, `GGML_GPU_EXPERT_MAX_BATCH` `16 -> 32`, and persistent DSpark graphs.
+- **Optimized CI & Release Pipeline**
+  (`.github/workflows/release.yml`, `.github/workflows/studio-ci.yml`, `.github/scripts/setup-cuda-linux.py`, `scripts/bump-release.py`):
+  - Parallelizes `native-regressions`, `linux-studio`, and `windows-studio` (all gating `publish`), caches the pinned Linux CUDA 12.8 SDK, enables `nvcc --threads=2` + `--parallel 4` + `4G` `ccache` on Linux, combines Windows `msi,nsis` into a single Tauri build pass, and adds `scripts/bump-release.py` for 1-command version bumping and local pre-flight release verification.
+
+### Fixed
+
+- Fixed `--swa-compress` graph-reuse assertion failure on `Gemma-4-26B` (`--auto-vram` crossing 256-row SWA pad boundaries during long decode) by validating `swa_window_view` inside `can_reuse_graph()`.
+- Fixed outward 4 KiB page rounding in `cudaHostRegister` spilling onto adjacent `brk`-heap allocations by registering exact tensor spans while page-aligning only `mprotect()`.
+- Fixed ubatch-0 `freq > 0` gate in `apply_prefill_freq_promotion()` that prevented experts unseen in ubatch 0 from filling unused L2 pinned RAM slots during long-context prefill.
+
 ## [2.0.0] - 2026-12-11
 
 ### Added

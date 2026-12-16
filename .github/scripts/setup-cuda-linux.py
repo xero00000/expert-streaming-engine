@@ -50,23 +50,27 @@ def main() -> None:
     root = args.root.resolve()
     if "\n" in str(root) or "\r" in str(root):
         raise ValueError("CUDA root must be a single path")
-    lock = json.loads(LOCK.read_text())
-    for item in lock["packages"]:
-        print(f"Installing pinned {item['name']}", flush=True)
-        with tempfile.TemporaryDirectory(prefix="ese-cuda-download-") as directory:
-            archive = Path(directory) / "package.tar.xz"
-            with urlopen(item["url"], timeout=120) as response, archive.open("wb") as target:
-                shutil.copyfileobj(response, target, length=1024 * 1024)
-            install_archive(archive, root, item["sha256"], item["bytes"])
-    for relative in ["bin/nvcc", "include/cuda_runtime.h", "include/nccl.h", "lib/libnccl.so", "lib/libcublas.so"]:
-        if not (root / relative).is_file():
-            raise ValueError(f"Incomplete CUDA/NCCL toolchain: {relative}")
+    required = ["bin/nvcc", "include/cuda_runtime.h", "include/nccl.h", "lib/libnccl.so", "lib/libcublas.so"]
+    if all((root / relative).is_file() for relative in required):
+        print(f"Using cached pinned CUDA/NCCL toolchain at {root}", flush=True)
+    else:
+        lock = json.loads(LOCK.read_text())
+        for item in lock["packages"]:
+            print(f"Installing pinned {item['name']}", flush=True)
+            with tempfile.TemporaryDirectory(prefix="ese-cuda-download-") as directory:
+                archive = Path(directory) / "package.tar.xz"
+                with urlopen(item["url"], timeout=120) as response, archive.open("wb") as target:
+                    shutil.copyfileobj(response, target, length=1024 * 1024)
+                install_archive(archive, root, item["sha256"], item["bytes"])
+        for relative in required:
+            if not (root / relative).is_file():
+                raise ValueError(f"Incomplete CUDA/NCCL toolchain: {relative}")
+        # These release builds link cuBLAS/NCCL dynamically; discard unused static
+        # copies to leave room for Rust builds and all three package formats in CI.
+        for pattern in ["lib/libcublas*_static.a", "lib/libnccl_static.a"]:
+            for path in root.glob(pattern):
+                path.unlink()
     configure_library_layout(root)
-    # These release builds link cuBLAS/NCCL dynamically; discard unused static
-    # copies to leave room for Rust builds and all three package formats in CI.
-    for pattern in ["lib/libcublas*_static.a", "lib/libnccl_static.a"]:
-        for path in root.glob(pattern):
-            path.unlink()
     subprocess.run([str(root / "bin/nvcc"), "--version"], check=True)
     environment = {"CUDA_PATH": str(root), "CUDAToolkit_ROOT": str(root),
                    "CUDACXX": str(root / "bin/nvcc"), "NCCL_INCLUDE_DIR": str(root / "include"),

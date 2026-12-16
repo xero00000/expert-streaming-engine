@@ -412,11 +412,22 @@ private:
     }
 
     statement_ptr parse_multiplicative_expression() {
-        auto left = parse_test_expression();
+        auto left = parse_power_expression();
         while (is(token::multiplicative_binary_operator)) {
             size_t start_pos = current;
             auto op = next();
-            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_test_expression());
+            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_power_expression());
+        }
+        return left;
+    }
+
+    statement_ptr parse_power_expression() {
+        auto left = parse_test_expression();
+        if (is(token::power_operator)) {
+            size_t start_pos = current;
+            auto op = next();
+            // Right-associative: 2 ** 3 ** 2 == 2 ** (3 ** 2)
+            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_power_expression());
         }
         return left;
     }
@@ -471,11 +482,13 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
-            if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+            // unpacking: *expr or **expr
+            if (peek().t == token::power_operator ||
+                (peek().t == token::multiplicative_binary_operator && peek().value == "*")) {
                 size_t start_pos = current;
-                ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                bool is_kwargs = (peek().t == token::power_operator);
+                ++current; // consume * or **
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kwargs);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {

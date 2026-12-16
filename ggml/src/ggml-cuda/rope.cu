@@ -1134,6 +1134,7 @@ bool ggml_cuda_op_fused_rms_rope_fast(ggml_backend_cuda_context & ctx, ggml_tens
 
     if (rms_1->op != GGML_OP_FUSED_RMS_NORM) return false;
     if (rms_2->op != GGML_OP_FUSED_RMS_NORM) return false;
+    if (rms_1->op_params[1] >= 2 || rms_2->op_params[1] >= 2) return false;
 
     const auto src0_1 = rms_1->src[0];
     const auto src0_2 = rms_2->src[0];
@@ -1195,6 +1196,45 @@ bool ggml_cuda_op_fused_rms_rope_fast(ggml_backend_cuda_context & ctx, ggml_tens
                 (const float *)c_1->data, (const float *)c_2->data,
                 (float *)dst1->data, (float *)dst2->data, ne00, ne01_1, ne01_2, ne02, s01_1, s02_1, s01_2, s02_2, n_dims, eps1,
                 ctx.stream());
+    return true;
+}
+
+bool ggml_cuda_op_fused_rms_rope_fast_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!dst || dst->op_params[15] != 0) return false;
+    const auto rms = dst->src[0];
+    const auto src1 = dst->src[1];
+    if (!rms || !src1 || rms->op != GGML_OP_FUSED_RMS_NORM || rms->op_params[1] >= 2) return false;
+
+    const auto src0 = rms->src[0];
+    const auto c    = rms->src[1];
+    if (!src0 || !c) return false;
+    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        src1->type != GGML_TYPE_F32 || c->type != GGML_TYPE_F32) return false;
+    if (src0->ne[3] != 1 || src0->ne[0] > 2*CUDA_ROPE_BLOCK_SIZE || (src0->ne[0] & 1) != 0) return false;
+    if (ggml_nrows(c) != 1 || c->ne[0] != src0->ne[0]) return false;
+
+    const int n_dims = ((const int32_t *) dst->op_params)[0];
+    const int mode   = ((const int32_t *) dst->op_params)[1];
+    const bool is_neox   = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+    const bool is_mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_vision = (mode == GGML_ROPE_TYPE_VISION);
+    if (!is_neox || is_mrope || is_vision) return false;
+
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const size_t  s01  = src0->nb[1] / ggml_type_size(src0->type);
+    const size_t  s02  = src0->nb[2] / ggml_type_size(src0->type);
+
+    fused_rms_rope_neox_fast_cuda(
+            (const float *)src0->data, (const float *)src0->data, (const float *)src1->data,
+            (const float *)c->data, (const float *)c->data,
+            (float *)dst->data, (float *)dst->data,
+            (int)ne00, (int)ne01, 0, (int)ne02, (int)s01, (int)s02, (int)s01, (int)s02, n_dims, eps,
+            ctx.stream());
     return true;
 }
 
@@ -1621,4 +1661,73 @@ bool ggml_cuda_op_rope_rope_impl(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 bool ggml_cuda_op_rope_rope(ggml_backend_cuda_context & ctx, ggml_tensor * dst1, ggml_tensor * dst2) {
     return ggml_cuda_op_rope_rope_impl<true>(ctx, dst1, dst2);
+}
+
+// ESE v3.0 R8: Single-kernel fused inverse+forward Re-RoPE (1 pass, 0 intermediate VRAM traffic).
+// Because R(new_pos) * R(old_pos)^(-1) = R(new_pos - old_pos) = R(delta_pos), arbitrary KV chunk
+// position shifts execute in ONE kernel with a single sincosf() per rotary pair!
+template<typename T, bool IS_NEOX>
+static __global__ void k_ese_re_rope_delta_inplace(
+        T * __restrict__ x,
+        int ne1, int s1, int s2, int n_dims, int n_rows,
+        int32_t delta_pos, float freq_scale, float theta_scale) {
+    const int pair = (int) blockIdx.y * (int) blockDim.y + (int) threadIdx.y;
+    const int half_dims = n_dims >> 1;
+    if (pair >= half_dims) return;
+
+    const int row_idx = (int) blockIdx.x; // 0 .. n_rows * ne1 - 1
+    if (row_idx >= n_rows * ne1) return;
+
+    const int tok  = row_idx / ne1;
+    const int head = row_idx - tok * ne1;
+    T * base = x + (size_t) tok * (size_t) s2 + (size_t) head * (size_t) s1;
+
+    const float theta = (float) delta_pos * freq_scale * powf(theta_scale, (float) pair);
+    float sin_t, cos_t;
+    sincosf(theta, &sin_t, &cos_t);
+
+    const int idx0 = IS_NEOX ? pair : (2 * pair);
+    const int idx1 = IS_NEOX ? (pair + half_dims) : (2 * pair + 1);
+    const float x0 = (float) base[idx0];
+    const float x1 = (float) base[idx1];
+    base[idx0] = (T) (x0 * cos_t - x1 * sin_t);
+    base[idx1] = (T) (x0 * sin_t + x1 * cos_t);
+}
+
+void ggml_cuda_re_rope_delta_f32(
+        float * data, int ne0, int ne1, int n_rows, int s1, int s2, int n_dims,
+        int32_t delta_pos, float freq_base, float freq_scale, bool is_neox, cudaStream_t stream) {
+    if (!data || delta_pos == 0 || n_rows <= 0 || ne1 <= 0 || n_dims <= 0 || n_dims > ne0) {
+        return;
+    }
+    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
+    const int half_dims = n_dims >> 1;
+    const dim3 block_dims(1, std::min<int>(CUDA_ROPE_BLOCK_SIZE, std::max<int>(32, half_dims)), 1);
+    const dim3 grid_dims(n_rows * ne1, (half_dims + (int) block_dims.y - 1) / (int) block_dims.y, 1);
+    if (is_neox) {
+        k_ese_re_rope_delta_inplace<float, true><<<grid_dims, block_dims, 0, stream>>>(
+                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
+    } else {
+        k_ese_re_rope_delta_inplace<float, false><<<grid_dims, block_dims, 0, stream>>>(
+                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
+    }
+}
+
+void ggml_cuda_re_rope_delta_f16(
+        half * data, int ne0, int ne1, int n_rows, int s1, int s2, int n_dims,
+        int32_t delta_pos, float freq_base, float freq_scale, bool is_neox, cudaStream_t stream) {
+    if (!data || delta_pos == 0 || n_rows <= 0 || ne1 <= 0 || n_dims <= 0 || n_dims > ne0) {
+        return;
+    }
+    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
+    const int half_dims = n_dims >> 1;
+    const dim3 block_dims(1, std::min<int>(CUDA_ROPE_BLOCK_SIZE, std::max<int>(32, half_dims)), 1);
+    const dim3 grid_dims(n_rows * ne1, (half_dims + (int) block_dims.y - 1) / (int) block_dims.y, 1);
+    if (is_neox) {
+        k_ese_re_rope_delta_inplace<half, true><<<grid_dims, block_dims, 0, stream>>>(
+                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
+    } else {
+        k_ese_re_rope_delta_inplace<half, false><<<grid_dims, block_dims, 0, stream>>>(
+                data, ne1, s1, s2, n_dims, n_rows, delta_pos, freq_scale, theta_scale);
+    }
 }

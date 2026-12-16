@@ -38,7 +38,37 @@ struct dspark::impl {
     std::vector<context_ptr> weight_contexts;
     std::vector<buffer_ptr> buffers;
     std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched{nullptr, ggml_backend_sched_free};
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched_ingest{nullptr, ggml_backend_sched_free};
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched_markov{nullptr, ggml_backend_sched_free};
     std::array<std::vector<float>, 3> windows;
+
+    // Persistent cached graphs (eliminates per-step 16K-node rebuild & VRAM re-allocation).
+    struct cached_ingest_graph {
+        int count = -1;
+        context_ptr ctx{nullptr, ggml_free};
+        ggml_cgraph * gf = nullptr;
+        ggml_tensor * input = nullptr;
+        ggml_tensor * positions = nullptr;
+        std::array<ggml_tensor *, 3> outs{};
+    } ingest_cache;
+
+    struct cached_propose_graph {
+        int cached_len = -1;
+        context_ptr ctx{nullptr, ggml_free};
+        ggml_cgraph * gf = nullptr;
+        ggml_tensor * tokens = nullptr;
+        ggml_tensor * positions = nullptr;
+        std::array<ggml_tensor *, 3> cache_inputs{};
+        ggml_tensor * logits = nullptr;
+    } propose_cache;
+
+    struct cached_markov_graph {
+        bool ready = false;
+        context_ptr ctx{nullptr, ggml_free};
+        ggml_cgraph * gf = nullptr;
+        ggml_tensor * tid = nullptr;
+        ggml_tensor * bias = nullptr;
+    } markov_cache;
 
     impl(llama_model & model, const std::string & path, int first, int last) : target(model), build_context(model) {
         build_context.cparams = {};
@@ -110,67 +140,71 @@ struct dspark::impl {
         std::vector<ggml_backend_t> raw;
         for (auto & backend : backends) raw.push_back(backend.get());
         sched.reset(ggml_backend_sched_new(raw.data(), nullptr, raw.size(), 16384, false));
-        check(bool(sched), "DSpark scheduler initialization failed");
+        sched_ingest.reset(ggml_backend_sched_new(raw.data(), nullptr, raw.size(), 4096, false));
+        sched_markov.reset(ggml_backend_sched_new(raw.data(), nullptr, raw.size(), 1024, false));
+        check(bool(sched) && bool(sched_ingest) && bool(sched_markov), "DSpark scheduler initialization failed");
     }
     ggml_tensor * w(int stage, const std::string & name) { return weights.at("mtp." + std::to_string(stage) + "." + name); }
-    struct graph {
+    struct graph_builder {
         impl & self;
-        context_ptr ctx{nullptr, ggml_free};
+        ggml_context * ctx = nullptr;
         ggml_cgraph * gf = nullptr;
-        explicit graph(impl & s) : self(s) {
-            ggml_backend_sched_reset(self.sched.get());
-            ctx.reset(ggml_init({ggml_tensor_overhead() * 16384 + ggml_graph_overhead_custom(16384, false), nullptr, true}));
-            check(bool(ctx), "DSpark graph metadata allocation failed");
-            gf = ggml_new_graph_custom(ctx.get(), 16384, false);
-        }
-        ~graph() { ggml_backend_sched_reset(self.sched.get()); }
+        graph_builder(impl & s, ggml_context * c, ggml_cgraph * g) : self(s), ctx(c), gf(g) {}
         ggml_tensor * input(ggml_type type, int64_t width, int64_t rows, const char * name) {
-            auto t = ggml_new_tensor_2d(ctx.get(), type, width, rows); ggml_set_name(t, name); ggml_set_input(t); return t;
+            auto t = ggml_new_tensor_2d(ctx, type, width, rows); ggml_set_name(t, name); ggml_set_input(t); return t;
         }
-        ggml_tensor * round(ggml_tensor * t) { return ggml_cast(ctx.get(), ggml_cast(ctx.get(), t, GGML_TYPE_BF16), GGML_TYPE_F32); }
+        ggml_tensor * round(ggml_tensor * t) { return ggml_cast(ctx, ggml_cast(ctx, t, GGML_TYPE_BF16), GGML_TYPE_F32); }
         ggml_tensor * linear(ggml_tensor * t, ggml_tensor * weight, bool qat = true, bool rounded = true) {
-            if (qat) t = ggml_qat(ctx.get(), ggml_cont(ctx.get(), t), GGML_QAT_FP8_E8M0);
-            auto out = ggml_mul_mat(ctx.get(), weight, t); ggml_mul_mat_set_prec(out, GGML_PREC_F32);
+            if (qat) t = ggml_qat(ctx, ggml_cont(ctx, t), GGML_QAT_FP8_E8M0);
+            auto out = ggml_mul_mat(ctx, weight, t); ggml_mul_mat_set_prec(out, GGML_PREC_F32);
             return rounded ? round(out) : out;
         }
         ggml_tensor * norm(ggml_tensor * t, ggml_tensor * weight) {
-            return round(ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), t, self.c.norm_eps), ggml_cast(ctx.get(), weight, GGML_TYPE_F32)));
+            return round(ggml_mul(ctx, ggml_rms_norm(ctx, t, self.c.norm_eps), ggml_cast(ctx, weight, GGML_TYPE_F32)));
         }
         ggml_tensor * rotate(ggml_tensor * t, ggml_tensor * pos, bool inverse = false) {
             const auto & c = self.c;
-            return round(build_rope_tail(ctx.get(), t, pos, {int(c.rotary), 0, c.rope_theta, c.rope_factor, c.beta_fast, c.beta_slow}, inverse));
+            return round(build_rope_tail(ctx, t, pos, {int(c.rotary), 0, c.rope_theta, c.rope_factor, c.beta_fast, c.beta_slow}, inverse));
         }
         ggml_tensor * kv(ggml_tensor * t, ggml_tensor * pos, int stage, int n) {
             auto out = norm(linear(t, self.w(stage, "attn_kv")), self.w(stage, "attn_kv_a_norm"));
-            out = rotate(ggml_reshape_3d(ctx.get(), out, self.c.attention.head_dim, 1, n), pos);
-            return ggml_reshape_2d(ctx.get(), ggml_qat(ctx.get(), ggml_cont(ctx.get(), out), GGML_QAT_FP8_E8M0), self.c.attention.head_dim, n);
+            out = rotate(ggml_reshape_3d(ctx, out, self.c.attention.head_dim, 1, n), pos);
+            return ggml_reshape_2d(ctx, ggml_qat(ctx, ggml_cont(ctx, out), GGML_QAT_FP8_E8M0), self.c.attention.head_dim, n);
         }
         void output(ggml_tensor * t) { ggml_set_output(t); ggml_build_forward_expand(gf, t); }
-        void allocate() { check(ggml_backend_sched_alloc_graph(self.sched.get(), gf), "DSpark graph allocation failed"); }
-        void compute() { check(ggml_backend_sched_graph_compute(self.sched.get(), gf) == GGML_STATUS_SUCCESS, "DSpark graph execution failed"); }
-        std::vector<float> read(ggml_tensor * t) {
-            check(t->type == GGML_TYPE_F32, "DSpark output must be float32");
-            std::vector<float> out(ggml_nelements(t)); ggml_backend_tensor_get(t, out.data(), 0, out.size() * sizeof(float));
-            for (float value : out) check(std::isfinite(value), "nonfinite DSpark output");
-            return out;
-        }
     };
+    static std::vector<float> read_f32(ggml_tensor * t) {
+        check(t->type == GGML_TYPE_F32, "DSpark output must be float32");
+        std::vector<float> out(ggml_nelements(t)); ggml_backend_tensor_get(t, out.data(), 0, out.size() * sizeof(float));
+        for (float value : out) check(std::isfinite(value), "nonfinite DSpark output");
+        return out;
+    }
     void ingest(const std::vector<float> & features, int position, int count) {
         check(position == end && count > 0 && count <= 8 && position <= int(c.context) - count &&
               features.size() == size_t(count) * c.hidden * layers.size(), "invalid DSpark accepted feature batch");
-        graph g(*this);
-        auto input = g.input(GGML_TYPE_F32, c.hidden * layers.size(), count, "dspark_features");
-        auto positions = g.input(GGML_TYPE_I32, count, 1, "dspark_main_positions");
-        auto main = g.norm(g.linear(input, w(0, "main_proj")), w(0, "main_norm"));
-        std::array<ggml_tensor *, 3> outs;
-        for (int s = 0; s < 3; ++s) { outs[s] = g.kv(main, positions, s, count); g.output(outs[s]); }
-        g.allocate();
+        if (ingest_cache.count != count) {
+            ggml_backend_sched_reset(sched_ingest.get());
+            ingest_cache.ctx.reset(ggml_init({ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(4096, false), nullptr, true}));
+            check(bool(ingest_cache.ctx), "DSpark ingest graph metadata allocation failed");
+            ingest_cache.gf = ggml_new_graph_custom(ingest_cache.ctx.get(), 4096, false);
+            graph_builder g(*this, ingest_cache.ctx.get(), ingest_cache.gf);
+            ingest_cache.input = g.input(GGML_TYPE_F32, c.hidden * layers.size(), count, "dspark_features");
+            ingest_cache.positions = g.input(GGML_TYPE_I32, count, 1, "dspark_main_positions");
+            auto main = g.norm(g.linear(ingest_cache.input, w(0, "main_proj")), w(0, "main_norm"));
+            for (int s = 0; s < 3; ++s) {
+                ingest_cache.outs[s] = g.kv(main, ingest_cache.positions, s, count);
+                g.output(ingest_cache.outs[s]);
+            }
+            check(ggml_backend_sched_alloc_graph(sched_ingest.get(), ingest_cache.gf), "DSpark ingest graph allocation failed");
+            ingest_cache.count = count;
+        }
         std::vector<int32_t> pos(count); std::iota(pos.begin(), pos.end(), position);
-        ggml_backend_tensor_set(input, features.data(), 0, features.size() * sizeof(float));
-        ggml_backend_tensor_set(positions, pos.data(), 0, pos.size() * sizeof(int32_t)); g.compute();
+        ggml_backend_tensor_set(ingest_cache.input, features.data(), 0, features.size() * sizeof(float));
+        ggml_backend_tensor_set(ingest_cache.positions, pos.data(), 0, pos.size() * sizeof(int32_t));
+        check(ggml_backend_sched_graph_compute(sched_ingest.get(), ingest_cache.gf) == GGML_STATUS_SUCCESS, "DSpark ingest execution failed");
         // Publish all stages together after execution and finite checks succeed.
         std::array<std::vector<float>, 3> appended;
-        for (int s = 0; s < 3; ++s) appended[s] = g.read(outs[s]);
+        for (int s = 0; s < 3; ++s) appended[s] = read_f32(ingest_cache.outs[s]);
         for (int s = 0; s < 3; ++s) {
             auto & v = windows[s]; v.insert(v.end(), appended[s].begin(), appended[s].end());
             const size_t limit = size_t(c.attention.sliding_window) * c.attention.head_dim;
@@ -181,16 +215,21 @@ struct dspark::impl {
     std::vector<llama_token> propose(llama_token known, int position) {
         check(position == end && position > 0 && position <= int(c.context) - block && known >= 0 && known < int(c.vocabulary),
               "invalid DSpark proposal position");
-        std::vector<float> base_logits;
-        {
-            graph g(*this); auto ctx = g.ctx.get(); const int n = block, d = c.hidden, hd = c.attention.head_dim;
-            auto tokens = g.input(GGML_TYPE_I32, n, 1, "dspark_tokens");
-            auto positions = g.input(GGML_TYPE_I32, n, 1, "dspark_positions");
-            auto embedding = g.round(ggml_get_rows(ctx, target.dsv41_tensors.at("token_embd"), tokens));
+        const int n = block, d = c.hidden, hd = c.attention.head_dim;
+        const int cached = (int)(windows[0].size() / hd);
+        if (propose_cache.cached_len != cached) {
+            ggml_backend_sched_reset(sched.get());
+            propose_cache.ctx.reset(ggml_init({ggml_tensor_overhead() * 16384 + ggml_graph_overhead_custom(16384, false), nullptr, true}));
+            check(bool(propose_cache.ctx), "DSpark propose graph metadata allocation failed");
+            propose_cache.gf = ggml_new_graph_custom(propose_cache.ctx.get(), 16384, false);
+            auto ctx = propose_cache.ctx.get();
+            graph_builder g(*this, ctx, propose_cache.gf);
+            propose_cache.tokens = g.input(GGML_TYPE_I32, n, 1, "dspark_tokens");
+            propose_cache.positions = g.input(GGML_TYPE_I32, n, 1, "dspark_positions");
+            auto embedding = g.round(ggml_get_rows(ctx, target.dsv41_tensors.at("token_embd"), propose_cache.tokens));
             auto x = ggml_repeat(ctx, ggml_reshape_3d(ctx, embedding, d, 1, n), ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, c.streams, n));
             auto pre = ggml_concat(ctx, ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n), 1),
                 ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.streams - 1, n), 0), 0);
-            std::array<ggml_tensor *, 3> cache_inputs;
             for (int s = 0; s < 3; ++s) {
                 auto mixes = [&](ggml_tensor * t, const std::string & sub) {
                     return build_hc_mixes(ctx, t, w(s,"hc_"+sub+"_fn"), w(s,"hc_"+sub+"_scale"), w(s,"hc_"+sub+"_base"),
@@ -199,13 +238,12 @@ struct dspark::impl {
                 auto am = mixes(x, "attn");
                 auto a = g.norm(g.round(build_hc_collapse(ctx, x, pre)), w(s,"attn_norm"));
                 auto qr = g.norm(g.linear(a, w(s,"attn_q_a")), w(s,"attn_q_a_norm"));
-                auto q = g.rotate(ggml_reshape_3d(ctx, g.linear(qr, w(s,"attn_q_b")), hd, c.heads, n), positions);
-                auto draft_kv = g.kv(a, positions, s, n);
-                const int cached = windows[s].size() / hd;
-                cache_inputs[s] = g.input(GGML_TYPE_F32, hd, cached, "dspark_window");
-                auto kv = ggml_concat(ctx, cache_inputs[s], draft_kv, 1);
+                auto q = g.rotate(ggml_reshape_3d(ctx, g.linear(qr, w(s,"attn_q_b")), hd, c.heads, n), propose_cache.positions);
+                auto draft_kv = g.kv(a, propose_cache.positions, s, n);
+                propose_cache.cache_inputs[s] = g.input(GGML_TYPE_F32, hd, cached, "dspark_window");
+                auto kv = ggml_concat(ctx, propose_cache.cache_inputs[s], draft_kv, 1);
                 auto mask = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cached + n, GGML_KQ_MASK_PAD), 0);
-                auto attended = g.rotate(g.round(build_attention_core(ctx, q, kv, mask, w(s,"attn_sink"))), positions, true);
+                auto attended = g.rotate(g.round(build_attention_core(ctx, q, kv, mask, w(s,"attn_sink"))), propose_cache.positions, true);
                 auto grouped = ggml_reshape_3d(ctx, ggml_cont(ctx, attended), hd * c.heads / c.output_groups, c.output_groups, n);
                 grouped = ggml_cont(ctx, ggml_permute(ctx, grouped, 0, 2, 1, 3));
                 auto low = g.linear(grouped, w(s,"attn_output_a"), false, false);
@@ -218,30 +256,45 @@ struct dspark::impl {
                 auto routed = llm_build_context::llm_build_moe_ffn(ctx, build_context, fi,
                     ggml_cast(ctx, w(s,"ffn_gate_inp"), GGML_TYPE_F32), w(s,"ffn_up_exps"), w(s,"ffn_gate_exps"),
                     w(s,"ffn_down_exps"), w(s,"exp_probs_b"), c.experts, c.active_experts, LLM_FFN_SILU, true, true,
-                    c.expert_scale, LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS, cb, s, g.gf);
+                    c.expert_scale, LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS, cb, s, propose_cache.gf);
                 auto shared = build_shared_expert(ctx, fi, w(s,"ffn_gate_shexp"), w(s,"ffn_up_shexp"), w(s,"ffn_down_shexp"));
                 x = g.round(build_hc_expand(ctx, g.round(ggml_add(ctx, routed, shared)), x, fm)); pre = fm.pre;
             }
             auto hidden = g.norm(g.round(build_hc_collapse(ctx, x, pre)), w(2,"output_norm"));
             // Draft-only approximation: BF16 weights with F32 accumulation avoid
             // a second 2.5 GiB F32 target-head copy. Verification is unchanged.
-            auto logits = g.linear(hidden, target.dsv41_tensors.at("output"), false, false);
-            g.output(logits); g.allocate();
-            std::vector<int32_t> ids(n, noise), pos(n); ids[0] = known; std::iota(pos.begin(), pos.end(), position);
-            ggml_backend_tensor_set(tokens, ids.data(), 0, ids.size() * sizeof(int32_t));
-            ggml_backend_tensor_set(positions, pos.data(), 0, pos.size() * sizeof(int32_t));
-            for (int s = 0; s < 3; ++s) ggml_backend_tensor_set(cache_inputs[s], windows[s].data(), 0, windows[s].size() * sizeof(float));
-            g.compute(); base_logits = g.read(logits);
+            propose_cache.logits = g.linear(hidden, target.dsv41_tensors.at("output"), false, false);
+            g.output(propose_cache.logits);
+            check(ggml_backend_sched_alloc_graph(sched.get(), propose_cache.gf), "DSpark propose graph allocation failed");
+            propose_cache.cached_len = cached;
+        }
+        std::vector<int32_t> ids(n, noise), pos(n); ids[0] = known; std::iota(pos.begin(), pos.end(), position);
+        ggml_backend_tensor_set(propose_cache.tokens, ids.data(), 0, ids.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(propose_cache.positions, pos.data(), 0, pos.size() * sizeof(int32_t));
+        for (int s = 0; s < 3; ++s) ggml_backend_tensor_set(propose_cache.cache_inputs[s], windows[s].data(), 0, windows[s].size() * sizeof(float));
+        check(ggml_backend_sched_graph_compute(sched.get(), propose_cache.gf) == GGML_STATUS_SUCCESS, "DSpark propose execution failed");
+        std::vector<float> base_logits = read_f32(propose_cache.logits);
+
+        // Persistent Markov head graph (built & allocated once across the entire session).
+        if (!markov_cache.ready) {
+            ggml_backend_sched_reset(sched_markov.get());
+            markov_cache.ctx.reset(ggml_init({ggml_tensor_overhead() * 1024 + ggml_graph_overhead_custom(1024, false), nullptr, true}));
+            check(bool(markov_cache.ctx), "DSpark markov graph metadata allocation failed");
+            markov_cache.gf = ggml_new_graph_custom(markov_cache.ctx.get(), 1024, false);
+            graph_builder g(*this, markov_cache.ctx.get(), markov_cache.gf);
+            markov_cache.tid = g.input(GGML_TYPE_I32, 1, 1, "dspark_markov_token");
+            auto embed = ggml_get_rows(markov_cache.ctx.get(), w(2,"markov_embd"), markov_cache.tid);
+            markov_cache.bias = g.linear(ggml_cast(markov_cache.ctx.get(), embed, GGML_TYPE_F32), w(2,"markov_head"), false, false);
+            g.output(markov_cache.bias);
+            check(ggml_backend_sched_alloc_graph(sched_markov.get(), markov_cache.gf), "DSpark markov graph allocation failed");
+            markov_cache.ready = true;
         }
         std::vector<llama_token> result;
-        // Each Markov bias depends on the previous sampled token.
-        graph g(*this);
-        auto tid = g.input(GGML_TYPE_I32, 1, 1, "dspark_markov_token");
-        auto embed = ggml_get_rows(g.ctx.get(), w(2,"markov_embd"), tid);
-        auto bias = g.linear(ggml_cast(g.ctx.get(), embed, GGML_TYPE_F32), w(2,"markov_head"), false, false);
-        g.output(bias); g.allocate();
+        result.reserve(block);
         for (int i = 0; i < block; ++i) {
-            ggml_backend_tensor_set(tid, &known, 0, sizeof(known)); g.compute(); auto values = g.read(bias);
+            ggml_backend_tensor_set(markov_cache.tid, &known, 0, sizeof(known));
+            check(ggml_backend_sched_graph_compute(sched_markov.get(), markov_cache.gf) == GGML_STATUS_SUCCESS, "DSpark markov execution failed");
+            auto values = read_f32(markov_cache.bias);
             for (size_t j = 0; j < values.size(); ++j) values[j] += base_logits[size_t(i) * c.vocabulary + j];
             known = std::max_element(values.begin(), values.end()) - values.begin(); result.push_back(known);
         }

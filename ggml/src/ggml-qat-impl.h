@@ -1,12 +1,36 @@
 #pragma once
 
 #include <math.h>
+#include <stdint.h>
+#include <string.h>
 
 #ifdef __CUDACC__
 #define GGML_QAT_HD __host__ __device__
 #else
 #define GGML_QAT_HD
 #endif
+
+static GGML_QAT_HD inline float ggml_qat_round_bf16(float value) {
+    uint32_t bits;
+#ifdef __CUDA_ARCH__
+    bits = __float_as_uint(value);
+#else
+    memcpy(&bits, &value, sizeof(bits));
+#endif
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        bits = (bits | 0x00400000u) & 0xffff0000u;
+    } else {
+        const uint32_t lsb = (bits >> 16) & 1u;
+        bits = (bits + 0x7fffu + lsb) & 0xffff0000u;
+    }
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(bits);
+#else
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+#endif
+}
 
 static GGML_QAT_HD inline float ggml_qat_rne_positive(float value) {
     const float lower = floorf(value);

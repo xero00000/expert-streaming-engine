@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "THIRD_PARTY_PORTS.md"
   pull_request:
     paths:
       - "studio/**"
@@ -45,6 +50,7 @@ jobs:
       - name: Install Linux desktop build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install -y
+          ninja-build
           libwebkit2gtk-4.1-dev
           libayatana-appindicator3-dev
           librsvg2-dev
@@ -76,12 +82,12 @@ jobs:
       - name: Build bundled ESE CPU runtime
         working-directory: .
         run: >-
-          cmake -S . -B build-package
+          cmake -S . -B build-package -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DGGML_CUDA=OFF
           -DLLAMA_BUILD_TESTS=OFF
           -DLLAMA_BUILD_SERVER=ON
-          && cmake --build build-package --target llama-server -j2
+          && cmake --build build-package --target llama-server --parallel 4
 
       - name: Check installer shell syntax
         run: |

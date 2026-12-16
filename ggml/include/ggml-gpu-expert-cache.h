@@ -13,7 +13,7 @@ extern "C" {
 
 #define GGML_GPU_EXPERT_MAX_COMPONENTS 3
 #define GGML_GPU_EXPERT_MAX_EXPERTS    1024
-#define GGML_GPU_EXPERT_MAX_BATCH      16
+#define GGML_GPU_EXPERT_MAX_BATCH      32
 #define GGML_GPU_EXPERT_MAX_TOPK       256
 
 enum ggml_gpu_expert_policy {
@@ -53,6 +53,8 @@ struct ggml_gpu_expert_layer_desc {
     uint64_t     host_file_offset[GGML_GPU_EXPERT_MAX_COMPONENTS]; // byte offset of expert 0 in host_file_path
 };
 
+#define GGML_GPU_EXPERT_STEP_FLAG_DSV41_QAT (1u << 0)
+
 // One execution step armed per graph pass on the layer's CUDA backend.
 // Triggered right before `first_moe_node` on compute_stream (100% CUDA Graph capturable).
 struct ggml_gpu_expert_step {
@@ -68,6 +70,8 @@ struct ggml_gpu_expert_step {
     const struct ggml_tensor *          ids_tensor;
     struct ggml_tensor *                remap_ids_tensor;
     const struct ggml_tensor *          route_ready_node; // non-noop producer of ids_tensor (overlap fork or prefill observe/seed)
+    const struct ggml_tensor *          weights_tensor;   // optional [1, k, n_tok] F32 routing weights (DSV41 PREFILL_STREAM)
+    uint32_t                            flags;            // GGML_GPU_EXPERT_STEP_FLAG_*
 };
 
 struct ggml_gpu_expert_stats {

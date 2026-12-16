@@ -452,6 +452,8 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
     case LLM_ARCH_QWEN35:
     case LLM_ARCH_KIMI_LINEAR:
     case LLM_ARCH_INKLING2_LOOP:
+    case LLM_ARCH_NEMOTRON_H:
+    case LLM_ARCH_NEMOTRON_H_MOE:
         return true;
     default:
         return false;

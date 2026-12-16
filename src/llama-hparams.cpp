@@ -1475,14 +1475,8 @@ void llm_load_hparams(
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
             {
-                // an appended NextN/MTP block is dense and would be built as an ordinary layer,
-                // i.e. wrong logits with no error; refuse instead
                 uint32_t n_nextn = 0;
                 ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
-                if (n_nextn > 0) {
-                    throw std::runtime_error("nemotron_h: NextN/MTP blocks are not supported "
-                            "(nextn_predict_layers = " + std::to_string(n_nextn) + ")");
-                }
 
                 ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
                 ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
@@ -1490,7 +1484,9 @@ void llm_load_hparams(
                 ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
                 ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
-                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                if (!ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps, false)) {
+                    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_rms_eps);
+                }
 
                 // the graph and the loader divide by these, so reject broken metadata with a
                 // message instead of a SIGFPE or an assert deep inside a builder
@@ -1505,6 +1501,16 @@ void llm_load_hparams(
 
                 // expert_feed_forward_length may be scalar or per-layer array
                 ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer, false);
+                if (n_nextn > 0) {
+                    if (n_nextn >= hparams.n_layer) {
+                        throw std::runtime_error("nemotron_h: nextn_predict_layers >= block_count");
+                    }
+                    hparams.n_layer -= n_nextn;
+                    hparams.nextn_predict_layers = 0;
+                    hparams.n_layer_kv_from_start = hparams.n_layer;
+                    LLAMA_LOG_INFO("%s: nemotron_h: trimming %u appended NextN/MTP block(s) -> trunk n_layer = %u\n",
+                            __func__, n_nextn, hparams.n_layer);
+                }
                 for (uint32_t i = 0; i < hparams.n_layer; ++i) {
                     if (hparams.n_ff_exp_arr[i] > hparams.n_ff_exp) {
                         hparams.n_ff_exp = hparams.n_ff_exp_arr[i];
@@ -2526,37 +2532,6 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
-        case LLM_ARCH_DEEPSEEK41:
-            {
-                std::string source_config;
-                ml.get_key("deepseek41.config", source_config);
-                ml.get_key("deepseek41.assets", model.dsv41_assets_json, false);
-                model.dsv41_config = deepseek_v41::model_config::from_json(source_config);
-                const auto & c = model.dsv41_config;
-                if (hparams.n_layer != c.attention.compress_ratios.size() || hparams.n_embd != c.hidden || hparams.n_ctx_train != c.context ||
-                    hparams.n_vocab != c.vocabulary || hparams.n_head() != c.heads || hparams.n_head_kv() != 1 ||
-                    hparams.n_embd_head_k_full != c.attention.head_dim || hparams.n_embd_head_v_full != c.attention.head_dim ||
-                    hparams.n_rot != c.rotary || hparams.n_expert != c.experts || hparams.n_expert_used != c.active_experts) {
-                    throw std::runtime_error("DeepSeek V4.1 metadata disagrees with its explicit source configuration");
-                }
-                hparams.f_norm_rms_eps = hparams.f_norm_eps = c.norm_eps;
-                hparams.n_lora_q = c.query_rank; hparams.n_lora_kv = c.attention.head_dim;
-                hparams.n_ff_exp = c.expert_hidden; hparams.n_expert_shared = c.shared_experts;
-                hparams.n_ff_shexp = c.expert_hidden * c.shared_experts;
-                hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS;
-                hparams.expert_weights_norm = true; hparams.expert_weights_scale = c.expert_scale;
-                hparams.n_expert_groups = hparams.n_group_used = 0;
-                hparams.indexer_n_head = c.index_heads; hparams.indexer_head_size = c.attention.index_head_dim;
-                hparams.indexer_top_k = c.index_topk;
-                std::fill_n(hparams.swiglu_limits.begin(), hparams.n_layer, c.swiglu_limit);
-                std::fill_n(hparams.swiglu_limits_shared.begin(), hparams.n_layer, c.swiglu_limit);
-                hparams.nextn_predict_layers = 0; // text backbone package excludes DSpark
-                hparams.rope_freq_base_train = c.rope_theta;
-                hparams.n_ctx_orig_yarn = c.original_context;
-                hparams.rope_freq_scale_train = 1.0f / c.rope_factor;
-                hparams.n_layer_kv_from_start = 0; // dedicated packed state, no ordinary per-layer KV planes
-                model.type = MODEL_UNKNOWN;
-            } break;
         case LLM_ARCH_DFLASH2:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -2592,6 +2567,40 @@ void llm_load_hparams(
                 hparams.dflash_dsv4 = false;
                 model.type = e_model::MODEL_UNKNOWN;
             } break;
+        case LLM_ARCH_DEEPSEEK41:
+            {
+                std::string source_config;
+                if (ml.get_key("deepseek41.config", source_config, false)) {
+                    ml.get_key("deepseek41.assets", model.dsv41_assets_json, false);
+                    model.dsv41_config = deepseek_v41::model_config::from_json(source_config);
+                    const auto & c = model.dsv41_config;
+                    if (hparams.n_layer != c.attention.compress_ratios.size() || hparams.n_embd != c.hidden || hparams.n_ctx_train != c.context ||
+                        hparams.n_vocab != c.vocabulary || hparams.n_head() != c.heads || hparams.n_head_kv() != 1 ||
+                        hparams.n_embd_head_k_full != c.attention.head_dim || hparams.n_embd_head_v_full != c.attention.head_dim ||
+                        hparams.n_rot != c.rotary || hparams.n_expert != c.experts || hparams.n_expert_used != c.active_experts) {
+                        throw std::runtime_error("DeepSeek V4.1 metadata disagrees with its explicit source configuration");
+                    }
+                    hparams.f_norm_rms_eps = hparams.f_norm_eps = c.norm_eps;
+                    hparams.n_lora_q = c.query_rank; hparams.n_lora_kv = c.attention.head_dim;
+                    hparams.n_ff_exp = c.expert_hidden; hparams.n_expert_shared = c.shared_experts;
+                    hparams.n_ff_shexp = c.expert_hidden * c.shared_experts;
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS;
+                    hparams.expert_weights_norm = true; hparams.expert_weights_scale = c.expert_scale;
+                    hparams.n_expert_groups = hparams.n_group_used = 0;
+                    hparams.indexer_n_head = c.index_heads; hparams.indexer_head_size = c.attention.index_head_dim;
+                    hparams.indexer_top_k = c.index_topk;
+                    std::fill_n(hparams.swiglu_limits.begin(), hparams.n_layer, c.swiglu_limit);
+                    std::fill_n(hparams.swiglu_limits_shared.begin(), hparams.n_layer, c.swiglu_limit);
+                    hparams.nextn_predict_layers = 0; // text backbone package excludes DSpark
+                    hparams.rope_freq_base_train = c.rope_theta;
+                    hparams.n_ctx_orig_yarn = c.original_context;
+                    hparams.rope_freq_scale_train = 1.0f / c.rope_factor;
+                    hparams.n_layer_kv_from_start = 0; // dedicated packed state, no ordinary per-layer KV planes
+                    model.type = MODEL_UNKNOWN;
+                    break;
+                }
+            }
+            [[fallthrough]];
         case LLM_ARCH_DFLASH:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_GLM_DSA:
@@ -2727,10 +2736,11 @@ void llm_load_hparams(
                 ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
                 ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,        hparams.n_expert_shared);
 
-                // DSA parameters
-                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
-                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
-                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+                // DSA parameters (optional for dflash/DSpark drafts, which use sliding-window attention only)
+                const bool dsa_required = (model.arch != LLM_ARCH_DFLASH);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head, dsa_required);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size, dsa_required);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k, dsa_required);
 
                 if (is_dsv4) {
                     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
@@ -2780,41 +2790,160 @@ void llm_load_hparams(
                     ml.get_key(LLM_KV_HASH_LAYER_COUNT, hparams.dsv4_hash_layer_count, false);
 
                     if (model.arch == LLM_ARCH_DEEPSEEK41) {
-                        ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer);
-                        if (hparams.engram_n_layer == 0 || hparams.engram_n_layer > LLAMA_MAX_LAYERS) {
-                            throw std::runtime_error(format("DeepSeek-V4.1 engram layer count %u is out of range", hparams.engram_n_layer));
+                        const bool has_inline_engram =
+                            ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_MULTIPLIERS), model.engram_multipliers, false) &&
+                            ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_PRIMES),      model.engram_primes, false) &&
+                            ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_OFFSETS),     model.engram_offsets, false) &&
+                            ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP),   model.engram_token_map, false);
+                        const auto * w_eg_ple  = ml.get_weight("per_layer_token_embd.weight");
+                        const bool has_ple_kv_engram = !has_inline_engram && w_eg_ple != nullptr &&
+                            ml.get_arr("deepseek41.ple.layer_multipliers", model.engram_multipliers, false) &&
+                            ml.get_arr("deepseek41.ple.head_vocab_sizes",  model.engram_primes, false) &&
+                            ml.get_arr("deepseek41.ple.head_offsets",      model.engram_offsets, false) &&
+                            ml.get_arr("deepseek41.engram.token_map",      model.engram_token_map, false);
+                        const auto * w_eg_mult = ml.get_weight("engram_multipliers.weight");
+                        const auto * w_eg_prim = ml.get_weight("engram_primes.weight");
+                        const auto * w_eg_offs = ml.get_weight("engram_offsets.weight");
+                        const auto * w_eg_tmap = ml.get_weight("engram_token_map.weight");
+                        const bool has_tensor_engram = !has_inline_engram && !has_ple_kv_engram &&
+                            w_eg_mult != nullptr && w_eg_prim != nullptr &&
+                            w_eg_offs != nullptr && w_eg_tmap != nullptr &&
+                            w_eg_ple  != nullptr;
+                        if (has_tensor_engram) {
+                            auto read_u64_tensor = [&](const llama_model_loader::llama_tensor_weight * w, std::vector<uint64_t> & dst) {
+                                const size_t n = (size_t) ggml_nelements(w->tensor);
+                                dst.resize(n);
+                                if (w->tensor->type == GGML_TYPE_I64) {
+                                    ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+                                    ml.files.at(w->idx)->read_raw(dst.data(), n * sizeof(uint64_t));
+                                } else if (w->tensor->type == GGML_TYPE_I32) {
+                                    std::vector<int32_t> tmp(n);
+                                    ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+                                    ml.files.at(w->idx)->read_raw(tmp.data(), n * sizeof(int32_t));
+                                    for (size_t k = 0; k < n; ++k) dst[k] = (uint64_t) tmp[k];
+                                } else {
+                                    throw std::runtime_error(format("unexpected engram tensor type %s for %s",
+                                            ggml_type_name(w->tensor->type), ggml_get_name(w->tensor)));
+                                }
+                            };
+                            auto read_u32_tensor = [&](const llama_model_loader::llama_tensor_weight * w, std::vector<uint32_t> & dst) {
+                                const size_t n = (size_t) ggml_nelements(w->tensor);
+                                dst.resize(n);
+                                if (w->tensor->type == GGML_TYPE_I32) {
+                                    ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+                                    ml.files.at(w->idx)->read_raw(dst.data(), n * sizeof(uint32_t));
+                                } else {
+                                    throw std::runtime_error(format("unexpected engram token_map type %s",
+                                            ggml_type_name(w->tensor->type)));
+                                }
+                            };
+                            read_u64_tensor(w_eg_mult, model.engram_multipliers);
+                            read_u64_tensor(w_eg_prim, model.engram_primes);
+                            read_u64_tensor(w_eg_offs, model.engram_offsets);
+                            read_u32_tensor(w_eg_tmap, model.engram_token_map);
                         }
-                        {
-                            std::vector<uint32_t> ids;
-                            ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_LAYER_IDS), ids);
-                            std::copy_n(ids.begin(), std::min<size_t>(ids.size(), LLAMA_MAX_LAYERS), hparams.engram_layer_ids.begin());
-                        }
-                        ml.get_key(LLM_KV_ENGRAM_HEAD_COUNT,     hparams.engram_n_head);
-                        ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH,     hparams.engram_key_length);
-                        ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size);
-                        ml.get_key(LLM_KV_ENGRAM_PAD_ID,         model.engram_pad_id);
-                        if (hparams.engram_n_head == 0 || hparams.engram_max_ngram_size < 2) {
-                            throw std::runtime_error("DeepSeek-V4.1 engram needs at least one head and a 2-gram");
-                        }
-                        for (uint32_t e = 0; e < hparams.engram_n_layer; ++e) {
-                            if (hparams.engram_layer_ids[e] >= hparams.n_layer) {
-                                throw std::runtime_error(format("engram layer %u is out of range", hparams.engram_layer_ids[e]));
+                        const bool has_engram_layers =
+                            ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer, false) ||
+                            ml.get_arr_n("deepseek41.ple.layers", hparams.engram_n_layer, false);
+                        if ((has_inline_engram || has_ple_kv_engram || has_tensor_engram) &&
+                                has_engram_layers && hparams.engram_n_layer > 0) {
+                            if (hparams.engram_n_layer > LLAMA_MAX_LAYERS) {
+                                throw std::runtime_error(format("DeepSeek-V4.1 engram layer count %u is out of range", hparams.engram_n_layer));
                             }
-                        }
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_MULTIPLIERS), model.engram_multipliers);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_PRIMES),      model.engram_primes);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_OFFSETS),     model.engram_offsets);
-                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP),   model.engram_token_map);
-                        const size_t n_bucket = (size_t) (hparams.engram_max_ngram_size - 1) * hparams.engram_n_head;
-                        if (model.engram_multipliers.size() != (size_t) hparams.engram_n_layer * hparams.engram_max_ngram_size) {
-                            throw std::runtime_error("engram multiplier count does not match layers * ngram size");
-                        }
-                        if (model.engram_primes.size() != (size_t) hparams.engram_n_layer * n_bucket ||
-                            model.engram_offsets.size() != model.engram_primes.size()) {
-                            throw std::runtime_error("engram prime or offset count does not match layers * buckets");
-                        }
-                        for (uint64_t p : model.engram_primes) {
-                            if (p == 0) throw std::runtime_error("engram prime of zero would divide by zero in the hash");
+                            {
+                                std::vector<uint32_t> ids;
+                                if (!ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_LAYER_IDS), ids, false)) {
+                                    ml.get_arr("deepseek41.ple.layers", ids);
+                                }
+                                std::copy_n(ids.begin(), std::min<size_t>(ids.size(), LLAMA_MAX_LAYERS), hparams.engram_layer_ids.begin());
+                            }
+                            if (!ml.get_key(LLM_KV_ENGRAM_HEAD_COUNT, hparams.engram_n_head, false) &&
+                                    !ml.get_key("deepseek41.engram_n_heads", hparams.engram_n_head, false)) {
+                                ml.get_key("deepseek41.ple.heads_per_ngram", hparams.engram_n_head);
+                            }
+                            if (!ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH, hparams.engram_key_length, false) &&
+                                    !ml.get_key("deepseek41.engram_head_dim", hparams.engram_key_length, false)) {
+                                ml.get_key("deepseek41.embedding_length_per_layer_input", hparams.engram_key_length);
+                            }
+                            if (!ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size, false) &&
+                                    !ml.get_key("deepseek41.engram_max_ngram_size", hparams.engram_max_ngram_size, false)) {
+                                ml.get_key("deepseek41.ple.ngram_size", hparams.engram_max_ngram_size);
+                            }
+                            if (!ml.get_key(LLM_KV_ENGRAM_PAD_ID, model.engram_pad_id, false) &&
+                                    !ml.get_key("deepseek41.engram_pad_token_id", model.engram_pad_id, false)) {
+                                ml.get_key("deepseek41.engram.pad_token_id", model.engram_pad_id);
+                            }
+                            if ((size_t) model.engram_pad_id < model.engram_token_map.size()) {
+                                model.engram_pad_id = model.engram_token_map[model.engram_pad_id];
+                            }
+                            if (hparams.engram_n_head == 0 || hparams.engram_max_ngram_size < 2) {
+                                throw std::runtime_error("DeepSeek-V4.1 engram needs at least one head and a 2-gram");
+                            }
+                            for (uint32_t e = 0; e < hparams.engram_n_layer; ++e) {
+                                if (hparams.engram_layer_ids[e] >= hparams.n_layer) {
+                                    throw std::runtime_error(format("engram layer %u is out of range", hparams.engram_layer_ids[e]));
+                                }
+                            }
+                            const size_t n_bucket = (size_t) (hparams.engram_max_ngram_size - 1) * hparams.engram_n_head;
+                            if (model.engram_multipliers.size() != (size_t) hparams.engram_n_layer * hparams.engram_max_ngram_size) {
+                                throw std::runtime_error("engram multiplier count does not match layers * ngram size");
+                            }
+                            if (model.engram_primes.size() != (size_t) hparams.engram_n_layer * n_bucket ||
+                                model.engram_offsets.size() != model.engram_primes.size()) {
+                                throw std::runtime_error("engram prime or offset count does not match layers * buckets");
+                            }
+                            for (uint64_t p : model.engram_primes) {
+                                if (p == 0) throw std::runtime_error("engram prime of zero would divide by zero in the hash");
+                            }
+                            if ((has_tensor_engram || has_ple_kv_engram) && w_eg_ple != nullptr) {
+                                // Shared per_layer_token_embd.weight concatenates all engram layers vertically.
+                                // 1017 stores 0-based per-layer offsets; 1214 stores pre-shifted global offsets.
+                                std::vector<uint64_t> num_embd;
+                                if (!ml.get_arr("deepseek41.engram.num_embeddings", num_embd, false) ||
+                                        num_embd.size() < hparams.engram_n_layer) {
+                                    num_embd.resize(hparams.engram_n_layer, 0);
+                                    for (uint32_t e = 0; e < hparams.engram_n_layer; ++e) {
+                                        uint64_t min_off = UINT64_MAX, max_end = 0;
+                                        for (size_t b = 0; b < n_bucket; ++b) {
+                                            const uint64_t off = model.engram_offsets[e * n_bucket + b];
+                                            const uint64_t end = off + model.engram_primes[e * n_bucket + b];
+                                            min_off = std::min(min_off, off);
+                                            max_end = std::max(max_end, end);
+                                        }
+                                        num_embd[e] = max_end >= min_off ? (max_end - min_off) : 0;
+                                    }
+                                }
+                                uint64_t row_base = 0;
+                                uint64_t max_row_needed = 0;
+                                for (uint32_t e = 0; e < hparams.engram_n_layer; ++e) {
+                                    if (row_base > 0 && model.engram_offsets[e * n_bucket] < row_base) {
+                                        for (size_t b = 0; b < n_bucket; ++b) {
+                                            model.engram_offsets[e * n_bucket + b] += row_base;
+                                        }
+                                    }
+                                    for (size_t b = 0; b < n_bucket; ++b) {
+                                        max_row_needed = std::max(max_row_needed,
+                                                model.engram_offsets[e * n_bucket + b] + model.engram_primes[e * n_bucket + b]);
+                                    }
+                                    row_base += num_embd[e];
+                                }
+                                if ((int64_t) max_row_needed > w_eg_ple->tensor->ne[1]) {
+                                    throw std::runtime_error(format(
+                                            "DeepSeek-V4.1 Engram table too small: need %llu rows, got %lld",
+                                            (unsigned long long) max_row_needed, (long long) w_eg_ple->tensor->ne[1]));
+                                }
+                                LLAMA_LOG_INFO("%s: DeepSeek-V4.1 Engram attached: %u layers, %llu total rows (%s), key_dim=%u, heads=%u, max_ngram=%u\n",
+                                        __func__, hparams.engram_n_layer, (unsigned long long) max_row_needed,
+                                        ggml_type_name(w_eg_ple->tensor->type),
+                                        hparams.engram_key_length, hparams.engram_n_head, hparams.engram_max_ngram_size);
+                            }
+                        } else {
+                            hparams.engram_n_layer = 0;
+                            model.engram_multipliers.clear();
+                            model.engram_primes.clear();
+                            model.engram_offsets.clear();
+                            model.engram_token_map.clear();
+                            LLAMA_LOG_WARN("%s: DeepSeek-V4.1 external Engram table not attached; running backbone without Engram lookup\n", __func__);
                         }
                     }
 
@@ -2915,13 +3044,29 @@ void llm_load_hparams(
                     }
                     if (hparams.is_v41_separate()) {
                         {
-                            uint32_t src = 0;
-                            if (ml.get_key(LLM_KV_CANDIDATE_SOURCE_LAYER, src, false)) {
-                                hparams.dsv4_candidate_source_layer = (int32_t) src;
+                            auto read_i32_or_u32 = [&](const char * key, int32_t & dst) -> bool {
+                                const int kid = gguf_find_key(ml.meta, key);
+                                if (kid < 0) return false;
+                                if (gguf_get_kv_type(ml.meta, kid) == GGUF_TYPE_INT32) {
+                                    dst = gguf_get_val_i32(ml.meta, kid);
+                                    return true;
+                                }
+                                if (gguf_get_kv_type(ml.meta, kid) == GGUF_TYPE_UINT32) {
+                                    dst = (int32_t) gguf_get_val_u32(ml.meta, kid);
+                                    return true;
+                                }
+                                return false;
+                            };
+                            if (!read_i32_or_u32(ml.llm_kv(LLM_KV_CANDIDATE_SOURCE_LAYER).c_str(), hparams.dsv4_candidate_source_layer)) {
+                                read_i32_or_u32("deepseek41.attention.indexer.candidate_source_layer", hparams.dsv4_candidate_source_layer);
                             }
                         }
-                        ml.get_key(LLM_KV_CANDIDATE_BLOCK_SIZE,  hparams.dsv4_candidate_block_size,  false);
-                        ml.get_key(LLM_KV_CANDIDATE_TOPK_BLOCKS, hparams.dsv4_candidate_topk_blocks, false);
+                        if (!ml.get_key(LLM_KV_CANDIDATE_BLOCK_SIZE, hparams.dsv4_candidate_block_size, false)) {
+                            ml.get_key("deepseek41.attention.indexer.candidate_block_size", hparams.dsv4_candidate_block_size, false);
+                        }
+                        if (!ml.get_key(LLM_KV_CANDIDATE_TOPK_BLOCKS, hparams.dsv4_candidate_topk_blocks, false)) {
+                            ml.get_key("deepseek41.attention.indexer.candidate_top_k_blocks", hparams.dsv4_candidate_topk_blocks, false);
+                        }
                         if (hparams.dsv4_candidate_source_layer < 0) { hparams.dsv4_candidate_source_layer = 20; }
                         if (hparams.dsv4_candidate_block_size == 0)  { hparams.dsv4_candidate_block_size  = 8; }
                         if (hparams.dsv4_candidate_topk_blocks == 0) { hparams.dsv4_candidate_topk_blocks = 2048; }

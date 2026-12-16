@@ -292,7 +292,10 @@ struct llama_mmap::impl {
         size = file->size();
         file_path = file->get_path();
         int fd = file->file_id();
-        int flags = MAP_SHARED;
+        // Use MAP_PRIVATE for read-only GGUF mmaps so clean pages share page cache
+        // identically to MAP_SHARED while allowing mprotect(PROT_READ|PROT_WRITE) +
+        // cudaHostRegister() in-place UVA pinning without modifying the backing file.
+        int flags = MAP_PRIVATE;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {

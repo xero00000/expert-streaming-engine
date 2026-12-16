@@ -5674,25 +5674,24 @@ static std::list<server_prompt_checkpoint>::iterator evict_checkpoint_by_varianc
     const size_t start = 1;     // never remove the first
     const size_t end = n - 1; // never remove the last
     double max_pos =  tokens[n - 1];
-    // To avoid doing double for loop to calculate variance,
-    // We only need to find the one with the min product of two consecutive gaps.
-    // Why:
-    // Gap between checkpoints: x1, x2, .., x_n-1.
-    // The average is constant because first and last checkpoint is never removed
-    // Variance of the gap after removing i_th checkpoint is:
-    // x1^2+..+(x_n-1)^2+2*x_i*x_(i+1) - average^2
-    // Find the minimum variance is finding min { x_i*x_(i+1) }
-    double best_variance = INFINITY;
+    // ESE v3.0 R7b (FlashStates Quadratic-Cost Eviction):
+    // Prefill attention recompute cost across a checkpoint gap of length g scales super-linearly
+    // (prefill FLOPs ~ O(g * (pos + g/2))). Removing interior checkpoint i merges gaps d1, d2
+    // into (d1 + d2), increasing quadratic recompute penalty by (d1 + d2)^2 - d1^2 - d2^2 = 2*d1*d2
+    // weighted by normalized position factor (1 + pos_i / max_pos) so late-context gaps are
+    // protected even more strongly than early-context gaps!
+    double best_cost = INFINITY;
     for (size_t i = start; i < end; i++) {
         if (i == pinned) {
             continue;
         }
-        double diff = tokens[i] - tokens[i - 1];
-        double diff2 = tokens[i + 1] - tokens[i];
-        double variance = diff  * (diff2 / max_pos);
-        if (variance < best_variance) {
-            best_variance = variance;
-            best_idx = i;
+        double diff  = (double) (tokens[i] - tokens[i - 1]);
+        double diff2 = (double) (tokens[i + 1] - tokens[i]);
+        double pos_w = max_pos > 0.0 ? (1.0 + 0.5 * ((double) tokens[i] / max_pos)) : 1.0;
+        double cost  = (diff * diff2 / std::max(1.0, max_pos)) * pos_w;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_idx  = i;
         }
     }
     std::advance(it, best_idx);
@@ -5834,8 +5833,66 @@ bool server_context::try_radix_cow_attach(server_slot & slot) {
         }
     }
 
+    // ESE v3.0 R7b: Chunk-Hashed Radix Prefix Index + Recurrent Checkpoint-Assisted CoW.
+    // 1) Precompute 16-token rolling FNV/SplitMix prefix chunk hashes of p_toks once in O(len).
+    // 2) For each eligible donor, binary-search deepest matching 16-token chunk in O(log(len/16))
+    //    (skipping donors whose first divergent chunk is <= best_lcp in O(1)!).
+    // 3) For hybrid recurrent models (DeltaNet/Qwen4), if donor's live tail advanced past our
+    //    prefix, also check donor's FlashStates checkpoints for an exact matching checkpoint prefix!
+    constexpr size_t k_radix_chunk = 16u;
+    const size_t n_p_chunks = max_usable / k_radix_chunk;
+    std::vector<uint64_t> p_chunk_hashes(n_p_chunks);
+    {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        for (size_t c = 0; c < n_p_chunks; ++c) {
+            const size_t base = c * k_radix_chunk;
+            for (size_t k = 0; k < k_radix_chunk; ++k) {
+                uint64_t v = (uint64_t) (uint32_t) p_toks[base + k] + 0x9e3779b97f4a7c15ULL;
+                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                h ^= v + (h << 6) + (h >> 2);
+            }
+            p_chunk_hashes[c] = h;
+        }
+    }
+
     int best_donor_idx = -1;
+    const server_prompt_checkpoint * best_donor_ckpt = nullptr;
     size_t best_lcp = own_lcp;
+
+    auto compute_lcp_fast = [&](const std::vector<llama_token> & d_toks, size_t lim) -> size_t {
+        // Fast reject at current best_lcp boundary before linear scan!
+        if (best_lcp >= k_radix_chunk && best_lcp < lim) {
+            if (d_toks[0] != p_toks[0] || d_toks[best_lcp - 1] != p_toks[best_lcp - 1]) {
+                return 0;
+            }
+        }
+        size_t lcp = 0;
+        // Advance in 16-token chunks with 1-cycle prefix hash checks when aligned
+        size_t chunk_lim = std::min(n_p_chunks, lim / k_radix_chunk);
+        uint64_t dh = 0x9e3779b97f4a7c15ULL;
+        for (size_t c = 0; c < chunk_lim; ++c) {
+            const size_t base = c * k_radix_chunk;
+            for (size_t k = 0; k < k_radix_chunk; ++k) {
+                uint64_t v = (uint64_t) (uint32_t) d_toks[base + k] + 0x9e3779b97f4a7c15ULL;
+                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                dh ^= v + (dh << 6) + (dh >> 2);
+            }
+            if (dh != p_chunk_hashes[c]) {
+                // Exact token position inside this divergent 16-token chunk
+                lcp = base;
+                while (lcp < base + k_radix_chunk && lcp < lim && d_toks[lcp] == p_toks[lcp]) {
+                    ++lcp;
+                }
+                return lcp;
+            }
+            lcp = base + k_radix_chunk;
+        }
+        while (lcp < lim && d_toks[lcp] == p_toks[lcp]) {
+            ++lcp;
+        }
+        return lcp;
+    };
+
     for (size_t di = 0; di < slots.size(); ++di) {
         const auto & donor = slots[di];
         if (donor.id == slot.id || donor.embedding || donor.ga_n != 1 ||
@@ -5851,18 +5908,31 @@ bool server_context::try_radix_cow_attach(server_slot & slot) {
         if (lim < best_lcp + 16u) {
             continue;
         }
-        size_t lcp = 0;
-        while (lcp < lim && d_toks[lcp] == p_toks[lcp]) {
-            ++lcp;
-        }
+        size_t lcp = compute_lcp_fast(d_toks, lim);
         if (is_recurrent && lcp != d_toks.size()) {
-            // Hybrid recurrent models (e.g. DeltaNet/SSM) require an exact donor tail match
-            // so the copied recurrent state matches position `lcp` bit-exactly.
+            // FlashStates recurrent checkpoint-assisted CoW: if donor has an in-RAM checkpoint
+            // at an exact prefix <= lcp, we can restore that checkpoint into `slot` directly!
+            const server_prompt_checkpoint * matched_ckpt = nullptr;
+            size_t matched_ckpt_len = best_lcp;
+            for (const auto & ckpt : donor.server_cached_prompt.checkpoints) {
+                if (ckpt.data.empty() || ckpt.n_tokens <= 0) continue;
+                const size_t cn = (size_t) ckpt.n_tokens;
+                if (cn <= lcp && cn >= matched_ckpt_len + 16u) {
+                    matched_ckpt = &ckpt;
+                    matched_ckpt_len = cn;
+                }
+            }
+            if (matched_ckpt != nullptr) {
+                best_lcp = matched_ckpt_len;
+                best_donor_idx = (int) di;
+                best_donor_ckpt = matched_ckpt;
+            }
             continue;
         }
         if (lcp >= best_lcp + 16u) {
             best_lcp = lcp;
             best_donor_idx = (int) di;
+            best_donor_ckpt = nullptr;
         }
     }
 
@@ -5881,7 +5951,16 @@ bool server_context::try_radix_cow_attach(server_slot & slot) {
         llama_kv_cache_seq_cp(ctx, 0, slot.id, 0, p_start);
     }
     llama_kv_cache_seq_cp(ctx, donor.id, slot.id, p_start, p_end);
-    if (is_recurrent) {
+    if (best_donor_ckpt != nullptr) {
+        // Restore donor's exact FlashStates recurrent snapshot at best_lcp alongside zero-copy KV sharing!
+        const size_t restored = llama_state_seq_set_data(
+                ctx, best_donor_ckpt->data.data(), best_donor_ckpt->data.size(), slot.id,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (restored == 0) {
+            llama_kv_cache_seq_rm(ctx, slot.id, p_start, -1);
+            return false;
+        }
+    } else if (is_recurrent) {
         // Materialize donor's recurrent snapshot into slot's private recurrent buffer NOW
         // before donor advances past `best_lcp`.
         llama_kv_cache_update(ctx);

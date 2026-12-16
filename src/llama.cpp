@@ -1442,7 +1442,7 @@ void llama_context::reset_scheduler() {
 // In particular, a one-token microbatch of a multi-token prompt is prefill.
 static void llama_set_expert_decode_policy(llama_context & ctx, bool decode) {
     if (ctx.active_expert_decode != decode) {
-        const bool has_offload_policy = ctx.cparams.expert_vram_cache_bytes > 0 ||
+        const bool has_offload_policy = (!ctx.gpu_expert_cache.active && ctx.cparams.expert_vram_cache_bytes > 0) ||
                 ctx.moe_cache != nullptr || ctx.dsv41_runtime != nullptr;
         if (has_offload_policy) {
             ctx.prev.reset();
@@ -1685,6 +1685,24 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
                           mtp_target_ctx != nullptr ? mtp_target_ctx->kv_self : kv_self;
     if (inp_KQ_mask != nullptr && inp_KQ_mask->type == GGML_TYPE_I32 && inp_KQ_mask->ne[0] == 1) {
         if (!implicit_causal_mask_eligible(kv_self_used, &u_batch, kv_self_used.n, cparams.causal_attn, false)) {
+            return false;
+        }
+    }
+    if (inp_KQ_mask_swa_win != nullptr || swa_window_view.active) {
+        const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
+        const int64_t n_stored = (&kv_self_used == &kv_self) ? u_batch.n_tokens : 0;
+        const int64_t live = swa_window_view.compacted
+            ? (int64_t) kv_self_used.live_swa() + n_stored : 0;
+        const llama_swa_window_view view = swa_window_view.compacted
+            ? llama_swa_calc_window_view_compact(live, kv_self_used.sink_rows,
+                                                 u_batch.n_tokens, swa_window_view.window, pad)
+            : llama_swa_calc_window_view(kv_self_used.n, u_batch.n_tokens, swa_window_view.window, pad);
+        if (!swa_window_view.active || !view.engaged ||
+            swa_window_view.n_kv != (int64_t) kv_self_used.n ||
+            swa_window_view.n_tokens != u_batch.n_tokens ||
+            swa_window_view.pad != pad ||
+            swa_window_view.w_view != view.w_view ||
+            swa_window_view.win_off != view.win_off) {
             return false;
         }
     }
@@ -2727,6 +2745,30 @@ static bool llama_kv_cache_init(
     add_edge_override(llama_kv_side::value, type_v_first, n_v_first, false);
     add_edge_override(llama_kv_side::value, type_v_last,  n_v_last,  true);
 
+    // ESE v3.0 R6b: Automatic boundary-layer Q8_0 protection for ultra-low-bit TurboKV
+    // (turbo2_0, turbo3_0, turbo1_tcq, turbo2_tcq). Protects [0, 1, L-2, L-1] attention-sink
+    // layers unless user supplied explicit edge/layer overrides or opted out via
+    // ESE_TURBO_KV_NO_BOUNDARY_PROTECT=1.
+    const auto is_ultralow_turbo = [](ggml_type t) -> bool {
+        return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 ||
+               t == GGML_TYPE_TURBO1_TCQ || t == GGML_TYPE_TURBO2_TCQ;
+    };
+    const bool no_boundary_protect = []() {
+        const char * e = std::getenv("ESE_TURBO_KV_NO_BOUNDARY_PROTECT");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    if (!no_boundary_protect && model.arch != LLM_ARCH_OPENPANGU && n_layer >= 8 &&
+            type_k_layers == nullptr && type_v_layers == nullptr) {
+        if (is_ultralow_turbo(type_k) && n_k_first <= 0 && n_k_last <= 0) {
+            add_edge_override(llama_kv_side::key, GGML_TYPE_Q8_0, 2, false);
+            add_edge_override(llama_kv_side::key, GGML_TYPE_Q8_0, 2, true);
+        }
+        if (is_ultralow_turbo(type_v) && n_v_first <= 0 && n_v_last <= 0) {
+            add_edge_override(llama_kv_side::value, GGML_TYPE_Q8_0, 2, false);
+            add_edge_override(llama_kv_side::value, GGML_TYPE_Q8_0, 2, true);
+        }
+    }
+
     const auto add_explicit_map = [&](llama_kv_side side, const ggml_type * types, uint32_t count) {
         if (types == nullptr) {
             return count == 0;
@@ -2930,7 +2972,9 @@ static bool llama_kv_cache_init(
             const int dev = buft_to_cuda_dev(model.buft_layer[i].buft);
             if (dev < 0) continue;
             if (qnext_rec) {
-                const int64_t rec_w = int64_t(hparams.n_embd_v_s()) + hparams.qwen4exp_ple_conv_state_size(i);
+                const int64_t rec_w = int64_t(hparams.n_embd_v_s()) +
+                    (!hparams.use_qnext_state_layout ? int64_t(hparams.n_embd_k_s()) : 0) +
+                    hparams.qwen4exp_ple_conv_state_size(i);
                 fixed_vram_bytes += (size_t) rec_w * llama_qwen3next_state_slots(cparams, kv_size) * sizeof(float);
                 continue;
             }
@@ -3361,8 +3405,9 @@ static bool llama_kv_cache_init(
         const uint32_t n_embd_head_k= hparams.n_embd_head_k(i);
 
         const bool is_mtp_tail_layer = llama_mtp_tail_uses_layer_cache(model) && i >= n_mtp_first_layer;
-        //struct ggml_context * ctx = split_cache && !qnext_recurrent ? ctx_map.at(model.buft_layer[i].buft_matrix) : offload ? ctx_map.at(model.buft_layer[i].buft) : cache.ctxs.front();
-        struct ggml_context * ctx = ((split_cache || replicate_mla) && !is_mtp_tail_layer) ? ctx_map.at(model.buft_layer[i].buft_matrix) : offload ? ctx_map.at(model.buft_layer[i].buft) : cache.ctxs.front();
+        const bool use_split_buft_matrix = (split_cache || replicate_mla) && !is_mtp_tail_layer &&
+            !(qnext_recurrent && !hparams.use_qnext_state_layout);
+        struct ggml_context * ctx = use_split_buft_matrix ? ctx_map.at(model.buft_layer[i].buft_matrix) : offload ? ctx_map.at(model.buft_layer[i].buft) : cache.ctxs.front();
         ggml_tensor * k = nullptr;
         ggml_tensor * v = nullptr;
         ggml_tensor * s = nullptr;
@@ -3423,10 +3468,11 @@ static bool llama_kv_cache_init(
             // Qwen 3 MTP layer always need KV cache in the MTP context
             const bool is_mtp_layer = (cparams.mtp_op_type != MTP_OP_NONE && i >= (int)n_mtp_first_layer);
             // Nemotron-H: only the attention layers have KV heads — plain FFN layers
-            // must not get a (zero-width) standard cache
+            // must not get a (zero-width) standard cache, while Mamba-2 recurrent layers
+            // fall through to the qnext_recurrent state allocation below.
             const bool nemotron   = model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE;
             const bool layer_has_kv = hparams.has_kv(i) && (!nemotron || hparams.n_head_kv(i) != 0);
-            if (!layer_has_kv && !is_mtp_layer) {
+            if (!qnext_recurrent && !layer_has_kv && !is_mtp_layer) {
                 cache.k_l.push_back(nullptr);
                 if (!is_dsv4_k_only) {
                     cache.v_l.push_back(nullptr);
@@ -3440,10 +3486,19 @@ static bool llama_kv_cache_init(
                 auto s_name = std::string{"cache_s_l"} + std::to_string(i);
                 ggml_set_name(s, s_name.c_str());
                 cache.s_l[i] = s;
-                cache.k_l.push_back(nullptr);
-                cache.v_l.push_back(nullptr);
+                if (!hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0) {
+                    k = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_k_s(), qnext_state_slots);
+                    auto k_name = std::string{"cache_k_l"} + std::to_string(i);
+                    ggml_set_name(k, k_name.c_str());
+                    cache.k_l.push_back(k);
+                } else {
+                    cache.k_l.push_back(nullptr);
+                }
+                if (!is_dsv4_k_only) {
+                    cache.v_l.push_back(nullptr);
+                }
                 LLAMA_LOG_DEBUG("=== Created recurrent cache %s as %ld x %ld x %ld x %ld\n", s->name, s->ne[0], s->ne[1], s->ne[2], s->ne[3]);
-                if (split_cache && model.layers[i].ssm_out->extra) {
+                if (split_cache && hparams.use_qnext_state_layout && model.layers[i].ssm_out && model.layers[i].ssm_out->extra) {
                     auto split_ssm_out = (const ggml_split_tensor_t *)model.layers[i].ssm_out->extra;
                     GGML_ASSERT(split_ssm_out);
                     int num_v_heads = hparams.ssm_dt_rank;
@@ -11366,15 +11421,17 @@ static bool llama_gpu_expert_cache_resize_layer_host(llama_context & lctx, int32
     }
 
     const bool fused_ug = (lt.orig_up_gate != nullptr);
+    const bool no_gate  = (!fused_ug && lt.orig_gate == nullptr);
+    const bool two_comp = (fused_ug || no_gate);
     const uint32_t old_slots = lt.n_slots;
 
     if (lt.vmm_slabs[0] != nullptr) {
         const size_t sb[3] = {
             fused_ug ? (size_t) lt.orig_up_gate->nb[2] : (size_t) lt.orig_up->nb[2],
-            fused_ug ? (size_t) lt.orig_down->nb[2]    : (size_t) lt.orig_gate->nb[2],
-            fused_ug ? 0u                              : (size_t) lt.orig_down->nb[2],
+            two_comp ? (size_t) lt.orig_down->nb[2]    : (size_t) lt.orig_gate->nb[2],
+            two_comp ? 0u                              : (size_t) lt.orig_down->nb[2],
         };
-        const uint32_t n_comp = fused_ug ? 2u : 3u;
+        const uint32_t n_comp = two_comp ? 2u : 3u;
         uint64_t old_bytes = 0;
         for (uint32_t c = 0; c < n_comp; ++c) {
             old_bytes += (uint64_t) ggml_backend_cuda_vmm_slab_mapped_bytes(lt.vmm_slabs[c]);
@@ -11400,6 +11457,13 @@ static bool llama_gpu_expert_cache_resize_layer_host(llama_context & lctx, int32
         if (fused_ug) {
             nd.host_data[0]   = lt.orig_up_gate->data;
             nd.vram_data[0]   = lt.vram_up_gate->data;
+            nd.slice_bytes[0] = sb[0];
+            nd.host_data[1]   = lt.orig_down->data;
+            nd.vram_data[1]   = lt.vram_down->data;
+            nd.slice_bytes[1] = sb[1];
+        } else if (no_gate) {
+            nd.host_data[0]   = lt.orig_up->data;
+            nd.vram_data[0]   = lt.vram_up->data;
             nd.slice_bytes[0] = sb[0];
             nd.host_data[1]   = lt.orig_down->data;
             nd.vram_data[1]   = lt.vram_down->data;
@@ -11440,7 +11504,7 @@ static bool llama_gpu_expert_cache_resize_layer_host(llama_context & lctx, int32
         return true;
     }
 
-    const size_t n_tensors = fused_ug ? 4u : 5u;
+    const size_t n_tensors = two_comp ? 4u : 5u;
     ggml_init_params gp = {
         /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors + 2048u,
         /*.mem_buffer =*/ nullptr,
@@ -11462,9 +11526,11 @@ static bool llama_gpu_expert_cache_resize_layer_host(llama_context & lctx, int32
         new_up = ggml_new_tensor_3d(new_ctx, lt.orig_up->type,
                 lt.orig_up->ne[0], lt.orig_up->ne[1], (int64_t) target_slots);
         ggml_format_name(new_up, "gec_up.%d", il);
-        new_gate = ggml_new_tensor_3d(new_ctx, lt.orig_gate->type,
-                lt.orig_gate->ne[0], lt.orig_gate->ne[1], (int64_t) target_slots);
-        ggml_format_name(new_gate, "gec_gate.%d", il);
+        if (!no_gate) {
+            new_gate = ggml_new_tensor_3d(new_ctx, lt.orig_gate->type,
+                    lt.orig_gate->ne[0], lt.orig_gate->ne[1], (int64_t) target_slots);
+            ggml_format_name(new_gate, "gec_gate.%d", il);
+        }
     }
     ggml_tensor * new_down = ggml_new_tensor_3d(new_ctx, lt.orig_down->type,
             lt.orig_down->ne[0], lt.orig_down->ne[1], (int64_t) target_slots);
@@ -11489,6 +11555,14 @@ static bool llama_gpu_expert_cache_resize_layer_host(llama_context & lctx, int32
         nd.host_data[0]   = lt.orig_up_gate->data;
         nd.vram_data[0]   = new_ug->data;
         nd.slice_bytes[0] = lt.orig_up_gate->nb[2];
+        nd.host_data[1]   = lt.orig_down->data;
+        nd.vram_data[1]   = new_down->data;
+        nd.slice_bytes[1] = lt.orig_down->nb[2];
+    } else if (no_gate) {
+        nd.n_components   = 2u;
+        nd.host_data[0]   = lt.orig_up->data;
+        nd.vram_data[0]   = new_up->data;
+        nd.slice_bytes[0] = lt.orig_up->nb[2];
         nd.host_data[1]   = lt.orig_down->data;
         nd.vram_data[1]   = new_down->data;
         nd.slice_bytes[1] = lt.orig_down->nb[2];
@@ -11623,15 +11697,24 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
 
         // Single-token decode needs far less compute/pool VRAM than ub=256..512 prefill:
         // keep 384 MiB safety floor (or user reserve) + 256 MiB decode compute/CUDA Graph
-        // headroom when VMM resizes in-place (512 MiB for non-VMM D2D copy headroom).
+        // headroom when VMM resizes in-place (512 MiB for non-VMM D2D copy headroom), plus
+        // 256 MiB extra on the output/MTP GPU when embedded MTP is active (for ctx_mtp +
+        // multi-token speculative verification graphs).
+        bool dev_hosts_mtp = false;
+        if (lctx.cparams.mtp && lctx.model.output != nullptr && lctx.model.output->buffer != nullptr) {
+            dev_hosts_mtp = (ggml_backend_buffer_get_type(lctx.model.output->buffer) == ggml_backend_cuda_buffer_type(dev));
+        }
+        const size_t mtp_decode_extra = dev_hosts_mtp ? (256ULL * 1024ULL * 1024ULL) : 0u;
+        const size_t spec_verify_extra = (u_batch.n_tokens > 1 || lctx.dflash.capture != nullptr)
+            ? (64ULL * 1024ULL * 1024ULL) : 0u;
         const size_t base_floor = std::max<size_t>(
                 (size_t) lctx.cparams.expert_vram_reserve_bytes,
                 384ULL * 1024ULL * 1024ULL);
-        const size_t decode_reserve = any_non_vmm
+        const size_t decode_reserve = (any_non_vmm
             ? std::max<size_t>(
                 base_floor + 512ULL * 1024ULL * 1024ULL,
                 max_layer_base_bytes + 512ULL * 1024ULL * 1024ULL)
-            : (base_floor + 256ULL * 1024ULL * 1024ULL);
+            : (base_floor + 256ULL * 1024ULL * 1024ULL)) + mtp_decode_extra + spec_verify_extra;
         const size_t extra_vram = free_b > decode_reserve ? (free_b - decode_reserve) : 0u;
         const size_t cap_rem = (size_t) lctx.cparams.expert_vram_cache_bytes > cur_dev_weight_bytes
                 ? ((size_t) lctx.cparams.expert_vram_cache_bytes - cur_dev_weight_bytes) : 0u;
@@ -11651,6 +11734,10 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
             auto up2m = [&](size_t b) -> size_t { return ((b + gran - 1u) / gran) * gran; };
             if (lt.orig_up_gate != nullptr) {
                 return up2m((size_t) slots * lt.orig_up_gate->nb[2]) +
+                       up2m((size_t) slots * lt.orig_down->nb[2]);
+            }
+            if (lt.orig_gate == nullptr) {
+                return up2m((size_t) slots * lt.orig_up->nb[2]) +
                        up2m((size_t) slots * lt.orig_down->nb[2]);
             }
             return up2m((size_t) slots * lt.orig_up->nb[2]) +
@@ -12479,10 +12566,15 @@ static int llama_decode_internal(
             return true;
         }();
         const bool is_decode_batch = (n_tokens_all == 1) || is_multi_seq_decode;
-        llama_set_expert_decode_policy(lctx, is_decode_batch);
+        const bool is_spec_verify_batch =
+            n_tokens_all > 1 && n_tokens_all <= GGML_GPU_EXPERT_MAX_BATCH &&
+            u_batch.n_tokens == (int32_t) n_tokens_all &&
+            lctx.n_outputs == (int32_t) n_tokens_all;
+        const bool is_decode_or_verify = is_decode_batch || is_spec_verify_batch;
+        llama_set_expert_decode_policy(lctx, is_decode_or_verify);
 #ifdef GGML_USE_CUDA
         if (lctx.gpu_expert_cache.active && !cparams.warmup && cparams.mtp_op_type == MTP_OP_NONE) {
-            if (is_decode_batch) {
+            if (is_decode_or_verify) {
                 if (lctx.gpu_expert_cache.decode_reclaimed) {
                     if (lctx.kv_self.stream.stage_reclaimed && !llama_flash_kv_will_use_gpu_sparse(lctx, u_batch)) {
                         if (!llama_gpu_expert_cache_restore_for_prefill(lctx)) {
@@ -12501,6 +12593,49 @@ static int llama_decode_internal(
             }
         }
 #endif
+        lctx.dsv41_replay.skip_decoder = false;
+        if (model.arch == LLM_ARCH_DEEPSEEK41 &&
+            cparams.dsv41_replay_keep > 0 &&
+            hparams.dsv41_has_replay_segment() &&
+            kv_self.any_compacted() &&
+            !cparams.warmup && !cparams.embeddings && !has_mtp && cparams.mtp_op_type == MTP_OP_NONE &&
+            lctx.n_outputs == 0) {
+            static const bool disable_dsv41_skip = []() {
+                const char * e = std::getenv("ESE_DSV41_SKIP_DECODER");
+                return e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0);
+            }();
+            const uint32_t next_cur = cur_token + n_tokens;
+            const uint32_t rem_tok  = (next_cur < n_tokens_all) ? (n_tokens_all - next_cur) : 0u;
+            const uint32_t next_n   = std::min<uint32_t>(n_ubatch, rem_tok);
+            if (!disable_dsv41_skip && next_n > (uint32_t) cparams.dsv41_replay_keep) {
+                bool same_seq = true;
+                const llama_seq_id cur_seq =
+                    (u_batch.seq_id && u_batch.n_seq_id && u_batch.n_seq_id[0] == 1 && u_batch.seq_id[0])
+                    ? u_batch.seq_id[0][0]
+                    : u_batch.all_seq_id;
+                if (batch_all.seq_id && batch_all.n_seq_id) {
+                    for (uint32_t i = next_cur; i < n_tokens_all; ++i) {
+                        if (batch_all.n_seq_id[i] != 1 || batch_all.seq_id[i] == nullptr || batch_all.seq_id[i][0] != cur_seq) {
+                            same_seq = false;
+                            break;
+                        }
+                    }
+                }
+                bool next_tail_ok = true;
+                if (same_seq && batch_all.logits) {
+                    const uint32_t next_keep_start = next_cur + next_n - (uint32_t) cparams.dsv41_replay_keep;
+                    for (uint32_t i = next_cur; i < next_keep_start; ++i) {
+                        if (batch_all.logits[i] != 0) {
+                            next_tail_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (same_seq && next_tail_ok) {
+                    lctx.dsv41_replay.skip_decoder = true;
+                }
+            }
+        }
         ggml_cgraph * gf = nullptr;
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         const uint64_t state_hash      = model_state_hash(lctx);
@@ -12683,7 +12818,7 @@ static int llama_decode_internal(
             lctx.qwen4exp_ple_sequences = std::move(lctx.qwen4exp_ple_sequences_pending);
         }
 
-        if (lctx.model.arch == LLM_ARCH_DEEPSEEK4 &&
+        if (llm_arch_is_dsv4(lctx.model.arch) &&
             lctx.cparams.mtp_op_type == MTP_OP_NONE &&
             lctx.kv_self.ckpt.selected_spec_mode == LLAMA_SPEC_CKPT_PER_STEP &&
             !llama_dsv4_spec_ckpt_capture_rows(&lctx)) {
@@ -14767,7 +14902,7 @@ static struct llama_context * llama_init_from_model(
     }
 
     cparams.n_ubatch         = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
-    if (model->arch == LLM_ARCH_DEEPSEEK41) {
+    if (model->arch == LLM_ARCH_DEEPSEEK41 && !model->dsv41_tensors.empty()) {
         cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, deepseek_v41::attention_forward_state::max_batch);
         cparams.graph_reuse = false;
         if (cparams.n_seq_max != 1 || cparams.embeddings || params.mtp_op_type != MTP_OP_NONE) {
@@ -15552,7 +15687,7 @@ static struct llama_context * llama_init_from_model(
                 int hybrid_past = cparams.n_ctx > 0 ? (int)cparams.n_ctx - 1 : 0;
                 llama_token hybrid_token = llama_token_bos(&ctx->model);
                 llama_batch hybrid_batch = llama_batch_get_one(&hybrid_token, 1, hybrid_past, 0);
-                if (ctx->model.arch == LLM_ARCH_DEEPSEEK4 &&
+                if (llm_arch_is_dsv4(ctx->model.arch) &&
                         !llama_prepare_dsv4_graph_inputs(*ctx, hybrid_batch, false, true)) {
                     return false;
                 }
@@ -15576,7 +15711,7 @@ static struct llama_context * llama_init_from_model(
             for (;;) {
                 if (!configure_graph_budgets()) break;
                 llama_batch reserve_batch = llama_batch_get_one(&token, n_tokens, cparams.n_ctx - n_tokens, 0);
-                if (ctx->model.arch == LLM_ARCH_DEEPSEEK4 &&
+                if (llm_arch_is_dsv4(ctx->model.arch) &&
                         !llama_prepare_dsv4_graph_inputs(*ctx, reserve_batch, false, true)) break;
                 const int outputs = cparams.worst_graph_tokens > 0 ?
                         std::min(cparams.worst_graph_tokens, n_tokens) : 0;
@@ -15720,9 +15855,10 @@ static struct llama_context * llama_init_from_model(
 
                     for (int il = 0; il < (int) model->layers.size(); ++il) {
                         const auto & l = model->layers[(size_t) il];
-                        const bool has_ug = (l.ffn_up_gate_exps != nullptr && l.ffn_down_exps != nullptr && l.ffn_up_gate_exps_b == nullptr);
-                        const bool has_sep = (!has_ug && l.ffn_up_exps != nullptr && l.ffn_gate_exps != nullptr && l.ffn_down_exps != nullptr);
-                        if (!has_ug && !has_sep) continue;
+                        const bool has_ug      = (l.ffn_up_gate_exps != nullptr && l.ffn_down_exps != nullptr && l.ffn_up_gate_exps_b == nullptr);
+                        const bool has_sep     = (!has_ug && l.ffn_up_exps != nullptr && l.ffn_gate_exps != nullptr && l.ffn_down_exps != nullptr);
+                        const bool has_two_sep = (!has_ug && !has_sep && l.ffn_up_exps != nullptr && l.ffn_gate_exps == nullptr && l.ffn_down_exps != nullptr);
+                        if (!has_ug && !has_sep && !has_two_sep) continue;
 
                         int dev = tensor_cuda_dev(l.ffn_gate_inp);
                         if (dev < 0) dev = tensor_cuda_dev(l.ffn_norm);
@@ -15733,10 +15869,12 @@ static struct llama_context * llama_init_from_model(
                         if (dev < 0 || dev >= n_cuda_dev || dev_backends[(size_t) dev] == nullptr) continue;
                         ggml_backend_t dev_b = dev_backends[(size_t) dev];
 
+                        const uint32_t k_used_il = model->hparams.n_expert_used_layer(il) > 0
+                                ? model->hparams.n_expert_used_layer(il) : k_used;
                         ge_cand c;
                         c.il            = il;
                         c.dev           = dev;
-                        c.n_expert_used = k_used;
+                        c.n_expert_used = k_used_il;
                         c.fused_up_gate = has_ug;
                         if (has_ug) {
                             if (!is_host_expert_tensor(l.ffn_up_gate_exps, dev_b) ||
@@ -15748,6 +15886,17 @@ static struct llama_context * llama_init_from_model(
                             c.down           = l.ffn_down_exps;
                             c.n_expert       = (uint32_t) c.down->ne[2];
                             c.bytes_per_slot = c.up_gate->nb[2] + c.down->nb[2];
+                        } else if (has_two_sep) {
+                            if (!is_host_expert_tensor(l.ffn_up_exps, dev_b) ||
+                                !is_host_expert_tensor(l.ffn_down_exps, dev_b) ||
+                                l.ffn_up_exps->ne[2] != l.ffn_down_exps->ne[2]) {
+                                continue;
+                            }
+                            c.up             = l.ffn_up_exps;
+                            c.gate           = nullptr;
+                            c.down           = l.ffn_down_exps;
+                            c.n_expert       = (uint32_t) c.down->ne[2];
+                            c.bytes_per_slot = c.up->nb[2] + c.down->nb[2];
                         } else {
                             if (!is_host_expert_tensor(l.ffn_up_exps, dev_b) ||
                                 !is_host_expert_tensor(l.ffn_gate_exps, dev_b) ||
@@ -15762,7 +15911,7 @@ static struct llama_context * llama_init_from_model(
                             c.n_expert       = (uint32_t) c.down->ne[2];
                             c.bytes_per_slot = c.up->nb[2] + c.gate->nb[2] + c.down->nb[2];
                         }
-                        if (c.n_expert < k_used || c.bytes_per_slot == 0) continue;
+                        if (c.n_expert < c.n_expert_used || c.bytes_per_slot == 0) continue;
                         if (l.ffn_down_exps_s != nullptr && l.ffn_down_exps_s->data != nullptr &&
                             l.ffn_down_exps_s->buffer != nullptr &&
                             ggml_backend_buffer_is_host(l.ffn_down_exps_s->buffer) &&
@@ -15829,9 +15978,15 @@ static struct llama_context * llama_init_from_model(
                                     : (cparams.n_ubatch >= 256u)
                                         ? (192ULL * 1024ULL * 1024ULL)
                                         : (128ULL * 1024ULL * 1024ULL);
+                            bool dev_hosts_mtp_init = false;
+                            if (cparams.mtp && model->output != nullptr && model->output->buffer != nullptr) {
+                                dev_hosts_mtp_init = (ggml_backend_buffer_get_type(model->output->buffer) == ggml_backend_cuda_buffer_type(dev));
+                            }
+                            const size_t mtp_init_headroom = dev_hosts_mtp_init ? (384ULL * 1024ULL * 1024ULL) : 0u;
                             const size_t min_reserve = std::max<size_t>(
                                         (size_t) cparams.expert_vram_reserve_bytes, base_safety_floor)
                                     + dynamic_pool_headroom
+                                    + mtp_init_headroom
                                     + fattn_dequant_bytes
                                     + (size_t) cparams.expert_prefill_staging_bytes;
                             const size_t avail_vram = free_b > min_reserve ? (free_b - min_reserve) : 0u;
@@ -15848,6 +16003,10 @@ static struct llama_context * llama_init_from_model(
                                 auto up2m = [&](size_t b) -> size_t { return ((b + gran - 1u) / gran) * gran; };
                                 if (c.fused_up_gate) {
                                     return up2m((size_t) slots * c.up_gate->nb[2]) +
+                                           up2m((size_t) slots * c.down->nb[2]);
+                                }
+                                if (c.gate == nullptr) {
+                                    return up2m((size_t) slots * c.up->nb[2]) +
                                            up2m((size_t) slots * c.down->nb[2]);
                                 }
                                 return up2m((size_t) slots * c.up->nb[2]) +
@@ -15970,7 +16129,9 @@ static struct llama_context * llama_init_from_model(
                                     lt.vram_remap_ids = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, (int64_t) c.n_expert_used, GGML_GPU_EXPERT_MAX_BATCH);
                                     ggml_format_name(lt.vram_remap_ids, "gec_remap.%d", c.il);
 
-                                    const size_t n_wt = c.fused_up_gate ? 4u : 5u;
+                                    const bool c_no_gate  = (!c.fused_up_gate && c.gate == nullptr);
+                                    const bool c_two_comp = (c.fused_up_gate || c_no_gate);
+                                    const size_t n_wt = c_two_comp ? 4u : 5u;
                                     ggml_init_params wp = {
                                         /*.mem_size   =*/ ggml_tensor_overhead() * n_wt + 2048u,
                                         /*.mem_buffer =*/ nullptr,
@@ -15987,8 +16148,10 @@ static struct llama_context * llama_init_from_model(
                                     } else {
                                         lt.vram_up = ggml_new_tensor_3d(lt.weight_ctx, c.up->type, c.up->ne[0], c.up->ne[1], (int64_t) c.n_slots);
                                         ggml_format_name(lt.vram_up, "gec_up.%d", c.il);
-                                        lt.vram_gate = ggml_new_tensor_3d(lt.weight_ctx, c.gate->type, c.gate->ne[0], c.gate->ne[1], (int64_t) c.n_slots);
-                                        ggml_format_name(lt.vram_gate, "gec_gate.%d", c.il);
+                                        if (!c_no_gate) {
+                                            lt.vram_gate = ggml_new_tensor_3d(lt.weight_ctx, c.gate->type, c.gate->ne[0], c.gate->ne[1], (int64_t) c.n_slots);
+                                            ggml_format_name(lt.vram_gate, "gec_gate.%d", c.il);
+                                        }
                                     }
                                     lt.vram_down = ggml_new_tensor_3d(lt.weight_ctx, c.down->type, c.down->ne[0], c.down->ne[1], (int64_t) c.n_slots);
                                     ggml_format_name(lt.vram_down, "gec_down.%d", c.il);
@@ -15996,15 +16159,15 @@ static struct llama_context * llama_init_from_model(
                                     bool vmm_ok = true;
                                     struct ggml_tensor * comp_t[3] = {
                                         c.fused_up_gate ? lt.vram_up_gate : lt.vram_up,
-                                        c.fused_up_gate ? lt.vram_down    : lt.vram_gate,
-                                        c.fused_up_gate ? nullptr         : lt.vram_down,
+                                        c_two_comp      ? lt.vram_down    : lt.vram_gate,
+                                        c_two_comp      ? nullptr         : lt.vram_down,
                                     };
                                     const size_t comp_sb[3] = {
                                         c.fused_up_gate ? (size_t) c.up_gate->nb[2] : (size_t) c.up->nb[2],
-                                        c.fused_up_gate ? (size_t) c.down->nb[2]    : (size_t) c.gate->nb[2],
-                                        c.fused_up_gate ? 0u                        : (size_t) c.down->nb[2],
+                                        c_two_comp      ? (size_t) c.down->nb[2]    : (size_t) c.gate->nb[2],
+                                        c_two_comp      ? 0u                        : (size_t) c.down->nb[2],
                                     };
-                                    const int n_comp = c.fused_up_gate ? 2 : 3;
+                                    const int n_comp = c_two_comp ? 2 : 3;
                                     for (int ci = 0; ci < n_comp; ++ci) {
                                         const size_t max_b  = (size_t) c.n_expert * comp_sb[ci];
                                         const size_t init_b = (size_t) c.n_slots  * comp_sb[ci];
@@ -16077,6 +16240,18 @@ static struct llama_context * llama_init_from_model(
                                         d.vram_data[1]   = lt.vram_down->data;
                                         d.slice_bytes[1] = c.down->nb[2];
                                         if (lt.vram_up_gate->nb[2] != c.up_gate->nb[2] || lt.vram_down->nb[2] != c.down->nb[2]) {
+                                            alloc_ok = false;
+                                            break;
+                                        }
+                                    } else if (c.gate == nullptr) {
+                                        d.n_components   = 2u;
+                                        d.host_data[0]   = c.up->data;
+                                        d.vram_data[0]   = lt.vram_up->data;
+                                        d.slice_bytes[0] = c.up->nb[2];
+                                        d.host_data[1]   = c.down->data;
+                                        d.vram_data[1]   = lt.vram_down->data;
+                                        d.slice_bytes[1] = c.down->nb[2];
+                                        if (lt.vram_up->nb[2] != c.up->nb[2] || lt.vram_down->nb[2] != c.down->nb[2]) {
                                             alloc_ok = false;
                                             break;
                                         }
@@ -16177,6 +16352,7 @@ static struct llama_context * llama_init_from_model(
                                             constrained_by_dev[lt.device].push_back((int32_t) il);
                                         }
                                     }
+                                    std::vector<uint32_t> peer_assigned_slots(gec.layers.size(), 0u);
                                     const size_t peer_reserve = std::max<size_t>(
                                             (size_t) cparams.expert_vram_reserve_bytes,
                                             512ULL * 1024ULL * 1024ULL) + 256ULL * 1024ULL * 1024ULL;
@@ -16202,8 +16378,10 @@ static struct llama_context * llama_init_from_model(
                                             while (grew_p) {
                                                 grew_p = false;
                                                 for (size_t idx = 0; idx < clayers.size(); ++idx) {
-                                                    const auto & lt = gec.layers[(size_t) clayers[idx]];
-                                                    const uint32_t max_overflow = lt.n_expert > lt.n_slots ? (lt.n_expert - lt.n_slots) : 0u;
+                                                    const int32_t il = clayers[idx];
+                                                    const auto & lt = gec.layers[(size_t) il];
+                                                    const uint32_t already = lt.n_slots + peer_assigned_slots[(size_t) il];
+                                                    const uint32_t max_overflow = lt.n_expert > already ? (lt.n_expert - already) : 0u;
                                                     if (peer_slots[idx] < max_overflow &&
                                                         planned + lt.bytes_per_slot <= donor_budget) {
                                                         peer_slots[idx]++;
@@ -16236,6 +16414,7 @@ static struct llama_context * llama_init_from_model(
                                                 int32_t       il = -1;
                                                 uint32_t      n_ps = 0;
                                                 bool          fused_ug = false;
+                                                bool          no_gate  = false;
                                                 ggml_tensor * t[3] = { nullptr, nullptr, nullptr };
                                             };
                                             std::vector<peer_layer_tensors> plts;
@@ -16248,9 +16427,15 @@ static struct llama_context * llama_init_from_model(
                                                 plt.il = il;
                                                 plt.n_ps = peer_slots[idx];
                                                 plt.fused_ug = (lt.orig_up_gate != nullptr);
+                                                plt.no_gate  = (!plt.fused_ug && lt.orig_gate == nullptr);
                                                 if (plt.fused_ug) {
                                                     plt.t[0] = ggml_new_tensor_3d(pctx, lt.orig_up_gate->type,
                                                             lt.orig_up_gate->ne[0], lt.orig_up_gate->ne[1], (int64_t) plt.n_ps);
+                                                    plt.t[1] = ggml_new_tensor_3d(pctx, lt.orig_down->type,
+                                                            lt.orig_down->ne[0], lt.orig_down->ne[1], (int64_t) plt.n_ps);
+                                                } else if (plt.no_gate) {
+                                                    plt.t[0] = ggml_new_tensor_3d(pctx, lt.orig_up->type,
+                                                            lt.orig_up->ne[0], lt.orig_up->ne[1], (int64_t) plt.n_ps);
                                                     plt.t[1] = ggml_new_tensor_3d(pctx, lt.orig_down->type,
                                                             lt.orig_down->ne[0], lt.orig_down->ne[1], (int64_t) plt.n_ps);
                                                 } else {
@@ -16279,12 +16464,13 @@ static struct llama_context * llama_init_from_model(
                                             uint32_t attached_layers = 0;
                                             for (const auto & plt : plts) {
                                                 const auto & lt = gec.layers[(size_t) plt.il];
-                                                const uint32_t e_start = lt.n_slots;
-                                                const uint32_t n_comp  = plt.fused_ug ? 2u : 3u;
+                                                const uint32_t e_start  = lt.n_slots + peer_assigned_slots[(size_t) plt.il];
+                                                const bool     two_c    = (plt.fused_ug || plt.no_gate);
+                                                const uint32_t n_comp   = two_c ? 2u : 3u;
                                                 const ggml_tensor * orig_t[3] = {
                                                     plt.fused_ug ? lt.orig_up_gate : lt.orig_up,
-                                                    plt.fused_ug ? lt.orig_down    : lt.orig_gate,
-                                                    plt.fused_ug ? nullptr         : lt.orig_down,
+                                                    two_c        ? lt.orig_down    : lt.orig_gate,
+                                                    two_c        ? nullptr         : lt.orig_down,
                                                 };
                                                 std::vector<int32_t> h_map((size_t) lt.n_expert, -1);
                                                 for (uint32_t ps = 0; ps < plt.n_ps && (e_start + ps) < lt.n_expert; ++ps) {
@@ -16306,6 +16492,7 @@ static struct llama_context * llama_init_from_model(
                                                 }
                                                 pd.h_peer_expert_to_slot = h_map.data();
                                                 if (ggml_backend_cuda_gpu_expert_cache_set_peer_pool(ge_handle, &pd)) {
+                                                    peer_assigned_slots[(size_t) plt.il] += plt.n_ps;
                                                     attached_layers++;
                                                 }
                                             }
@@ -17312,7 +17499,7 @@ bool llama_model_graph_metadata_bytes(const llama_model * model, llama_context_p
         cparams.n_batch = model->hparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
         cparams.n_batch = std::max(cparams.n_batch, uint32_t(GGML_KQ_MASK_PAD));
         cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch ? params.n_ubatch : cparams.n_batch);
-        if (model->arch == LLM_ARCH_DEEPSEEK41)
+        if (model->arch == LLM_ARCH_DEEPSEEK41 && !model->dsv41_tensors.empty())
             cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, deepseek_v41::attention_forward_state::max_batch);
         const uint32_t tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
         // model.max_nodes uses a signed token multiplier in hybrid layouts.
@@ -18262,7 +18449,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, int mode, int max_tokens) {
         }
         return int(kv.ckpt.selected_spec_mode);
     }
-    const bool is_dsv4 = ctx->model.arch == LLM_ARCH_DEEPSEEK4;
+    const bool is_dsv4 = llm_arch_is_dsv4(ctx->model.arch);
     if (ctx->model.arch == LLM_ARCH_QWEN4EXP && kv.ckpt.has_qwen4exp_prefix() &&
             kv.ckpt.fixed_spec_mode == LLAMA_SPEC_CKPT_PER_STEP) {
         if (max_tokens < 1 || max_tokens > kv.ckpt.fixed_max_tokens) return LLAMA_SPEC_CKPT_NONE;
@@ -18419,7 +18606,7 @@ bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bo
 
     switch (kv.ckpt.selected_spec_mode) {
         case LLAMA_SPEC_CKPT_PER_STEP:
-            if (ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+            if (llm_arch_is_dsv4(ctx->model.arch)) {
                 return llama_dsv4_spec_ckpt_save(ctx, true);
             }
             if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
@@ -18470,7 +18657,7 @@ bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bo
             return true;
 
         case LLAMA_SPEC_CKPT_GPU_FALLBACK:
-            if (ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+            if (llm_arch_is_dsv4(ctx->model.arch)) {
                 return llama_dsv4_spec_ckpt_save(ctx, true);
             }
             llama_synchronize(ctx);
@@ -18478,7 +18665,7 @@ bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bo
             return kv.checkpoint_save(ctx->sched, seq_id);
 
         case LLAMA_SPEC_CKPT_CPU: {
-            if (ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+            if (llm_arch_is_dsv4(ctx->model.arch)) {
                 return llama_dsv4_spec_ckpt_save(ctx, false);
             }
             if (seq_id < 0 || size_t(seq_id) >= kv.ckpt.sequences.size() ||
@@ -18524,7 +18711,7 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
         }
     }
     auto & kv = ctx->kv_self;
-    if (ctx->model.arch != LLM_ARCH_DEEPSEEK4 &&
+    if (!llm_arch_is_dsv4(ctx->model.arch) &&
             (kv.ckpt.selected_spec_mode == LLAMA_SPEC_CKPT_GPU_FALLBACK ||
              kv.ckpt.selected_spec_mode == LLAMA_SPEC_CKPT_CPU)) {
         if (seq_id < 0 || size_t(seq_id) >= kv.ckpt.sequences.size() ||
@@ -18534,7 +18721,7 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
 
     switch (kv.ckpt.selected_spec_mode) {
         case LLAMA_SPEC_CKPT_PER_STEP: {
-            if (ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+            if (llm_arch_is_dsv4(ctx->model.arch)) {
                 const llama_pos accepted_pos = n_past + accepted_step;
                 llama_kv_cache_seq_rm(kv, seq_id, accepted_pos + 1, -1);
                 return llama_dsv4_spec_ckpt_restore(ctx, true, accepted_step);
@@ -18554,7 +18741,7 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
         }
 
         case LLAMA_SPEC_CKPT_GPU_FALLBACK:
-            if (ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+            if (llm_arch_is_dsv4(ctx->model.arch)) {
                 llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
                 return llama_dsv4_spec_ckpt_restore(ctx, true, 0);
             }
@@ -18565,7 +18752,7 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
             return LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
 
         case LLAMA_SPEC_CKPT_CPU: {
-            if (ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+            if (llm_arch_is_dsv4(ctx->model.arch)) {
                 llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
                 return llama_dsv4_spec_ckpt_restore(ctx, false, 0);
             }
@@ -18611,7 +18798,7 @@ void llama_spec_ckpt_discard_seq(struct llama_context * ctx, llama_seq_id seq_id
         kv.checkpoint_delete(seq_id);
         return;
     }
-    if (!ctx->dsv41_runtime && ctx->model.arch != LLM_ARCH_DEEPSEEK4 &&
+    if (!ctx->dsv41_runtime && !llm_arch_is_dsv4(ctx->model.arch) &&
             (kv.ckpt.fixed_spec_mode == LLAMA_SPEC_CKPT_GPU_FALLBACK ||
              kv.ckpt.fixed_spec_mode == LLAMA_SPEC_CKPT_CPU)) {
         kv.checkpoint_delete(seq_id);
@@ -18638,7 +18825,7 @@ void llama_spec_ckpt_discard(struct llama_context * ctx) {
         kv.save_per_step_ssm = false;
         kv.checkpoint_delete();
     } else if (kv.ckpt.selected_spec_mode == LLAMA_SPEC_CKPT_GPU_FALLBACK &&
-               ctx->model.arch != LLM_ARCH_DEEPSEEK4) {
+               !llm_arch_is_dsv4(ctx->model.arch)) {
         kv.checkpoint_delete();
     }
 
@@ -18690,7 +18877,7 @@ bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llam
     if (result && ctx->qwen4exp_ple_sequences) {
         ctx->qwen4exp_ple_sequences->remove(seq_id, p0, p1);
     }
-    if (result && ctx->model.arch == LLM_ARCH_DEEPSEEK4 && p0 <= 0 && p1 < 0) {
+    if (result && llm_arch_is_dsv4(ctx->model.arch) && p0 <= 0 && p1 < 0) {
         llama_reset_dsv4_state(ctx, seq_id);
     }
     return result;
@@ -19296,7 +19483,7 @@ static bool llama_kv_preparation_memory_impl(const llama_context * ctx,
             ctx->kv_cache_transaction) return false;
     const auto & current = ctx->kv_self;
     const auto & model = ctx->model;
-    if (current.recurrent || current.v_trans || model.is_mla_model() || model.arch == LLM_ARCH_DEEPSEEK4 ||
+    if (current.recurrent || current.v_trans || model.is_mla_model() || llm_arch_is_dsv4(model.arch) ||
             model.arch == LLM_ARCH_OPENPANGU || !current.split_k_l.empty() || !current.split_v_l.empty() ||
             !current.split_s_l.empty() || !current.replicated_k_l.empty()) return false;
     bool changed = target_size != current.size;
@@ -19438,7 +19625,7 @@ static std::unique_ptr<llama_kv_cache_transaction> llama_kv_cache_prepare_impl(
         auto & current = ctx->kv_self;
         const auto & model = ctx->model;
         if (current.recurrent || current.v_trans || model.is_mla_model() ||
-                model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_OPENPANGU ||
+                llm_arch_is_dsv4(model.arch) || model.arch == LLM_ARCH_OPENPANGU ||
                 !current.split_k_l.empty() || !current.split_v_l.empty() ||
                 !current.split_s_l.empty() || !current.replicated_k_l.empty()) {
             LLAMA_LOG_ERROR("%s: live retiering is not supported for recurrent, transposed, MLA, or split KV layouts\n", __func__);
@@ -19948,7 +20135,7 @@ bool llama_flash_kv_init(struct llama_context * ctx, struct llama_flash_kv_param
         LLAMA_LOG_WARN("%s: FlashKV is not supported with `--swa-compress` compacted SWA rings\n", __func__);
         return false;
     }
-    if (kv.recurrent || ctx->model.arch == LLM_ARCH_OPENPANGU || ctx->model.arch == LLM_ARCH_DEEPSEEK4) {
+    if (kv.recurrent || ctx->model.arch == LLM_ARCH_OPENPANGU || llm_arch_is_dsv4(ctx->model.arch)) {
         LLAMA_LOG_WARN("%s: FlashKV is not enabled for this architecture's private cache layout\n", __func__);
         return false;
     }
@@ -23131,7 +23318,7 @@ static bool llama_state_io_supported(
                         const char * func,
              llama_state_seq_flags flags = 0,
                       llama_seq_id seq_id = -1) {
-    if (ctx->model.arch == LLM_ARCH_DEEPSEEK41) {
+    if (ctx->model.arch == LLM_ARCH_DEEPSEEK41 && ctx->dsv41_runtime) {
         LLAMA_LOG_ERROR("%s: DeepSeek V4.1 private cache session serialization is not yet supported\n", func);
         return false;
     }

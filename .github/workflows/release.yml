@@ -69,7 +69,6 @@ jobs:
 
   linux-studio:
     name: Build Linux Studio packages
-    needs: native-regressions
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -84,7 +83,7 @@ jobs:
       CC: gcc-12
       CXX: g++-12
       CUDAHOSTCXX: g++-12
-      CCACHE_MAXSIZE: 2G
+      CCACHE_MAXSIZE: 4G
       CCACHE_COMPRESS: "1"
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
@@ -127,6 +126,13 @@ jobs:
           df -h
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium /usr/share/swift || true
           df -h
+
+      - name: Cache pinned Linux CUDA and NCCL toolchain
+        if: matrix.variant == 'cuda'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ese-cuda-12.8
+          key: ese-linux-cuda-sdk-v1-${{ hashFiles('.github/scripts/cuda-linux-12.8.lock.json', '.github/scripts/setup-cuda-linux.py') }}
 
       - name: Install pinned Linux CUDA and NCCL build components
         if: matrix.variant == 'cuda'
@@ -189,6 +195,7 @@ jobs:
           cuda_args=()
           if [ "$ESE_PACKAGE_VARIANT" = cuda ]; then
             cuda_args+=("-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;86-virtual")
+            cuda_args+=("-DCMAKE_CUDA_FLAGS=--threads=2")
             cuda_args+=("-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache")
           fi
           cmake -S . -B "$ESE_RUNTIME_BUILD_DIR" -G Ninja \
@@ -200,7 +207,7 @@ jobs:
           if [ "$ESE_PACKAGE_VARIANT" = cuda ]; then
             grep -q '^NCCL_LIBRARIES:FILEPATH=.*libnccl' "$ESE_RUNTIME_BUILD_DIR/CMakeCache.txt"
           fi
-          cmake --build "$ESE_RUNTIME_BUILD_DIR" --target llama-server --parallel 3
+          cmake --build "$ESE_RUNTIME_BUILD_DIR" --target llama-server --parallel 4
           python3 .github/scripts/prepare-restored-build.py --build-root "$ESE_RUNTIME_BUILD_DIR" --record
           ccache -s || true
 
@@ -242,7 +249,6 @@ jobs:
 
   windows-studio:
     name: Build Windows Studio installers
-    needs: native-regressions
     runs-on: windows-2022
     timeout-minutes: 240
     steps:
@@ -335,7 +341,7 @@ jobs:
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           cmake -S . -B build-package -G "Ninja Multi-Config" -DGGML_CUDA=ON -DGGML_NATIVE=OFF "-DCMAKE_CUDA_ARCHITECTURES=75-real;86-real;86-virtual" "-DCMAKE_CUDA_FLAGS=--threads=2" -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON || exit /b 1
-          cmake --build build-package --config Release --target llama-server -j 2 || exit /b 1
+          cmake --build build-package --config Release --target llama-server -j 3 || exit /b 1
           python .github\scripts\prepare-restored-build.py --build-root build-package --record || exit /b 1
 
       - name: Build separate driver-independent Windows CPU runtime
@@ -366,8 +372,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           pnpm install --frozen-lockfile
-          pnpm tauri build --bundles msi
-          pnpm tauri build --bundles nsis
+          pnpm tauri build --bundles msi,nsis
 
       - name: Verify CUDA runtime in installer staging
         shell: pwsh
@@ -401,7 +406,7 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [linux-studio, windows-studio]
+    needs: [native-regressions, linux-studio, windows-studio]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

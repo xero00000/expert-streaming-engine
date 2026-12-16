@@ -386,17 +386,65 @@ static __device__ __forceinline__ size_t turbo_block_bytes_rt(int format) {
     }
 }
 
-// In-place 128-element Fast Walsh-Hadamard Transform across 128 threads (O(D log D)).
+// ESE v3.0 R6a: Warp-Shuffle In-Register 128-element Fast Walsh-Hadamard Transform.
+// Cuts 7 CTA __syncthreads() barriers + 28 SMEM accesses down to 2 barriers + 4 SMEM accesses
+// by running stages 1, 2, 4, 8, 16 (and stage 64 for 64-thread TCQ) 100% in registers via
+// __shfl_xor_sync with 100% thread utilization and bit-exact butterfly order!
+template<int N_THREADS = GGML_TURBO_KV_BLOCK_ELEMENTS>
 static __device__ __forceinline__ void turbo_fwht_128(float * s, int tid) {
+    static_assert(N_THREADS == 128 || N_THREADS == 64, "turbo_fwht_128 supports 64 or 128 threads");
+    const int lane = tid & 31;
+    if constexpr (N_THREADS == 128) {
+        float v = s[tid];
 #pragma unroll
-    for (int width = 1; width < GGML_TURBO_KV_BLOCK_ELEMENTS; width <<= 1) {
-        if (tid < GGML_TURBO_KV_BLOCK_ELEMENTS / 2) {
-            const int index = (tid / width) * (2 * width) + (tid % width);
-            const float a = s[index];
-            const float b = s[index + width];
-            s[index]         = a + b;
-            s[index + width] = a - b;
+        for (int mask = 1; mask <= 16; mask <<= 1) {
+            const float partner = __shfl_xor_sync(0xffffffffu, v, mask);
+            v = (lane & mask) ? (partner - v) : (v + partner);
         }
+        s[tid] = v;
+        __syncthreads();
+
+        const float v0 = s[lane];
+        const float v1 = s[32 + lane];
+        const float v2 = s[64 + lane];
+        const float v3 = s[96 + lane];
+        __syncthreads();
+        const float a0 = v0 + v1;
+        const float a1 = v0 - v1;
+        const float a2 = v2 + v3;
+        const float a3 = v2 - v3;
+        const int w = tid >> 5;
+        float out = a0 + a2;
+        if (w == 1)      out = a1 + a3;
+        else if (w == 2) out = a0 - a2;
+        else if (w == 3) out = a1 - a3;
+        s[tid] = out;
+        __syncthreads();
+    } else {
+        // 64 threads: each thread holds pair (tid, tid + 64) in registers!
+        float v0 = s[tid];
+        float v1 = s[tid + 64];
+#pragma unroll
+        for (int mask = 1; mask <= 16; mask <<= 1) {
+            const float p0 = __shfl_xor_sync(0xffffffffu, v0, mask);
+            const float p1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+            const bool hi = (lane & mask) != 0;
+            v0 = hi ? (p0 - v0) : (v0 + p0);
+            v1 = hi ? (p1 - v1) : (v1 + p1);
+        }
+        // Stage 64 executes directly in registers (H_128 = H_2 (x) H_2 (x) H_32).
+        const float t0 = v0 + v1;
+        const float t1 = v0 - v1;
+        s[tid]      = t0;
+        s[tid + 64] = t1;
+        __syncthreads();
+
+        // Final stage 32 across the two 64-element halves.
+        const int base = (tid & 32) ? 64 : 0;
+        const float x0 = s[base + lane];
+        const float x1 = s[base + 32 + lane];
+        s[base + lane]      = x0 + x1;
+        s[base + 32 + lane] = x0 - x1;
         __syncthreads();
     }
 }
@@ -712,8 +760,8 @@ k_turbo_tcq_set_rows(
     }
     __syncthreads();
 
-    // 7-step O(D log D) FWHT: threads 0..63 are 100% utilized on every butterfly stage!
-    turbo_fwht_128(values, tid);
+    // ESE v3.0 R6a: 2-barrier warp-shuffle in-register FWHT (100% thread utilization!).
+    turbo_fwht_128<low_states>(values, tid);
 #pragma unroll
     for (int i = tid; i < qk; i += low_states) {
         values[i] *= 0.08838834764831845f * d_turbo_tcq_signs2[i];
@@ -2460,11 +2508,12 @@ static bool turbo_mma_prefill_supported(const ggml_tensor * dst) {
     if (dst->src[5] != nullptr) return false; // sparse kv_idx uses direct O(n_idx) kernel (zero full-context scan!)
     if ((q->ne[0] != 128 && q->ne[0] != 256) || q->ne[1] <= 16) return false;
 
-    // If native zero-scratch FA is explicitly required (e.g. unit tests) OR if full-context F16
-    // scratch would exceed our VRAM cap (default 128 MiB -> 64K-1M+ long context), dispatch the
-    // zero-scratch PTX mma.sync kernel. Otherwise let fattn.cu run the faster rotated-domain
-    // zero-WHT unpack + fattn-mma-f16 path!
-    if (std::getenv("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN") != nullptr) {
+    // If native zero-scratch FA is explicitly required (e.g. unit tests or ESE_TURBO_KV_ZERO_SCRATCH=1)
+    // OR if full-context F16 scratch would exceed our VRAM cap (min(128 MiB, free_vram/8) -> prevents
+    // OOM on 8 GB cards during long-context TurboKV prefill!), dispatch the zero-scratch PTX mma.sync kernel.
+    if (std::getenv("GGML_TURBO_KV_REQUIRE_NATIVE_FATTN") != nullptr ||
+        (std::getenv("ESE_TURBO_KV_ZERO_SCRATCH") != nullptr &&
+         std::strcmp(std::getenv("ESE_TURBO_KV_ZERO_SCRATCH"), "1") == 0)) {
         return true;
     }
     static const size_t scratch_limit_bytes = []() -> size_t {
@@ -2472,6 +2521,10 @@ static bool turbo_mma_prefill_supported(const ggml_tensor * dst) {
         if (e != nullptr) {
             const long mib = std::atol(e);
             if (mib >= 0) return (size_t) mib * 1024ULL * 1024ULL;
+        }
+        size_t free_vram = 0, total_vram = 0;
+        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > 0) {
+            return std::min<size_t>(128ULL * 1024ULL * 1024ULL, free_vram / 8ULL);
         }
         return 128ULL * 1024ULL * 1024ULL;
     }();

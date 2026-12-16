@@ -777,6 +777,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (compute_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(compute_event));
     }
+    if (blocking_sync_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(blocking_sync_event));
+        blocking_sync_event = nullptr;
+    }
     ggml_cuda_flash_kv_destroy_state(this);
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -809,6 +813,38 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     //    info->all_ctx[device] = nullptr;
     //}
 
+}
+
+static __global__ void ese_zero_bytes_kernel(uint8_t * __restrict__ dst, size_t nbytes) {
+    const size_t tid    = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    const size_t stride = (size_t) gridDim.x  * (size_t) blockDim.x;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+    if ((addr & 15u) == 0u) {
+        const size_t n16 = nbytes >> 4;
+        uint4 * d16 = reinterpret_cast<uint4 *>(dst);
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (size_t i = tid; i < n16; i += stride) {
+            d16[i] = z;
+        }
+        for (size_t i = (n16 << 4) + tid; i < nbytes; i += stride) {
+            dst[i] = 0u;
+        }
+    } else {
+        for (size_t i = tid; i < nbytes; i += stride) {
+            dst[i] = 0u;
+        }
+    }
+}
+
+// Graph-safe zero fill: emits a cudaGraphNodeTypeKernel instead of cudaGraphNodeTypeMemset
+// so CUDA graph updates stay on the fast cudaGraphExecUpdate path (zero graph teardown!).
+static inline void ese_zero_bytes_cuda(void * ptr, size_t nbytes, cudaStream_t stream) {
+    if (!ptr || nbytes == 0) {
+        return;
+    }
+    const size_t work = ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) ? ((nbytes + 15u) >> 4) : nbytes;
+    const int blocks  = (int) std::min<size_t>(256u, (work + 255u) / 256u);
+    ese_zero_bytes_kernel<<<blocks > 0 ? blocks : 1, 256, 0, stream>>>(reinterpret_cast<uint8_t *>(ptr), nbytes);
 }
 
 // cuda buffer
@@ -3197,14 +3233,14 @@ void ggml_cuda_op_mul_mat(
             const size_t nbytes_data    = ggml_nbytes(src0);
             const size_t nbytes_padding = ggml_row_size(src0->type, MATRIX_ROW_PADDING - ne00 % MATRIX_ROW_PADDING);
             dev[id].src0_dd = dev[id].src0_dd_alloc.alloc(ctx.pool(id), nbytes_data + nbytes_padding);
-            CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd, 0, nbytes_data + nbytes_padding, stream));
+            ese_zero_bytes_cuda(dev[id].src0_dd, nbytes_data + nbytes_padding, stream);
         }
 
         // If src0 is on a temporary compute buffer (partial offloading) there may be some padding that needs to be cleared:
         if (ne00 % MATRIX_ROW_PADDING != 0 && ggml_is_quantized(src0->type) && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE && src0->view_src == nullptr) {
             const int64_t nbytes_data    = ggml_nbytes(src0);
             const int64_t nbytes_padding = ggml_row_size(src0->type, MATRIX_ROW_PADDING - ne00 % MATRIX_ROW_PADDING);
-            CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd + nbytes_data , 0, nbytes_padding, stream));
+            ese_zero_bytes_cuda(dev[id].src0_dd + nbytes_data, nbytes_padding, stream);
         }
 
         if (src1_on_device && src1_is_contiguous) {
@@ -5173,7 +5209,7 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     if ((use_mul_mat_vec_q || use_mul_mat_q) && src1->ne[2]*src1->ne[3] == 1) {
         // This return does not go through ggml_cuda_op_mul_mat, which is where the padding is otherwise cleared.
         if (src0_padded && !use_mul_mat_vec_q) {
-            CUDA_CHECK(cudaMemsetAsync((char *) src0->data + src0_nbytes, 0, src0_alloc - src0_nbytes, ctx.stream()));
+            ese_zero_bytes_cuda((char *) src0->data + src0_nbytes, src0_alloc - src0_nbytes, ctx.stream());
         }
         return ggml_cuda_mul_mat_q(ctx, src0, src1, dst, cgraph, node_n, use_mul_mat_vec_q);
     }
@@ -5664,7 +5700,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     }
 
-    CUDA_CHECK(cudaMemsetAsync((char *)dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+    ese_zero_bytes_cuda((char *)dst->data, ggml_nbytes(dst), ctx.stream());
 
     if (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         ggml_is_quantized(src0->type) &&
@@ -6020,8 +6056,8 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             // relies on cudaMemsetAsync.
             const bool batched_up_gate = ggml_cuda_mmvq_moe_batched_supported(src0_1->type);
             const bool batched_next    = fuse_next && ggml_cuda_mmvq_moe_batched_supported(next->src[0]->type);
-            if (!batched_up_gate) CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
-            if (fuse_next && !batched_next) CUDA_CHECK(cudaMemsetAsync(next->data, 0, ggml_nbytes(next), stream));
+            if (!batched_up_gate) ese_zero_bytes_cuda(dst->data, ggml_nbytes(dst), stream);
+            if (fuse_next && !batched_next) ese_zero_bytes_cuda(next->data, ggml_nbytes(next), stream);
 
             auto unary_op = (ggml_unary_op)dst->op_params[0];
             float limit = *(const float *)(dst->op_params + 1);
@@ -7065,6 +7101,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (ggml_qat_mode(dst) < 0) return false;
             ggml_cuda_op_qat(ctx, dst);
             break;
+        case GGML_OP_MAP_CUSTOM3:
+            if (!ggml_dsv41_swiglu_qat_limit(dst, nullptr)) return false;
+            ggml_cuda_op_dsv41_swiglu_qat(ctx, dst);
+            break;
         case GGML_OP_REDUCE:
             ggml_cuda_op_reduce(ctx, dst);
             break;
@@ -7683,25 +7723,58 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 i = last;
                 break;
             }
-            if (false && fusion && i + 4 < cgraph->n_nodes &&
-                cgraph->nodes[i+1]->op == GGML_OP_VIEW &&
-                cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
-                cgraph->nodes[i+2]->op_params[1] < 2 &&
-                cgraph->nodes[i+3]->op == GGML_OP_ROPE_FAST &&
-                cgraph->nodes[i+4]->op == GGML_OP_ROPE_FAST &&
-                ggml_cuda_op_fused_rms_rope_fast(ctx, cgraph->nodes[i+3], cgraph->nodes[i+4])) {
-                i += 4;
+            {
+                auto tensor_not_reused_after = [&](const ggml_tensor * t, int after_idx) -> bool {
+                    if (!t || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+                    for (int k = after_idx + 1; k < cgraph->n_nodes; ++k) {
+                        const ggml_tensor * n = cgraph->nodes[k];
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (n->src[s] == t) return false;
+                        }
+                    }
+                    return true;
+                };
+                if (fusion && i + 4 < cgraph->n_nodes &&
+                    dst->op_params[1] < 2 &&
+                    (cgraph->nodes[i+1]->op == GGML_OP_VIEW || cgraph->nodes[i+1]->op == GGML_OP_RESHAPE) &&
+                    cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
+                    cgraph->nodes[i+2]->op_params[1] < 2 &&
+                    cgraph->nodes[i+3]->op == GGML_OP_ROPE_FAST &&
+                    cgraph->nodes[i+4]->op == GGML_OP_ROPE_FAST &&
+                    cgraph->nodes[i+3]->src[0] == dst &&
+                    cgraph->nodes[i+4]->src[0] == cgraph->nodes[i+2] &&
+                    tensor_not_reused_after(dst, i + 4) &&
+                    tensor_not_reused_after(cgraph->nodes[i+2], i + 4) &&
+                    ggml_cuda_op_fused_rms_rope_fast(ctx, cgraph->nodes[i+3], cgraph->nodes[i+4])) {
+                    i += 4;
+                    break;
+                }
+                if (fusion && i + 4 < cgraph->n_nodes &&
+                    dst->op_params[1] < 2 &&
+                    cgraph->nodes[i+1]->op == GGML_OP_ROPE_FAST &&
+                    (cgraph->nodes[i+2]->op == GGML_OP_RESHAPE || cgraph->nodes[i+2]->op == GGML_OP_VIEW) &&
+                    cgraph->nodes[i+3]->op == GGML_OP_FUSED_RMS_NORM &&
+                    cgraph->nodes[i+3]->op_params[1] < 2 &&
+                    cgraph->nodes[i+4]->op == GGML_OP_ROPE_FAST &&
+                    cgraph->nodes[i+1]->src[0] == dst &&
+                    cgraph->nodes[i+4]->src[0] == cgraph->nodes[i+3] &&
+                    tensor_not_reused_after(dst, i + 4) &&
+                    tensor_not_reused_after(cgraph->nodes[i+3], i + 4) &&
+                    ggml_cuda_op_fused_rms_rope_fast(ctx, cgraph->nodes[i+1], cgraph->nodes[i+4])) {
+                    i += 4;
+                    break;
+                }
+                if (fusion && i + 1 < cgraph->n_nodes &&
+                    dst->op_params[1] < 2 &&
+                    cgraph->nodes[i+1]->op == GGML_OP_ROPE_FAST &&
+                    cgraph->nodes[i+1]->src[0] == dst &&
+                    tensor_not_reused_after(dst, i + 1) &&
+                    ggml_cuda_op_fused_rms_rope_fast_single(ctx, cgraph->nodes[i+1])) {
+                    i += 1;
+                    break;
+                }
             }
-            else if (false && fusion && i + 4 < cgraph->n_nodes &&
-                cgraph->nodes[i+1]->op == GGML_OP_ROPE_FAST &&
-                cgraph->nodes[i+2]->op == GGML_OP_RESHAPE &&
-                cgraph->nodes[i+3]->op == GGML_OP_FUSED_RMS_NORM &&
-                cgraph->nodes[i+3]->op_params[1] < 2 &&
-                cgraph->nodes[i+4]->op == GGML_OP_ROPE_FAST &&
-                ggml_cuda_op_fused_rms_rope_fast(ctx, cgraph->nodes[i+1], cgraph->nodes[i+4])) {
-                i += 4;
-            }
-            else if (fusion && i + 2 < cgraph->n_nodes &&
+            if (fusion && i + 2 < cgraph->n_nodes &&
                 (cgraph->nodes[i+1]->op == GGML_OP_VIEW || cgraph->nodes[i+1]->op == GGML_OP_RESHAPE) &&
                 cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
                 cgraph->nodes[i+2]->op_params[1] < 2 &&
@@ -8701,12 +8774,43 @@ GGML_CALL bool ggml_backend_cuda_batch_delta_net_replay_async(
 }
 
 static void ggml_cuda_gpu_expert_drain_prefill_seed(ggml_backend_cuda_context * cuda_ctx);
+static bool ggml_cuda_has_active_gpu_expert_steps(const ggml_backend_cuda_context * cuda_ctx);
 
 GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_gpu_expert_drain_prefill_seed(cuda_ctx);
+
+    // R3: Blocking-sync event mode frees a full host CPU core from CUDA spin-waiting when
+    // host workers (hybrid CPU experts / io_uring bounce mailbox) need CPU cycles.
+    // Env: ESE_CUDA_SYNC_MODE=auto|block|spin (default: auto).
+    static const int sync_mode = []() -> int {
+        const char * e = std::getenv("ESE_CUDA_SYNC_MODE");
+        if (e != nullptr) {
+            if (std::strcmp(e, "block") == 0 || std::strcmp(e, "1") == 0) return 2;
+            if (std::strcmp(e, "spin")  == 0 || std::strcmp(e, "0") == 0) return 0;
+        }
+        return 1; // auto
+    }();
+    const bool use_blocking = (sync_mode == 2) ||
+        (sync_mode == 1 && ggml_cuda_has_active_gpu_expert_steps(cuda_ctx));
+    if (use_blocking) {
+        if (cuda_ctx->blocking_sync_event == nullptr) {
+            if (cudaEventCreateWithFlags(&cuda_ctx->blocking_sync_event,
+                    cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cuda_ctx->blocking_sync_event = nullptr;
+            }
+        }
+        if (cuda_ctx->blocking_sync_event != nullptr) {
+            CUDA_CHECK(cudaEventRecord(cuda_ctx->blocking_sync_event, cuda_ctx->stream()));
+            CUDA_CHECK(cudaEventSynchronize(cuda_ctx->blocking_sync_event));
+            GGML_UNUSED(backend);
+            return;
+        }
+    }
+
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
     GGML_UNUSED(backend);
@@ -9200,6 +9304,7 @@ struct ggml_cuda_flash_kv_state {
     bool        ge_step_done_inline     = false;
     bool        ge_pf_forked            = false;
     bool        ge_prefill_seed_pending = false;
+    const ggml_gpu_expert_step * ge_hybrid_pending_step = nullptr;
     int32_t     ge_prefill_seed_layer   = -1;
     cudaEvent_t ge_route_ready          = nullptr;
     cudaEvent_t ge_gather_done          = nullptr;
@@ -9490,6 +9595,11 @@ static void ggml_cuda_gpu_expert_drain_prefill_seed(ggml_backend_cuda_context * 
     }
 }
 
+static bool ggml_cuda_has_active_gpu_expert_steps(const ggml_backend_cuda_context * cuda_ctx) {
+    return cuda_ctx != nullptr && cuda_ctx->flash_kv_state != nullptr &&
+           !cuda_ctx->flash_kv_state->gpu_expert_steps.empty();
+}
+
 static void ggml_cuda_gpu_expert_ensure_sync_resources(ggml_backend_cuda_context * cuda_ctx) {
     ggml_cuda_flash_kv_state * st = cuda_ctx->flash_kv_state;
     if (!st || st->gpu_expert_steps.empty()) {
@@ -9619,6 +9729,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                             ge_state->ge_prefill_seed_layer   = -1;
                         }
                         if (ge_state->ge_step_forked) {
+                            ggml_cuda_gpu_expert_wait_prefetch_host(ge_step.cache);
                             CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ge_state->ge_gather_done, 0));
                             ge_state->ge_step_forked      = false;
                             ge_state->ge_step_done_inline = false;
@@ -9632,6 +9743,9 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                                 ge_state->ge_pf_forked = false;
                             }
                             ggml_cuda_gpu_expert_prepare(ge_step, cuda_ctx->stream());
+                        }
+                        if (ge_step.second_moe_node != nullptr && ggml_cuda_gpu_expert_is_hybrid_step(ge_step)) {
+                            ge_state->ge_hybrid_pending_step = &ge_step;
                         }
                         ge_state->gpu_expert_next_step++;
                     }
@@ -9707,6 +9821,17 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 }
                 GGML_ASSERT(ok);
                 q8_cache_scope.invalidate_range_nodes(cgraph, i_before, i);
+
+                if (ge_state != nullptr && ge_state->ge_hybrid_pending_step != nullptr) {
+                    const ggml_tensor * down_node = ge_state->ge_hybrid_pending_step->second_moe_node;
+                    for (int k = i_before; k <= i; ++k) {
+                        if (cgraph->nodes[k] == down_node) {
+                            ggml_cuda_gpu_expert_finish_hybrid_cpu(*ge_state->ge_hybrid_pending_step, cuda_ctx->stream());
+                            ge_state->ge_hybrid_pending_step = nullptr;
+                            break;
+                        }
+                    }
+                }
 
                 // GPU-resident expert post-route hook:
                 // - PREFILL_OBSERVE / PREFILL_SEED: tally routing histogram and (on final
@@ -10080,6 +10205,16 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
         }
     }
 
+    if (use_cuda_graph && graph->disable_due_to_too_many_updates) {
+        // R3 self-healing graph cooldown: after 32 ungraphed steps, allow re-capture in case
+        // transient shape/address churn (e.g., speculative ramp or KV resize) has stabilized.
+        if (++graph->disable_cooldown >= 32) {
+            graph->disable_due_to_too_many_updates = false;
+            graph->number_consecutive_updates      = 0;
+            graph->disable_cooldown                = 0;
+        }
+    }
+
     if (use_cuda_graph && (
         graph->disable_due_to_gpu_arch ||
         graph->disable_due_to_too_many_updates ||
@@ -10101,8 +10236,9 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             }
         }
 
-        if (graph->number_consecutive_updates >= 4) {
+        if (graph->number_consecutive_updates >= 8) {
             graph->disable_due_to_too_many_updates = true;
+            graph->disable_cooldown = 0;
             use_cuda_graph = false;
             cuda_ctx->cur_graph = nullptr;
 #ifndef NDEBUG
@@ -10246,6 +10382,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             fk->ge_step_forked      = false;
             fk->ge_step_done_inline = false;
             fk->ge_pf_forked        = false;
+            fk->ge_hybrid_pending_step = nullptr;
         }
 #ifdef USE_CUDA_GRAPH
         if (capture_active) {
@@ -10310,6 +10447,11 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_MAP_CUSTOM1:
             return ggml_qat_mode(op) >= 0 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+        case GGML_OP_MAP_CUSTOM3:
+            return ggml_dsv41_swiglu_qat_limit(op, nullptr) &&
+                   op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                   op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) &&
+                   op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:
@@ -11279,6 +11421,7 @@ GGML_CALL void ggml_backend_cuda_set_gpu_expert_plan(
             st->ge_step_forked      = false;
             st->ge_step_done_inline = false;
             st->ge_pf_forked        = false;
+            st->ge_hybrid_pending_step = nullptr;
         }
         return;
     }
@@ -11291,6 +11434,7 @@ GGML_CALL void ggml_backend_cuda_set_gpu_expert_plan(
     st->ge_step_forked      = false;
     st->ge_step_done_inline = false;
     st->ge_pf_forked        = false;
+    st->ge_hybrid_pending_step = nullptr;
 }
 
 GGML_CALL size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend) {

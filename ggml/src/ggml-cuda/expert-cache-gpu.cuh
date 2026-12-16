@@ -47,6 +47,20 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
 void ggml_cuda_gpu_expert_wait_prefetch_host(
         struct ggml_cuda_gpu_expert_cache * cache);
 
+// ESE v3.0 Redesign #2: Zero-Repack Hybrid GPU + CPU Miss-Compute Crossover.
+// Returns true iff `step` is eligible to execute cold L1 misses concurrently on CPU
+// AVX2/FMA/VNNI threads against stock unrepacked GGUF weights (zero extra RAM, zero
+// PCIe weight transfer, 100% inside unbroken CUDA Graphs via cuStreamWaitValue32_v2).
+bool ggml_cuda_gpu_expert_is_hybrid_step(
+        const ggml_gpu_expert_step & step);
+
+// Awaits completion of concurrent CPU cold-miss compute (0 SM occupancy via
+// cuStreamWaitValue32_v2) and scatters tiny [n_embd] FP32 partial rows into
+// `step.second_moe_node` (down_proj output) before router-weighted reduction.
+void ggml_cuda_gpu_expert_finish_hybrid_cpu(
+        const ggml_gpu_expert_step & step,
+        cudaStream_t compute_stream);
+
 // One-time handoff from GPU-streamed prefill to decode (runs OUTSIDE CUDA Graph capture!).
 // For any layer marked cache_dirty_from_prefill, adopts all already-resident VRAM slots
 // in < 1 us (0 PCIe bytes) or bulk-reseeds if ESE_EXPERT_GPU_PREFILL_RESEED=1.

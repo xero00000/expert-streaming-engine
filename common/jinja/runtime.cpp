@@ -215,6 +215,21 @@ value binary_expression::execute_impl(context & ctx) {
         } else if (op.value == "/") {
             JJ_DEBUG("Division operation: %f / %f", a, b);
             return mk_val<value_float>(a / b);
+        } else if (op.value == "//") {
+            if (b == 0.0) throw std::runtime_error("Integer division or modulo by zero");
+            double q = std::floor(a / b);
+            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
+            if (is_float) {
+                return mk_val<value_float>(q);
+            }
+            return mk_val<value_int>(static_cast<int64_t>(q));
+        } else if (op.value == "**") {
+            double p = std::pow(a, b);
+            bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val) || b < 0.0;
+            if (is_float) {
+                return mk_val<value_float>(p);
+            }
+            return mk_val<value_int>(static_cast<int64_t>(p));
         } else if (op.value == "%") {
             double rem = std::fmod(a, b);
             JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
@@ -315,6 +330,37 @@ value binary_expression::execute_impl(context & ctx) {
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
 }
 
+static void exec_call_args_expanded(context & ctx, const statements & arg_stmts, func_args & args) {
+    for (const auto & arg_stmt : arg_stmts) {
+        if (!is_stmt<spread_expression>(arg_stmt)) {
+            auto arg_val = arg_stmt->execute(ctx);
+            JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
+            args.push_back(arg_val);
+            continue;
+        }
+        auto * spread = cast_stmt<spread_expression>(arg_stmt);
+        value val = spread->argument->execute(ctx);
+        if (spread->is_kwargs) {
+            if (!is_val<value_object>(val)) {
+                throw std::runtime_error("Argument after ** must be an object, got " + val->type());
+            }
+            for (const auto & pair : val->as_ordered_object()) {
+                if (!is_val<value_string>(pair.first)) {
+                    throw std::runtime_error("Keyword argument key must be a string, got " + pair.first->type());
+                }
+                args.push_back(mk_val<value_kwarg>(pair.first->as_string().str(), pair.second));
+            }
+        } else {
+            if (!is_val<value_array>(val)) {
+                throw std::runtime_error("Argument after * must be an array, got " + val->type());
+            }
+            for (const auto & item : val->as_array()) {
+                args.push_back(item);
+            }
+        }
+    }
+}
+
 static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
@@ -372,9 +418,7 @@ value filter_expression::execute_impl(context & ctx) {
         }
         JJ_DEBUG("Applying filter '%s' with arguments to %s", filter_id.c_str(), input->type().c_str());
         func_args args(ctx);
-        for (const auto & arg_expr : call->args) {
-            args.push_back(arg_expr->execute(ctx));
-        }
+        exec_call_args_expanded(ctx, call->args, args);
 
         return try_builtin_func(ctx, filter_id, input)->invoke(args);
 
@@ -904,13 +948,9 @@ value member_expression::execute_impl(context & ctx) {
 }
 
 value call_expression::execute_impl(context & ctx) {
-    // gather arguments
+    // gather arguments (supporting *args and **kwargs unpacking)
     func_args args(ctx);
-    for (auto & arg_stmt : this->args) {
-        auto arg_val = arg_stmt->execute(ctx);
-        JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
-        args.push_back(arg_val);
-    }
+    exec_call_args_expanded(ctx, this->args, args);
     // execute callee
     value callee_val = callee->execute(ctx);
     if (!is_val<value_func>(callee_val)) {

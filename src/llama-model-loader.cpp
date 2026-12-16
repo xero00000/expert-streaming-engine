@@ -1056,6 +1056,9 @@ void llama_model_loader::build_ple_tensor_index() {
     };
 
     const auto * weight = get_weight(LLM_TN(get_arch())(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").c_str());
+    if (weight == nullptr) {
+        weight = get_weight("per_layer_token_embd.weight");
+    }
     if (weight != nullptr) {
         index_range(weight->idx, weight->offs, ggml_nbytes(weight->tensor));
     }

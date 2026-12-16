@@ -35,6 +35,7 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
 
 #define VDR_TQ2_0_Q8_1_MMVQ 1
 
+#define VDR_Q2_0_Q8_1_MMVQ 1
 #define VDR_Q2_0_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(

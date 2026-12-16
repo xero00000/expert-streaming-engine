@@ -1178,6 +1178,10 @@ struct common_speculative {
     bool last_step_target_only = false;
     float draft_temperature = 0.0f;
     uint32_t draft_seed = LLAMA_DEFAULT_SEED;
+    // ESE v3.0 R4: Expert-Union-Aware adaptive draft depth EMA (prevents low-survival tail
+    // drafts from inflating MoE expert union and thrashing PCIe/L1 expert cache).
+    double ema_accept_len = -1.0;
+    uint64_t ema_accept_steps = 0;
 };
 
 static bool common_speculative_stage_chain_matches(
@@ -1743,6 +1747,22 @@ llama_tokens common_speculative_draft(
                 impl_params.n_min = impl_params.n_max;
             }
         }
+        // ESE v3.0 R4: Expert-Union-Aware adaptive draft depth cap.
+        // After 8 warmup steps, cap n_max to ceil(ema_accept * 1.5 + 1.5) when enabled so
+        // speculative verify batches do not fetch cold MoE experts for low-survival tail tokens.
+        static const bool expert_aware_depth = []() {
+            const char * e = std::getenv("ESE_SPEC_EXPERT_AWARE");
+            return e == nullptr || (std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0);
+        }();
+        if (expert_aware_depth && spec->ema_accept_steps >= 8u && spec->ema_accept_len >= 0.0 &&
+                impl_params.n_max > 2 && !(spec->tuner && spec->tuner->enabled)) {
+            const int adaptive_cap = std::max(
+                    std::max(1, impl_params.n_min),
+                    (int) std::ceil(spec->ema_accept_len * 1.5 + 1.5));
+            if (adaptive_cap < impl_params.n_max) {
+                impl_params.n_max = adaptive_cap;
+            }
+        }
         result.clear();
 
         if (spec->tuner && spec->tuner->has_target_only_arm() &&
@@ -1797,6 +1817,14 @@ llama_tokens common_speculative_draft(
 }
 
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted) {
+    if (spec != nullptr) {
+        if (spec->ema_accept_len < 0.0) {
+            spec->ema_accept_len = (double) n_accepted;
+        } else {
+            spec->ema_accept_len = 0.85 * spec->ema_accept_len + 0.15 * (double) n_accepted;
+        }
+        spec->ema_accept_steps++;
+    }
     if (spec->tuner && spec->tuner->enabled && spec->t_step_start_us > 0) {
         int64_t step_time_us = ggml_time_us() - spec->t_step_start_us;
         double step_tps = (step_time_us > 100)
@@ -2141,6 +2169,15 @@ void common_speculative_reset_draft_offload_defaults(gpt_params & params) {
     params.offload_policy.clear();
     params.moe_cache_size = 0;
     params.ngram_file.clear();
+    params.auto_vram = false;
+    params.expert_vram_cache_mib = 0;
+    params.expert_vram_reserve_mib = 0;
+    params.expert_l2_ram_mib = -1;
+    params.flash_kv_vram_mib = 0;
+    params.defer_experts = false;
+    params.defer_ple = false;
+    params.swa_compress = false;
+    params.dsv41_replay_keep = 0;
 }
 
 // apply -td/--threads-draft to a draft params copy
@@ -2309,7 +2346,11 @@ bool common_speculative_prepare_mtp_runtime(
         params_mtp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         common_speculative_apply_draft_threads(params, params_mtp);
         params.cparams_dft = common_context_params_to_llama(params_mtp);
-        params.cparams_dft.moe_cache_size = 0;
+        params.cparams_dft.moe_cache_size            = 0;
+        params.cparams_dft.expert_vram_cache_bytes   = 0;
+        params.cparams_dft.expert_vram_reserve_bytes = 0;
+        params.cparams_dft.auto_vram                 = false;
+        params.cparams_dft.flash_kv_vram_mib         = 0;
         params.cuda_params = params_mtp.cuda_params;
         params.offload_policy = params_mtp.offload_policy;
         params.cparams_dft.cuda_params    = params.cuda_params.empty()    ? nullptr : (void *) params.cuda_params.data();

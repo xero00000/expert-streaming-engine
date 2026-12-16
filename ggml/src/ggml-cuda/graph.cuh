@@ -38,6 +38,7 @@ struct ggml_cuda_graph {
     bool disable_due_to_failed_graph_capture = false;
     int64_t last_used_time = 0;
     int number_consecutive_updates = 0;
+    int disable_cooldown = 0;
     std::vector<ggml_graph_node_properties> ggml_graph_properties;
     bool use_cpy_indirection = false;
     std::vector<char *> cpy_dest_ptrs;

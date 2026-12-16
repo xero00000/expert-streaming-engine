@@ -3220,7 +3220,7 @@ bool llama_model_supports_ctx_shift(const struct llama_model * model) {
 }
 
 bool llama_model_supports_partial_kv_reuse(const struct llama_model * model) {
-    return model != nullptr && model->arch != LLM_ARCH_QWEN4EXP;
+    return model != nullptr && model->arch != LLM_ARCH_QWEN4EXP && model->arch != LLM_ARCH_DEEPSEEK41;
 }
 
 llm_tensor llm_tensor_type(llm_arch arch, const std::string & tensor_name, int il) {

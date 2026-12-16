@@ -1644,12 +1644,16 @@ static int test_bounce_direct_io_and_async_lookahead(ggml_backend_t cuda_backend
     };
     const char * prev_bounce = std::getenv("ESE_EXPERT_GPU_CACHE_BOUNCE");
     const char * prev_dio    = std::getenv("ESE_EXPERT_DIRECT_IO");
+    const char * prev_l3conf = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD_L3_CONF");
     const std::string saved_bounce = prev_bounce ? prev_bounce : "";
     const std::string saved_dio    = prev_dio ? prev_dio : "";
+    const std::string saved_l3conf = prev_l3conf ? prev_l3conf : "";
     const bool had_bounce = (prev_bounce != nullptr);
     const bool had_dio    = (prev_dio != nullptr);
+    const bool had_l3conf = (prev_l3conf != nullptr);
     set_env_var("ESE_EXPERT_GPU_CACHE_BOUNCE", "1");
     set_env_var("ESE_EXPERT_DIRECT_IO", "1");
+    set_env_var("ESE_EXPERT_GPU_LOOKAHEAD_L3_CONF", "0.25");
 
     ggml_init_params vp = { ggml_tensor_overhead() * 32 + 4096, nullptr, true };
     ggml_context * vctx = ggml_init(vp);
@@ -1793,6 +1797,7 @@ static int test_bounce_direct_io_and_async_lookahead(ggml_backend_t cuda_backend
     std::remove(tmp_path.c_str());
     set_env_var("ESE_EXPERT_GPU_CACHE_BOUNCE", had_bounce ? saved_bounce.c_str() : nullptr);
     set_env_var("ESE_EXPERT_DIRECT_IO", had_dio ? saved_dio.c_str() : nullptr);
+    set_env_var("ESE_EXPERT_GPU_LOOKAHEAD_L3_CONF", had_l3conf ? saved_l3conf.c_str() : nullptr);
     return 0;
 }
 
