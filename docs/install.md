@@ -6,7 +6,7 @@ sweeps. Each package includes the matching ESE launcher and native server.
 These instructions describe **v2.1.0**. All six Linux packages and both Windows
 installers pass their recorded local software checks. AppImage and NSIS updater
 signatures verify. Physical Windows NVIDIA inference is deferred and remains
-unqualified. The [v2.1.0 release notes](releases/v2.1.0.md)
+unqualified. The [v2.1.0 candidate release notes](releases/v2.1.0.md)
 retain the verified scope, hashes and limits.
 
 Download the package and checksums for the same version from the

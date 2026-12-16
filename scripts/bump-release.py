@@ -58,6 +58,7 @@ def bump_version(version: str) -> None:
 def run_preflight(version: str, check_notes: bool) -> None:
     cmds = [
         [sys.executable, str(ROOT / ".github/scripts/verify-release-version.py"), "--expected", version],
+        [sys.executable, str(ROOT / "scripts/check-docs.py")],
         [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_release_assets.py", "-v"],
         [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_cuda_linux_setup.py", "-v"],
     ]
