@@ -3340,7 +3340,12 @@ struct Trellis3 {
     constexpr static uint32_t ka1 = ka*ka;
     constexpr static uint32_t ka2 = ka1*ka;
     constexpr static uint32_t ka3 = ka2*ka;
-    const uint32x4_t mka = uint32x4_t{ka, ka1, ka2, ka3};
+    constexpr static uint32_t ka4 = ka3*ka;
+    constexpr static uint32_t ka5 = ka4*ka;
+    constexpr static uint32_t ka6 = ka5*ka;
+    constexpr static uint32_t ka7 = ka6*ka;
+    const uint32x4_t mka    = uint32x4_t{ka, ka1, ka2, ka3};
+    const uint32x4_t mka_hi = uint32x4_t{ka4, ka5, ka6, ka7};
     const uint8x16_t shuffle = load_shuffle();
 
     inline uint32x4x2_t next8(uint32_t val1, uint32_t val2) const {
@@ -3367,48 +3372,36 @@ struct Trellis3 {
         }
         return result;
     }
-    inline int8x16x2_t next32(uint16x4_t val16) const {
-        auto vka3 = vdupq_n_u32(ka3);
-        int8x16x2_t result = {vdupq_n_s8(-126), vdupq_n_s8(-126)};
-        auto val32 = vmovl_u16(val16);
-        uint32x4x4_t aux32 = { vmulq_laneq_u32(mka, val32, 0), vmulq_laneq_u32(mka, val32, 1), vmulq_laneq_u32(mka, val32, 2), vmulq_laneq_u32(mka, val32, 3) };
-        int8x16x2_t i8;
-        auto mask = vdupq_n_u32(0x3f3f3f3f);
-        for (int i = 0; i < 2; ++i) {
-            i8.val[0] = vandq_u32(mask, aux32.val[2*i+0]);
-            i8.val[1] = vandq_u32(mask, vmulq_u32(vka3, aux32.val[2*i+0]));
-            auto s1 = vpaddq_s8(vreinterpretq_s8_u32(i8.val[0]), vreinterpretq_s8_u32(i8.val[1]));
-            i8.val[0] = vandq_u32(mask, aux32.val[2*i+1]);
-            i8.val[1] = vandq_u32(mask, vmulq_u32(vka3, aux32.val[2*i+1]));
-            auto s2 = vpaddq_s8(vreinterpretq_s8_u32(i8.val[0]), vreinterpretq_s8_u32(i8.val[1]));
-            result.val[i] = vaddq_s8(result.val[i], vpaddq_s8(s1, s2));
-            if constexpr (is_abs) {
-                result.val[i] = vreinterpretq_s8_u8(vabsq_s8(result.val[i]));
-            }
+    inline int8x16x2_t next32_u32x4(uint32x4_t val32) const {
+        const auto mask = vdupq_n_u32(0x3f3f3f3f);
+        const auto bias = vdupq_n_s8(-126);
+        auto l0 = vandq_u32(mask, vmulq_laneq_u32(mka,    val32, 0));
+        auto h0 = vandq_u32(mask, vmulq_laneq_u32(mka_hi, val32, 0));
+        auto l1 = vandq_u32(mask, vmulq_laneq_u32(mka,    val32, 1));
+        auto h1 = vandq_u32(mask, vmulq_laneq_u32(mka_hi, val32, 1));
+        auto s1 = vpaddq_s8(vreinterpretq_s8_u32(l0), vreinterpretq_s8_u32(h0));
+        auto s2 = vpaddq_s8(vreinterpretq_s8_u32(l1), vreinterpretq_s8_u32(h1));
+        int8x16x2_t result;
+        result.val[0] = vaddq_s8(bias, vpaddq_s8(s1, s2));
+
+        auto l2 = vandq_u32(mask, vmulq_laneq_u32(mka,    val32, 2));
+        auto h2 = vandq_u32(mask, vmulq_laneq_u32(mka_hi, val32, 2));
+        auto l3 = vandq_u32(mask, vmulq_laneq_u32(mka,    val32, 3));
+        auto h3 = vandq_u32(mask, vmulq_laneq_u32(mka_hi, val32, 3));
+        auto s3 = vpaddq_s8(vreinterpretq_s8_u32(l2), vreinterpretq_s8_u32(h2));
+        auto s4 = vpaddq_s8(vreinterpretq_s8_u32(l3), vreinterpretq_s8_u32(h3));
+        result.val[1] = vaddq_s8(bias, vpaddq_s8(s3, s4));
+        if constexpr (is_abs) {
+            result.val[0] = vabsq_s8(result.val[0]);
+            result.val[1] = vabsq_s8(result.val[1]);
         }
         return result;
     }
+    inline int8x16x2_t next32(uint16x4_t val16) const {
+        return next32_u32x4(vmovl_u16(val16));
+    }
     inline int8x16x2_t next32(const uint16_t * val, uint32_t v0) const {
-        auto vka3 = vdupq_n_u32(ka3);
-        int8x16x2_t result = {vdupq_n_s8(-126), vdupq_n_s8(-126)};
-        int8x16x2_t i8;
-        for (int i = 0; i < 2; ++i) {
-            i8.val[0] = vmulq_u32(mka, vdupq_n_u32(val[2*i+0]+v0));
-            i8.val[1] = vmulq_u32(vka3, i8.val[0]);
-            i8.val[0] = vandq_u32(i8.val[0], vdupq_n_u32(0x3f3f3f3f));
-            i8.val[1] = vandq_u32(i8.val[1], vdupq_n_u32(0x3f3f3f3f));
-            auto s1 = vpaddq_s8(vreinterpretq_s8_u32(i8.val[0]), vreinterpretq_s8_u32(i8.val[1]));
-            i8.val[0] = vmulq_u32(mka, vdupq_n_u32(val[2*i+1]+v0));
-            i8.val[1] = vmulq_u32(vka3, i8.val[0]);
-            i8.val[0] = vandq_u32(i8.val[0], vdupq_n_u32(0x3f3f3f3f));
-            i8.val[1] = vandq_u32(i8.val[1], vdupq_n_u32(0x3f3f3f3f));
-            auto s2 = vpaddq_s8(vreinterpretq_s8_u32(i8.val[0]), vreinterpretq_s8_u32(i8.val[1]));
-            result.val[i] = vaddq_s8(result.val[i], vpaddq_s8(s1, s2));
-            if constexpr (is_abs) {
-                result.val[i] = vreinterpretq_s8_u8(vabsq_s8(result.val[i]));
-            }
-        }
-        return result;
+        return next32_u32x4(vaddq_u32(vmovl_u16(vld1_u16(val)), vdupq_n_u32(v0)));
     }
     inline int8x16x4_t next64(const uint32_t * val) const {
         auto vka3 = vdupq_n_u32(ka3);
@@ -3988,6 +3981,12 @@ void mul_mat_iq1_kt_q8_0_x4_T(int n, const void * vx, size_t bx, const DataInfo&
     float32x4x2_t scales;
 
     for (int ix = 0; ix < nrc_x; ++ix) {
+        if (ix + 2 < nrc_x) {
+            const char * pf = (const char *)vx + (ix + 2) * bx;
+            __builtin_prefetch(pf, 0, 1);
+            if (bx > 128) __builtin_prefetch(pf + 128, 0, 1);
+            if (bx > 256) __builtin_prefetch(pf + 256, 0, 1);
+        }
         const float * dptr = (const float *)((const char*)vx + ix*bx);
         auto d = vdupq_n_f32(dptr[0]);
         const block_iq1_kt * x = (const block_iq1_kt *)(dptr + 1);
@@ -4155,6 +4154,12 @@ void mul_mat_iq2_kt_q8_0_x4_T(int n, const void * vx, size_t bx, const DataInfo&
     float32x4x2_t scales;
 
     for (int ix = 0; ix < nrc_x; ++ix) {
+        if (ix + 2 < nrc_x) {
+            const char * pf = (const char *)vx + (ix + 2) * bx;
+            __builtin_prefetch(pf, 0, 1);
+            if (bx > 128) __builtin_prefetch(pf + 128, 0, 1);
+            if (bx > 256) __builtin_prefetch(pf + 256, 0, 1);
+        }
         const float * dptr = (const float *)((const char*)vx + ix*bx);
         auto d = vdupq_n_f32(dptr[0]*1.05f);
         const block_iq2_kt * x = (const block_iq2_kt *)(dptr + 1);

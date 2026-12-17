@@ -163,6 +163,14 @@ size_t ggml_turbo8_quantize_rows(
         int64_t n_per_row,
         const float * imatrix);
 
+void ggml_turbo2_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
+void ggml_turbo3_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
+void ggml_turbo4_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
+void ggml_turbo8_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
+void ggml_turbo1_tcq_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
+void ggml_turbo2_tcq_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
+void ggml_turbo3_tcq_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc);
+
 const char * ggml_turbo_kv_status_string(enum ggml_turbo_kv_status status);
 
 #ifdef __cplusplus

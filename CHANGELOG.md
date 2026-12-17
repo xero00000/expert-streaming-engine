@@ -6,6 +6,34 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-16
+
+### Added
+
+- **Android ARM64 Full-Stack Acceleration: `TurboKV`, Hardware CRC32C `FlashKV`, Dynamic SER & NEON Trellis**
+  (`ggml/include/ggml-turbo-kv.h`, `ggml/src/ggml-turbo-kv.cpp`, `ggml/src/ggml.c`, `ggml/src/iqk/iqk_gemm_ktquants.cpp`, `src/llama-flash-kv.cpp`, `src/llama-build-context.cpp`, `src/llama-model-loader.{h,cpp}`, `src/llama.cpp`, `src/llama-expert-cache.cpp`):
+  - Adds NEON-vectorized CPU/ARM64 `TurboKV` (`ggml_turbo*_vec_dot_f32` for all 7 formats + zero-copy `F32` `Q_ptr` in generic FlashAttention; `35.75 MiB` KV for `8K` context on `Qwen4-35B-A3B`).
+  - Adds ARM64 hardware CRC32C (`__ARM_FEATURE_CRC32`) for `FlashKV` UFS 4.0 `io_uring` prefix caching (`1.03 ms` background write-behind, **`4.94×` faster TTFT** `6,197 ms -> 1,255 ms` restoring 176 prefix tokens on S25 Ultra).
+  - Adds parallel `mka`/`mka_hi` ARM64 NEON `Trellis3` + vectorized `IQ2_KT` loads + 2-row prefetching, router-triggered MoE `POSIX_MADV_WILLNEED` overlap, `AnonDense` heap residency, 8-expert zero-contention work-stealing, and re-enabled opt-in Dynamic SER (`-ser 4,0.15`, lifting UFS-streamed `Qwen4-35B-A3B` **`+37%–56%`** to **`12.91 tok/s`**).
+- **ESE Studio Android: Saved Per-Model Profiles, 1-Tap Hermes Mobile Quick-Connect & Thermal-Smart Root Boost 2.1**
+  (`studio/src-tauri/src/{hotspot.rs,lib.rs}`, `studio/src/components/HotspotPane.tsx`, `studio/src/{types.ts,App.css}`, `AndroidManifest.xml`):
+  - Adds persistent per-model AI Hotspot profiles (`hotspot_profiles.json`) with 1-tap `★` chips, automatic restore on model swap, auto-update on start, and smart architecture defaults (`Qwen4` vs `Gemma-4`).
+  - Adds 1-tap Hermes Mobile (`ai.nousresearch.hermes.mobile`) detection, OpenAI config snippet copy, direct app launch, `--jinja` template support, and Android `-b 256 -ub 128` mobile batch limits.
+  - Upgrades Root Boost to Thermal-Smart `walt` + unlocked `scaling_max_freq` (`+69%` sustained over pinned `performance`), direct F2FS `/dev/fuse` bypass (`+47%` faster cold Turn 1), and clean `su kill -TERM` stop.
+- **Official `Gemma-4-26B-A4B-It` Mobile GGUF (`7.49 GiB`, `12/12` Executable Pass)**
+  ([`xero0000/Gemma-4-26B-A4B-It-ESE-Mobile-GGUF`](https://huggingface.co/xero0000/Gemma-4-26B-A4B-It-ESE-Mobile-GGUF)):
+  - Pairs `IQ1_KT`/`IQ2_KT` (`ESE_KT_JCD=5`) on `ffn_gate_up_exps` with width-704-native `IQ3_KS_R16` on `ffn_down_exps`, achieving **12/12 (100%)** on executable Python/DP/graph/math/JSON benchmarks (`157.5 tok/s` CUDA) and **`49.46 tok/s` PP / `14.46 tok/s` burst / `11.83 tok/s` sustained** on Galaxy S25 Ultra.
+- **Persistent `main`-Branch GitHub Actions Linux CUDA Caching** (`.github/workflows/cuda-cache.yml`, `.github/workflows/release.yml`):
+  - Warms Linux CUDA 12.8 SDK and `ccache` directly on `refs/heads/main` and skips caching the redundant ~1 GiB CUDA build directory so tag releases reuse warm caches without hitting GitHub's 10 GiB eviction cap.
+
+### Fixed
+
+- **Gemma-4 Compute Buffer Diet & `IQ3_KS_R16` Expert Streaming / CUDA Parity**
+  (`src/graphs/build_gemma4.cpp`, `src/llama-expert-cache.{h,cpp}`, `src/llama-model-loader.cpp`, `ggml/src/ggml-cuda.cu`, `tests/test-expert-cache.cpp`):
+  - Switches Gemma-4 final logit softcapping to `ggml_softcap_inplace` (reclaiming **`900 MiB`** combined with `-ub 128` on Android: `1,029.50 -> 130.75 MiB`).
+  - Propagates exact `row_bytes` (`ggml_row_size`) in expert descriptors so fractional-byte-per-row `IQ3_KS_R16` streams cleanly under `--defer-experts` (verified bit-exact in `test-expert-cache`).
+  - Fixes 4 `ggml_cuda_should_use_mmq` → `ggml_cuda_can_use_mmq_id` call sites in `ggml/src/ggml-cuda.cu` preventing `mmq_id.cu:365` aborts on `IQ3_KS_R16` MoE models.
+
 ## [2.4.0] - 2026-12-16
 
 ### Added

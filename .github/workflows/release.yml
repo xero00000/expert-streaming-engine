@@ -164,6 +164,7 @@ jobs:
 
       - name: Restore Linux native build cache
         id: linux-native-cache
+        if: matrix.variant != 'cuda'
         uses: actions/cache/restore@v4
         with:
           path: build-release-runtime
@@ -212,7 +213,7 @@ jobs:
           ccache -s || true
 
       - name: Save Linux native build cache
-        if: steps.linux-native-cache.outputs.cache-hit != 'true'
+        if: matrix.variant != 'cuda' && steps.linux-native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: build-release-runtime

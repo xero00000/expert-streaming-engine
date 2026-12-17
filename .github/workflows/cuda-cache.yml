@@ -1,0 +1,88 @@
+name: Warm Linux CUDA cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "ggml/**"
+      - "include/**"
+      - "src/**"
+      - "common/**"
+      - "examples/CMakeLists.txt"
+      - "examples/server/**"
+      - "vendor/**"
+      - ".github/scripts/setup-cuda-linux.py"
+      - ".github/scripts/cuda-linux-12.8.lock.json"
+      - ".github/workflows/cuda-cache.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ese-linux-cuda-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm-linux-cuda-ccache:
+    name: Warm Linux CUDA 12.8 SDK and ccache on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CC: gcc-12
+      CXX: g++-12
+      CUDAHOSTCXX: g++-12
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_DIR: ${{ runner.temp }}/ese-ccache-cuda
+      ESE_RUNTIME_BUILD_DIR: ${{ github.workspace }}/build-release-runtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-12 g++-12 ninja-build ccache
+
+      - name: Reclaim runner disk space for CUDA build
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium /usr/share/swift || true
+
+      - name: Cache pinned Linux CUDA and NCCL toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ese-cuda-12.8
+          key: ese-linux-cuda-sdk-v1-${{ hashFiles('.github/scripts/cuda-linux-12.8.lock.json', '.github/scripts/setup-cuda-linux.py') }}
+
+      - name: Install pinned Linux CUDA and NCCL build components
+        run: python3 .github/scripts/setup-cuda-linux.py --root "$RUNNER_TEMP/ese-cuda-12.8"
+
+      - name: Restore and save Linux CUDA ccache on main
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ese-ccache-cuda
+          key: ese-linux-ccache-cuda-cuda12.8-v1-${{ github.sha }}
+          restore-keys: |
+            ese-linux-ccache-cuda-cuda12.8-v1-
+
+      - name: Build llama-server (CUDA) to populate ccache on main
+        run: |
+          cmake -S . -B "$ESE_RUNTIME_BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_ARCHITECTURES="75-real;86-real;86-virtual" \
+            -DCMAKE_CUDA_FLAGS="--threads=2" \
+            -DGGML_CUDA=ON \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
+          cmake --build "$ESE_RUNTIME_BUILD_DIR" --target llama-server --parallel 4
+          ccache -s || true

@@ -550,7 +550,7 @@ static ggml_cgraph * build_gemma4_graph_parallel(llm_build_context & llm, llama_
     cur = llm_build_context::build_output(lctx, ctx0, cur, model.output, model.output_norm, cb);
     if (hparams.f_final_logit_softcapping > 0) {
         cb(cur, "almost_result", -1);
-        cur = ggml_softcap(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping, hparams.f_final_logit_softcapping);
+        cur = ggml_softcap_inplace(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping, hparams.f_final_logit_softcapping);
     }
     cb(cur, "result_output", -1);
 
@@ -1313,7 +1313,7 @@ ggml_cgraph * llm_build_context::build_gemma4() {
 
     if (hparams.f_final_logit_softcapping > 0) {
         cb(cur, "result_pre_softcap", -1);
-        cur = ggml_softcap(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping, hparams.f_final_logit_softcapping);
+        cur = ggml_softcap_inplace(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping, hparams.f_final_logit_softcapping);
     }
 
     cb(cur, "result_output", -1);

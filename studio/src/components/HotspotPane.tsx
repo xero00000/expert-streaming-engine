@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Check, Copy, Cpu, KeyRound, Moon, Play, Radio, RefreshCw, Shield, Square, Terminal, Wifi, Zap } from "lucide-react";
-import type { HotspotStartRequest, HotspotStatus, ModelProfile } from "../types";
+import { Bookmark, Check, Copy, Cpu, ExternalLink, KeyRound, Moon, Play, Radio, RefreshCw, Shield, Sparkles, Square, Terminal, Trash2, Wifi, Zap } from "lucide-react";
+import type { HotspotModelProfile, HotspotStartRequest, HotspotStatus, ModelProfile } from "../types";
 
 interface HotspotPaneProps {
   native: boolean;
@@ -21,14 +21,15 @@ const DEFAULT_STATUS: HotspotStatus = {
   baseUrl: "http://127.0.0.1:8080/v1",
   webuiUrl: "http://127.0.0.1:8080",
   apiKeySet: false,
-  backend: "cpu",
-  memoryMode: "ram_cache",
+  backend: "tri",
+  memoryMode: "mmap",
   ramCacheMib: 2560,
   contextSize: 4096,
-  threads: 6,
+  threads: 8,
   uptimeSeconds: 0,
   rootAvailable: false,
   rootBoostActive: false,
+  hermesMobileInstalled: false,
   logs: [],
 };
 
@@ -38,14 +39,21 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
   const [modelPath, setModelPath] = useState<string>(selectedModel?.path ?? launchableModels[0]?.path ?? "");
   const [port, setPort] = useState<number>(8080);
   const [apiKey, setApiKey] = useState<string>("");
-  const [backend, setBackend] = useState<"cpu" | "gpu" | "npu" | "tri">("cpu");
-  const [memoryMode, setMemoryMode] = useState<"ram_cache" | "mmap">("ram_cache");
+  const [backend, setBackend] = useState<"cpu" | "gpu" | "npu" | "tri">(platform === "android" ? "tri" : "cpu");
+  const [memoryMode, setMemoryMode] = useState<"ram_cache" | "mmap">(platform === "android" ? "mmap" : "ram_cache");
   const [ramCacheMib, setRamCacheMib] = useState<number>(platform === "android" ? 2560 : 4096);
-  const [contextSize, setContextSize] = useState<number>(4096);
-  const [threads, setThreads] = useState<number>(platform === "android" ? 6 : 8);
-  const [turboTopK, setTurboTopK] = useState<boolean>(false);
+  const [contextSize, setContextSize] = useState<number>(platform === "android" ? 8192 : 4096);
+  const [threads, setThreads] = useState<number>(8);
+  const [kvCacheType, setKvCacheType] = useState<"turbo3_tcq" | "q4_0" | "q8_0">("turbo3_tcq");
+  const [flashKvPrefix, setFlashKvPrefix] = useState<boolean>(true);
+  const [turboTopK, setTurboTopK] = useState<boolean>(platform === "android");
+  const [smartExpertReduction, setSmartExpertReduction] = useState<boolean>(platform === "android");
   const [rootBoost, setRootBoost] = useState<boolean>(platform === "android");
-  const [specMode, setSpecMode] = useState<"off" | "mtp" | "sam">("off");
+  const [trimBackgroundApps, setTrimBackgroundApps] = useState<boolean>(false);
+  const [specMode, setSpecMode] = useState<"off" | "mtp" | "sam">(platform === "android" ? "mtp" : "off");
+  const [savedProfiles, setSavedProfiles] = useState<HotspotModelProfile[]>([]);
+  const [profileNotice, setProfileNotice] = useState<string>();
+  const [hermesNotice, setHermesNotice] = useState<string>();
   const [busy, setBusy] = useState<boolean>(false);
   const [pocketDim, setPocketDim] = useState<boolean>(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
@@ -83,9 +91,119 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
     };
   }, [pocketDim]);
 
+  const applySavedProfile = (p: HotspotModelProfile) => {
+    setBackend(p.backend);
+    setMemoryMode(p.memoryMode);
+    setRamCacheMib(p.ramCacheMib);
+    setContextSize(p.contextSize);
+    setThreads(p.threads);
+    setKvCacheType(p.kvCacheType);
+    setFlashKvPrefix(p.flashKvPrefix);
+    setTurboTopK(p.topK === 6);
+    setSmartExpertReduction(p.smartExpertReduction);
+    setSpecMode(p.specMode);
+    setRootBoost(p.rootBoost);
+    setTrimBackgroundApps(p.trimBackgroundApps);
+    setPort(p.port);
+  };
+
+  const handleModelChange = (nextPath: string, profilesList: HotspotModelProfile[] = savedProfiles) => {
+    setModelPath(nextPath);
+    const existing = profilesList.find((p) => p.modelPath === nextPath);
+    if (existing) {
+      applySavedProfile(existing);
+      setProfileNotice(`Loaded saved profile for ${existing.label}`);
+      window.setTimeout(() => setProfileNotice(undefined), 2400);
+      return;
+    }
+    // Smart architecture defaults for first-time unsaved models.
+    const lower = nextPath.toLowerCase();
+    if (lower.includes("qwen4")) {
+      setBackend(platform === "android" ? "tri" : "cpu");
+      setKvCacheType("turbo3_tcq");
+      setSpecMode("mtp");
+      setSmartExpertReduction(platform === "android");
+      setFlashKvPrefix(true);
+    } else if (lower.includes("gemma")) {
+      // Gemma-4 uses tied token_embd + 256/512 head dims where fused iqk q4_0 KV
+      // beats TurboKV by >2x on ARM64 and FlashKV caches full 16-token prefixes.
+      setBackend("cpu");
+      setKvCacheType("q4_0");
+      setSpecMode("off");
+      setSmartExpertReduction(platform === "android");
+      setFlashKvPrefix(true);
+    } else if (lower.includes("minicpm") || lower.includes("phi") || lower.includes("gpt2")) {
+      setSpecMode("off");
+    }
+  };
+
+  const buildCurrentProfile = (): HotspotModelProfile => {
+    const matched = launchableModels.find((m) => m.path === modelPath);
+    const fallbackName = modelPath.split(/[\\/]/).pop()?.replace(/\.gguf$/i, "") || "Saved Model";
+    return {
+      modelPath,
+      label: matched?.name || fallbackName,
+      backend,
+      memoryMode,
+      ramCacheMib: Math.max(0, ramCacheMib),
+      contextSize: Math.max(512, contextSize || 8192),
+      threads: Math.max(1, threads || 8),
+      kvCacheType,
+      flashKvPrefix,
+      topK: turboTopK ? 6 : undefined,
+      smartExpertReduction,
+      specMode,
+      rootBoost,
+      trimBackgroundApps,
+      port: Math.max(1024, Math.min(65535, port || 8080)),
+    };
+  };
+
+  const saveCurrentProfile = async () => {
+    if (!native || !modelPath) return;
+    try {
+      const next = await invoke<HotspotModelProfile[]>("save_hotspot_profile", {
+        profile: buildCurrentProfile(),
+      });
+      setSavedProfiles(next);
+      setProfileNotice("Profile saved — auto-loads whenever you select this model.");
+      window.setTimeout(() => setProfileNotice(undefined), 2600);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const deleteCurrentProfile = async (pathToDelete: string) => {
+    if (!native || !pathToDelete) return;
+    try {
+      const next = await invoke<HotspotModelProfile[]>("delete_hotspot_profile", {
+        modelPath: pathToDelete,
+      });
+      setSavedProfiles(next);
+      setProfileNotice("Saved profile removed.");
+      window.setTimeout(() => setProfileNotice(undefined), 2200);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  useEffect(() => {
+    if (!native) return;
+    void invoke<HotspotModelProfile[]>("list_hotspot_profiles")
+      .then((list) => {
+        setSavedProfiles(list);
+        const target = modelPath || selectedModel?.path || launchableModels[0]?.path || "";
+        const match = list.find((p) => p.modelPath === target);
+        if (match) {
+          applySavedProfile(match);
+        }
+      })
+      .catch(() => {});
+  }, [native]);
+
   useEffect(() => {
     if (!modelPath && (selectedModel?.path || launchableModels[0]?.path)) {
-      setModelPath(selectedModel?.path ?? launchableModels[0]?.path ?? "");
+      handleModelChange(selectedModel?.path ?? launchableModels[0]?.path ?? "");
     }
   }, [selectedModel?.path, launchableModels, modelPath]);
 
@@ -131,16 +249,28 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
       backend,
       memoryMode,
       ramCacheMib: Math.max(0, ramCacheMib),
-      contextSize: Math.max(512, contextSize || 4096),
-      threads: Math.max(1, threads || 6),
+      contextSize: Math.max(512, contextSize || 8192),
+      threads: Math.max(1, threads || 8),
       topK: turboTopK ? 6 : undefined,
+      kvCacheType,
+      flashKvPrefix,
+      smartExpertReduction,
       specMode,
       rootBoost: platform === "android" && Boolean(status.rootAvailable) && rootBoost,
+      trimBackgroundApps: platform === "android" && Boolean(status.rootAvailable) && rootBoost && trimBackgroundApps,
     };
     try {
       const next = await invoke<HotspotStatus>("start_hotspot", { request });
       setStatus(next);
       onStatusChange?.(next);
+      // Auto-persist updates if this model already has a saved profile.
+      if (savedProfiles.some((p) => p.modelPath === modelPath)) {
+        void invoke<HotspotModelProfile[]>("save_hotspot_profile", {
+          profile: buildCurrentProfile(),
+        })
+          .then(setSavedProfiles)
+          .catch(() => {});
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -170,6 +300,22 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
       window.setTimeout(() => setCopiedKey((curr) => (curr === key ? undefined : curr)), 1600);
     } catch {
       // Clipboard may be restricted in some webviews.
+    }
+  };
+
+  const localLoopbackUrl = `http://127.0.0.1:${status.port}/v1`;
+  const activeModelId = status.modelName ?? "ese-local";
+  const hermesConfigSnippet = `# Hermes Mobile / Agent — Custom OpenAI Provider\nprovider: custom\nbase_url: ${platform === "android" ? localLoopbackUrl : status.baseUrl}\nmodel: ${activeModelId}\napi_key: ${status.apiKeySet ? "YOUR_API_KEY" : "ese-local"}`;
+
+  const openHermesMobile = async () => {
+    if (!native) return;
+    setHermesNotice(undefined);
+    await copyText("hermes-url", localLoopbackUrl);
+    try {
+      const msg = await invoke<string>("launch_hermes_mobile");
+      setHermesNotice(`${msg} — ${localLoopbackUrl} copied to clipboard!`);
+    } catch (err) {
+      setHermesNotice(`${String(err)} (${localLoopbackUrl} copied!)`);
     }
   };
 
@@ -278,21 +424,64 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
 
           <label className="field">
             <span>Model GGUF</span>
-            <select value={modelPath} onChange={(e) => setModelPath(e.target.value)} disabled={status.active}>
+            <select value={modelPath} onChange={(e) => handleModelChange(e.target.value)} disabled={status.active}>
               {launchableModels.length === 0 && <option value="">No models found — add a folder in Settings</option>}
               {launchableModels.map((m) => (
                 <option key={m.id} value={m.path}>
+                  {savedProfiles.some((p) => p.modelPath === m.path) ? "★ " : ""}
                   {m.name} {m.quantization ? `(${m.quantization})` : ""}
                 </option>
               ))}
             </select>
           </label>
 
+          <div className="hotspot-profiles-bar">
+            <div className="hotspot-profiles-actions">
+              <button
+                type="button"
+                className="profile-save-btn"
+                onClick={() => void saveCurrentProfile()}
+                disabled={!native || !modelPath}
+              >
+                <Bookmark size={12} />{" "}
+                {savedProfiles.some((p) => p.modelPath === modelPath) ? "Update Saved Profile" : "Save Model Profile"}
+              </button>
+              {savedProfiles.some((p) => p.modelPath === modelPath) && (
+                <button
+                  type="button"
+                  className="profile-del-btn"
+                  onClick={() => void deleteCurrentProfile(modelPath)}
+                  disabled={status.active}
+                  aria-label="Delete saved profile for selected model"
+                >
+                  <Trash2 size={12} />
+                </button>
+              )}
+            </div>
+            {savedProfiles.length > 0 && (
+              <div className="hotspot-profile-chips">
+                {savedProfiles.map((p) => (
+                  <button
+                    key={p.modelPath}
+                    type="button"
+                    className={`profile-chip ${p.modelPath === modelPath ? "active" : ""}`}
+                    onClick={() => handleModelChange(p.modelPath)}
+                    disabled={status.active}
+                  >
+                    ★ {p.label} · {p.kvCacheType === "turbo3_tcq" ? "TurboKV" : p.kvCacheType.toUpperCase()}
+                    {p.smartExpertReduction ? " · SER" : ""}
+                  </button>
+                ))}
+              </div>
+            )}
+            {profileNotice && <div className="hotspot-profile-notice">{profileNotice}</div>}
+          </div>
+
           <div className="hotspot-backend-pills" role="radiogroup" aria-label="Silicon backend">
             {([
-              ["tri", "Tri-Silicon (All)", "CPU + GPU + NPU together"],
-              ["cpu", "Oryon / CPU", "i8mm SMMLA + big-core"],
-              ["gpu", "Adreno / GPU", "Hybrid Vulkan + CPU"],
+              ["tri", "Tri-Silicon (All)", "CPU MoE + Adreno LM + NPU PP"],
+              ["cpu", "Oryon / CPU", "i8mm SMMLA + 8-core work-steal"],
+              ["gpu", "Adreno / GPU", "Zero-split Vulkan LM + CPU"],
               ["npu", "Hexagon NPU", "QNN HTP v79 + CPU"],
             ] as const).map(([id, title, sub]) => (
               <button
@@ -312,8 +501,8 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
             <label className="field">
               <span>Memory Offload Policy</span>
               <select value={memoryMode} onChange={(e) => setMemoryMode(e.target.value as "ram_cache" | "mmap")} disabled={status.active}>
-                <option value="ram_cache">Bounded Expert RAM Cache (8T UFS 4.0 + LFU)</option>
-                <option value="mmap">Zero-Copy MADV_RANDOM mmap (sub-9 GiB quants)</option>
+                <option value="mmap">Fast Anon-Dense + Batch MADV_WILLNEED (Recommended)</option>
+                <option value="ram_cache">Hard-Capped Expert RAM Cache (8T UFS 4.0 + LFU)</option>
               </select>
             </label>
             <label className="field">
@@ -352,6 +541,18 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
                 onChange={(e) => setContextSize(Math.max(512, Number(e.target.value) || 4096))}
               />
             </label>
+            <label className="field">
+              <span>KV Cache Compression</span>
+              <select
+                value={kvCacheType}
+                onChange={(e) => setKvCacheType(e.target.value as "turbo3_tcq" | "q4_0" | "q8_0")}
+                disabled={status.active}
+              >
+                <option value="turbo3_tcq">TurboKV 3-bit TCQ (36 MiB @ 8K, Recommended)</option>
+                <option value="q4_0">Q4_0 (Fast IQK NEON)</option>
+                <option value="q8_0">Q8_0 (Near-Lossless)</option>
+              </select>
+            </label>
           </div>
 
           <div className="advanced-fields">
@@ -363,7 +564,7 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
                 max={32}
                 value={threads}
                 disabled={status.active}
-                onChange={(e) => setThreads(Math.max(1, Number(e.target.value) || 6))}
+                onChange={(e) => setThreads(Math.max(1, Number(e.target.value) || 8))}
               />
             </label>
             <label className="field">
@@ -390,6 +591,19 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
           <label className="hotspot-toggle-row">
             <input
               type="checkbox"
+              checked={flashKvPrefix}
+              disabled={status.active}
+              onChange={(e) => setFlashKvPrefix(e.target.checked)}
+            />
+            <span>
+              <strong><Sparkles size={13} /> FlashKV UFS 4.0 Prefix Cache (io_uring + HW CRC32C)</strong>
+              <small>Persists KV prefix pages to storage across turns &amp; restarts (0.06 ms save).</small>
+            </span>
+          </label>
+
+          <label className="hotspot-toggle-row">
+            <input
+              type="checkbox"
               checked={turboTopK}
               disabled={status.active}
               onChange={(e) => setTurboTopK(e.target.checked)}
@@ -400,23 +614,53 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
             </span>
           </label>
 
+          <label className="hotspot-toggle-row">
+            <input
+              type="checkbox"
+              checked={smartExpertReduction}
+              disabled={status.active}
+              onChange={(e) => setSmartExpertReduction(e.target.checked)}
+            />
+            <span>
+              <strong><Zap size={13} /> Dynamic Smart Expert Reduction (-ser 4,0.15)</strong>
+              <small>Prunes low-confidence trailing experts on easy tokens (+37–56% decode speedup).</small>
+            </span>
+          </label>
+
           {platform === "android" && (
-            <label className="hotspot-toggle-row">
-              <input
-                type="checkbox"
-                checked={rootBoost && Boolean(status.rootAvailable)}
-                disabled={status.active || !status.rootAvailable}
-                onChange={(e) => setRootBoost(e.target.checked)}
-              />
-              <span>
-                <strong><Shield size={13} /> Root Performance Boost {status.rootAvailable ? "(KernelSU / su detected)" : "(Rootless mode)"}</strong>
-                <small>
-                  {status.rootAvailable
-                    ? "Shields llama-server from lmkd OOM kills, enables RT UFS I/O, and locks Oryon performance governor while serving (auto-restored on stop)."
-                    : "Optional: grant su/KernelSU access for OOM shielding & governor lock. Works fully rootless otherwise."}
-                </small>
-              </span>
-            </label>
+            <>
+              <label className="hotspot-toggle-row">
+                <input
+                  type="checkbox"
+                  checked={rootBoost && Boolean(status.rootAvailable)}
+                  disabled={status.active || !status.rootAvailable}
+                  onChange={(e) => setRootBoost(e.target.checked)}
+                />
+                <span>
+                  <strong><Shield size={13} /> Root Performance Boost {status.rootAvailable ? "(KernelSU / su detected)" : "(Rootless mode)"}</strong>
+                  <small>
+                    {status.rootAvailable
+                      ? "Bypasses Android /dev/fuse -> direct kernel F2FS, shields from lmkd OOM kills, enables RT UFS I/O, unlocks 4.47 / 3.53 GHz thermal-smart WALT ceilings, and auto-restores on stop."
+                      : "Optional: grant su/KernelSU access for Direct F2FS & OOM shielding. Works fully rootless otherwise."}
+                  </small>
+                </span>
+              </label>
+
+              {status.rootAvailable && rootBoost && (
+                <label className="hotspot-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={trimBackgroundApps}
+                    disabled={status.active}
+                    onChange={(e) => setTrimBackgroundApps(e.target.checked)}
+                  />
+                  <span>
+                    <strong><Zap size={13} /> Free Background RAM (Trim Cached Apps)</strong>
+                    <small>Runs Android&apos;s safe <code>am kill-all</code> before model load to reclaim 2–3 GiB for hot MoE experts on 12 GB devices.</small>
+                  </span>
+                </label>
+              )}
+            </>
           )}
         </section>
 
@@ -429,6 +673,30 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
             <button type="button" className="icon-button" onClick={() => void pollStatus()} aria-label="Refresh hotspot status">
               <RefreshCw size={14} />
             </button>
+          </div>
+
+          <div className="hotspot-curl-box hotspot-hermes-box">
+            <div className="hotspot-curl-head">
+              <span>
+                <Sparkles size={12} /> Hermes Mobile Quick-Connect{" "}
+                {status.hermesMobileInstalled && <strong className="hermes-installed-pill">Installed ✓</strong>}
+              </span>
+              <div className="hotspot-hermes-actions">
+                <button type="button" onClick={() => void copyText("hermes-cfg", hermesConfigSnippet)}>
+                  {copiedKey === "hermes-cfg" ? <><Check size={12} /> Config</> : <><Copy size={12} /> Config</>}
+                </button>
+                {platform === "android" && (
+                  <button type="button" className="hermes-open-btn" onClick={() => void openHermesMobile()}>
+                    <ExternalLink size={12} /> Open Hermes
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="hotspot-hermes-guide">
+              On-device zero-latency URL: <code>{localLoopbackUrl}</code> (or LAN <code>{status.baseUrl}</code>).
+              In <strong>Hermes Mobile → Settings → Custom OpenAI Provider</strong>, paste the URL, set model <code>{activeModelId}</code>, and API key <code>{status.apiKeySet ? "YOUR_API_KEY" : "ese-local"}</code>.
+            </p>
+            {hermesNotice && <div className="hotspot-hermes-notice">{hermesNotice}</div>}
           </div>
 
           <div className="hotspot-curl-box">

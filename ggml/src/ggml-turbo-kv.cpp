@@ -23,6 +23,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <limits>
 
 namespace {
@@ -993,6 +996,92 @@ size_t ggml_turbo8_quantize_rows(
         const float * imatrix) {
     return adapter_quantize_rows(
         GGML_TURBO_KV_FORMAT_TURBO8, src, dst, nrows, n_per_row, imatrix);
+}
+
+namespace {
+
+inline float turbo_dot_f32_block(const float * a, const float * b, size_t count) {
+#if defined(__ARM_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    float32x4_t acc2 = vdupq_n_f32(0.0f);
+    float32x4_t acc3 = vdupq_n_f32(0.0f);
+    size_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i +  0), vld1q_f32(b + i +  0));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i +  4), vld1q_f32(b + i +  4));
+        acc2 = vfmaq_f32(acc2, vld1q_f32(a + i +  8), vld1q_f32(b + i +  8));
+        acc3 = vfmaq_f32(acc3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+    }
+    acc0 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    float sum = vaddvq_f32(acc0);
+    for (; i < count; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (size_t i = 0; i < count; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#endif
+}
+
+void adapter_vec_dot_f32(
+        ggml_turbo_kv_format format,
+        int n,
+        float * s,
+        size_t bs,
+        const void * vx,
+        size_t bx,
+        const void * vy,
+        size_t by,
+        int nrc) {
+    if (n <= 0 || nrc <= 0 || !s || !vx || !vy) {
+        return;
+    }
+    const size_t blk_bytes = ggml_turbo_kv_block_bytes(format);
+    const size_t n_blocks = static_cast<size_t>(n) / kBlock;
+    const size_t row_x_stride = (bx > 0) ? bx : n_blocks * blk_bytes;
+    const size_t row_y_stride = (by > 0) ? by : static_cast<size_t>(n) * sizeof(float);
+    const size_t out_stride   = (bs > 0) ? bs : sizeof(float);
+    alignas(32) float tmp[kBlock];
+    for (int r = 0; r < nrc; ++r) {
+        const uint8_t * x_row = static_cast<const uint8_t *>(vx) + static_cast<size_t>(r) * row_x_stride;
+        const float   * y_row = reinterpret_cast<const float *>(
+                static_cast<const uint8_t *>(vy) + static_cast<size_t>(r) * row_y_stride);
+        float sum = 0.0f;
+        for (size_t b = 0; b < n_blocks; ++b) {
+            adapter_to_float(format, x_row + b * blk_bytes, tmp, static_cast<int64_t>(kBlock));
+            sum += turbo_dot_f32_block(tmp, y_row + b * kBlock, kBlock);
+        }
+        *reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(s) + static_cast<size_t>(r) * out_stride) = sum;
+    }
+}
+
+} // namespace
+
+void ggml_turbo2_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    adapter_vec_dot_f32(GGML_TURBO_KV_FORMAT_TURBO2, n, s, bs, vx, bx, vy, by, nrc);
+}
+void ggml_turbo3_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    adapter_vec_dot_f32(GGML_TURBO_KV_FORMAT_TURBO3, n, s, bs, vx, bx, vy, by, nrc);
+}
+void ggml_turbo4_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    adapter_vec_dot_f32(GGML_TURBO_KV_FORMAT_TURBO4, n, s, bs, vx, bx, vy, by, nrc);
+}
+void ggml_turbo8_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    adapter_vec_dot_f32(GGML_TURBO_KV_FORMAT_TURBO8, n, s, bs, vx, bx, vy, by, nrc);
+}
+void ggml_turbo1_tcq_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    adapter_vec_dot_f32(GGML_TURBO_KV_FORMAT_TURBO1_TCQ, n, s, bs, vx, bx, vy, by, nrc);
+}
+void ggml_turbo2_tcq_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    adapter_vec_dot_f32(GGML_TURBO_KV_FORMAT_TURBO2_TCQ, n, s, bs, vx, bx, vy, by, nrc);
+}
+void ggml_turbo3_tcq_vec_dot_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    adapter_vec_dot_f32(GGML_TURBO_KV_FORMAT_TURBO3_TCQ, n, s, bs, vx, bx, vy, by, nrc);
 }
 
 const char * ggml_turbo_kv_status_string(enum ggml_turbo_kv_status status) {

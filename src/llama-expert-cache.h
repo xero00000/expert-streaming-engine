@@ -79,6 +79,10 @@ struct descriptor_spec {
     uint32_t block_elements = 1;
     uint32_t block_bytes = 1;
     uint32_t row_meta_bytes = 0;
+    // Exact quantized row byte width from ggml_row_size(type, ne0) when known.
+    // Needed for interleaved types whose average bytes/block is fractional
+    // (e.g. IQ3_KS_R16: 204 bytes / 16 rows = 12.75 B/block while type_size = 13).
+    uint64_t row_bytes = 0;
     uint32_t source_alignment = 1;
     std::array<uint64_t, 4> dimensions = {{ 0, 0, 0, 0 }};
     std::array<uint64_t, 4> strides = {{ 0, 0, 0, 0 }};

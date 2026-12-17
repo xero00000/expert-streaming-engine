@@ -975,7 +975,8 @@ void test_cpu_lease_chunks_with_bounded_cache() {
     // Production gate/up and down dimensions/types, plus a small float case
     // whose row count leaves some of eight threads without an initial chunk.
     for (const shape s : {shape{GGML_TYPE_F32, 256, 96}, shape{GGML_TYPE_IQ3_S, 2560, 640},
-                         shape{GGML_TYPE_IQ4_NL, 640, 2560}, shape{GGML_TYPE_Q2_0, 640, 2560}}) {
+                         shape{GGML_TYPE_IQ4_NL, 640, 2560}, shape{GGML_TYPE_Q2_0, 640, 2560},
+                         shape{GGML_TYPE_IQ3_KS_R16, 704, 64}}) {
         std::cout << "Checking leased CPU " << ggml_type_name(s.type) << std::endl;
         ggml_init_params params = {1024*1024, nullptr, true};
         auto * ctx = ggml_init(params);
@@ -1015,6 +1016,7 @@ void test_cpu_lease_chunks_with_bounded_cache() {
             spec.key = {0, uint32_t(e), component::down}; spec.ggml_type = uint32_t(s.type);
             spec.rank = 2; spec.quant_axis = 0;
             spec.block_elements = uint32_t(ggml_blck_size(s.type)); spec.block_bytes = uint32_t(ggml_type_size(s.type));
+            spec.row_bytes = ggml_row_size(s.type, s.k);
             spec.dimensions = {{uint64_t(s.k), uint64_t(s.m), 0, 0}};
             spec.strides = {{ggml_type_size(s.type), w->nb[1], 0, 0}};
             spec.model_identity = {56, 78}; spec.extents = {{1, storage->identity(), uint64_t(e)*w->nb[2], w->nb[2]}};

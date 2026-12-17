@@ -397,10 +397,7 @@ fn default_model_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "android")]
     {
-        for dir in [
-            "/storage/emulated/0/Download",
-            "/storage/emulated/0/Models",
-        ] {
+        for dir in ["/storage/emulated/0/Download", "/storage/emulated/0/Models"] {
             let path = PathBuf::from(dir);
             if path.is_dir() && !roots.contains(&path) {
                 roots.push(path);
@@ -1291,7 +1288,9 @@ fn spawn_terminal(
             let s = lib_dir.to_string_lossy().into_owned();
             command.env(
                 "LD_LIBRARY_PATH",
-                format!("{s}:/data/local/tmp/ese:/data/local/tmp/ese/qnn:/system/lib64:/vendor/lib64"),
+                format!(
+                    "{s}:/data/local/tmp/ese:/data/local/tmp/ese/qnn:/system/lib64:/vendor/lib64"
+                ),
             );
             command.env(
                 "ADSP_LIBRARY_PATH",
@@ -1844,6 +1843,32 @@ fn stop_hotspot(state: State<'_, StudioState>) -> Result<HotspotStatus, String> 
     Ok(status)
 }
 
+#[tauri::command]
+fn launch_hermes_mobile() -> Result<String, String> {
+    hotspot::launch_hermes_mobile_app()
+}
+
+#[tauri::command]
+fn list_hotspot_profiles(app: AppHandle) -> Result<Vec<hotspot::HotspotModelProfile>, String> {
+    hotspot::list_hotspot_profiles_for_app(&app)
+}
+
+#[tauri::command]
+fn save_hotspot_profile(
+    app: AppHandle,
+    profile: hotspot::HotspotModelProfile,
+) -> Result<Vec<hotspot::HotspotModelProfile>, String> {
+    hotspot::save_hotspot_profile_for_app(&app, profile)
+}
+
+#[tauri::command]
+fn delete_hotspot_profile(
+    app: AppHandle,
+    model_path: String,
+) -> Result<Vec<hotspot::HotspotModelProfile>, String> {
+    hotspot::delete_hotspot_profile_for_app(&app, &model_path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -1886,7 +1911,11 @@ pub fn run() {
             promote_sweep,
             get_hotspot_status,
             start_hotspot,
-            stop_hotspot
+            stop_hotspot,
+            launch_hermes_mobile,
+            list_hotspot_profiles,
+            save_hotspot_profile,
+            delete_hotspot_profile
         ])
         .run(tauri::generate_context!())
         .expect("error while running ESE Studio");

@@ -249,10 +249,25 @@ nav button > svg { width: 16px; min-width: 16px; flex: 0 0 16px; }
 .hotspot-toggle-row strong { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #f1f5f9; }
 .hotspot-toggle-row small { font-size: 11px; color: var(--muted); }
 .hotspot-curl-box { border: 1px solid #32343a; border-radius: 8px; background: #141519; overflow: hidden; }
-.hotspot-curl-head { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border-bottom: 1px solid #282a30; font-size: 11px; color: var(--muted); }
+.hotspot-curl-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid #282a30; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
 .hotspot-curl-head span { display: inline-flex; align-items: center; gap: 6px; }
 .hotspot-curl-head button { height: 26px; padding: 0 9px; font-size: 11px; display: inline-flex; align-items: center; gap: 5px; }
 .hotspot-curl-box pre { margin: 0; padding: 10px; font: 11px/1.45 "JetBrains Mono", monospace; color: #cbd5e1; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+.hotspot-hermes-box { border-color: rgba(167, 139, 250, 0.42); background: linear-gradient(180deg, rgba(139, 92, 246, 0.08), #141519); }
+.hotspot-hermes-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hermes-installed-pill { font-size: 10px; font-weight: 700; color: #a7f3d0; background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(52, 211, 153, 0.45); border-radius: 999px; padding: 1px 7px; }
+.hermes-open-btn { background: rgba(139, 92, 246, 0.22); border-color: rgba(167, 139, 250, 0.55); color: #ede9fe; font-weight: 600; }
+.hotspot-hermes-guide { margin: 0; padding: 9px 10px; font-size: 11px; line-height: 1.5; color: #cbd5e1; }
+.hotspot-hermes-guide code { font-family: "JetBrains Mono", monospace; font-size: 10.5px; color: #c4b5fd; background: rgba(15, 23, 42, 0.7); padding: 1px 4px; border-radius: 4px; word-break: break-all; }
+.hotspot-hermes-notice { margin: 0 10px 9px; padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(167, 139, 250, 0.35); background: rgba(139, 92, 246, 0.12); font-size: 11px; color: #ddd6fe; }
+.hotspot-profiles-bar { display: grid; gap: 8px; padding: 9px 10px; border: 1px solid #2e3138; border-radius: 8px; background: #16181d; }
+.hotspot-profiles-actions { display: flex; align-items: center; gap: 6px; }
+.profile-save-btn { height: 28px; padding: 0 10px; font-size: 11.5px; display: inline-flex; align-items: center; gap: 6px; background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.42); color: #a7f3d0; font-weight: 600; }
+.profile-del-btn { height: 28px; width: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; color: #fca5a5; border-color: rgba(248, 113, 113, 0.35); }
+.hotspot-profile-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.profile-chip { height: 26px; padding: 0 9px; font-size: 11px; border-radius: 999px; border: 1px solid #353842; background: #1e2027; color: #cbd5e1; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-chip.active { border-color: rgba(52, 211, 153, 0.55); background: rgba(16, 185, 129, 0.16); color: #6ee7b7; font-weight: 600; }
+.hotspot-profile-notice { font-size: 11px; color: #6ee7b7; }
 .hotspot-logs { height: 260px; overflow-y: auto; padding: 10px; border: 1px solid #2c2e34; border-radius: 8px; background: #111216; font: 11px/1.45 "JetBrains Mono", monospace; color: #a7f3d0; display: grid; align-content: start; gap: 3px; }
 .hotspot-logs div { word-break: break-word; }
 .hotspot-logs-empty { color: var(--faint); font-style: italic; }

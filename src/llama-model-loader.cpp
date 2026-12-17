@@ -968,6 +968,7 @@ void llama_model_loader::build_expert_tensor_index(const llama_hparams & hparams
                 const uint64_t row_bytes  = ggml_row_size(weight.tensor->type, weight.tensor->ne[0]);
                 const uint64_t payload    = row_blocks * uint64_t(spec.block_bytes);
                 spec.row_meta_bytes       = row_bytes > payload ? uint32_t(row_bytes - payload) : 0;
+                spec.row_bytes            = row_bytes;
             }
             const uint64_t source_alignment = std::gcd<uint64_t>(weight.alignment, bytes);
             if (source_alignment > UINT32_MAX) {
@@ -1116,6 +1117,20 @@ bool llama_model_loader::file_has_deferred_ple(int idx) const {
 
 bool llama_model_loader::ple_range_overlaps(int idx, size_t first, size_t last) const {
     return ple_deferred_bytes_in(idx, first, last) > 0;
+}
+
+bool llama_model_loader::expert_range_overlaps(int idx, size_t first, size_t last) const {
+    if (idx < 0 || (size_t) idx >= expert_tensor_index.file_ranges.size() || first >= last) {
+        return false;
+    }
+    for (const auto & range : expert_tensor_index.file_ranges[(size_t) idx]) {
+        const size_t lo = std::max(first, range.first);
+        const size_t hi = std::min(last, range.last);
+        if (hi > lo) {
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t llama_model_loader::ple_deferred_bytes_in(int idx, size_t first, size_t last) const {
@@ -1942,10 +1957,15 @@ bool llama_model_loader::load_all_data(
             }
 #endif
             // Owned buffers streamed from the file: repackables under -rtr, everything
-            // not deferred under explicit --no-mmap; deferred tables stay aliased.
-            if (defer_ple && !ple_tensor_index.empty() && lmlocks == nullptr &&
+            // not deferred under explicit --no-mmap or Android anonymous dense residency;
+            // deferred expert & PLE tables stay zero-RAM aliased on disk.
+            const bool has_deferred_tables =
+                    (defer_ple && !ple_tensor_index.empty()) ||
+                    (defer_experts && !expert_tensor_index.empty());
+            if (has_deferred_tables && lmlocks == nullptr &&
                     cur->buffer == nullptr && cur->view_src == nullptr && n_size > 0 &&
                     !ple_range_overlaps(weight->idx, weight->offs, weight->offs + n_size) &&
+                    !expert_range_overlaps(weight->idx, weight->offs, weight->offs + n_size) &&
                     (defer_copy_dense || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
                 bool has_views = false;
                 for (auto * v = ggml_get_first_tensor(ctx); v != NULL; v = ggml_get_next_tensor(ctx, v)) {
@@ -1962,6 +1982,11 @@ bool llama_model_loader::load_all_data(
                     uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(owned);
                     file->seek(weight->offs, SEEK_SET);
                     file->read_raw(base, n_size);
+#if defined(__ANDROID__)
+                    if (weight->idx < mappings.size() && mappings[weight->idx] && n_size >= 4096) {
+                        mappings[weight->idx]->dontneed_fragment(weight->offs, weight->offs + n_size);
+                    }
+#endif
                     if (check_tensors && !ggml_validate_row_data(cur->type, base, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }

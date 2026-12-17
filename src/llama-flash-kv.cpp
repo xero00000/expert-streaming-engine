@@ -23,8 +23,14 @@
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <nmmintrin.h>
 #define FLASH_KV_HAVE_RUNTIME_SSE42 1
+#define FLASH_KV_HAVE_ARM_CRC32 0
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#define FLASH_KV_HAVE_RUNTIME_SSE42 0
+#define FLASH_KV_HAVE_ARM_CRC32 1
 #else
 #define FLASH_KV_HAVE_RUNTIME_SSE42 0
+#define FLASH_KV_HAVE_ARM_CRC32 0
 #endif
 
 namespace llama_flash_kv {
@@ -520,6 +526,26 @@ uint32_t crc32c(const void * data, size_t len, uint32_t seed) {
     static const bool has_sse42 = __builtin_cpu_supports("sse4.2");
     if (has_sse42) {
         return crc32c_hw_sse42(data, len, seed);
+    }
+#elif FLASH_KV_HAVE_ARM_CRC32
+    {
+        const uint8_t * p = static_cast<const uint8_t *>(data);
+        uint32_t crc = ~seed;
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v = 0;
+            std::memcpy(&v, p + i, sizeof(v));
+            crc = __crc32cd(crc, v);
+        }
+        for (; i + 4 <= len; i += 4) {
+            uint32_t v = 0;
+            std::memcpy(&v, p + i, sizeof(v));
+            crc = __crc32cw(crc, v);
+        }
+        for (; i < len; ++i) {
+            crc = __crc32cb(crc, p[i]);
+        }
+        return ~crc;
     }
 #endif
     const uint8_t * p = static_cast<const uint8_t *>(data);

@@ -571,10 +571,10 @@ struct file_source::impl {
                 fd >= 0 &&
                 source_size > (64ULL << 20);
 #if defined(__ANDROID__)
-            if ((source_backend == read_backend::pread || use_pread) && fd >= 0 && total >= 4) {
+            if ((source_backend == read_backend::pread || use_pread) && fd >= 0 && total >= 2) {
                 size_t total_bytes = 0;
                 for (size_t i = 0; i < total; ++i) total_bytes += requests[i].length;
-                if (total_bytes >= 65536) {
+                if (total_bytes >= 32768) {
                     std::lock_guard<std::mutex> pool_lk(android_pool_mutex);
                     if (!android_pool) {
                         size_t n_io_threads = 8;
@@ -798,7 +798,9 @@ std::shared_ptr<const descriptor> descriptor::make(
     }
 
     uint64_t expected_bytes = 1;
-    uint64_t tensor_span = uint64_t(spec.block_bytes) + uint64_t(spec.row_meta_bytes);
+    uint64_t tensor_span = spec.row_bytes > 0
+            ? spec.row_bytes
+            : (uint64_t(spec.block_bytes) + uint64_t(spec.row_meta_bytes));
     for (uint8_t axis = 0; axis < spec.rank; ++axis) {
         if (spec.dimensions[axis] == 0) {
             throw std::invalid_argument("expert descriptor dimensions cannot contain zero");
@@ -811,7 +813,9 @@ std::shared_ptr<const descriptor> descriptor::make(
                 throw std::overflow_error("expert descriptor quantized dimension overflows");
             }
             axis_units = rounded/spec.block_elements;
-            if (!checked_mul_u64(axis_units, spec.block_bytes, axis_bytes) ||
+            if (spec.row_bytes > 0) {
+                axis_bytes = spec.row_bytes;
+            } else if (!checked_mul_u64(axis_units, spec.block_bytes, axis_bytes) ||
                     !checked_add_u64(axis_bytes, spec.row_meta_bytes, axis_bytes)) {
                 throw std::overflow_error("expert descriptor quantized row bytes overflow");
             }
@@ -821,6 +825,10 @@ std::shared_ptr<const descriptor> descriptor::make(
         }
         if (spec.strides[axis] == 0) {
             throw std::invalid_argument("expert descriptor active strides cannot contain zero");
+        }
+        if (axis == spec.quant_axis && spec.row_bytes > 0) {
+            // Exact row span already seeded into tensor_span above.
+            continue;
         }
         uint64_t axis_offset = 0;
         if (!checked_mul_u64(axis_units - 1, spec.strides[axis], axis_offset) ||

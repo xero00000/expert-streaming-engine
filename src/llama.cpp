@@ -8473,20 +8473,44 @@ static bool llm_load_tensors(
         }
     }
     // Keep file mappings for deferred tables when the mmap path is off; what
-    // aliases vs copies is decided per tensor at load (dense copies under --no-mmap).
+    // aliases vs copies is decided per tensor at load (dense copies under --no-mmap
+    // or Android anonymous dense residency so Android's clean file-cache reclaimer
+    // never evicts dense attention/DeltaNet/LM-head weights on 12 GB phones).
     bool keep_ple_mapping = false;
-    if (ml.defer_ple && !ml.ple_tensor_index.empty() && (!use_mmap_buffer || mmap_disabled)) {
+    const bool has_any_deferred =
+            (ml.defer_ple && !ml.ple_tensor_index.empty()) ||
+            (ml.defer_experts && !ml.expert_tensor_index.empty());
+    if (has_any_deferred && (!use_mmap_buffer || mmap_disabled)) {
         keep_ple_mapping = true;
         ml.use_mmap = true;
         ml.defer_copy_dense = mmap_disabled && !ml.repack_tensors;
         if (mmap_disabled && !ml.repack_tensors) {
             LLAMA_LOG_WARN("%s: mmap is disabled (--no-mmap): file mappings are kept for %.2f GiB of deferred tables, dense weights are copied, not aliased\n",
-                    __func__, ml.ple_tensor_index.deferred_bytes / 1024.0 / 1024.0 / 1024.0);
+                    __func__, (ml.ple_tensor_index.deferred_bytes + ml.expert_tensor_index.deferred_bytes) / 1024.0 / 1024.0 / 1024.0);
         } else {
             LLAMA_LOG_INFO("%s: keeping file mappings for %.2f GiB of deferred tables although the mmap buffer path is off\n",
-                    __func__, ml.ple_tensor_index.deferred_bytes / 1024.0 / 1024.0 / 1024.0);
+                    __func__, (ml.ple_tensor_index.deferred_bytes + ml.expert_tensor_index.deferred_bytes) / 1024.0 / 1024.0 / 1024.0);
         }
     }
+#if defined(__ANDROID__)
+    // On Android, clean file-backed mmap pages are aggressively reclaimed around ~2.6 GiB RSS,
+    // causing dense weights (~1.8 GiB) to re-fault from UFS 4.0 every token. Copy non-deferred
+    // dense tensors into anonymous heap (opt-out: ESE_ANDROID_ANON_DENSE=0) while leaving
+    // deferred experts and PLE tables zero-RAM aliased on disk.
+    if (ml.use_mmap && ml.defer_experts && !ml.expert_tensor_index.empty() && !ml.defer_copy_dense && !use_mlock) {
+        const char * env_anon = std::getenv("ESE_ANDROID_ANON_DENSE");
+        const bool enable_anon_dense = !(env_anon && std::strcmp(env_anon, "0") == 0);
+        const size_t dense_only_bytes = ml.expert_tensor_index.dense_bytes > ml.ple_tensor_index.deferred_bytes
+                ? (ml.expert_tensor_index.dense_bytes - ml.ple_tensor_index.deferred_bytes)
+                : ml.expert_tensor_index.dense_bytes;
+        if (enable_anon_dense && dense_only_bytes <= (3584ULL << 20)) {
+            ml.defer_copy_dense = true;
+            LLAMA_LOG_INFO("%s: Android anonymous dense residency enabled (%.2f GiB dense -> heap, %.2f GiB experts deferred)\n",
+                    __func__, dense_only_bytes / 1024.0 / 1024.0 / 1024.0,
+                    ml.expert_tensor_index.deferred_bytes / 1024.0 / 1024.0 / 1024.0);
+        }
+    }
+#endif
     if (!use_mmap_buffer && !keep_ple_mapping) {
         ml.use_mmap = false;
     }

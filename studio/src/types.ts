@@ -12,8 +12,31 @@ export interface HotspotStartRequest {
   contextSize: number;
   threads: number;
   topK?: number;
+  kvCacheType?: "turbo3_tcq" | "q4_0" | "q8_0";
+  flashKvPrefix?: boolean;
+  smartExpertReduction?: boolean;
   specMode?: "off" | "mtp" | "sam";
   rootBoost?: boolean;
+  trimBackgroundApps?: boolean;
+}
+
+export interface HotspotModelProfile {
+  modelPath: string;
+  label: string;
+  backend: "cpu" | "gpu" | "npu" | "tri";
+  memoryMode: "ram_cache" | "mmap";
+  ramCacheMib: number;
+  contextSize: number;
+  threads: number;
+  kvCacheType: "turbo3_tcq" | "q4_0" | "q8_0";
+  flashKvPrefix: boolean;
+  topK?: number;
+  smartExpertReduction: boolean;
+  specMode: "off" | "mtp" | "sam";
+  rootBoost: boolean;
+  trimBackgroundApps: boolean;
+  port: number;
+  updatedAt?: number;
 }
 
 export interface HotspotStatus {
@@ -38,6 +61,7 @@ export interface HotspotStatus {
   uptimeSeconds: number;
   rootAvailable?: boolean;
   rootBoostActive?: boolean;
+  hermesMobileInstalled?: boolean;
   logs: string[];
   error?: string;
 }
