@@ -8,6 +8,7 @@ use std::{
 pub struct GgufMetadata {
     pub architecture: Option<String>,
     pub context_length: Option<u64>,
+    pub has_mtp: bool,
 }
 
 pub fn inspect(path: &Path) -> Result<GgufMetadata, String> {
@@ -32,15 +33,24 @@ pub fn inspect(path: &Path) -> Result<GgufMetadata, String> {
     for _ in 0..metadata_count {
         let key = read_string(&mut file)?;
         let value_type = read_u32(&mut file)?;
+        if key.starts_with("tokenizer.")
+            && metadata.architecture.is_some()
+            && metadata.context_length.is_some()
+        {
+            break;
+        }
         if key == "general.architecture" && value_type == 8 {
             metadata.architecture = Some(read_string(&mut file)?);
         } else if key.ends_with(".context_length") {
             metadata.context_length = read_integer(&mut file, value_type)?;
+        } else if key.ends_with(".nextn_predict_layers") || key.ends_with(".mtp.block_count") {
+            if let Some(n) = read_integer(&mut file, value_type)? {
+                if n > 0 {
+                    metadata.has_mtp = true;
+                }
+            }
         } else {
             skip_value(&mut file, value_type)?;
-        }
-        if metadata.architecture.is_some() && metadata.context_length.is_some() {
-            break;
         }
     }
     Ok(metadata)

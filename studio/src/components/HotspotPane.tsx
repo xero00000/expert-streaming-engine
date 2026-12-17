@@ -50,7 +50,7 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
   const [smartExpertReduction, setSmartExpertReduction] = useState<boolean>(platform === "android");
   const [rootBoost, setRootBoost] = useState<boolean>(platform === "android");
   const [trimBackgroundApps, setTrimBackgroundApps] = useState<boolean>(false);
-  const [specMode, setSpecMode] = useState<"off" | "mtp" | "sam">(platform === "android" ? "mtp" : "off");
+  const [specMode, setSpecMode] = useState<"off" | "mtp" | "sam">("off");
   const [savedProfiles, setSavedProfiles] = useState<HotspotModelProfile[]>([]);
   const [profileNotice, setProfileNotice] = useState<string>();
   const [hermesNotice, setHermesNotice] = useState<string>();
@@ -132,7 +132,7 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
       setSpecMode("off");
       setSmartExpertReduction(platform === "android");
       setFlashKvPrefix(true);
-    } else if (lower.includes("minicpm") || lower.includes("phi") || lower.includes("gpt2")) {
+    } else {
       setSpecMode("off");
     }
   };
@@ -193,9 +193,8 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
       .then((list) => {
         setSavedProfiles(list);
         const target = modelPath || selectedModel?.path || launchableModels[0]?.path || "";
-        const match = list.find((p) => p.modelPath === target);
-        if (match) {
-          applySavedProfile(match);
+        if (target) {
+          handleModelChange(target, list);
         }
       })
       .catch(() => {});
@@ -305,7 +304,7 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
 
   const localLoopbackUrl = `http://127.0.0.1:${status.port}/v1`;
   const activeModelId = status.modelName ?? "ese-local";
-  const hermesConfigSnippet = `# Hermes Mobile / Agent — Custom OpenAI Provider\nprovider: custom\nbase_url: ${platform === "android" ? localLoopbackUrl : status.baseUrl}\nmodel: ${activeModelId}\napi_key: ${status.apiKeySet ? "YOUR_API_KEY" : "ese-local"}`;
+  const hermesConfigSnippet = `# 1) Point Hermes Agent (~/.hermes/config.yaml) at this ESE Hotspot:\nmodel:\n  provider: custom\n  base_url: ${status.baseUrl}\n  default: ${activeModelId}\n  api_key: ${status.apiKeySet ? "YOUR_API_KEY" : "ese-local"}\n# 2) Start the Hermes Gateway on your host, then connect Hermes Mobile to port 9120:\n# hermes serve --port 9120`;
 
   const openHermesMobile = async () => {
     if (!native) return;
@@ -693,8 +692,8 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
               </div>
             </div>
             <p className="hotspot-hermes-guide">
-              On-device zero-latency URL: <code>{localLoopbackUrl}</code> (or LAN <code>{status.baseUrl}</code>).
-              In <strong>Hermes Mobile → Settings → Custom OpenAI Provider</strong>, paste the URL, set model <code>{activeModelId}</code>, and API key <code>{status.apiKeySet ? "YOUR_API_KEY" : "ese-local"}</code>.
+              <strong>Hermes Mobile</strong> connects to a <strong>Hermes Agent Gateway</strong> (<code>:9120</code>), not directly to an OpenAI <code>/v1</code> server.
+              Point your Hermes Agent model provider at <code>{status.baseUrl}</code> (tap <strong>Config</strong>), run <code>hermes serve --port 9120</code>, and connect Hermes Mobile to that gateway. For direct on-device chat without a gateway, use ESE Studio Chat or <code>{localLoopbackUrl}</code>.
             </p>
             {hermesNotice && <div className="hotspot-hermes-notice">{hermesNotice}</div>}
           </div>

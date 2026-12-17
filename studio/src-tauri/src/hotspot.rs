@@ -1024,15 +1024,26 @@ impl HotspotManager {
         if let Some(spec) = request.spec_mode.as_deref() {
             match spec {
                 "mtp" => {
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        args.push("-np".into());
-                        args.push("1".into());
+                    let has_mtp = crate::gguf::inspect(&request.model_path)
+                        .map(|m| m.has_mtp)
+                        .unwrap_or(false);
+                    if has_mtp {
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            args.push("-np".into());
+                            args.push("1".into());
+                        }
+                        args.push("--spec-type".into());
+                        args.push("mtp:n_max=2,p_min=0.0".into());
+                        args.push("--spec-ckpt-mode".into());
+                        args.push("per-step".into());
+                    } else {
+                        push_log(
+                            &self.logs,
+                            "[ESE Hotspot] Skipping MTP speculative decoding — selected GGUF has no embedded MTP head.".into(),
+                            Some(&app),
+                        );
                     }
-                    args.push("--spec-type".into());
-                    args.push("mtp:n_max=2,p_min=0.0".into());
-                    args.push("--spec-ckpt-mode".into());
-                    args.push("per-step".into());
                 }
                 "sam" => {
                     #[cfg(not(target_os = "android"))]
