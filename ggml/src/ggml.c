@@ -9012,7 +9012,7 @@ struct ggml_tensor * ggml_moe_up_gate(
         is_node = true;
     }
 
-    const int64_t ne[4] = { as_gate ? as_up->ne[1] : as_up->ne[1]/2, ids->ne[0], b->ne[2], 1 };
+    const int64_t ne[4] = { (as_gate || op == GGML_UNARY_OP_RELU) ? as_up->ne[1] : as_up->ne[1]/2, ids->ne[0], b->ne[2], 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op   = GGML_OP_MOE_FUSED_UP_GATE;
@@ -9070,7 +9070,7 @@ struct ggml_tensor * ggml_moe_up_gate_ext(
     GGML_ASSERT(!as_gate || as_gate->ne[1] == as_gate_b->ne[0]);
     bool is_node = false;
 
-    const int64_t ne[4] = { as_gate ? as_up->ne[1] : as_up->ne[1]/2, ids->ne[0], b->ne[2], 1 };
+    const int64_t ne[4] = { (as_gate || op == GGML_UNARY_OP_RELU) ? as_up->ne[1] : as_up->ne[1]/2, ids->ne[0], b->ne[2], 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op   = GGML_OP_MOE_FUSED_UP_GATE;

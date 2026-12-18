@@ -141,6 +141,10 @@ struct llama_hparams {
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_dt_rank_f = 0; // low-rank gate projection width (Raon-1: 128, while n_v_heads = 40)
     uint32_t ssm_n_group = 0;
+    uint32_t ssm_householder_count = 0; // NemoChonk GDP Householder update count (3)
+    float    ssm_decay_min = 0.0f;      // optional lower clamp on log-decay g
+    float    relu_clamp    = 0.0f;      // NemoChonk tanh-clamped squared-ReLU limit (16.0)
+    bool     router_bias_on_logits = false; // NemoChonk router bias space ("logit" vs "score")
     bool     kda_safe_gate = false;
     float    kda_gate_lower_bound = 0.0f;
 
@@ -405,6 +409,8 @@ struct llama_hparams {
         if (this->ssm_d_state != other.ssm_d_state) return true;
         if (this->ssm_dt_rank != other.ssm_dt_rank) return true;
         if (this->ssm_n_group != other.ssm_n_group) return true;
+        if (this->ssm_householder_count != other.ssm_householder_count) return true;
+        if (this->router_bias_on_logits != other.router_bias_on_logits) return true;
         if (this->use_qnext_state_layout != other.use_qnext_state_layout) return true;
         if (this->kda_safe_gate != other.kda_safe_gate) return true;
         if (this->recurrent_layer_arr != other.recurrent_layer_arr) return true;
@@ -418,6 +424,8 @@ struct llama_hparams {
 
         if (!is_float_close(this->f_norm_eps,            other.f_norm_eps,            EPSILON)) return true;
         if (!is_float_close(this->f_norm_rms_eps,        other.f_norm_rms_eps,        EPSILON)) return true;
+        if (!is_float_close(this->ssm_decay_min,         other.ssm_decay_min,         EPSILON)) return true;
+        if (!is_float_close(this->relu_clamp,            other.relu_clamp,            EPSILON)) return true;
         if (!is_float_close(this->kda_gate_lower_bound,  other.kda_gate_lower_bound,  EPSILON)) return true;
         if (!is_float_close(this->hc_magnitude,          other.hc_magnitude,          EPSILON)) return true;
         if (!is_float_close(this->situ_beta,             other.situ_beta,             EPSILON)) return true;
@@ -538,6 +546,16 @@ struct llama_hparams {
             return (n_shortconv_l_cache - 1) * n_embd;
         }
         if (use_qnext_state_layout) {
+            if (ssm_householder_count > 0) {
+                // NemoChonk GDP recurrent state:
+                // 1) conv state: (d_conv - 1) * (q_dim + r * (q_dim + d_inner))
+                // 2) padded square delta-net state: d_state * d_state * n_group
+                const uint32_t q_dim          = ssm_d_state * ssm_n_group;
+                const uint32_t conv_dim       = q_dim + ssm_householder_count * (q_dim + ssm_d_inner);
+                const uint32_t conv_state_dim = (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * conv_dim;
+                const uint32_t ssm_state_dim  = ssm_d_state * ssm_d_state * ssm_n_group;
+                return conv_state_dim + ssm_state_dim;
+            }
             // qwen3next recurrent state packs:
             // 1) conv state: (d_conv - 1) * (2 * key_dim + value_dim)
             // 2) delta-net state: head_v_dim * head_v_dim * num_v_heads
@@ -563,6 +581,12 @@ struct llama_hparams {
         int nk = nv / gqa_ratio;
         int head_k_dim  = ssm_d_state;
         int head_v_dim  = ssm_d_inner / num_v_heads;
+        if (ssm_householder_count > 1) {
+            const uint32_t r = ssm_householder_count;
+            uint32_t conv_dim      = (1 + r) * (uint32_t) nk * (uint32_t) head_k_dim + r * (uint32_t) nv * (uint32_t) head_v_dim;
+            uint32_t ssm_state_dim = (uint32_t) head_k_dim * (uint32_t) head_k_dim * (uint32_t) nk;
+            return {conv_dim, ssm_state_dim};
+        }
         uint32_t conv_dim       = 2 * nk * head_k_dim + nv * head_v_dim;
         //uint32_t conv_state_dim = conv_dim * (ssm_d_conv - 1);
         //uint32_t ssm_state_dim  = head_v_dim * head_v_dim * nv;

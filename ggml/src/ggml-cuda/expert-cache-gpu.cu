@@ -35,7 +35,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <pthread.h>
 #include <sched.h>
+#include <set>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -2495,10 +2497,13 @@ static __global__ void gpu_expert_fused_mul_unary_to_q8_1_mmq_kernel(
             return xg * xu / (1.0f + expf(-xg));
         } else if constexpr (UNARY_KIND == 1) { // GELU
             return 0.5f * xg * xu * (1.0f + tanhf(SQRT_2_OVER_PI * xg * (1.0f + GELU_COEF_A * xg * xg)));
-        } else { // SWIGLU_OAI (alpha=1.702, limit=7.0)
+        } else if constexpr (UNARY_KIND == 2) { // SWIGLU_OAI (alpha=1.702, limit=7.0)
             const float g = fminf(xg, 7.0f);
             const float u = fmaxf(-7.0f, fminf(7.0f, xu));
             return (g / (1.0f + expf(-1.702f * g))) * (u + 1.0f);
+        } else { // RELU_SQR with optional tanh soft-cap (NemoChonk)
+            const float v = has_limit ? (limit * tanhf(xg / limit)) : xg;
+            return v > 0.0f ? (v * v) : 0.0f;
         }
     };
 
@@ -2512,18 +2517,27 @@ static __global__ void gpu_expert_fused_mul_unary_to_q8_1_mmq_kernel(
 
         float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (i0 < n_ff) {
-            const float * g_row = TWO_COMP
-                ? (src_gate_or_ug + (size_t) row * (size_t) (2 * n_ff))
-                : (src_gate_or_ug + (size_t) row * (size_t) n_ff);
-            const float * u_row = TWO_COMP
-                ? (g_row + n_ff)
-                : (src_up_or_null + (size_t) row * (size_t) n_ff);
-            const float4 g4 = reinterpret_cast<const float4 *>(g_row)[i0 / 4];
-            const float4 u4 = reinterpret_cast<const float4 *>(u_row)[i0 / 4];
-            xi.x = apply_act(g4.x, u4.x);
-            xi.y = apply_act(g4.y, u4.y);
-            xi.z = apply_act(g4.z, u4.z);
-            xi.w = apply_act(g4.w, u4.w);
+            if constexpr (UNARY_KIND == 3) {
+                const float * g_row = src_gate_or_ug + (size_t) row * (size_t) n_ff;
+                const float4 g4 = reinterpret_cast<const float4 *>(g_row)[i0 / 4];
+                xi.x = apply_act(g4.x, 0.0f);
+                xi.y = apply_act(g4.y, 0.0f);
+                xi.z = apply_act(g4.z, 0.0f);
+                xi.w = apply_act(g4.w, 0.0f);
+            } else {
+                const float * g_row = TWO_COMP
+                    ? (src_gate_or_ug + (size_t) row * (size_t) (2 * n_ff))
+                    : (src_gate_or_ug + (size_t) row * (size_t) n_ff);
+                const float * u_row = TWO_COMP
+                    ? (g_row + n_ff)
+                    : (src_up_or_null + (size_t) row * (size_t) n_ff);
+                const float4 g4 = reinterpret_cast<const float4 *>(g_row)[i0 / 4];
+                const float4 u4 = reinterpret_cast<const float4 *>(u_row)[i0 / 4];
+                xi.x = apply_act(g4.x, u4.x);
+                xi.y = apply_act(g4.y, u4.y);
+                xi.z = apply_act(g4.z, u4.z);
+                xi.w = apply_act(g4.w, u4.w);
+            }
         }
 
         float amax = fabsf(xi.x);
@@ -2772,25 +2786,30 @@ __global__ void gpu_expert_fused_mul_unary_indexed_kernel(
     for (int32_t m = (int32_t) blockIdx.x; m < total_active; m += (int32_t) gridDim.x) {
         const int32_t row = ids_dst[m];
         float * out_row = dst_par + (size_t) row * (size_t) n_ff;
-        const float * g_row = TWO_COMP
+        const float * g_row = (TWO_COMP && UNARY_KIND != 3)
             ? (src_gate_or_ug + (size_t) row * (size_t) (2 * n_ff))
             : (src_gate_or_ug + (size_t) row * (size_t) n_ff);
-        const float * u_row = TWO_COMP
-            ? (g_row + n_ff)
-            : (src_up_or_null + (size_t) row * (size_t) n_ff);
+        const float * u_row = (UNARY_KIND == 3)
+            ? nullptr
+            : (TWO_COMP ? (g_row + n_ff) : (src_up_or_null + (size_t) row * (size_t) n_ff));
 
         for (int32_t j = (int32_t) threadIdx.x; j < n_ff; j += (int32_t) blockDim.x) {
             const float xg = g_row[j];
-            const float xu = u_row[j];
-            if constexpr (UNARY_KIND == 0) { // SILU
-                if (has_limit) {
-                    float g = fminf(xg / (1.0f + expf(-xg)), limit);
-                    out_row[j] = fmaxf(-limit, fminf(limit, xu)) * g;
-                } else {
-                    out_row[j] = xg * xu / (1.0f + expf(-xg));
+            if constexpr (UNARY_KIND == 3) { // RELU_SQR with optional tanh soft-cap
+                const float v = has_limit ? (limit * tanhf(xg / limit)) : xg;
+                out_row[j] = v > 0.0f ? (v * v) : 0.0f;
+            } else {
+                const float xu = u_row[j];
+                if constexpr (UNARY_KIND == 0) { // SILU
+                    if (has_limit) {
+                        float g = fminf(xg / (1.0f + expf(-xg)), limit);
+                        out_row[j] = fmaxf(-limit, fminf(limit, xu)) * g;
+                    } else {
+                        out_row[j] = xg * xu / (1.0f + expf(-xg));
+                    }
+                } else { // GELU
+                    out_row[j] = 0.5f * xg * xu * (1.0f + tanhf(SQRT_2_OVER_PI * xg * (1.0f + GELU_COEF_A * xg * xg)));
                 }
-            } else { // GELU
-                out_row[j] = 0.5f * xg * xu * (1.0f + tanhf(SQRT_2_OVER_PI * xg * (1.0f + GELU_COEF_A * xg * xg)));
             }
         }
     }
@@ -2855,31 +2874,36 @@ __global__ void gpu_expert_fused_mul_unary_to_half_kernel(
     const bool has_limit = (limit >= 1e-6f);
 
     for (int32_t r = (int32_t) blockIdx.x; r < total_rows; r += (int32_t) gridDim.x) {
-        const float * g_row = TWO_COMP
+        const float * g_row = (TWO_COMP && UNARY_KIND != 3)
             ? (src_gate_or_ug + (size_t) r * (size_t) (2 * n_ff))
             : (src_gate_or_ug + (size_t) r * (size_t) n_ff);
-        const float * u_row = TWO_COMP
-            ? (g_row + n_ff)
-            : (src_up_or_null + (size_t) r * (size_t) n_ff);
+        const float * u_row = (UNARY_KIND == 3)
+            ? nullptr
+            : (TWO_COMP ? (g_row + n_ff) : (src_up_or_null + (size_t) r * (size_t) n_ff));
         uint16_t * out_row = dst_par_half + (size_t) r * (size_t) n_ff;
 
         for (int32_t j = (int32_t) threadIdx.x; j < n_ff; j += (int32_t) blockDim.x) {
             const float xg = g_row[j];
-            const float xu = u_row[j];
             float out = 0.0f;
-            if constexpr (UNARY_KIND == 0) { // SILU
-                if (has_limit) {
-                    const float g = fminf(xg / (1.0f + expf(-xg)), limit);
-                    out = fmaxf(-limit, fminf(limit, xu)) * g;
-                } else {
-                    out = xg * xu / (1.0f + expf(-xg));
+            if constexpr (UNARY_KIND == 3) { // RELU_SQR with optional tanh soft-cap
+                const float v = has_limit ? (limit * tanhf(xg / limit)) : xg;
+                out = v > 0.0f ? (v * v) : 0.0f;
+            } else {
+                const float xu = u_row[j];
+                if constexpr (UNARY_KIND == 0) { // SILU
+                    if (has_limit) {
+                        const float g = fminf(xg / (1.0f + expf(-xg)), limit);
+                        out = fmaxf(-limit, fminf(limit, xu)) * g;
+                    } else {
+                        out = xg * xu / (1.0f + expf(-xg));
+                    }
+                } else if constexpr (UNARY_KIND == 1) { // GELU
+                    out = 0.5f * xg * xu * (1.0f + tanhf(SQRT_2_OVER_PI * xg * (1.0f + GELU_COEF_A * xg * xg)));
+                } else { // SWIGLU_OAI (alpha=1.702, limit=7.0)
+                    const float g = fminf(xg, 7.0f);
+                    const float u = fmaxf(-7.0f, fminf(7.0f, xu));
+                    out = (g / (1.0f + expf(-1.702f * g))) * (u + 1.0f);
                 }
-            } else if constexpr (UNARY_KIND == 1) { // GELU
-                out = 0.5f * xg * xu * (1.0f + tanhf(SQRT_2_OVER_PI * xg * (1.0f + GELU_COEF_A * xg * xg)));
-            } else { // SWIGLU_OAI (alpha=1.702, limit=7.0)
-                const float g = fminf(xg, 7.0f);
-                const float u = fmaxf(-7.0f, fminf(7.0f, xu));
-                out = (g / (1.0f + expf(-1.702f * g))) * (u + 1.0f);
             }
             out_row[j] = IS_BF16 ? gpu_expert_f32_to_bf16_rne(out) : gpu_expert_f32_to_f16_bits(out);
         }
@@ -6170,8 +6194,12 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
         uint32_t active_mask = 0u;
         for (int32_t j = 0; j < total_k; ++j) {
             const int32_t e = s_ids[j];
-            if (e < 0 || e >= n_expert) {
+            if (e < 0) {
                 s_slot[j] = e;
+                continue;
+            }
+            if (e >= n_expert) {
+                s_slot[j] = -1;
                 continue;
             }
             int32_t dup = -1;
@@ -6533,9 +6561,49 @@ struct hybrid_cpu_worker {
         }
     }
 
+    std::vector<int> phys_cpu_ids;
+
+    static void pin_current_thread_to_cpu(int cpu_id) {
+#ifdef __linux__
+        if (cpu_id >= 0 && cpu_id < CPU_SETSIZE) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(cpu_id, &set);
+            (void) ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &set);
+        }
+#else
+        (void) cpu_id;
+#endif
+    }
+
+    static std::vector<int> discover_physical_cpus() {
+        std::vector<int> cpus;
+#ifdef __linux__
+        std::set<std::pair<int, int>> seen_cores;
+        const unsigned max_c = std::min<unsigned>(256u, std::max<unsigned>(1u, std::thread::hardware_concurrency() * 2u));
+        for (unsigned c = 0; c < max_c; ++c) {
+            char p_pkg[128], p_core[128];
+            std::snprintf(p_pkg,  sizeof(p_pkg),  "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", c);
+            std::snprintf(p_core, sizeof(p_core), "/sys/devices/system/cpu/cpu%u/topology/core_id", c);
+            FILE * f1 = std::fopen(p_pkg, "r");
+            FILE * f2 = std::fopen(p_core, "r");
+            int pkg = 0, core = -1;
+            if (f1) { (void) std::fscanf(f1, "%d", &pkg);  std::fclose(f1); }
+            if (f2) { (void) std::fscanf(f2, "%d", &core); std::fclose(f2); }
+            if (core >= 0 && seen_cores.insert({pkg, core}).second) {
+                cpus.push_back((int) c);
+            }
+        }
+#endif
+        return cpus;
+    }
+
     void helper_loop(int tid) {
 #ifdef __linux__
         (void) ::prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
+        if (tid >= 0 && (size_t) tid < phys_cpu_ids.size()) {
+            pin_current_thread_to_cpu(phys_cpu_ids[(size_t) tid]);
+        }
 #endif
         uint64_t seen = 0u;
         int idle = 0;
@@ -6589,8 +6657,15 @@ struct hybrid_cpu_worker {
         p_l2_hit_bytes = l2_hb;
         p_l2_misses    = l2_m;
 
+        phys_cpu_ids = discover_physical_cpus();
         const unsigned hw = std::thread::hardware_concurrency();
-        n_threads = (int) std::max<unsigned>(4u, std::min<unsigned>(8u, hw > 2u ? hw / 2u : 4u));
+        const unsigned n_phys = !phys_cpu_ids.empty()
+            ? (unsigned) phys_cpu_ids.size()
+            : (hw > 2u ? hw / 2u : 4u);
+        // Pin 1 worker per physical core (reserve 1 core for CUDA/OS when >= 8 physical cores,
+        // avoiding SMT sibling contention on multi-CCD CPUs like Ryzen 9 5950X).
+        const unsigned default_nt = n_phys >= 8u ? std::min<unsigned>(15u, n_phys - 1u) : std::max<unsigned>(4u, n_phys);
+        n_threads = (int) default_nt;
         if (const char * e = std::getenv("ESE_EXPERT_HYBRID_THREADS")) {
             const int v = std::atoi(e);
             if (v >= 1 && v <= 32) n_threads = v;
@@ -6905,12 +6980,13 @@ struct hybrid_cpu_worker {
                 bx_gate = (typeB_gate == typeB_up) ? bx_up : batch_qx_gate.data();
             }
 
-            const void * ptr_up   = fused_ug
-                ? (eptrs[u].comp[0] + (size_t) n_ff * gate_stride)
-                : eptrs[u].comp[0];
-            const void * ptr_gate = fused_ug
+            const bool unary_only = (fused_ug && uop == GGML_UNARY_OP_RELU);
+            const void * ptr_up   = unary_only
                 ? eptrs[u].comp[0]
-                : eptrs[u].comp[1];
+                : (fused_ug ? (eptrs[u].comp[0] + (size_t) n_ff * gate_stride) : eptrs[u].comp[0]);
+            const void * ptr_gate = unary_only
+                ? nullptr
+                : (fused_ug ? eptrs[u].comp[0] : eptrs[u].comp[1]);
             const void * ptr_down = fused_ug
                 ? eptrs[u].comp[1]
                 : eptrs[u].comp[2];
@@ -6918,8 +6994,10 @@ struct hybrid_cpu_worker {
             run_parallel([&](int ith, int nth) {
                 cpu_gemm_row_range(n_ff, n_tu, n_embd, up_t, ptr_up, up_stride,
                                    typeB_up, bx_up, qx_up_stride, tmp_up.data(), n_ff, ith, nth);
-                cpu_gemm_row_range(n_ff, n_tu, n_embd, gate_t, ptr_gate, gate_stride,
-                                   typeB_gate, bx_gate, qx_gate_stride, tmp_gate.data(), n_ff, ith, nth);
+                if (!unary_only) {
+                    cpu_gemm_row_range(n_ff, n_tu, n_embd, gate_t, ptr_gate, gate_stride,
+                                       typeB_gate, bx_gate, qx_gate_stride, tmp_gate.data(), n_ff, ith, nth);
+                }
             });
 
             run_parallel([&](int ith, int nth) {
@@ -6928,25 +7006,32 @@ struct hybrid_cpu_worker {
                 const int32_t i0  = ith * per;
                 const int32_t i1  = std::min<int32_t>(total_ff, i0 + per);
                 for (int32_t idx = i0; idx < i1; ++idx) {
-                    float g = tmp_gate[(size_t) idx];
                     float v = tmp_up[(size_t) idx];
                     float res = 0.0f;
-                    if (uop == GGML_UNARY_OP_SILU) {
-                        g = g / (1.0f + std::exp(-g));
-                        g = std::min(g, limit);
-                        res = std::max(-limit, std::min(limit, v)) * g;
-                    } else if (uop == GGML_UNARY_OP_GELU) {
-                        constexpr float GELU_COEF_A    = 0.044715f;
-                        constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
-                        res = 0.5f * g * v * (1.0f + std::tanh(SQRT_2_OVER_PI * g * (1.0f + GELU_COEF_A * g * g)));
-                    } else if (uop == GGML_UNARY_OP_RELU) {
-                        res = std::max(g, 0.0f) * v;
-                    } else { // GGML_UNARY_OP_SWIGLU_OAI
-                        constexpr float alpha = 1.702f;
-                        constexpr float oai_l = 7.0f;
-                        g = std::min(g, oai_l);
-                        v = std::max(std::min(v, oai_l), -oai_l);
-                        res = g / (1.0f + std::exp(-g * alpha)) * (1.0f + v);
+                    if (unary_only) {
+                        if (limit >= 1e-6f && limit < 1e20f) {
+                            v = limit * std::tanh(v / limit);
+                        }
+                        res = v > 0.0f ? (v * v) : 0.0f;
+                    } else {
+                        float g = tmp_gate[(size_t) idx];
+                        if (uop == GGML_UNARY_OP_SILU) {
+                            g = g / (1.0f + std::exp(-g));
+                            g = std::min(g, limit);
+                            res = std::max(-limit, std::min(limit, v)) * g;
+                        } else if (uop == GGML_UNARY_OP_GELU) {
+                            constexpr float GELU_COEF_A    = 0.044715f;
+                            constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+                            res = 0.5f * g * v * (1.0f + std::tanh(SQRT_2_OVER_PI * g * (1.0f + GELU_COEF_A * g * g)));
+                        } else if (uop == GGML_UNARY_OP_RELU) {
+                            res = std::max(g, 0.0f) * v;
+                        } else { // GGML_UNARY_OP_SWIGLU_OAI
+                            constexpr float alpha = 1.702f;
+                            constexpr float oai_l = 7.0f;
+                            g = std::min(g, oai_l);
+                            v = std::max(std::min(v, oai_l), -oai_l);
+                            res = g / (1.0f + std::exp(-g * alpha)) * (1.0f + v);
+                        }
                     }
                     tmp_par[(size_t) idx] = res;
                 }
@@ -7013,6 +7098,9 @@ struct hybrid_cpu_worker {
     void master_loop() {
 #ifdef __linux__
         (void) ::prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
+        if (!phys_cpu_ids.empty()) {
+            pin_current_thread_to_cpu(phys_cpu_ids[0]);
+        }
         if (direct_io_on && !worker_dio_fds.empty() && h_l3_buf != nullptr) {
             auto r = std::make_unique<direct_io_uring_ctx>();
             if (r->init(worker_dio_fds, 128u, /*single_issuer=*/true)) {
@@ -8091,7 +8179,8 @@ bool ggml_cuda_gpu_expert_is_hybrid_step(const ggml_gpu_expert_step & step) {
     }
     const ggml_tensor * x_in = fnode->src[2];
     if (x_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_in) || x_in->data == nullptr ||
-        x_in->ne[1] != 1 || x_in->ne[2] != (int64_t) step.n_tokens || x_in->ne[3] != 1) {
+        x_in->ne[1] != 1 || x_in->ne[2] != (int64_t) step.n_tokens || x_in->ne[3] != 1 ||
+        x_in->buffer == nullptr || ggml_backend_buffer_is_host(x_in->buffer)) {
         return false;
     }
     const int32_t unary_op = (int32_t) fnode->op_params[0];
@@ -9320,6 +9409,7 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
     const size_t  ts_src1     = ggml_type_size(src1->type);
     const int64_t src1_stride_tok = (int64_t) (src1->nb[2] / ts_src1);
     const auto    unary_op    = (ggml_unary_op) par_node->op_params[0];
+    const bool    is_unary_only = (w_gate == nullptr && unary_op == GGML_UNARY_OP_RELU);
     const float   limit       = *(const float *) (par_node->op_params + 1);
     const bool    is_dsv41_qat = (step.flags & GGML_GPU_EXPERT_STEP_FLAG_DSV41_QAT) != 0u;
     const float * dsv41_weights_ptr = nullptr;
@@ -9357,7 +9447,8 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
         (n_ff % 4) == 0 &&
         (n_ff_padded % (4 * QK8_1)) == 0 &&
         !ggml_cuda_can_mul_mat_nvfp4_id(w_down, par_node, dev_cc) &&
-        (unary_op == GGML_UNARY_OP_SILU || unary_op == GGML_UNARY_OP_GELU || unary_op == GGML_UNARY_OP_SWIGLU_OAI);
+        (unary_op == GGML_UNARY_OP_SILU || unary_op == GGML_UNARY_OP_GELU ||
+         unary_op == GGML_UNARY_OP_SWIGLU_OAI || unary_op == GGML_UNARY_OP_RELU);
 
     ggml_cuda_pool_alloc<char>           src1_quantized(ctx.pool());
     ggml_cuda_pool_alloc<block_q8_1_mmq> src1_q8_tokens(ctx.pool());
@@ -9409,7 +9500,7 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
         dst_up_or_ug_buf.alloc(par_nbytes);
         dst_gate_buf.alloc(par_nbytes);
     } else {
-        dst_up_or_ug_buf.alloc(2u * par_nbytes);
+        dst_up_or_ug_buf.alloc(is_unary_only ? par_nbytes : (2u * par_nbytes));
     }
     // Clear down output once (preserves 0 for negative sentinel routes) & par row 0 (safe unused tail).
     CUDA_CHECK(cudaMemsetAsync(down_node->data, 0, ggml_nbytes(down_node), compute_stream));
@@ -9519,6 +9610,9 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
                     } else if (unary_op == GGML_UNARY_OP_GELU) {
                         gpu_expert_fused_mul_unary_to_half_kernel<TC, 1, BF><<<row_blocks, 256, 0, compute_stream>>>(
                                 g_src, u_src, par_half_buf.get(), 0, (int32_t) n_ff, limit, d_total_rows);
+                    } else if (unary_op == GGML_UNARY_OP_RELU) {
+                        gpu_expert_fused_mul_unary_to_half_kernel<TC, 3, BF><<<row_blocks, 256, 0, compute_stream>>>(
+                                g_src, u_src, par_half_buf.get(), 0, (int32_t) n_ff, limit, d_total_rows);
                     } else {
                         gpu_expert_fused_mul_unary_to_half_kernel<TC, 2, BF><<<row_blocks, 256, 0, compute_stream>>>(
                                 g_src, u_src, par_half_buf.get(), 0, (int32_t) n_ff, limit, d_total_rows);
@@ -9614,6 +9708,9 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
                 } else if (unary_op == GGML_UNARY_OP_GELU) {
                     gpu_expert_fused_mul_unary_to_half_kernel<TC, 1, BF><<<row_blocks, 256, 0, compute_stream>>>(
                             g_src, u_src, par_half_buf.get(), total_rows, (int32_t) n_ff, limit);
+                } else if (unary_op == GGML_UNARY_OP_RELU) {
+                    gpu_expert_fused_mul_unary_to_half_kernel<TC, 3, BF><<<row_blocks, 256, 0, compute_stream>>>(
+                            g_src, u_src, par_half_buf.get(), total_rows, (int32_t) n_ff, limit);
                 } else {
                     gpu_expert_fused_mul_unary_to_half_kernel<TC, 2, BF><<<row_blocks, 256, 0, compute_stream>>>(
                             g_src, u_src, par_half_buf.get(), total_rows, (int32_t) n_ff, limit);
@@ -9694,10 +9791,12 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
             ggml_cuda_mul_mat_q_id(ctx, &w1_chunk, src1, &chunk_ids_t, &dst_row,
                     reinterpret_cast<char *>(ids_device.get()), src1_quantized.get());
         } else {
-            dst_row.ne[0] *= 2;
-            dst_row.nb[1] *= 2;
-            dst_row.nb[2] *= 2;
-            dst_row.nb[3] *= 2;
+            if (!is_unary_only) {
+                dst_row.ne[0] *= 2;
+                dst_row.nb[1] *= 2;
+                dst_row.nb[2] *= 2;
+                dst_row.nb[3] *= 2;
+            }
             dst_row.data = dst_up_or_ug_buf.get();
             ggml_cuda_mul_mat_q_id(ctx, &w0_chunk, src1, &chunk_ids_t, &dst_row,
                     reinterpret_cast<char *>(ids_device.get()), src1_quantized.get());
@@ -9744,6 +9843,10 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
                     gpu_expert_fused_mul_unary_to_q8_1_mmq_kernel<TC, 1, DL><<<act_blocks, 256, 0, compute_stream>>>(
                             g_src, u_src, reinterpret_cast<block_q8_1_mmq *>(src1_quantized.get()),
                             ids_dst, expert_bounds, (int32_t) cnt, (int32_t) n_ff, n_blocks_ff, (int32_t) ne_rows, limit);
+                } else if (unary_op == GGML_UNARY_OP_RELU) {
+                    gpu_expert_fused_mul_unary_to_q8_1_mmq_kernel<TC, 3, DL><<<act_blocks, 256, 0, compute_stream>>>(
+                            g_src, u_src, reinterpret_cast<block_q8_1_mmq *>(src1_quantized.get()),
+                            ids_dst, expert_bounds, (int32_t) cnt, (int32_t) n_ff, n_blocks_ff, (int32_t) ne_rows, limit);
                 } else {
                     gpu_expert_fused_mul_unary_to_q8_1_mmq_kernel<TC, 2, DL><<<act_blocks, 256, 0, compute_stream>>>(
                             g_src, u_src, reinterpret_cast<block_q8_1_mmq *>(src1_quantized.get()),
@@ -9786,6 +9889,12 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
                         reinterpret_cast<const float *>(dst_up_or_ug_buf.get()),
                         reinterpret_cast<float *>(par_node->data),
                         ids_dst, expert_bounds, (int32_t) cnt, (int32_t) par_node->ne[0], limit);
+            } else if (unary_op == GGML_UNARY_OP_RELU) {
+                gpu_expert_fused_mul_unary_indexed_kernel<true, 3><<<act_blocks, 256, 0, compute_stream>>>(
+                        reinterpret_cast<const float *>(dst_up_or_ug_buf.get()),
+                        nullptr,
+                        reinterpret_cast<float *>(par_node->data),
+                        ids_dst, expert_bounds, (int32_t) cnt, (int32_t) par_node->ne[0], limit);
             } else if (unary_op == GGML_UNARY_OP_SWIGLU_OAI) {
                 ggml_swiglu_oai_cuda_f32(
                         reinterpret_cast<const float *>(dst_gate_buf.get()),
@@ -9808,6 +9917,12 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
                         ids_dst, expert_bounds, (int32_t) cnt, (int32_t) par_node->ne[0], limit);
             } else if (unary_op == GGML_UNARY_OP_GELU) {
                 gpu_expert_fused_mul_unary_indexed_kernel<true, 1><<<act_blocks, 256, 0, compute_stream>>>(
+                        reinterpret_cast<const float *>(dst_up_or_ug_buf.get()),
+                        nullptr,
+                        reinterpret_cast<float *>(par_node->data),
+                        ids_dst, expert_bounds, (int32_t) cnt, (int32_t) par_node->ne[0], limit);
+            } else if (unary_op == GGML_UNARY_OP_RELU) {
+                gpu_expert_fused_mul_unary_indexed_kernel<true, 3><<<act_blocks, 256, 0, compute_stream>>>(
                         reinterpret_cast<const float *>(dst_up_or_ug_buf.get()),
                         nullptr,
                         reinterpret_cast<float *>(par_node->data),

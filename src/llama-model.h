@@ -487,6 +487,19 @@ struct llama_layer {
     struct ggml_tensor * indexer_q_proj   = nullptr;
     struct ggml_tensor * indexer_k_proj   = nullptr;
     struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
+
+    // NemoChonk (Mistral 5) wide residual, GDP output gate, and shortcut latent MoE
+    struct ggml_tensor * attn_gate        = nullptr;
+    struct ggml_tensor * hc_attn_read     = nullptr;
+    struct ggml_tensor * hc_attn_write    = nullptr;
+    struct ggml_tensor * hc_attn_mix      = nullptr;
+    struct ggml_tensor * hc_ffn_read      = nullptr;
+    struct ggml_tensor * hc_ffn_write     = nullptr;
+    struct ggml_tensor * hc_ffn_mix       = nullptr;
+    struct ggml_tensor * hc_moe_read      = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
+    struct ggml_tensor * ffn_routed_norm  = nullptr;
 
     // qwen4exp per-layer n-gram embedding (PLE); present on ple layers only
     struct ggml_tensor * ple_key          = nullptr;
@@ -652,6 +665,7 @@ struct llama_model {
     struct ggml_tensor * hc_head_base = nullptr;
     struct ggml_tensor * hc_head_fn = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+    struct ggml_tensor * hc_head_read = nullptr;
     struct ggml_tensor * qwen4exp_hc_output_down = nullptr;
     struct ggml_tensor * qwen4exp_hc_output_norm = nullptr;
     struct ggml_tensor * qwen4exp_hc_output_up = nullptr;

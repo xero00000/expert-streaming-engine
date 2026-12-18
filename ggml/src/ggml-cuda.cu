@@ -5908,6 +5908,34 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     return false;
 }
 
+static __global__ void ggml_cuda_relu_sqr_softcap_f32_kernel(
+        const float * src,
+        float * dst,
+        const int64_t n,
+        const float limit,
+        const char * __restrict__ ids_data,
+        const int64_t ids_nb0,
+        const int64_t ids_nb1,
+        const int64_t n_ff,
+        const int64_t n_ids) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (ids_data != nullptr) {
+        const int64_t row = i / n_ff;
+        const int64_t ie  = row % n_ids;
+        const int64_t tok = row / n_ids;
+        const int32_t i02 = *(const int32_t *) (ids_data + tok * ids_nb1 + ie * ids_nb0);
+        if (i02 < 0) {
+            return; // -2: preserve Pass-1 hit output; -1: already zeroed
+        }
+    }
+    float x = src[i];
+    if (limit >= 1e-6f) {
+        x = limit * tanhf(x / limit);
+    }
+    dst[i] = x > 0.0f ? (x * x) : 0.0f;
+}
+
 static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_cgraph * graph, int i, bool force_no_fuse_next = false) {
     ggml_tensor * next = (!force_no_fuse_next && i + 1 < graph->n_nodes) ? graph->nodes[i+1] : nullptr;
@@ -6079,6 +6107,17 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                             src1_quantized_ptr, (float *)dst->data,
                             Ny, src_1_ddq_size, dst->nb[1], dst->nb[2],
                             src1_padded_col_size, unary_op, limit, stream);
+                } else if (unary_op == GGML_UNARY_OP_RELU) {
+                    ggml_cuda_op_mul_mat_vec_q_id_batched(ctx, src0_1, src1, ids, dst,
+                            dst->src[4],
+                            (const char *)src0_1->data, src1_quantized_ptr, (float *)dst->data,
+                            Ny, 0, src_1_ddq_size, dst->nb[1], dst->nb[2],
+                            src1_padded_col_size, stream);
+                    const int64_t n_el = ggml_nelements(dst);
+                    const int64_t n_blk = (n_el + 255) / 256;
+                    ggml_cuda_relu_sqr_softcap_f32_kernel<<<(uint32_t) n_blk, 256, 0, stream>>>(
+                            (const float *)dst->data, (float *)dst->data, n_el, limit,
+                            (const char *)ids->data, ids->nb[0], ids->nb[1], dst->ne[0], n_ids);
                 } else {
                     auto local_src0_1 = *src0_1;
                     local_src0_1.ne[1] /= 2;
@@ -6120,6 +6159,17 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                                 (const char *)src0_1->data, (const char *)src0_2->data,
                                 (const float *)src1->data, (const char *)local_src1.data,
                                 (float *)local_dst.data, 0, src0_1->ne[1], 1, src1_padded_col_size, unary_op, limit, stream);
+                    } else if (unary_op == GGML_UNARY_OP_RELU) {
+                        ggml_cuda_op_mul_mat_vec_q_id(ctx, src0_1, &local_src1, &local_ids, &local_dst,
+                                dst->src[4],
+                                (const char *)src0_1->data,
+                                (const float *)src1->data, (const char *)local_src1.data,
+                                (float *)local_dst.data, 0, src0_1->ne[1], 1, src1_padded_col_size, stream);
+                        const int64_t n_el = ggml_nelements(&local_dst);
+                        const int64_t n_blk = (n_el + 255) / 256;
+                        ggml_cuda_relu_sqr_softcap_f32_kernel<<<(uint32_t) n_blk, 256, 0, stream>>>(
+                                (const float *)local_dst.data, (float *)local_dst.data, n_el, limit,
+                                (const char *)local_ids.data, local_ids.nb[0], 0, local_dst.ne[0], n_ids);
                     } else {
                         auto local_src0_1 = *src0_1;
                         local_src0_1.ne[1] /= 2;
@@ -6353,6 +6403,22 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                     (const float *)dst_gate_contiguous.get(), (const float *)dst_up_contiguous.get(),
                     (float *)dst->data, limit);
         }
+        } else if ((ggml_unary_op) dst->op_params[0] == GGML_UNARY_OP_RELU) {
+            dst_row.data = dst->data;
+            multiply(src0_1);
+            if (dst->src[4]) {
+                GGML_ASSERT(!dst->src[5]);
+                ggml_cuda_add_id((const float *)dst_row.data, (const float *)dst->src[4]->data, (const int32_t *)ids->data,
+                        (float *)dst_row.data, dst_row.ne[0], dst_row.ne[1], dst_row.ne[2], dst_row.ne[0], dst_row.ne[1],
+                        dst->src[4]->ne[1], dst_row.nb[1], dst_row.nb[2], dst->src[4]->nb[1], ids->nb[1], stream);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            const float limit = *((const float *)(dst->op_params + 1));
+            const int64_t n_el = ggml_nelements(dst);
+            const int64_t n_blk = (n_el + 255) / 256;
+            ggml_cuda_relu_sqr_softcap_f32_kernel<<<(uint32_t) n_blk, 256, 0, stream>>>(
+                    (const float *)dst->data, (float *)dst->data, n_el, limit,
+                    (const char *)ids->data, ids->nb[0], ids->nb[1], dst->ne[0], n_ids);
         } else {
 
             ggml_cuda_pool_alloc<char> dst_up_gate_contiguous(ctx.pool(), 2*sizeof(float)*ggml_nelements(dst));
@@ -6464,8 +6530,9 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
     if (!use_quantized_src1) {
         src1_contiguous.alloc(sizeof(float)*ggml_nelements(src1));
     }
+    const bool is_single_relu_sqr = !src0_2 && ((ggml_unary_op) dst->op_params[0] == GGML_UNARY_OP_RELU);
     ggml_cuda_pool_alloc<char> dst_up_contiguous(ctx.pool()), dst_gate_contiguous(ctx.pool());
-    if (src0_2) {
+    if (src0_2 || is_single_relu_sqr) {
         dst_up_contiguous.alloc(sizeof(float)*ggml_nelements(dst));
         dst_gate_contiguous.alloc(sizeof(float)*ggml_nelements(dst));
     } else {
@@ -6521,7 +6588,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         GGML_ASSERT(nb1 == sizeof(float)*ne0);
 
         auto nb1l = nb1;
-        if (!src0_2) {
+        if (!src0_2 && !is_single_relu_sqr) {
             nb1l = nb1*2;
             dst_row.ne[0] = dst->ne[0] * 2;
         }
@@ -6581,6 +6648,13 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                         (const float *)dst_gate_contiguous.get(), (const float *)dst_up_contiguous.get(),
                         (float *)dst_gate_contiguous.get(), limit);
             }
+        } else if (is_single_relu_sqr) {
+            const int64_t n_el = ggml_nelements(&dst_row);
+            const int64_t n_blk = (n_el + 255) / 256;
+            ggml_cuda_relu_sqr_softcap_f32_kernel<<<(uint32_t) n_blk, 256, 0, stream>>>(
+                    (const float *)dst_up_contiguous.get(), (float *)dst_gate_contiguous.get(),
+                    n_el, limit, nullptr, 0, 0, 0, 0);
+            dst_row.data = dst_gate_contiguous.get();
         } else {
             if (unary_op == GGML_UNARY_OP_SWIGLU_OAI) {
                 ggml_swiglu_oai_cuda_f32((const float *)dst_up_contiguous.get(), (const float *)dst_up_contiguous.get() + dst->ne[0],
@@ -10108,9 +10182,12 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                             }
                             if (has_later_moe && ge_step.first_moe_node != nullptr &&
                                 ggml_cuda_gpu_expert_is_hybrid_step(ge_step)) {
-                                const ggml_tensor * x_in = ge_step.first_moe_node->src[2];
+                                const ggml_tensor * x_prod = ge_step.first_moe_node->src[2];
+                                while (x_prod != nullptr && ggml_is_noop(x_prod) && x_prod->src[0] != nullptr) {
+                                    x_prod = x_prod->src[0];
+                                }
                                 for (int k = i + 1; k < later_moe_idx; ++k) {
-                                    if (cgraph->nodes[k] == x_in) {
+                                    if (cgraph->nodes[k] == x_prod) {
                                         has_later_moe = false;
                                         break;
                                     }

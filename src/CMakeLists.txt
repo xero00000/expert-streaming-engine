@@ -157,6 +157,7 @@ add_library(llama
             graphs/build_dflash.cpp
             graphs/build_mamba.cpp
             graphs/build_nemotron_h.cpp
+            graphs/build_nemochonk.cpp
             graphs/build_falcon_h1.cpp
             graphs/build_inkling2_loop.cpp
             graphs/build_command_r.cpp

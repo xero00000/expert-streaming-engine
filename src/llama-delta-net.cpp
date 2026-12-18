@@ -84,8 +84,11 @@ delta_net::delta_net(llama_context & _lctx, const llama_batch & _batch) : lctx(_
     const int64_t head_v_dim     = kda ? hparams.n_embd_head_kda : hparams.ssm_d_inner / num_v_heads;
     const int64_t key_dim        = head_k_dim * num_k_heads;
     const int64_t value_dim      = head_v_dim * num_v_heads;
-    const int64_t ssm_state_dim  = head_v_dim * head_v_dim * num_v_heads;
-    const int64_t conv_dim       = key_dim * 2 + value_dim;
+    const int64_t r              = hparams.ssm_householder_count;
+    const int64_t ssm_state_dim  = r > 0 ? (head_k_dim * head_k_dim * num_k_heads)
+                                         : (head_v_dim * head_v_dim * num_v_heads);
+    const int64_t conv_dim       = r > 0 ? (key_dim + r * (key_dim + value_dim))
+                                         : (key_dim * 2 + value_dim);
     const int64_t conv_state_dim = (hparams.ssm_d_conv - 1) * conv_dim;
     const int64_t state_dim      = conv_state_dim + ssm_state_dim;
     GGML_ASSERT(hparams.n_embd_v_s() == (uint32_t) state_dim);
@@ -1099,4 +1102,179 @@ ggml_tensor * delta_net::build_layer_kda(ggml_context * ctx0, ggml_cgraph * gf,
         out = out == nullptr ? out_i : ggml_concat(ctx0, out, out_i, 1);
     }
     return out;
+}
+
+ggml_tensor * delta_net::build_nemochonk_gdp_core(ggml_context * ctx0, ggml_cgraph * gf,
+        ggml_tensor * cur, ggml_tensor * inp_s_seq_qnext, ggml_tensor * inp_out_ids,
+        uint32_t state_seq_id, bool reset_state, int il, const llm_build_cb & cb) const {
+    const auto & hparams = lctx.model.hparams;
+    const auto & l       = lctx.model.layers[il];
+    auto & kv_self       = lctx.kv_self;
+
+    const int64_t h        = hparams.ssm_n_group;
+    const int64_t d        = hparams.ssm_d_state;
+    const int64_t v        = hparams.ssm_d_inner / h;
+    const int64_t r        = hparams.ssm_householder_count;
+    const int64_t k_conv   = hparams.ssm_d_conv;
+    const int64_t n_tok    = cur->ne[1];
+    const int64_t channels = h * (d + r * (d + v));
+    const int64_t conv_state_dim = (k_conv - 1) * channels;
+    const int64_t ssm_state_dim  = d * d * h;
+    const int64_t state_dim      = conv_state_dim + ssm_state_dim;
+
+    GGML_ASSERT(r >= 1 && d >= v);
+    const uint32_t state_slots = llm_build_context::llama_kv_qnext_state_slots(kv_self);
+    ggml_tensor * state_storage = kv_self.s_l[il];
+    GGML_ASSERT(state_storage != nullptr && state_storage->type == GGML_TYPE_F32);
+    GGML_ASSERT(state_storage->ne[0] >= state_dim);
+    GGML_ASSERT((uint32_t) state_storage->ne[1] == state_slots);
+    const size_t state_row_size = state_storage->nb[1];
+
+    ggml_tensor * state_all = ggml_view_2d(ctx0, state_storage, state_dim, state_slots, state_row_size, 0);
+    ggml_tensor * state_dst = ggml_view_2d(ctx0, state_all, state_dim, 1, state_row_size,
+            (size_t) state_seq_id * state_row_size);
+    ggml_tensor * state_f32 = state_dst;
+    if (reset_state) {
+        state_f32 = ggml_scale(ctx0, state_f32, 0.0f);
+        cb(state_f32, "state_reset", il);
+    }
+
+    ggml_tensor * conv_state_flat = ggml_view_2d(ctx0, state_f32, conv_state_dim, 1, state_f32->nb[1], 0);
+    ggml_tensor * ssm_state_flat  = ggml_view_2d(ctx0, state_f32, ssm_state_dim, 1, state_f32->nb[1],
+            conv_state_dim * ggml_element_size(state_f32));
+    ggml_tensor * conv_states = ggml_reshape_3d(ctx0, conv_state_flat, k_conv - 1, channels, 1);
+    ggml_tensor * state       = ggml_reshape_4d(ctx0, ssm_state_flat, d, d, h, 1);
+    cb(conv_states, "gdp_conv_states", il);
+    cb(state,       "gdp_state_in",    il);
+    ggml_build_forward_expand(gf, state);
+
+    // Project Q, K (r steps), V (r steps) and run depthwise conv1d + SiLU
+    ggml_tensor * q_proj = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.wq, cur);
+    ggml_tensor * k_proj = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.wk, cur);
+    ggml_tensor * v_proj = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.wv, cur);
+    ggml_tensor * qkv    = ggml_concat(ctx0, ggml_concat(ctx0, q_proj, k_proj, 0), v_proj, 0);
+    qkv = ggml_reshape_3d(ctx0, qkv, channels, n_tok, 1);
+
+    ggml_tensor * per_step_conv = (save_per_step_states && il < (int) kv_self.ckpt.per_step_conv.size() &&
+            !kv_self.ckpt.per_step_conv[il].empty())
+        ? kv_self.ckpt.per_step_conv[il].front() : nullptr;
+    ggml_tensor * per_step_ssm  = (save_per_step_states && il < (int) kv_self.ckpt.per_step_ssm.size() &&
+            !kv_self.ckpt.per_step_ssm[il].empty())
+        ? kv_self.ckpt.per_step_ssm[il].front() : nullptr;
+
+    ggml_tensor * conv_output_raw = ggml_ssm_conv(ctx0, conv_states, qkv, l.ssm_conv1d, inp_s_seq_qnext, per_step_conv);
+    cb(conv_output_raw, "gdp_conv_raw", il);
+    ggml_tensor * conv_output = ggml_view_2d(ctx0, conv_output_raw, channels, n_tok,
+            channels * ggml_element_size(conv_output_raw), 0);
+    ggml_tensor * mixed = ggml_silu(ctx0, conv_output);
+    cb(mixed, "gdp_mixed", il);
+    ggml_build_forward_expand(gf, mixed);
+
+    // Update persistent conv state immediately after SiLU
+    ggml_tensor * new_conv_states = ggml_view_2d(ctx0, conv_output_raw, k_conv - 1, channels,
+            k_conv * ggml_element_size(conv_output_raw),
+            (1 + channels * n_tok) * ggml_element_size(conv_output_raw));
+    ggml_tensor * conv_state_dst = ggml_view_2d(ctx0, state_dst, k_conv - 1, channels,
+            (k_conv - 1) * ggml_element_size(state_dst), 0);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_conv_states, conv_state_dst));
+
+    // Slice Q [d, h, 1, n_tok], K [d, h, r, n_tok], V [v, h, r, n_tok]
+    auto part = [&](int64_t offset, int64_t width, int64_t steps) {
+        return ggml_view_4d(ctx0, mixed, width, h, steps, n_tok,
+                width * mixed->nb[0], width * h * mixed->nb[0], mixed->nb[1], offset * mixed->nb[0]);
+    };
+    ggml_tensor * q_norm = ggml_l2_norm(ctx0, ggml_cont(ctx0, part(0,           d, 1)), 1e-6f);
+    ggml_tensor * k_norm = ggml_l2_norm(ctx0, ggml_cont(ctx0, part(h * d,       d, r)), 1e-6f);
+    ggml_tensor * v_raw  = ggml_cont(ctx0,                    part(h * d * (1 + r), v, r));
+
+    // Left-pad Q by (r - 1) zeros along step dim so read happens only on the final Householder step
+    ggml_tensor * q_pad = q_norm;
+    if (r > 1) {
+        ggml_tensor * q_zero = ggml_scale(ctx0, q_norm, 0.0f);
+        ggml_tensor * zeros  = q_zero;
+        for (int64_t s_i = 1; s_i < r - 1; ++s_i) {
+            zeros = ggml_concat(ctx0, zeros, q_zero, 2);
+        }
+        q_pad = ggml_concat(ctx0, zeros, q_norm, 2);
+    }
+
+    // Decay g on first step only (right-pad step dim by r - 1 zeros -> exp(0) = 1.0 on remaining steps)
+    ggml_tensor * alpha = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.ssm_alpha, cur);
+    ggml_tensor * g     = ggml_softplus(ctx0, ggml_add(ctx0, alpha, l.ssm_dt_b));
+    g = ggml_mul(ctx0, g, l.ssm_a);
+    if (hparams.ssm_decay_min < 0.0f) {
+        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
+    }
+    ggml_tensor * g_pad = r > 1
+        ? ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tok), 0, (int) (r - 1), 0, 0)
+        : ggml_reshape_3d(ctx0, g, h, 1, n_tok);
+
+    // Raw beta (ESE ggml_delta_net applies sigmoid internally!)
+    ggml_tensor * beta_raw = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.ssm_beta, cur);
+
+    // Right-pad V from v (64) to d (128) for square delta-net state [d, d, h]
+    // Flatten [v, h, r, n_tok] -> 3D [v, h, r*n_tok] so ne[3] == 1 for CUDA pad
+    ggml_tensor * v_3d  = ggml_reshape_3d(ctx0, v_raw, v, h, r * n_tok);
+    ggml_tensor * v_pad = d > v ? ggml_pad(ctx0, v_3d, (int) (d - v), 0, 0, 0) : v_3d;
+
+    // Reshape into build_fused_delta_net contract with r*n_tok chronological steps:
+    //   q_in, k_in: [d, r*n_tok, h, 1]
+    //   v_in:       [d, h, r*n_tok, 1]
+    //   g_in:       [h, r*n_tok, 1]
+    //   beta_in:    [h, 1, r*n_tok, 1]
+    ggml_tensor * q_in    = ggml_reshape_4d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, q_pad,  0, 3, 1, 2)), d, r * n_tok, h, 1);
+    ggml_tensor * k_in    = ggml_reshape_4d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, k_norm, 0, 3, 1, 2)), d, r * n_tok, h, 1);
+    ggml_tensor * v_in    = ggml_reshape_4d(ctx0, v_pad, d, h, r * n_tok, 1);
+    ggml_tensor * g_in    = ggml_reshape_3d(ctx0, g_pad, h, r * n_tok, 1);
+    ggml_tensor * beta_in = ggml_reshape_4d(ctx0, beta_raw, h, 1, r * n_tok, 1);
+
+    auto [output_tokens, new_state] = build_fused_delta_net(ctx0, q_in, k_in, v_in, g_in, beta_in, state, il, cb, 0, per_step_ssm);
+
+    // Save updated recurrent state back into slot
+    ggml_tensor * new_ssm_flat = ggml_reshape_2d(ctx0, new_state, ssm_state_dim, 1);
+    ggml_tensor * ssm_dst      = ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
+            conv_state_dim * ggml_element_size(state_dst));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_ssm_flat, ssm_dst));
+
+    // Extract first v channels on the last micro-step (r - 1) of each token
+    ggml_tensor * out = ggml_view_3d(ctx0, output_tokens, v, h, n_tok,
+            output_tokens->nb[1], r * output_tokens->nb[2], (r - 1) * output_tokens->nb[2]);
+    out = ggml_cont_2d(ctx0, out, v * h, n_tok);
+
+    // Mamba2-style output gate FIRST, then per-head RMS norm, then ssm_norm scale, then wo
+    ggml_tensor * gate_out = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.attn_gate, cur);
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, gate_out));
+    out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tok), hparams.f_norm_rms_eps);
+    out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v * h, n_tok), l.ssm_norm);
+    out = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.wo, out);
+    if (inp_out_ids != nullptr) {
+        out = ggml_get_rows(ctx0, out, inp_out_ids);
+    }
+    cb(out, "gdp_out", il);
+    return out;
+}
+
+ggml_tensor * delta_net::build_nemochonk_gdp(ggml_context * ctx0, ggml_cgraph * gf,
+        ggml_tensor * cur, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb) const {
+    GGML_ASSERT(lctx.inp_s_seq_qnext != nullptr);
+    GGML_ASSERT(lctx.model.hparams.is_recurrent(il));
+
+    if (all_same_seq) {
+        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        return build_nemochonk_gdp_core(ctx0, gf, cur, lctx.inp_s_seq_qnext, inp_out_ids,
+                token_seq_ids.front(), reset_state, il, cb);
+    }
+
+    GGML_ASSERT(has_unique_seq_ids && "NemoChonk GDP mixed-sequence batches require unique sequence IDs per token");
+    ggml_tensor * result = nullptr;
+    for (int64_t i = 0; i < batch.n_tokens; ++i) {
+        ggml_tensor * cur_i = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], (size_t) i * cur->nb[1]);
+        ggml_tensor * seq_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, 1,
+                lctx.inp_s_seq_qnext->nb[1], (size_t) i * lctx.inp_s_seq_qnext->nb[1]);
+        const bool reset_state = batch.pos != nullptr && batch.pos[i] == 0;
+        ggml_tensor * out_i = build_nemochonk_gdp_core(ctx0, gf, cur_i, seq_i, nullptr,
+                token_seq_ids[i], reset_state, il, cb);
+        result = result == nullptr ? out_i : ggml_concat(ctx0, result, out_i, 1);
+    }
+    return inp_out_ids == nullptr ? result : ggml_get_rows(ctx0, result, inp_out_ids);
 }

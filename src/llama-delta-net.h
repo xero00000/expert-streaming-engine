@@ -66,6 +66,10 @@ struct delta_net {
     ggml_tensor * build_layer_kda(ggml_context * ctx0, ggml_cgraph * gf,
             ggml_tensor * cur, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb) const;
 
+    // NemoChonk Gated Delta Product (rank-r Householder state updates + Mamba2 output gate)
+    ggml_tensor * build_nemochonk_gdp(ggml_context * ctx0, ggml_cgraph * gf,
+            ggml_tensor * cur, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb) const;
+
 private:
 
     llama_context     & lctx;
@@ -113,6 +117,10 @@ private:
     ggml_tensor * build_qwen4exp_attn_linear_core(ggml_context * ctx0, ggml_cgraph * gf,
             ggml_tensor * mixed_input, ggml_tensor * inp_s_seq_qnext, ggml_tensor * inp_out_ids,
             uint32_t state_seq_id, bool reset_state, int il, const llm_build_cb & cb, ggml_tensor * ple_prefix_states = nullptr) const;
+
+    ggml_tensor * build_nemochonk_gdp_core(ggml_context * ctx0, ggml_cgraph * gf,
+            ggml_tensor * cur, ggml_tensor * inp_s_seq_qnext, ggml_tensor * inp_out_ids,
+            uint32_t state_seq_id, bool reset_state, int il, const llm_build_cb & cb) const;
 };
 
 bool llama_qwen4exp_can_defer_ssm(const llama_kv_cache & kv, const llama_hparams & hparams,

@@ -2694,7 +2694,8 @@ static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
          model.arch == LLM_ARCH_GLM5NEXT ||
          model.arch == LLM_ARCH_QWEN35MOE ||
          model.arch == LLM_ARCH_QWEN4EXP ||
-         model.arch == LLM_ARCH_STEP35);
+         model.arch == LLM_ARCH_STEP35 ||
+         model.arch == LLM_ARCH_NEMOCHONK);
 }
 
 static bool llama_kv_cache_init(
@@ -5056,13 +5057,14 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
                 ckpt.release_per_step();
                 return false;
             }
-            // SSM state: max_tokens * ssm_state_dim
+            // SSM state: (r * max_tokens - 1) * ssm_state_dim (r = Householder steps/tok, 1 for standard GDN)
+            const int64_t r_steps = std::max<int64_t>(1, model.hparams.ssm_householder_count);
             if (id < 0) {
                 if (model.arch != LLM_ARCH_QWEN4EXP || model.hparams.is_recurrent(il)) {
                     if (max_tokens > 1) {
                         GGML_ASSERT(ckpt.per_step_ssm[il].empty());
                         GGML_ASSERT(ckpt.per_step_conv[il].empty());
-                        ggml_tensor * t_ssm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t)(max_tokens - 1) * ssm_state_dim);
+                        ggml_tensor * t_ssm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t)(r_steps * max_tokens - 1) * ssm_state_dim);
                         ggml_format_name(t_ssm, "per_step_ssm_l%d", il);
                         ckpt.per_step_ssm[il].push_back(t_ssm);
                     }
@@ -5129,7 +5131,7 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens) {
     return true;
 }
 
-static void restore_recurrent_cache_tensors(int step, ggml_backend_sched_t sched,
+static void restore_recurrent_cache_tensors(int ssm_step, int conv_step, ggml_backend_sched_t sched,
         size_t ssm_bytes, size_t conv_bytes,
         ggml_tensor * s_l, ggml_tensor * per_step_ssm, ggml_tensor * per_step_conv,
         std::unordered_set<ggml_backend_t> & backends_to_sync) {
@@ -5139,14 +5141,14 @@ static void restore_recurrent_cache_tensors(int step, ggml_backend_sched_t sched
     dst.nb[1] = dst.nb[2] = dst.nb[3] = ssm_bytes + conv_bytes;
     dst.data  = (char *)s_l->data + conv_bytes;
     auto src = dst;
-    src.data = (char *)per_step_ssm->data + (size_t)step * ssm_bytes;
+    src.data = (char *)per_step_ssm->data + (size_t)ssm_step * ssm_bytes;
     ggml_backend_tensor_copy_async(dst_backend, dst_backend, &src, &dst);
     backends_to_sync.insert(dst_backend);
 
     dst.data  = (char *)s_l->data;
     dst.ne[0] = conv_bytes/sizeof(float);
     src = dst;
-    src.data = (char *)per_step_conv->data + (size_t)step * conv_bytes;
+    src.data = (char *)per_step_conv->data + (size_t)conv_step * conv_bytes;
     ggml_backend_tensor_copy_async(dst_backend, dst_backend, &src, &dst);
 }
 
@@ -5165,6 +5167,8 @@ bool llama_kv_cache::per_step_restore(const llama_model & model, ggml_backend_sc
 
     const int64_t ssm_bytes  = ssm_state_dim * sizeof(float);
     const int64_t conv_bytes = conv_state_dim * sizeof(float);
+    const int     r_steps    = std::max<int>(1, (int) model.hparams.ssm_householder_count);
+    const int     ssm_step   = step * r_steps + (r_steps - 1);
 
     int num_v_heads = model.hparams.ssm_dt_rank;
     int head_v_dim  = model.hparams.ssm_d_inner / num_v_heads;
@@ -5174,7 +5178,7 @@ bool llama_kv_cache::per_step_restore(const llama_model & model, ggml_backend_sc
         if (s_l[il] == nullptr || ckpt.per_step_ssm[il].empty()) continue;
 
         if (!s_l[il]->extra) {
-            restore_recurrent_cache_tensors(step, sched, ssm_bytes, conv_bytes,
+            restore_recurrent_cache_tensors(ssm_step, step, sched, ssm_bytes, conv_bytes,
                 s_l[il], ckpt.per_step_ssm[il].front(), ckpt.per_step_conv[il].front(),
                 backends_to_sync);
         } else {
@@ -5188,7 +5192,7 @@ bool llama_kv_cache::per_step_restore(const llama_model & model, ggml_backend_sc
                 int nv = split->ne[0] / head_v_dim; // number of heads handled by this device
                 auto [this_conv_dim, this_ssm_dim] = model.hparams.n_embd_v_s_dims(nv);
                 auto this_conv_bytes = (d_conv - 1) * this_conv_dim * sizeof(float);
-                restore_recurrent_cache_tensors(step, sched, this_ssm_dim * sizeof(float), this_conv_bytes,
+                restore_recurrent_cache_tensors(ssm_step, step, sched, this_ssm_dim * sizeof(float), this_conv_bytes,
                     split_sl->splits[id], ckpt.per_step_ssm[il][id], ckpt.per_step_conv[il][id],
                     backends_to_sync);
             }
@@ -15192,6 +15196,7 @@ static struct llama_context * llama_init_from_model(
         model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_GEMMA4 &&
         model->arch != LLM_ARCH_GEMMA4_MTP && model->arch != LLM_ARCH_GLM_DSA &&
         model->arch != LLM_ARCH_GLM5NEXT &&
+        model->arch != LLM_ARCH_NEMOCHONK &&
         !llm_arch_is_dsv4(model->arch) &&
         model->arch != LLM_ARCH_STEP35 &&
         model->arch != LLM_ARCH_GEMMA4_ASSISTANT &&
@@ -17378,6 +17383,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_MAMBA:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_JINA_BERT_V2:
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:

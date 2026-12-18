@@ -6,6 +6,24 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-17
+
+### Added
+
+- **Day-One `NemoChonk` (`Mistral 5 Nano 95B-A7B`) Architecture, Custom `tekken-num3` Tokenizer & Native 3-Token MTP**
+  (`src/graphs/build_nemochonk.cpp`, `src/llama-delta-net.{h,cpp}`, `src/llama-arch.{h,cpp}`, `src/llama-hparams.{h,cpp}`, `src/llama-load-tensors.cpp`, `src/llama-model.{h,cpp}`, `src/llama-vocab.{h,cpp}`, `src/unicode.cpp`, `src/llama.cpp`, `src/CMakeLists.txt`):
+  - Adds full native support for Mistral 5 `NemoChonk` hybrid architecture: 32 Gated Delta Product (GDP, Householder `r=2`) recurrent layers + 8 NoPE MQA layers + 512-expert Latent Shortcut `ReLU²`-softcap MoE + 3-stream Wide Residual (`hc_*`).
+  - Adds native C++ `tekken-num3` regex pre-tokenizer (digit-3-grouping Tekken rules) directly in `src/unicode.cpp` and `src/llama-vocab.cpp`.
+  - Adds native recycled 3-token Multi-Token Prediction (`blk.40.*`, NoPE MQA + shared expert + 512 MXFP4 routed experts) with exact Householder-aware `per-step` GDP state checkpointing (`(r * max_tokens - 1)` SSM slots + token-level conv checkpoints) achieving **75–80% draft acceptance** with zero re-decode on rejection.
+- **2-Tensor `RELU_SQR` GPU Expert Prefill Streaming & Fused Decode Overlap**
+  (`ggml/src/ggml.c`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`, `src/llama-build-context.cpp`):
+  - Enables GPU expert prefill streaming (`mmq_id` + fused softcap-`ReLU²` activation kernel) for 2-tensor (`ffn_up_exps` + `ffn_down_exps`, no separate gate) MoE models, lifting canonical 95B `pp512` **`2.0×`** (`42.36 -> 85.00 tok/s`) and `pp2048` **`+48%`** (`113.06 -> 167.27 tok/s`, `~215+` warm).
+  - Adds single-launch batched `GGML_UNARY_OP_RELU` softcap-`ReLU²` decode with `-2` sentinel preservation for Two-Pass Hit/Miss Overlap, Pre-Attention exact MoE routing overlap (routing + latent projection scheduled before attention/GDP), and `ge_ids` `ggml_gallocr` liveness protection across overlap/split boundaries.
+- **15-Core Physical-Core 1:1 Pinned R2 Hybrid GPU+CPU Miss-Compute**
+  (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Discovers Linux physical CPU topology (`/sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}`), pins 1 worker per physical core (reserving 1 core for CUDA/OS on >=8-core CPUs to eliminate SMT contention on multi-CCD Ryzen CPUs), and unwraps no-op `RESHAPE` views so Hybrid CPU overlaps miss compute with Attention + Shared FFN.
+  - On a 3-GPU consumer rig (RTX 3060 Ti + RTX 2080 SUPER + RTX 3080, 25 GiB VRAM total), lifts `NemoChonk-95B` `tg256` from `14.85` -> **`26.26 tok/s`** (`~32–34 tok/s` warm) on our near-lossless `Q8_0 + MXFP4 (up) + IQ3_K (down)` quant (`45.43 GiB`, WikiText-2 PPL `6.230` vs `6.175` canonical, `+0.055` / `0.0106` KLD, `95.65%` same top-1), and **`31.04 tok/s`** (`~38–40 tok/s` warm) on `Q8_0 + IQ3_K` (`41.17 GiB`), with verified `128K` context via FlashKV.
+
 ## [2.4.1] - 2026-12-16
 
 ### Added

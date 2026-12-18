@@ -99,6 +99,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_GLM5NEXT,        "glm5next"     },
     { LLM_ARCH_GLM5NEXT_DASHED, "glm5-next"    },
     { LLM_ARCH_MISTRAL4,        "mistral4"     },
+    { LLM_ARCH_NEMOCHONK,       "nemochonk"    },
     { LLM_ARCH_GEMMA4,          "gemma4"       },
     { LLM_ARCH_GEMMA4_MTP,      "gemma4_mtp"   },
     { LLM_ARCH_DFLASH,          "dflash"       },
@@ -349,6 +350,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SSM_STATE_SIZE,                "%s.ssm.state_size"     },
     { LLM_KV_SSM_TIME_STEP_RANK,            "%s.ssm.time_step_rank" },
     { LLM_KV_SSM_GROUP_COUNT,               "%s.ssm.group_count"    },
+    { LLM_KV_SSM_DECAY_MIN,                 "%s.ssm.decay_min"      },
+    { LLM_KV_ROUTER_BIAS_SPACE,             "%s.router_bias_space"  },
     { LLM_KV_KDA_HEAD_DIM,                  "%s.kda.head_dim"       },
     { LLM_KV_KDA_SAFE_GATE,                 "%s.kda.safe_gate"      },
     { LLM_KV_KDA_GATE_LOWER_BOUND,          "%s.kda.gate_lower_bound" },
@@ -438,6 +441,7 @@ bool llm_arch_uses_qnext_state_layout(const llm_arch & arch) {
         case LLM_ARCH_RAON1:
         case LLM_ARCH_RAON1_NANO:
         case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_NEMOCHONK:
             return true;
         default:
             return false;
@@ -454,6 +458,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
     case LLM_ARCH_INKLING2_LOOP:
     case LLM_ARCH_NEMOTRON_H:
     case LLM_ARCH_NEMOTRON_H_MOE:
+    case LLM_ARCH_NEMOCHONK:
         return true;
     default:
         return false;

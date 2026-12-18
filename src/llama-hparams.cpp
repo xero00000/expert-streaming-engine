@@ -1544,6 +1544,65 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_NEMOCHONK:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,         hparams.nextn_predict_layers, false);
+                if (hparams.nextn_predict_layers > 0) {
+                    const std::string probe = LLM_TN(LLM_ARCH_NEMOCHONK)(LLM_TENSOR_NEXTN_EH_PROJ, "weight",
+                            hparams.n_layer - hparams.nextn_predict_layers);
+                    if (ml.get_tensor_meta(probe.c_str()) == nullptr) {
+                        hparams.nextn_predict_layers = 0;
+                    }
+                }
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,              hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,               hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,               hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK,           hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,              hparams.ssm_n_group);
+                ml.get_key(LLM_KV_SSM_DECAY_MIN,                hparams.ssm_decay_min, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,       hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE,              hparams.moe_latent_size);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,          hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,         hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,          hparams.expert_weights_norm);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,           hparams.expert_gating_func);
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer);
+
+                hparams.ssm_householder_count = 3;
+                hparams.relu_clamp            = 16.0f;
+
+                std::string bias_space = "score";
+                ml.get_key(LLM_KV_ROUTER_BIAS_SPACE, bias_space, false);
+                if (bias_space != "score" && bias_space != "logit") {
+                    throw std::runtime_error("nemochonk: unsupported router_bias_space: " + bias_space);
+                }
+                hparams.router_bias_on_logits = (bias_space == "logit");
+
+                if (hparams.ssm_d_state != 128 || hparams.ssm_dt_rank != hparams.ssm_n_group ||
+                    hparams.ssm_n_group == 0 || hparams.ssm_n_group > 256 ||
+                    hparams.ssm_d_inner != 64 * hparams.ssm_n_group ||
+                    hparams.ssm_d_conv != 4 || hparams.dsv4_hc_mult != 3 ||
+                    hparams.n_expert_shared != 1 || hparams.indexer_top_k == 0) {
+                    throw std::runtime_error("nemochonk: unsupported configuration");
+                }
+
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = (hparams.n_head_kv(i) == 0);
+                    hparams.indexer_is_full[i]     = !hparams.recurrent_layer_arr[i];
+                    if (hparams.n_ff_exp_arr[i] > hparams.n_ff_exp) {
+                        hparams.n_ff_exp = hparams.n_ff_exp_arr[i];
+                    }
+                    if (!hparams.recurrent_layer_arr[i] && hparams.n_head_kv(i) != 1) {
+                        throw std::runtime_error("nemochonk: expected MQA (n_head_kv == 1) on attention layer " + std::to_string(i));
+                    }
+                }
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_FALCON_H1:
             {
                 ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);

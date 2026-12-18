@@ -1130,8 +1130,112 @@ static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & t
     return result;
 }
 
+static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::string & text, const std::vector<size_t> & offsets) {
+    const auto cpts = unicode_cpts_from_utf8(text);
+    std::vector<size_t> result;
+    result.reserve(cpts.size() / 3 + 16);
+    size_t begin = 0;
+    for (size_t offset : offsets) {
+        const size_t end = begin + offset;
+        auto is_u = [&](size_t p) -> bool {
+            if (p >= end) return false;
+            const auto f = unicode_cpt_flags_from_cpt(cpts[p]);
+            return (f.is_letter && !f.is_lowercase) || f.is_accent_mark;
+        };
+        auto is_l = [&](size_t p) -> bool {
+            if (p >= end) return false;
+            const auto f = unicode_cpt_flags_from_cpt(cpts[p]);
+            return (f.is_letter && !f.is_uppercase) || f.is_accent_mark;
+        };
+        auto is_lm = [&](size_t p) -> bool {
+            if (p >= end) return false;
+            const auto f = unicode_cpt_flags_from_cpt(cpts[p]);
+            return f.is_letter || f.is_accent_mark;
+        };
+        auto is_punct = [&](size_t p) -> bool {
+            if (p >= end) return false;
+            const auto f = unicode_cpt_flags_from_cpt(cpts[p]);
+            return !f.is_whitespace && !f.is_letter && !f.is_number;
+        };
+
+        for (size_t pos = begin; pos < end;) {
+            const size_t start = pos;
+            const uint32_t c0 = cpts[pos];
+            const auto f0 = unicode_cpt_flags_from_cpt(c0);
+
+            // Branch 1 & 2: [^\r\n\p{L}\p{N}]? (U* L+ | U+ L*)
+            if (is_lm(pos)) {
+                size_t p = pos;
+                while (is_u(p)) { ++p; }
+                while (is_l(p)) { ++p; }
+                pos = p;
+                result.push_back(pos - start);
+                continue;
+            }
+            if (c0 != '\r' && c0 != '\n' && !f0.is_letter && !f0.is_number && is_lm(pos + 1)) {
+                size_t p = pos + 1;
+                while (is_u(p)) { ++p; }
+                while (is_l(p)) { ++p; }
+                pos = p;
+                result.push_back(pos - start);
+                continue;
+            }
+
+            // Branch 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+            if (f0.is_number) {
+                size_t p = pos;
+                while (p < end && unicode_cpt_flags_from_cpt(cpts[p]).is_number) { ++p; }
+                const size_t rem = (p - pos) % 3;
+                pos += rem ? rem : 3;
+                result.push_back(pos - start);
+                continue;
+            }
+
+            // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            {
+                size_t p = pos + (c0 == ' ' ? 1 : 0);
+                if (is_punct(p)) {
+                    do { ++p; } while (is_punct(p));
+                    while (p < end && (cpts[p] == '\r' || cpts[p] == '\n' || cpts[p] == '/')) { ++p; }
+                    pos = p;
+                    result.push_back(pos - start);
+                    continue;
+                }
+            }
+
+            // Branch 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (f0.is_whitespace) {
+                size_t p = pos;
+                size_t last_nl = pos;
+                while (p < end && unicode_cpt_flags_from_cpt(cpts[p]).is_whitespace) {
+                    if (cpts[p] == '\r' || cpts[p] == '\n') { last_nl = p + 1; }
+                    ++p;
+                }
+                if (last_nl > pos) {
+                    pos = last_nl;
+                } else if (p < end && p - pos > 1) {
+                    pos = p - 1;
+                } else {
+                    pos = p;
+                }
+                result.push_back(pos - start);
+                continue;
+            }
+
+            ++pos;
+            result.push_back(1);
+        }
+        begin = end;
+    }
+    return result;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
+
+    if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        return unicode_regex_split_custom_tekken_num3(text, offsets);
+    }
 
     if (regex_expr.find("\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))") != std::string::npos) {
         return unicode_regex_split_custom_raon(text, offsets);

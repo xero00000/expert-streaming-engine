@@ -1728,6 +1728,10 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
+                if (lctx.model.hparams.relu_clamp > 0.0f) {
+                    const float lim = lctx.model.hparams.relu_clamp;
+                    cur = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, cur, 1.0f / lim)), lim);
+                }
                 // relu(x)*x == relu(x)^2, in one pass: upstream has a dedicated fused kernel for
                 // exactly this, and two passes cost 2x the bandwidth on prefill
                 cur = ggml_fused_mul_unary(ctx, cur, cur, GGML_UNARY_OP_RELU);
@@ -1876,7 +1880,7 @@ llm_expert_gating_func_type   gating_op,
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx, lctx.model.hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -1979,6 +1983,12 @@ llm_expert_gating_func_type   gating_op,
             if (ge_route_prod != nullptr && ge_route_prod->buffer == nullptr && ge_layer->backend != nullptr &&
                 ggml_backend_supports_op(ge_layer->backend, ge_route_prod)) {
                 ggml_backend_sched_set_tensor_backend(lctx.sched, ge_route_prod, ge_layer->backend);
+            }
+            // Keep routed IDs alive in ggml_gallocr across attention / overlap / split boundaries
+            // because first_moe_node consumes vram_remap_ids instead of ge_ids directly.
+            ggml_set_output(ge_ids);
+            if (ge_route_prod != nullptr && ge_route_prod != ge_ids) {
+                ggml_set_output(ge_route_prod);
             }
             if (graph) {
                 ggml_build_forward_expand(graph, ge_ids);
@@ -2188,6 +2198,12 @@ llm_expert_gating_func_type   gating_op,
                     *(float *)(par->op_params + 1) = lctx.model.hparams.swiglu_limits[il];
                 }
                 emit_gpu_expert_step(par);
+            } else if (!w_gate && type_op == LLM_FFN_RELU_SQR && !up_exps_b && !expert_f32 &&
+                       (ge_prefill_stream || use_gpu_expert ||
+                        (n_tokens <= 8 && w_up->buffer != nullptr && !ggml_backend_buffer_is_host(w_up->buffer)))) {
+                par = ggml_moe_up_gate(ctx, w_up, nullptr, branch_cur, w_ids, GGML_UNARY_OP_RELU);
+                *(float *)(par->op_params + 1) = lctx.model.hparams.relu_clamp;
+                emit_gpu_expert_step(par);
             } else if (!w_gate) {
                 ggml_tensor * up = llm_build_lora_mm_id(lctx, ctx, up_exps, branch_cur, w_ids, use_gpu_expert ? w_up : nullptr); // [n_ff, n_expert_used, n_tokens]
                 if (graph) {
@@ -2202,6 +2218,10 @@ llm_expert_gating_func_type   gating_op,
                 }
 
                 if (type_op == LLM_FFN_RELU_SQR) {
+                    if (lctx.model.hparams.relu_clamp > 0.0f) {
+                        const float lim = lctx.model.hparams.relu_clamp;
+                        up = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f / lim)), lim);
+                    }
                     par = ggml_fused_mul_unary(ctx, up, up, GGML_UNARY_OP_RELU);
                 } else if (type_op == LLM_FFN_RELU) {
                     par = ggml_relu(ctx, up);
@@ -2727,7 +2747,8 @@ llm_expert_gating_func_type   gating_op,
 #ifdef GGML_USE_CUDA
                     const bool prefill_graph_ok =
                         cand.n_slots >= 2u &&
-                        (up_gate_exps != nullptr || gate_exps != nullptr) &&
+                        (up_gate_exps != nullptr || gate_exps != nullptr ||
+                         (up_exps != nullptr && type_op == LLM_FFN_RELU_SQR)) &&
                         !expert_f32 &&
                         !weight_before_ffn &&
                         (lctx.model.arch != LLM_ARCH_DEEPSEEK41 ||
@@ -2735,7 +2756,8 @@ llm_expert_gating_func_type   gating_op,
                           up_exps->type == gate_exps->type && ggml_is_quantized(up_exps->type) &&
                           !down_exps_b && !down_exps_s && type_op == LLM_FFN_SILU &&
                           (up_exps->ne[1] % 32) == 0)) &&
-                        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || type_op == LLM_FFN_SWIGLU_OAI) &&
+                        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || type_op == LLM_FFN_SWIGLU_OAI ||
+                         (type_op == LLM_FFN_RELU_SQR && up_gate_exps == nullptr && gate_exps == nullptr && up_exps != nullptr)) &&
                         !up_gate_exps_b && !up_exps_b && !gate_exps_b &&
                         lctx.model.hadamard_rotation(up_exps) == nullptr &&
                         lctx.model.hadamard_rotation(gate_exps) == nullptr &&
@@ -2744,7 +2766,7 @@ llm_expert_gating_func_type   gating_op,
                         ggml_backend_cuda_gpu_expert_prefill_supported(
                                 cand.device,
                                 up_gate_exps ? up_gate_exps->type : up_exps->type,
-                                up_gate_exps ? GGML_TYPE_COUNT : gate_exps->type,
+                                up_gate_exps ? GGML_TYPE_COUNT : (gate_exps ? gate_exps->type : GGML_TYPE_COUNT),
                                 down_exps->type,
                                 n_tokens);
                     if (prefill_graph_ok) {
@@ -4669,6 +4691,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_NEMOTRON_H_MOE:
             {
                 result = llm.build_nemotron_h();
+            } break;
+        case LLM_ARCH_NEMOCHONK:
+            {
+                result = llm.build_nemochonk();
             } break;
         case LLM_ARCH_FALCON_H1:
             {
