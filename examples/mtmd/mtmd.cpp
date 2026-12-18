@@ -330,6 +330,10 @@ struct mtmd_context {
             img_beg = "";
             img_end = "";
         }
+        else if (proj == PROJECTOR_TYPE_MUSE_GLIMMER || proj == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+            img_beg = "<|image_start|>";
+            img_end = "<|image_end|>";
+        }
     }
 
     void init_audio() {

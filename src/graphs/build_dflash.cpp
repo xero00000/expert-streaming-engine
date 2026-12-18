@@ -24,8 +24,12 @@ static ggml_tensor * build_dflash2_conv(
     GGML_ASSERT(side >= 0 && side < 2);
 
     ggml_context * ctx0 = g.ctx0;
-    hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);
-    dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+    if (!ggml_is_contiguous(hidden) || hidden->ne[1] != n_tokens) {
+        hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);
+    }
+    if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
+        dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+    }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * grouped = ggml_reshape_3d(ctx0, hidden, group_size, n_groups, n_tokens);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
@@ -682,33 +686,58 @@ ggml_cgraph * llm_build_context::build_dflash() {
         const int64_t block_size = std::min<int64_t>(result_tokens, hparams.dflash_block_size);
         ggml_tensor * anchor = ggml_view_1d(ctx0, lctx.inp_tokens, 1, 0);
 
-        for (int64_t pos = 1; pos < block_size; ++pos) {
-            ggml_tensor * ids = ggml_cont_2d(ctx0,
-                    ggml_view_2d(ctx0, candidates, top_k, 1, candidates->nb[1], pos * candidates->nb[1]),
+        // Position 1: predecessor is the single anchor token.
+        if (block_size > 1) {
+            ggml_tensor * ids_1 = ggml_cont_2d(ctx0,
+                    ggml_view_2d(ctx0, candidates, top_k, 1, candidates->nb[1], candidates->nb[1]),
                     top_k, 1);
-            ggml_tensor * unary_pos = ggml_cont_2d(ctx0,
-                    ggml_view_2d(ctx0, unary, top_k, 1, unary->nb[1], pos * unary->nb[1]),
+            ggml_tensor * unary_1 = ggml_cont_2d(ctx0,
+                    ggml_view_2d(ctx0, unary, top_k, 1, unary->nb[1], unary->nb[1]),
                     top_k, 1);
-            ggml_tensor * successor = ggml_get_rows(ctx0, model.dflash_selector_next, ids);
-            ggml_tensor * hidden_pos = ggml_cont_2d(ctx0,
-                    ggml_view_2d(ctx0, hidden, rank, 1, hidden->nb[1], pos * hidden->nb[1]), rank, 1);
+            ggml_tensor * successor_1 = ggml_get_rows(ctx0, model.dflash_selector_next, ids_1);
+            ggml_tensor * hidden_1 = ggml_cont_2d(ctx0,
+                    ggml_view_2d(ctx0, hidden, rank, 1, hidden->nb[1], hidden->nb[1]), rank, 1);
+            ggml_tensor * predecessor_1 = ggml_get_rows(ctx0, model.dflash_selector_prev, anchor);
+            ggml_tensor * conditioned_1 = ggml_mul(ctx0, predecessor_1, ggml_repeat(ctx0, hidden_1, predecessor_1));
+            ggml_tensor * scores_1 = ggml_mul_mat(ctx0, successor_1, conditioned_1);
+            scores_1 = ggml_repeat_4d(ctx0, scores_1, top_k, top_k, 1, 1);
+            ggml_tensor * unary_rep_1 = ggml_repeat(ctx0,
+                    ggml_reshape_3d(ctx0, unary_1, top_k, 1, 1), scores_1);
+            scores_1 = ggml_add(ctx0, scores_1, unary_rep_1);
+            packed = ggml_concat(ctx0, packed, ggml_reshape_2d(ctx0, scores_1, lattice_width, 1), 1);
+        }
 
-            ggml_tensor * predecessor = pos == 1
-                ? ggml_get_rows(ctx0, model.dflash_selector_prev, anchor)
-                : ggml_get_rows(ctx0, model.dflash_selector_prev,
-                        ggml_view_2d(ctx0, candidates, top_k, 1, candidates->nb[1], (pos - 1) * candidates->nb[1]));
-            ggml_tensor * hidden_repeat = ggml_repeat(ctx0, hidden_pos, predecessor);
-            ggml_tensor * conditioned = ggml_mul(ctx0, predecessor, hidden_repeat);
-            ggml_tensor * scores = ggml_mul_mat(ctx0, successor, conditioned);
-            if (pos == 1) {
-                scores = ggml_repeat_4d(ctx0, scores, top_k, top_k, 1, 1);
-            }
-            ggml_tensor * unary_repeat = ggml_repeat(ctx0,
-                    ggml_reshape_3d(ctx0, unary_pos, top_k, 1, 1), scores);
-            scores = ggml_add(ctx0, scores, unary_repeat);
+        // Positions 2..block_size-1: batched into a single 3D matmul (no per-pos loop).
+        if (block_size > 2) {
+            const int64_t n_pos = block_size - 2;
+            ggml_tensor * ids_run = ggml_reshape_1d(ctx0,
+                    ggml_cont(ctx0, ggml_view_2d(ctx0, candidates, top_k, n_pos,
+                            candidates->nb[1], 2 * candidates->nb[1])),
+                    top_k * n_pos);
+            ggml_tensor * prev_ids_run = ggml_reshape_1d(ctx0,
+                    ggml_cont(ctx0, ggml_view_2d(ctx0, candidates, top_k, n_pos,
+                            candidates->nb[1], candidates->nb[1])),
+                    top_k * n_pos);
+            ggml_tensor * unary_run = ggml_reshape_3d(ctx0,
+                    ggml_cont(ctx0, ggml_view_2d(ctx0, unary, top_k, n_pos,
+                            unary->nb[1], 2 * unary->nb[1])),
+                    top_k, 1, n_pos);
+            ggml_tensor * hidden_run = ggml_reshape_3d(ctx0,
+                    ggml_cont(ctx0, ggml_view_2d(ctx0, hidden, rank, n_pos,
+                            hidden->nb[1], 2 * hidden->nb[1])),
+                    rank, 1, n_pos);
 
-            ggml_tensor * row = ggml_reshape_2d(ctx0, scores, lattice_width, 1);
-            packed = ggml_concat(ctx0, packed, row, 1);
+            ggml_tensor * successor_run = ggml_reshape_3d(ctx0,
+                    ggml_get_rows(ctx0, model.dflash_selector_next, ids_run),
+                    rank, top_k, n_pos);
+            ggml_tensor * predecessor_run = ggml_reshape_3d(ctx0,
+                    ggml_get_rows(ctx0, model.dflash_selector_prev, prev_ids_run),
+                    rank, top_k, n_pos);
+            ggml_tensor * conditioned_run = ggml_mul(ctx0, predecessor_run,
+                    ggml_repeat(ctx0, hidden_run, predecessor_run));
+            ggml_tensor * scores_run = ggml_mul_mat(ctx0, successor_run, conditioned_run);
+            scores_run = ggml_add(ctx0, scores_run, ggml_repeat(ctx0, unary_run, scores_run));
+            packed = ggml_concat(ctx0, packed, ggml_reshape_2d(ctx0, scores_run, lattice_width, n_pos), 1);
         }
 
         cb(packed, "dflash2_lattice", -1);

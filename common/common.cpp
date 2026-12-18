@@ -1031,6 +1031,8 @@ void gpt_params_parse_from_env(gpt_params & params) {
     get_env("LLAMA_ARG_PORT",             params.port);
     get_env("LLAMA_ARG_CACHE_TYPE_K", params.cache_type_k);
     get_env("LLAMA_ARG_CACHE_TYPE_V", params.cache_type_v);
+    get_env("LLAMA_ARG_CACHE_TYPE_K_SWA", params.cache_type_k_swa);
+    get_env("LLAMA_ARG_CACHE_TYPE_V_SWA", params.cache_type_v_swa);
     get_env("LLAMA_ARG_MLOCK",            params.use_mlock);
     get_env("LLAMA_ARG_K_CACHE_HADAMARD", params.k_cache_hadamard);
     get_env("LLAMA_ARG_V_CACHE_HADAMARD", params.v_cache_hadamard);
@@ -2136,6 +2138,16 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     if (arg == "-ctv" || arg == "--cache-type-v") {
         CHECK_ARG
         params.cache_type_v = argv[i];
+        return true;
+    }
+    if (arg == "-ctks" || arg == "--cache-type-k-swa") {
+        CHECK_ARG
+        params.cache_type_k_swa = argv[i];
+        return true;
+    }
+    if (arg == "-ctvs" || arg == "--cache-type-v-swa") {
+        CHECK_ARG
+        params.cache_type_v_swa = argv[i];
         return true;
     }
     if (arg == "-ictk" || arg == "--indexer-cache-type-k") {
@@ -3977,6 +3989,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-ctk,  --cache-type-k TYPE",    "KV cache data type for K (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq; default: %s)", params.cache_type_k.c_str() });
     options.push_back({ "*",           "-ictk, --indexer-cache-type-k TYPE", "indexer K-cache data type (default: %s)", params.indexer_cache_type_k.c_str() });
     options.push_back({ "*",           "-ctv,  --cache-type-v TYPE",    "KV cache data type for V (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq; default: %s)", params.cache_type_v.c_str() });
+    options.push_back({ "*",           "-ctks, --cache-type-k-swa TYPE", "separate SWA KV cache data type for K (inherit or KV cache type; default: %s)", params.cache_type_k_swa.c_str() });
+    options.push_back({ "*",           "-ctvs, --cache-type-v-swa TYPE", "separate SWA KV cache data type for V (inherit or KV cache type; default: %s)", params.cache_type_v_swa.c_str() });
     options.push_back({ "*",           "-ctk-first, --cache-type-k-first TYPE,N", "KV cache data type for the first N layers of K (default: %s,-1)", params.type_k_first.c_str() });
     options.push_back({ "*",           "-ctk-last,  --cache-type-k-last  TYPE,N", "KV cache data type for the last N layers of K  (default: %s,-1)", params.type_k_last.c_str() });
     options.push_back({ "*",           "-ctv-first, --cache-type-v-first TYPE,N", "KV cache data type for the first N layers of V (default: %s,-1)", params.type_v_first.c_str() });
@@ -5442,6 +5456,10 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
         ? params.resolved_resource_kv_type : kv_cache_type_from_str(params.cache_type_k);
     mparams.type_v          = params.resolved_resource_kv_type != GGML_TYPE_COUNT
         ? params.resolved_resource_kv_type : kv_cache_type_from_str(params.cache_type_v);
+    mparams.type_k_swa      = (params.cache_type_k_swa.empty() || params.cache_type_k_swa == "inherit")
+        ? GGML_TYPE_COUNT : kv_cache_type_from_str(params.cache_type_k_swa);
+    mparams.type_v_swa      = (params.cache_type_v_swa.empty() || params.cache_type_v_swa == "inherit")
+        ? GGML_TYPE_COUNT : kv_cache_type_from_str(params.cache_type_v_swa);
     mparams.idx_type_k      = kv_cache_type_from_str(params.indexer_cache_type_k);
     mparams.type_k_first    = kv_cache_type_from_str(params.type_k_first);
     mparams.type_k_last     = kv_cache_type_from_str(params.type_k_last );
@@ -5553,6 +5571,7 @@ void common_check_v_cache_types(const llama_context_params & cparams) {
         return;
     }
     if (ggml_is_quantized(cparams.type_v) ||
+        (cparams.type_v_swa != GGML_TYPE_COUNT && ggml_is_quantized(cparams.type_v_swa)) ||
         (ggml_is_quantized(cparams.type_v_first) && cparams.n_v_first > 0) ||
         (ggml_is_quantized(cparams.type_v_last)  && cparams.n_v_last  > 0)) {
         throw std::runtime_error("Quantized V cache cannot be used without flash attention");
@@ -5653,6 +5672,10 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
         ? params.resolved_resource_kv_type : kv_cache_type_from_str(params.cache_type_k);
     cparams.type_v = params.resolved_resource_kv_type != GGML_TYPE_COUNT
         ? params.resolved_resource_kv_type : kv_cache_type_from_str(params.cache_type_v);
+    cparams.type_k_swa = (params.cache_type_k_swa.empty() || params.cache_type_k_swa == "inherit")
+        ? GGML_TYPE_COUNT : kv_cache_type_from_str(params.cache_type_k_swa);
+    cparams.type_v_swa = (params.cache_type_v_swa.empty() || params.cache_type_v_swa == "inherit")
+        ? GGML_TYPE_COUNT : kv_cache_type_from_str(params.cache_type_v_swa);
     cparams.idx_type_k = kv_cache_type_from_str(params.indexer_cache_type_k);
     cparams.type_reduce = ggml_type_from_str(params.reduce_type);
     cparams.type_graph_attn = ggml_type_from_str(params.graph_attn_precision);

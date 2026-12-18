@@ -378,7 +378,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
             common_batch_add(batch, mask_token_id, draft_pos_base + i, { 0 }, output_mask_rows);
         }
 
-        llama_set_dflash_want_logits(ctx_dft, params.p_min > 0.0f);
+        llama_set_dflash_want_logits(ctx_dft, !is_dflash2 && params.p_min > 0.0f);
 
         const int decode_status = llama_decode(ctx_dft, batch);
         if (cache_plan.rebuild_cache) {

@@ -2704,6 +2704,8 @@ static bool llama_kv_cache_init(
              const llama_cparams & cparams,
                          ggml_type   type_k,
                          ggml_type   type_v,
+                         ggml_type   type_k_swa,
+                         ggml_type   type_v_swa,
                          ggml_type   idx_type_k,
                           uint32_t   kv_size,
                               bool   offload,
@@ -2726,6 +2728,19 @@ static bool llama_kv_cache_init(
                                        : hparams.n_layer - hparams.nextn_predict_layers;
 
     std::vector<llama_kv_tier_override> tier_overrides;
+    const auto add_swa_override = [&](llama_kv_side side, ggml_type type_swa) {
+        const ggml_type base = side == llama_kv_side::key ? type_k : type_v;
+        if (model.arch == LLM_ARCH_OPENPANGU || type_swa == GGML_TYPE_COUNT || type_swa == base || hparams.n_swa == 0) {
+            return;
+        }
+        for (int64_t il = 0; il < n_layer; ++il) {
+            if (hparams.swa_layers[il]) {
+                tier_overrides.push_back({ side, uint32_t(il), uint32_t(il + 1), type_swa });
+            }
+        }
+    };
+    add_swa_override(llama_kv_side::key,   type_k_swa);
+    add_swa_override(llama_kv_side::value, type_v_swa);
     const auto add_edge_override = [&](llama_kv_side side, ggml_type type, int32_t count, bool last) {
         const ggml_type base = side == llama_kv_side::key ? type_k : type_v;
         if (model.arch == LLM_ARCH_OPENPANGU || count <= 0 || type == base) {
@@ -4157,12 +4172,13 @@ static bool llama_kv_cache_init(
 }
 
 static bool llama_kv_cache_init(llama_kv_cache & cache, const llama_context * ctx,
-        ggml_type type_k, ggml_type type_v, ggml_type idx_type_k, uint32_t kv_size, bool offload,
+        ggml_type type_k, ggml_type type_v, ggml_type type_k_swa, ggml_type type_v_swa,
+        ggml_type idx_type_k, uint32_t kv_size, bool offload,
         ggml_type type_k_first, ggml_type type_k_last, ggml_type type_v_first, ggml_type type_v_last,
         int32_t n_k_first, int32_t n_k_last, int32_t n_v_first, int32_t n_v_last,
         const ggml_type * type_k_layers, const ggml_type * type_v_layers,
         uint32_t n_type_k_layers, uint32_t n_type_v_layers, llama_kv_metadata_buffers * metadata_only = nullptr) {
-    return llama_kv_cache_init(cache, ctx->model, ctx->cparams, type_k, type_v, idx_type_k,
+    return llama_kv_cache_init(cache, ctx->model, ctx->cparams, type_k, type_v, type_k_swa, type_v_swa, idx_type_k,
             kv_size, offload, type_k_first, type_k_last, type_v_first, type_v_last,
             n_k_first, n_k_last, n_v_first, n_v_last, type_k_layers, type_v_layers,
             n_type_k_layers, n_type_v_layers, metadata_only);
@@ -7292,7 +7308,8 @@ struct expert_tensors {
 };
 
 static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_loader & ml, const llama_model & model,
-        ggml_type cache_type_k, ggml_type cache_type_v, ggml_type idx_type_k, uint32_t max_ctx_size, int mla_attn, int n_seq_max, int n_ubatch,
+        ggml_type cache_type_k, ggml_type cache_type_v, ggml_type cache_type_k_swa, ggml_type cache_type_v_swa,
+        ggml_type idx_type_k, uint32_t max_ctx_size, int mla_attn, int n_seq_max, int n_ubatch,
         int amb, int worst_case_tokens, bool flash_attn, bool swa_compress,
         std::vector<expert_tensors> & experts) {
     int n_layer = model.hparams.n_layer;
@@ -7520,7 +7537,10 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
     LLAMA_LOG_INFO("------------------- Layer sizes:\n");
     double tot_model = 0, tot_cache = 0, max_compute = 0;
     for (int il = 0; il < n_layer; ++il) {
-        auto kv_size = kv_loops * model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size, mla_attn, n_seq_max, flash_attn,
+        const bool is_swa = model.hparams.n_swa > 0 && model.hparams.swa_layers[il];
+        const ggml_type lk = (is_swa && cache_type_k_swa != GGML_TYPE_COUNT) ? cache_type_k_swa : cache_type_k;
+        const ggml_type lv = (is_swa && cache_type_v_swa != GGML_TYPE_COUNT) ? cache_type_v_swa : cache_type_v;
+        auto kv_size = kv_loops * model.cache_size(il, lk, lv, idx_type_k, max_ctx_size, mla_attn, n_seq_max, flash_attn,
                                         swa_compress, (uint32_t) n_ubatch);
         LLAMA_LOG_INFO("Layer %2d: %9.2f, %9.2f, %9.2f   %9.2f  MiB\n", il, result[il]/1024./1024., kv_size/1024./1024., (result[il] + kv_size)/1024./1024., compute[il]/1024./1024.);
         max_compute = std::max(max_compute, compute[il]);
@@ -7552,6 +7572,8 @@ static bool llm_load_tensors(
         const float * tensor_split,
         ggml_type cache_type_k,
         ggml_type cache_type_v,
+        ggml_type cache_type_k_swa,
+        ggml_type cache_type_v_swa,
         ggml_type idx_type_k,
         ggml_type extra_output_type,
         uint32_t max_ctx_size,
@@ -7789,7 +7811,7 @@ static bool llm_load_tensors(
     // placement is already handled above, so skipping this block is safe.
     if (device_count > 0 && !model.devices.empty()) {
         std::vector<expert_tensors> experts;
-        auto [layer_sizes, max_compute] = get_layer_sizes(ml, model, cache_type_k, cache_type_v, idx_type_k, max_ctx_size, mla_attn, n_seq_max, n_ubatch,
+        auto [layer_sizes, max_compute] = get_layer_sizes(ml, model, cache_type_k, cache_type_v, cache_type_k_swa, cache_type_v_swa, idx_type_k, max_ctx_size, mla_attn, n_seq_max, n_ubatch,
                 amb, worst_case_tokens, flash_attn, swa_compress, experts);
         size_t required_mem = 0;
         for (int i = 0; i <= n_layer; ++i) {
@@ -9106,7 +9128,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
 
         if (!llm_load_tensors(
             ml, model, params.n_gpu_layers, params.mla, params.split_mode, params.main_gpu, params.max_gpu, params.tensor_split,
-            params.type_k, params.type_v, params.idx_type_k, params.extra_output_type,
+            params.type_k, params.type_v, params.type_k_swa, params.type_v_swa, params.idx_type_k, params.extra_output_type,
             params.max_ctx_size, params.n_seq_max, params.n_ubatch, params.amb, params.fit_margin, params.fit_margin_array,
             params.worst_graph_tokens, params.flash_attn, params.swa_compress,
             params.use_mlock, params.validate_quants, params.mtp, params.fit, params.dry_run,
@@ -14198,6 +14220,8 @@ struct llama_model_params llama_model_default_params() {
         /*.ncmoe                       =*/ 0,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.type_k_swa                  =*/ GGML_TYPE_COUNT,
+        /*.type_v_swa                  =*/ GGML_TYPE_COUNT,
         /*.idx_type_k                  =*/ GGML_TYPE_F16,
         /*.max_ctx_size                =*/ 0,
         /*.n_seq_max                   =*/ 1,
@@ -14286,6 +14310,8 @@ struct llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.type_k_swa                  =*/ GGML_TYPE_COUNT,
+        /*.type_v_swa                  =*/ GGML_TYPE_COUNT,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_policy            =*/ LLAMA_MOE_CACHE_POLICY_LRU,
         /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -15510,13 +15536,16 @@ static struct llama_context * llama_init_from_model(
                             }
                         }
                         if (dev < 0) continue;
+                        const bool is_swa_l = hparams.n_swa > 0 && hparams.swa_layers[il];
+                        const ggml_type lk = (is_swa_l && params.type_k_swa != GGML_TYPE_COUNT) ? params.type_k_swa : type_k;
+                        const ggml_type lv = (is_swa_l && params.type_v_swa != GGML_TYPE_COUNT) ? params.type_v_swa : type_v;
                         const uint32_t nhkv = hparams.n_head_kv(il);
-                        const uint32_t dk   = llama_kv_head_dim_for_type(type_k, hparams.n_embd_head_k(il));
-                        const uint32_t dv   = llama_kv_head_dim_for_type(type_v, hparams.n_embd_head_v(il));
-                        const size_t rows_l = (hparams.n_swa > 0 && hparams.swa_layers[il] && cparams.swa_compress)
+                        const uint32_t dk   = llama_kv_head_dim_for_type(lk, hparams.n_embd_head_k(il));
+                        const uint32_t dv   = llama_kv_head_dim_for_type(lv, hparams.n_embd_head_v(il));
+                        const size_t rows_l = (is_swa_l && cparams.swa_compress)
                             ? std::min<size_t>((size_t) kv_size, (size_t) hparams.n_swa + 256u)
                             : (size_t) kv_size;
-                        proj_kv_dev[(size_t) dev] += (ggml_row_size(type_k, dk) + ggml_row_size(type_v, dv)) * (size_t) nhkv * rows_l;
+                        proj_kv_dev[(size_t) dev] += (ggml_row_size(lk, dk) + ggml_row_size(lv, dv)) * (size_t) nhkv * rows_l;
                     }
                     bool need_stream = false;
                     size_t max_proj = 0, min_free = SIZE_MAX;
@@ -15551,7 +15580,8 @@ static struct llama_context * llama_init_from_model(
         }
 #endif
 
-        if (!llama_kv_cache_init(ctx->kv_self, ctx, type_k, type_v, params.idx_type_k, kv_size, cparams.offload_kqv,
+        if (!llama_kv_cache_init(ctx->kv_self, ctx, type_k, type_v, params.type_k_swa, params.type_v_swa,
+                    params.idx_type_k, kv_size, cparams.offload_kqv,
                     params.type_k_first, params.type_k_last, params.type_v_first, params.type_v_last,
                     params.n_k_first, params.n_k_last, params.n_v_first, params.n_v_last,
                     params.type_k_layers, params.type_v_layers,
@@ -19638,8 +19668,8 @@ static bool llama_host_preflight_context(llama_context & ctx, const llama_contex
         llama_cparams normalized = ctx.cparams;
         llama_kv_cache cache;
         llama_kv_metadata_buffers buffers;
-        if (!llama_kv_cache_init(cache, ctx.model, normalized, type_k, type_v, params.idx_type_k,
-                kv_size, normalized.offload_kqv, params.type_k_first, params.type_k_last,
+        if (!llama_kv_cache_init(cache, ctx.model, normalized, type_k, type_v, params.type_k_swa, params.type_v_swa,
+                params.idx_type_k, kv_size, normalized.offload_kqv, params.type_k_first, params.type_k_last,
                 params.type_v_first, params.type_v_last, params.n_k_first, params.n_k_last,
                 params.n_v_first, params.n_v_last, params.type_k_layers, params.type_v_layers,
                 params.n_type_k_layers, params.n_type_v_layers, &buffers)) return false;
@@ -19780,7 +19810,8 @@ static bool llama_kv_preparation_memory_impl(const llama_context * ctx,
             if (current.cells[cell].pos >= 0) return false;
         llama_kv_cache descriptor;
         llama_kv_metadata_buffers buffers;
-        if (!llama_kv_cache_init(descriptor, ctx, current.type_k, current.type_v, ctx->cparams.idx_type_k,
+        if (!llama_kv_cache_init(descriptor, ctx, current.type_k, current.type_v,
+                    GGML_TYPE_COUNT, GGML_TYPE_COUNT, ctx->cparams.idx_type_k,
                     target_size, ctx->cparams.offload_kqv, current.type_k, current.type_k,
                     current.type_v, current.type_v, -1, -1, -1, -1, target_k.data(), target_v.data(),
                     n_layers, n_layers, &buffers)) return false;
@@ -19987,6 +20018,7 @@ static std::unique_ptr<llama_kv_cache_transaction> llama_kv_cache_prepare_impl(
 
         auto & prepared = transaction->alternate;
         if (!llama_kv_cache_init(prepared, ctx, current.type_k, current.type_v,
+                    GGML_TYPE_COUNT, GGML_TYPE_COUNT,
                     ctx->cparams.idx_type_k, target_size, ctx->cparams.offload_kqv,
                     current.type_k, current.type_k, current.type_v, current.type_v,
                     -1, -1, -1, -1,

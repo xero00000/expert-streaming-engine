@@ -542,6 +542,8 @@ struct gpt_params {
 
     std::string cache_type_k = "f16"; // KV cache data type for the K
     std::string cache_type_v = "f16"; // KV cache data type for the V
+    std::string cache_type_k_swa = "inherit"; // separate SWA KV cache data type for K ("inherit" uses cache_type_k)
+    std::string cache_type_v_swa = "inherit"; // separate SWA KV cache data type for V ("inherit" uses cache_type_v)
     std::string indexer_cache_type_k = "f16"; // indexer K-cache data type
 
     std::string reduce_type = "f16";

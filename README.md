@@ -3,7 +3,7 @@
   <img src="docs/brand/ese-hero.svg" alt="ESE — Bigger AI. The PC you already own. Put your SSD, RAM and GPU to work together." width="1280">
 </picture>
 
-# ESE v2.5.0 · Bigger AI. Million-Token Context. Desktop & Android.
+# ESE v2.6.0 · Bigger AI. Million-Token Context. Desktop & Android.
 
 **Run 26B–56 GiB MoE models up to 1M-token contexts on consumer PCs — and run `Gemma-4-26B-A4B-It` (`49.46 tok/s` prefill, `14.46 tok/s` burst / `11.83 tok/s` sustained, `4.94×` faster TTFT via `FlashKV` UFS 4.0 prefix cache) & `Qwen4-35B-A3B` (`17.48 tok/s` warm in-RAM, `12.91 tok/s` UFS-streamed with SER) directly on Android flagships with ESE Studio Mobile, Saved Per-Model Profiles, and 1-Tap Hermes Mobile Quick-Connect.**
 
@@ -12,7 +12,7 @@ Expert Streaming Engine (ESE) is a local inference engine and desktop app built 
 **[Start here →](docs/START_HERE.md)** ·
 [Live 1× Demos](#live-1-real-time-launch-demos-v200) ·
 [16 GB PC Showcase](#1-16-gb-ram-pc-low-memory-showcase--3-tier-expert-streaming) ·
-[v2.5.0 Benchmarks](#measured-benchmarks-v250) ·
+[v2.6.0 Benchmarks](#measured-benchmarks-v260) ·
 [NemoChonk 95B GGUF (HF)](https://huggingface.co/xero0000/NemoChonk-Nano-95B-A7B-Preview-ESE-GGUF) ·
 [Mobile GGUFs (HF)](https://huggingface.co/xero0000/Gemma-4-26B-A4B-It-ESE-Mobile-GGUF) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
@@ -59,12 +59,13 @@ ESE Studio runs natively on Android (Tauri v2) with responsive mobile layouts, *
 
 ---
 
-## Why ESE `v2.5.0`?
+## Why ESE `v2.6.0`?
 
-Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while on 12 GB smartphones naive mmap crashes or thrashes UFS 4.0 to `< 1 tok/s`. ESE `v2.5.0` brings Day-One **`NemoChonk` (`Mistral 5 Nano 95B-A7B`) + Native 3-Token MTP + 2-Tensor `RELU_SQR` GPU Prefill + Pre-Attention MoE Overlap + 15-Core Physical-Pinned Hybrid CPU**, our complete 3-tier memory hierarchy, consumer multi-GPU CUDA Graphs, full-duplex KV pipelines, **Android ARM64 + `TurboKV` + `FlashKV` UFS 4.0 `io_uring` + Dynamic SER + ESE Studio Mobile with Saved Profiles & Hermes Mobile Quick-Connect**, and **`ESE-JCD5` Trellis quantization** together:
+Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while on 12 GB smartphones naive mmap crashes or thrashes UFS 4.0 to `< 1 tok/s`. ESE `v2.6.0` brings Day-One **Meta `Muse Glimmer 1.5` 30B (`71.36 tok/s` at 128K w/ DFlash-2 + GPU Vision, `69.85 tok/s` at 512K on-GPU via Hybrid `Q4_1`/`F16` SWA KV + 204.8× SWA Compression + ATEM Tool Calling)**, Day-One **`NemoChonk` (`Mistral 5 Nano 95B-A7B`) + Native 3-Token MTP + 2-Tensor `RELU_SQR` GPU Prefill + Pre-Attention MoE Overlap + 15-Core Physical-Pinned Hybrid CPU**, our complete 3-tier memory hierarchy, consumer multi-GPU CUDA Graphs, full-duplex KV pipelines, **Android ARM64 + `TurboKV` + `FlashKV` UFS 4.0 `io_uring` + Dynamic SER + ESE Studio Mobile with Saved Profiles & Hermes Mobile Quick-Connect**, and **`ESE-JCD5` Trellis quantization** together:
 
-| Capability | What it does | Headline result (`v2.5.0`) |
+| Capability | What it does | Headline result (`v2.6.0`) |
 | --- | --- | --- |
+| **Day-One Meta `Muse Glimmer 1.5` 30B Full Stack (`v2.6.0`)** | Hybrid `Q4_1` global / `F16` SWA KV (`-ctks`/`-ctvs`) + default `Q4_1` CUDA FA, target & DFlash-2 `--swa-compress` (`45 MiB` cross-KV), batched 3D DFlash-2 selector lattice, dense-model spec-depth fix, 50L ViT-G/14 `muse-glimmer-1.5` vision projector, ATEM chat/tool parser & Jinja `sameas`. | **`71.36 tok/s`** code (**`2.27×`** vs `31.50` AR, `5.18 tok/step`, bit-exact greedy) + **`60.44 tok/s`** live GPU vision at **`128K`**, **`85.73 tok/s`** at **`256K`**, & **`69.85 tok/s`** at **`512K`** on-GPU across 25 GiB VRAM (`204.8×` SWA compress). |
 | **Day-One `NemoChonk` 95B-A7B, Native 3-Token MTP & Physical-Core Hybrid CPU (`v2.5.0`)** | Full Mistral 5 hybrid GDP (`r=2`) + NoPE MQA + 512-expert `ReLU²`-softcap MoE, native C++ `tekken-num3`, recycled 3-token MTP with Householder-aware `per-step` GDP checkpoints, 2-tensor `RELU_SQR` GPU prefill streaming, Pre-Attention MoE overlap, and 15-core 1:1 physical-pinned R2 Hybrid CPU. | **`2.0×` PP** (`42.36 -> 85.32 tok/s`), **`26.26 tok/s`** (`~32–34` warm) at **`6.230` PPL** (`+0.055`, `95.65%` top-1, **`128K` FlashKV PASS**) on **[`NemoChonk-Nano-95B-A7B-Preview-ESE-GGUF`](https://huggingface.co/xero0000/NemoChonk-Nano-95B-A7B-Preview-ESE-GGUF)**, **`31.04 tok/s`** (`IQ3_K`), & **`75–80%`** MTP draft acceptance. |
 | **Android Flagship Engine, ESE Studio Mobile, Saved Profiles & Hermes Connect (`v2.4.1`)** | Native ARM64 `TurboKV` (`35.75 MiB` KV @ `8K`), ARM64 CRC32C `FlashKV` UFS 4.0 `io_uring` prefix cache, NEON `Trellis3` + router-triggered `MADV_WILLNEED`, Dynamic SER (`-ser 4,0.15`), Gemma-4 `900 MiB` compute diet (`ggml_softcap_inplace` + `-ub 128`), Thermal-Smart Root Boost 2.1 (`walt` + direct F2FS), Saved Per-Model Profiles, & 1-Tap Hermes Mobile Connect. | **`49.46 PP / 14.46 TG`** burst (`11.83` sustained, **`4.94×` faster TTFT** via `FlashKV`) on **`Gemma-4-26B-A4B-It`** (`7.49 GiB`, 12/12 pass); **`17.48 TG`** warm / **`12.91 TG`** UFS-streamed (`+56%` w/ SER) on `Qwen4-35B-A3B` on Galaxy S25 Ultra. |
 | **`ESE-JCD5` Multi-Pass Trellis + `IQ3_KS_R16` Mobile GGUFs (`v2.4.1`)** | 5-pass GPU/CPU Joint Scale + Codeword Coordinate Descent (`ESE_KT_JCD=5`) paired with width-704-native `IQ3_KS_R16` (`Gemma-4`) and F16 Engram/Q8_0 DeltaNet (`Qwen4`). | **`12/12 (100%)`** executable code/math/JSON at **`7.49 GiB`** (**[`Gemma-4-26B-A4B-It-ESE-Mobile-GGUF`](https://huggingface.co/xero0000/Gemma-4-26B-A4B-It-ESE-Mobile-GGUF)**, `157.5 tok/s` CUDA) & **`-0.1556` PPL** at **`9.46 GiB`** (**[`Qwen4-35B-A3B-ESE-Mobile-GGUF`](https://huggingface.co/xero0000/Qwen4-35B-A3B-ESE-Mobile-GGUF)**). |
@@ -77,9 +78,9 @@ Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM 
 
 ---
 
-## Measured Benchmarks (`v2.5.0`)
+## Measured Benchmarks (`v2.6.0`)
 
-All desktop runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.85 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Android runs were measured live on a 12 GB Samsung Galaxy S25 Ultra (`SM-S938U1`, Snapdragon 8 Elite, UFS 4.0). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, and 32K LongBench are in the [Technical Paper](docs/paper/ese_paper.md); full `v2.5.0` tables are in the [v2.5.0 release notes](docs/releases/v2.5.0.md) and [Reference Benchmarks](docs/ESE_BENCHMARKS.md).
+All desktop runs below used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on a Ryzen 9 5950X with 46 GiB DDR4 and three heterogeneous NVIDIA GPUs: RTX 3060 Ti 8 GB (PCIe x4, 2.85 GB/s), RTX 2080 SUPER 8 GB (PCIe x1, 0.75 GB/s), and RTX 3080 10 GB (PCIe 4.0 x16, 23.4 GB/s). Android runs were measured live on a 12 GB Samsung Galaxy S25 Ultra (`SM-S938U1`, Snapdragon 8 Elite, UFS 4.0). Matched multi-system `f16` KV baselines (`ESE` vs. Stock `ik_llama.cpp` `acb18b1da8` vs. Mainline `llama.cpp` `b12973`), 3-run spreads, Perplexity, 32K RULER, and 32K LongBench are in the [Technical Paper](docs/paper/ese_paper.md); full `v2.6.0` tables are in the [v2.6.0 release notes](docs/releases/v2.6.0.md) and [Reference Benchmarks](docs/ESE_BENCHMARKS.md).
 
 ### 1. Mobile & 16 GB RAM PC Low-Memory Showcase (`v2.4.1` Engine Upgrades)
 
@@ -167,16 +168,16 @@ These are actual interface captures.
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.5.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.5.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.6.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.6.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.5.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.5.0). Always verify checksums for the exact version you download.
+**Release:** the v2.6.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.6.0). Always verify checksums for the exact version you download.
 
-| Your system | v2.5.0 package |
+| Your system | v2.6.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.5.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_2.5.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_2.6.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_2.6.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -192,9 +193,15 @@ From a source checkout:
 ./ese serve /models/model.gguf # start the local OpenAI-compatible server
 ```
 
-Use ESE `v2.5.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
+Use ESE `v2.6.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
 
 ```bash
+# 0) Muse Glimmer 1.5 30B: 128K Hybrid Q4_1/F16 SWA KV + DFlash-2 + GPU Vision (71.4 tok/s)
+llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --jinja -ngl 99 -fa on -c 131072 \
+  -ctk q4_1 -ctv q4_1 --cache-type-k-swa f16 --cache-type-v-swa f16 --swa-compress \
+  --model-draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type dflash:n_max=15 \
+  -ngld 99 --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+
 # 1) Zero-tuning Elastic VMM (--auto-vram): auto-sizes GPU expert cache, SWA compress & FlashKV
 llama-server -m gemma-4-26B-A4B.gguf -ngl 999 -cmoe -fa on --auto-vram -c 65536
 
@@ -225,13 +232,14 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.5.0 release notes](docs/releases/v2.5.0.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.6.0 release notes](docs/releases/v2.6.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
 ## Go Deeper
 
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.6.0 Release Notes](docs/releases/v2.6.0.md) ·
 [v2.5.0 Release Notes](docs/releases/v2.5.0.md) ·
 [NemoChonk 95B GGUF](https://huggingface.co/xero0000/NemoChonk-Nano-95B-A7B-Preview-ESE-GGUF) ·
 [v2.4.1 Release Notes](docs/releases/v2.4.1.md) ·

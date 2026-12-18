@@ -25,7 +25,11 @@ ggml_cgraph * llm_build_context::build_muse_glimmer() {
     struct ggml_tensor * inp_pos = build_inp_pos();
 
     ggml_tensor * KQ_mask     = build_inp_KQ_mask();
-    ggml_tensor * KQ_mask_swa = build_inp_KQ_mask_swa();
+    ggml_tensor * KQ_mask_swa = hparams.n_swa > 0
+        ? (kv_self.any_compacted()
+            ? build_swa_mask_for_graph(hparams.n_swa, true)
+            : build_inp_KQ_mask_swa())
+        : nullptr;
 
     auto inp_out_ids = n_tokens > 1 ? build_inp_out_ids() : nullptr;
 
@@ -53,8 +57,11 @@ ggml_cgraph * llm_build_context::build_muse_glimmer() {
             pnd_ptr = &pnd;
         }
 
+        ggml_tensor * attn_out_ids = (il == n_active_layer - 1 && model.split_mode != LLAMA_SPLIT_MODE_GRAPH)
+                ? inp_out_ids : nullptr;
+
         cur = build_std_attention(gf, model.layers[il].attn_norm, inpL,
-                inp_pos, il == n_active_layer - 1 ? inp_out_ids : nullptr, nullptr,
+                inp_pos, attn_out_ids, nullptr,
                 this_KQ_mask, nullptr, nullptr, kq_scale, 0.0f, this_n_swa, il, use_rope, false, add_input, false, false,
                 model.layers[il].attn_post_norm, -1, post_norm_eps, pnd_ptr);
 
@@ -115,6 +122,10 @@ ggml_cgraph * llm_build_context::build_muse_glimmer() {
         }
         cur = ggml_add(ctx0, cur, add);
         cb(cur, "ffn_final", -1);
+        if (inp_out_ids != nullptr) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+            cb(cur, "ffn_final_selected", -1);
+        }
     }
 
     // lm_head

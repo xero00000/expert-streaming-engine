@@ -51,6 +51,8 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"none",          COMMON_SPECULATIVE_TYPE_NONE},
     {"draft",         COMMON_SPECULATIVE_TYPE_DRAFT},
     {"dflash",        COMMON_SPECULATIVE_TYPE_DFLASH},
+    {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DFLASH},
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DFLASH},
     {"dspark",        COMMON_SPECULATIVE_TYPE_DSPARK},
     {"mtp",           COMMON_SPECULATIVE_TYPE_MTP},
     {"eagle3",        COMMON_SPECULATIVE_TYPE_EAGLE3},
@@ -1770,12 +1772,18 @@ llama_tokens common_speculative_draft(
             }
         }
         // ESE v3.0 R4: Expert-Union-Aware adaptive draft depth cap.
-        // After 8 warmup steps, cap n_max to ceil(ema_accept * 1.5 + 1.5) when enabled so
+        // After 8 warmup steps, cap n_max to ceil(ema_accept * 1.5 + 1.5) on MoE models so
         // speculative verify batches do not fetch cold MoE experts for low-survival tail tokens.
-        static const bool expert_aware_depth = []() {
+        // Dense models have zero expert-union penalty and benefit from constant batch-size GPU GEMMs.
+        static const int expert_aware_env = []() {
             const char * e = std::getenv("ESE_SPEC_EXPERT_AWARE");
-            return e == nullptr || (std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0);
+            if (e == nullptr) return -1;
+            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
+            return 1;
         }();
+        const bool target_is_moe = spec->ctx_tgt != nullptr &&
+                llama_model_largest_expert_component(llama_get_model(spec->ctx_tgt)) > 0;
+        const bool expert_aware_depth = expert_aware_env == 1 || (expert_aware_env < 0 && target_is_moe);
         if (expert_aware_depth && spec->ema_accept_steps >= 8u && spec->ema_accept_len >= 0.0 &&
                 impl_params.n_max > 2 && !(spec->tuner && spec->tuner->enabled)) {
             const int adaptive_cap = std::max(
@@ -2305,6 +2313,11 @@ bool common_speculative_load_draft_model(
     params_dft.n_gpu_layers     = params.n_gpu_layers;
     params_dft.cache_type_k     = params.cache_type_k.empty() ? params_base.cache_type_k : params.cache_type_k;
     params_dft.cache_type_v     = params.cache_type_v.empty() ? params_base.cache_type_v : params.cache_type_v;
+    params_dft.cache_type_k_swa = "inherit";
+    params_dft.cache_type_v_swa = "inherit";
+    if (params.has_dflash_family_stage() && params_base.swa_compress) {
+        params_dft.swa_compress = true;
+    }
 
 
     LOG_INF("%s: draft uses isolated CPU-MoE/tensor/offload defaults\n", __func__);

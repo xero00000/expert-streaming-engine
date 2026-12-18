@@ -425,6 +425,8 @@ extern "C" {
 
         enum ggml_type type_k;
         enum ggml_type type_v;
+        enum ggml_type type_k_swa;
+        enum ggml_type type_v_swa;
         enum ggml_type idx_type_k;
         uint32_t max_ctx_size;
         int32_t  n_seq_max;
@@ -534,6 +536,8 @@ extern "C" {
 
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_k_swa; // separate SWA K cache type, GGML_TYPE_COUNT inherits type_k [EXPERIMENTAL]
+        enum ggml_type type_v_swa; // separate SWA V cache type, GGML_TYPE_COUNT inherits type_v [EXPERIMENTAL]
         size_t moe_cache_size; // total device-cache budget for host-resident MoE experts, split across GPUs [EXPERIMENTAL]
         enum llama_moe_cache_policy moe_cache_policy; // replacement policy for the MoE cache
         float moe_cache_cpu_share; // fixed fraction of unique cache misses assigned to CPU [EXPERIMENTAL]

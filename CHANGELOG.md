@@ -6,6 +6,26 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-18
+
+### Added
+
+- **Day-One Meta `Muse Glimmer 1.5` 30B Full Stack: Hybrid SWA KV Cache, `Q4_1` CUDA FA, Vision Projector & ATEM Parser**
+  (`ggml/src/CMakeLists.txt`, `ggml/src/ggml-cuda/fattn-vec-{f16,f32}.cu`, `include/llama.h`, `src/llama.cpp`, `src/llama-model.h`, `src/graphs/build_muse_glimmer.cpp`, `common/common.{h,cpp}`, `common/chat.cpp`, `common/jinja/{parser,value}.cpp`, `examples/mtmd/{clip-impl.h,clip.cpp,mtmd.cpp}`):
+  - Adds `--cache-type-k-swa` / `--cache-type-v-swa` (`-ctks` / `-ctvs`, `LLAMA_ARG_CACHE_TYPE_{K,V}_SWA`) so hybrid sliding-window architectures can keep local SWA layers in `F16` while quantizing global layers to `Q4_1`, matching Meta's QAD training recipe, with `q4_1-q4_1` FlashAttention vector kernels enabled in the default CUDA & ROCm builds.
+  - Enables `--swa-compress` for `LLM_ARCH_MUSE_GLIMMER` (compacting 39/52 SWA-2048 layers to 2560 rows: **51.2×** fewer SWA rows at `128K`, **204.8×** at `512K`, fitting up to **`512K` context fully on-GPU** across 25 GiB consumer VRAM).
+  - Ports the `muse-glimmer` / `muse-glimmer-1.5` 50-layer ViT-G/14 vision projector (`ij` bilinear pos-embd interpolation, `pt=2` Conv3d slab sum, sparse window + global every 4th/last layer, 2D RoPE, pixel-shuffle downsample, 3-layer erf-GELU MLP; `849 ms` GPU encode on `CUDA0`, coexisting live with DFlash-2 at `128K`).
+  - Ports the Muse Glimmer ATEM chat & tool-calling parser (`self`/`commentary`/`user` recipients + `<atem:function_calls>`) and adds Jinja bare test-argument parsing + `test_is_sameas` builtin (`334/334` `test-jinja` tests, `1,473` assertions).
+
+### Changed
+
+- **DFlash-2 Batched 3D Selector Lattice, SWA Compression Inheritance & Dense-Model Speculative Depth**
+  (`src/graphs/build_dflash.cpp`, `common/speculative.cpp`, `common/speculative-dflash-impl.h`):
+  - Replaces the 15-iteration sequential DFlash-2 selector loop with a single batched 3D `ggml_mul_mat` and skips redundant `ggml_cont_2d` copies in `build_dflash2_conv`.
+  - Propagates `--swa-compress` into DFlash-family draft contexts (shrinking DFlash-2 custom cross-KV from `640+ MiB` to **`45 MiB`**, host ring from `4,158 MiB` to **`260 MiB`**, and K/V scheduler reserve from `4,990 MiB` to **`~312 MiB`**).
+  - Gates `ESE_SPEC_EXPERT_AWARE` adaptive depth capping to MoE models so dense models keep constant Tensor-Core `batch=16` verification (`62.5 ms` vs `72.4 ms` `pp8`), skips unused draft logit requests on DFlash-2, and adds `draft-dflash` / `draft-dflash2` CLI aliases.
+  - On a 3-GPU consumer rig (RTX 3060 Ti + RTX 2080 SUPER + RTX 3080), single-GPU DFlash-2 (`--device-draft CUDA2`, `7.2–7.6 ms/step`) lifts `Muse Glimmer 1.5` 30B `Q4_K` from `31.50 tok/s` AR to **`71.36 tok/s`** at `128K` with live GPU vision (**`60.44 tok/s`** multimodal) and **`69.85 tok/s`** at **`512K`** on-GPU (bit-exact greedy code parity).
+
 ## [2.5.0] - 2026-12-17
 
 ### Added
