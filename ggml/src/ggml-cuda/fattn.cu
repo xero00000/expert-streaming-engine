@@ -358,9 +358,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return e != nullptr && e[0] != '\0' && e[0] != '0';
     }();
 
-    const bool qkv_vec_eligible = !disable_vec_qkv_fa && Q->ne[1] == 1 &&
-        K->type == V->type && ggml_is_quantized(K->type) &&
-        K->ne[0] == V->ne[0] && ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
+    const bool has_quant_kv = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+    const bool qkv_vec_eligible = !disable_vec_qkv_fa && Q->ne[1] == 1 && !dst->src[5] &&
+        has_quant_kv && K->ne[0] == V->ne[0] && ggml_cuda_fattn_vec_f32_is_supported(ctx, dst);
     if (qkv_vec_eligible && K->ne[0] == 512 &&
             (ggml_nrows(K) < 2048 || !cp_async_available(cc))) {
         materialize_implicit_causal_if_needed();
@@ -386,14 +386,16 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     const bool gqa_opt_applies = ((Q->ne[2] / K->ne[2]) % 2 == 0) && mask; // The mma-based kernels have GQA-specific optimizations
-    // So, not sure why in mainline they thought that for CC_ADA_LOVELACE or when KV cache is not f16 the vector kernels are faster.
-    // On my GPU (RTX-4080) MMA is definitely faster for GQA, both for f16 and for quantized KV cache.
-    //const bool mma_needs_data_conversion = K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16;
-    //const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && cc < CC_ADA_LOVELACE && !mma_needs_data_conversion;
-    const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies && !(Q->ne[1] == 1 && n_swa > 0 && K->ne[0] == V->ne[0]);
+    const bool mma_f16_native_qkv = (K->ne[0] == 128 || K->ne[0] == 256) &&
+        ggml_nrows(K) >= 512 && K->type == V->type &&
+        (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
+        cp_async_available(cc);
+    const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies &&
+        !(Q->ne[1] == 1 && n_swa > 0 && K->ne[0] == V->ne[0]) &&
+        (!has_quant_kv || mma_f16_native_qkv);
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && K->ne[0] == V->ne[0] && Q->ne[0] % (2*WARP_SIZE) == 0;
     if (Q->ne[1] == 1 && can_use_vector_kernel && !mma_faster_for_bs1 &&
-            ((!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) || qkv_vec_eligible)) {
+            (!has_quant_kv || qkv_vec_eligible)) {
         materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_vec_f32(ctx, dst);
         return;

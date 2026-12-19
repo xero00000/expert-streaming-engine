@@ -4041,6 +4041,8 @@ static ggml_backend_sched_expert_cache_txn_t ggml_backend_sched_expert_cache_pre
     return transaction_owner.release();
 }
 
+static inline uint64_t get_next_graph_uid();
+
 static bool ggml_backend_sched_expert_cache_publish_impl(
         ggml_backend_sched_expert_cache_txn_t transaction) {
     if (!transaction || !transaction->sched ||
@@ -4099,6 +4101,9 @@ static bool ggml_backend_sched_expert_cache_publish_impl(
             return false;
         }
         ggml_active_expert_cache_apply_policy(sched, transaction->target);
+        for (int i = 0; i < sched->n_splits; ++i) {
+            sched->splits[i].graph.uid = get_next_graph_uid();
+        }
     }
     transaction->state = ggml_backend_sched_expert_cache_txn_state::published;
     if (!transaction->noop) {
@@ -4129,6 +4134,9 @@ static bool ggml_backend_sched_expert_cache_rollback_impl(
                     transaction->offside[size_t(backend_id)]);
         }
         ggml_active_expert_cache_apply_policy(sched, transaction->previous);
+        for (int i = 0; i < sched->n_splits; ++i) {
+            sched->splits[i].graph.uid = get_next_graph_uid();
+        }
     }
     transaction->state = ggml_backend_sched_expert_cache_txn_state::rolled_back;
     return true;
@@ -6849,7 +6857,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 // record the event of this copy
                 if (split->n_inputs > 0) {
                     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                        printf("Recording event %d, %d\n", split_backend_id, sched->cur_copy);
                         ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
                     }
                 }

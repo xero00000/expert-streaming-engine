@@ -694,7 +694,333 @@ static void delta_net_f32_cuda(
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Native rectangular Householder Gated Delta Product (GDP) fused CUDA kernel
+// (e.g., NemoChonk D=128, V=64, R=3: eliminates 50% zero-padding, 2 dummy q=0 steps,
+//  and 13 separate pre/post kernels per layer across 33/41 layers!).
+template <int D, int V, int R, int BLOCK_SIZE, int ROWS_PER_WARP>
+__global__ void delta_net_gdp_f32(
+        const float * __restrict__ mixed,      // [channels, n_tokens]
+        const float * __restrict__ g_in,       // [n_heads, n_tokens]
+        const float * __restrict__ beta_raw,   // [n_heads * R, n_tokens]
+        const float *              state_in,   // [D, V, n_heads] (may alias state_out)
+        float * __restrict__       out_dst,    // [V, n_heads, n_tokens]
+        float *                    state_out,  // [D, V, n_heads]
+        float * __restrict__       saved_steps,// [(n_tokens - 1) * D * V * n_heads] or nullptr
+        const int64_t n_heads,
+        const int64_t n_tokens) {
+    constexpr int num_warps       = BLOCK_SIZE / WARP_SIZE;
+    constexpr int rows_per_block  = num_warps * ROWS_PER_WARP;
+    constexpr int blocks_per_head = V / rows_per_block;
+    constexpr int elems_per_lane  = D / WARP_SIZE;
+    static_assert(V % rows_per_block == 0 && D % WARP_SIZE == 0 && elems_per_lane == 4, "bad GDP template dims");
+    static_assert(num_warps >= R + 2, "need at least R+2 warps for parallel Q/K/V load");
+
+    const int head_idx = (int) blockIdx.x / blocks_per_head;
+    const int sub_idx  = (int) blockIdx.x % blocks_per_head;
+    const int tid      = (int) threadIdx.x;
+    const int warp_id  = tid / WARP_SIZE;
+    const int lane     = tid % WARP_SIZE;
+    const int row_base = (sub_idx * num_warps + warp_id) * ROWS_PER_WARP;
+
+    const int64_t channels   = n_heads * (D + R * (D + V));
+    const int64_t state_size = (int64_t) D * V * n_heads;
+    const int64_t head_off   = (int64_t) head_idx * D * V;
+
+    const float * state_src = state_in  + head_off;
+    float *       state_dst = state_out + head_off;
+    float *       out_base  = out_dst   + (int64_t) head_idx * V;
+    const int64_t out_tok_stride = (int64_t) V * n_heads;
+
+    const float q_scale = rsqrtf((float) D);
+    constexpr float eps2 = 1e-12f;
+
+    __shared__ float sQ[D];
+    __shared__ float sK[R][D];
+    __shared__ float sV[R][V];
+    __shared__ float s_beta[R];
+    __shared__ float s_exp_g;
+
+    float state_local[ROWS_PER_WARP][4];
+#pragma unroll
+    for (int rw = 0; rw < ROWS_PER_WARP; ++rw) {
+        const float4 sv = reinterpret_cast<const float4 *>(state_src + (size_t) (row_base + rw) * D)[lane];
+        state_local[rw][0] = sv.x;
+        state_local[rw][1] = sv.y;
+        state_local[rw][2] = sv.z;
+        state_local[rw][3] = sv.w;
+    }
+
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const float * row_m = mixed + t * channels;
+
+        // Warps 0..R load & L2-normalize Q and K[0..R-1] in parallel; warp R+1 loads V[0..R-1], g, beta[0..R-1].
+        if (warp_id == 0) {
+            const float * q_ptr = row_m + (int64_t) head_idx * D;
+            const float4 qv = reinterpret_cast<const float4 *>(q_ptr)[lane];
+            float ss = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+            ss = warp_reduce_sum(ss);
+            const float inv = rsqrtf(fmaxf(ss, eps2)) * q_scale;
+            reinterpret_cast<float4 *>(sQ)[lane] = make_float4(qv.x * inv, qv.y * inv, qv.z * inv, qv.w * inv);
+        } else if (warp_id >= 1 && warp_id <= R) {
+            const int s = warp_id - 1;
+            const float * k_ptr = row_m + n_heads * D + ((int64_t) s * n_heads + head_idx) * D;
+            const float4 kv = reinterpret_cast<const float4 *>(k_ptr)[lane];
+            float ss = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+            ss = warp_reduce_sum(ss);
+            const float inv = rsqrtf(fmaxf(ss, eps2));
+            reinterpret_cast<float4 *>(sK[s])[lane] = make_float4(kv.x * inv, kv.y * inv, kv.z * inv, kv.w * inv);
+        } else if (warp_id == R + 1) {
+            const float * v_base = row_m + n_heads * D * (1 + R);
+#pragma unroll
+            for (int s = 0; s < R; ++s) {
+                const float * v_ptr = v_base + ((int64_t) s * n_heads + head_idx) * V;
+#pragma unroll
+                for (int j = lane; j < V; j += WARP_SIZE) {
+                    sV[s][j] = v_ptr[j];
+                }
+            }
+            if (lane == 0) {
+                s_exp_g = expf(g_in[t * n_heads + head_idx]);
+            }
+            if (lane < R) {
+                s_beta[lane] = sigmoid_f(beta_raw[(t * R + lane) * n_heads + head_idx]);
+            }
+        }
+        __syncthreads();
+
+        const float exp_g = s_exp_g;
+#pragma unroll
+        for (int rw = 0; rw < ROWS_PER_WARP; ++rw) {
+            state_local[rw][0] *= exp_g;
+            state_local[rw][1] *= exp_g;
+            state_local[rw][2] *= exp_g;
+            state_local[rw][3] *= exp_g;
+        }
+
+#pragma unroll
+        for (int s = 0; s < R; ++s) {
+            const float4 kv = reinterpret_cast<const float4 *>(sK[s])[lane];
+            const float beta = s_beta[s];
+#pragma unroll
+            for (int rw = 0; rw < ROWS_PER_WARP; ++rw) {
+                float dot = state_local[rw][0] * kv.x + state_local[rw][1] * kv.y +
+                            state_local[rw][2] * kv.z + state_local[rw][3] * kv.w;
+                dot = warp_reduce_sum(dot);
+                const float delta = (sV[s][row_base + rw] - dot) * beta;
+                state_local[rw][0] += kv.x * delta;
+                state_local[rw][1] += kv.y * delta;
+                state_local[rw][2] += kv.z * delta;
+                state_local[rw][3] += kv.w * delta;
+            }
+        }
+
+        const float4 qv = reinterpret_cast<const float4 *>(sQ)[lane];
+#pragma unroll
+        for (int rw = 0; rw < ROWS_PER_WARP; ++rw) {
+            float o = state_local[rw][0] * qv.x + state_local[rw][1] * qv.y +
+                      state_local[rw][2] * qv.z + state_local[rw][3] * qv.w;
+            o = warp_reduce_sum(o);
+            if (lane == 0) {
+                out_base[t * out_tok_stride + row_base + rw] = o;
+            }
+        }
+
+        if (saved_steps != nullptr && t < n_tokens - 1) {
+            float * save_dst = saved_steps + t * state_size + head_off;
+#pragma unroll
+            for (int rw = 0; rw < ROWS_PER_WARP; ++rw) {
+                reinterpret_cast<float4 *>(save_dst + (size_t) (row_base + rw) * D)[lane] =
+                    make_float4(state_local[rw][0], state_local[rw][1], state_local[rw][2], state_local[rw][3]);
+            }
+        }
+
+        if (t + 1 < n_tokens) {
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int rw = 0; rw < ROWS_PER_WARP; ++rw) {
+        reinterpret_cast<float4 *>(state_dst + (size_t) (row_base + rw) * D)[lane] =
+            make_float4(state_local[rw][0], state_local[rw][1], state_local[rw][2], state_local[rw][3]);
+    }
+}
+
+__global__ void delta_net_gdp_generic_f32(
+        const float * __restrict__ mixed,
+        const float * __restrict__ g_in,
+        const float * __restrict__ beta_raw,
+        const float *              state_in,
+        float * __restrict__       out_dst,
+        float *                    state_out,
+        float * __restrict__       saved_steps,
+        const int64_t n_heads,
+        const int64_t D,
+        const int64_t V,
+        const int64_t R,
+        const int64_t n_tokens) {
+    const int head_idx = (int) blockIdx.x;
+    const int tid      = (int) threadIdx.x;
+    const int warp_id  = tid / WARP_SIZE;
+    const int lane     = tid % WARP_SIZE;
+    const int n_warps  = (int) blockDim.x / WARP_SIZE;
+
+    const int64_t channels   = n_heads * (D + R * (D + V));
+    const int64_t state_size = D * V * n_heads;
+    const int64_t head_off   = (int64_t) head_idx * D * V;
+
+    const float * state_src = state_in  + head_off;
+    float *       state_dst = state_out + head_off;
+    float *       out_base  = out_dst   + (int64_t) head_idx * V;
+    const int64_t out_tok_stride = V * n_heads;
+
+    const float q_scale = rsqrtf((float) D);
+    constexpr float eps2 = 1e-12f;
+
+    extern __shared__ float smem[];
+    float * sQ   = smem;
+    float * sK   = sQ + D;
+    float * sSt  = sK + D;
+
+    for (int64_t idx = tid; idx < D * V; idx += (int64_t) blockDim.x) {
+        sSt[idx] = state_src[idx];
+    }
+    __syncthreads();
+
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const float * row_m = mixed + t * channels;
+        const float exp_g = expf(g_in[t * n_heads + head_idx]);
+        for (int64_t idx = tid; idx < D * V; idx += (int64_t) blockDim.x) {
+            sSt[idx] *= exp_g;
+        }
+        __syncthreads();
+
+        for (int64_t s = 0; s < R; ++s) {
+            if (warp_id == 0) {
+                const float * k_ptr = row_m + n_heads * D + (s * n_heads + head_idx) * D;
+                float ss = 0.0f;
+                for (int64_t i = lane; i < D; i += WARP_SIZE) {
+                    const float x = k_ptr[i];
+                    ss += x * x;
+                }
+                ss = warp_reduce_sum(ss);
+                const float inv = rsqrtf(fmaxf(ss, eps2));
+                for (int64_t i = lane; i < D; i += WARP_SIZE) {
+                    sK[i] = k_ptr[i] * inv;
+                }
+            }
+            __syncthreads();
+
+            const float * v_ptr = row_m + n_heads * D * (1 + R) + (s * n_heads + head_idx) * V;
+            const float beta = sigmoid_f(beta_raw[(t * R + s) * n_heads + head_idx]);
+            for (int64_t row = warp_id; row < V; row += n_warps) {
+                float * s_row = sSt + row * D;
+                float dot = 0.0f;
+                for (int64_t i = lane; i < D; i += WARP_SIZE) {
+                    dot += s_row[i] * sK[i];
+                }
+                dot = warp_reduce_sum(dot);
+                const float delta = (v_ptr[row] - dot) * beta;
+                for (int64_t i = lane; i < D; i += WARP_SIZE) {
+                    s_row[i] += sK[i] * delta;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (warp_id == 0) {
+            const float * q_ptr = row_m + (int64_t) head_idx * D;
+            float ss = 0.0f;
+            for (int64_t i = lane; i < D; i += WARP_SIZE) {
+                const float x = q_ptr[i];
+                ss += x * x;
+            }
+            ss = warp_reduce_sum(ss);
+            const float inv = rsqrtf(fmaxf(ss, eps2)) * q_scale;
+            for (int64_t i = lane; i < D; i += WARP_SIZE) {
+                sQ[i] = q_ptr[i] * inv;
+            }
+        }
+        __syncthreads();
+
+        for (int64_t row = warp_id; row < V; row += n_warps) {
+            const float * s_row = sSt + row * D;
+            float o = 0.0f;
+            for (int64_t i = lane; i < D; i += WARP_SIZE) {
+                o += s_row[i] * sQ[i];
+            }
+            o = warp_reduce_sum(o);
+            if (lane == 0) {
+                out_base[t * out_tok_stride + row] = o;
+            }
+        }
+
+        if (saved_steps != nullptr && t < n_tokens - 1) {
+            float * save_dst = saved_steps + t * state_size + head_off;
+            for (int64_t idx = tid; idx < D * V; idx += (int64_t) blockDim.x) {
+                save_dst[idx] = sSt[idx];
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int64_t idx = tid; idx < D * V; idx += (int64_t) blockDim.x) {
+        state_dst[idx] = sSt[idx];
+    }
+}
+
 void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->op_params[2] >= 2) {
+        const ggml_tensor * src_mixed = dst->src[0];
+        const ggml_tensor * src_g     = dst->src[3];
+        const ggml_tensor * src_beta  = dst->src[4];
+        const ggml_tensor * src_state = dst->src[5];
+        const ggml_tensor * src_saved = dst->src[6];
+        const ggml_tensor * src_alias = dst->src[7];
+
+        const int64_t h        = dst->op_params[0];
+        const int64_t d        = dst->op_params[1];
+        const int64_t r        = dst->op_params[2];
+        const int64_t v        = dst->op_params[3];
+        const int64_t n_tokens = src_mixed->ne[1];
+        const int64_t out_size = v * h * n_tokens;
+        const int64_t st_size  = d * v * h;
+
+        GGML_ASSERT(src_mixed->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_nelements(dst) == out_size + st_size);
+        if (src_alias) {
+            GGML_ASSERT(src_alias->data == src_state->data);
+            GGML_ASSERT(ggml_nelements(src_alias) == st_size);
+        }
+
+        float * out_ptr   = (float *) dst->data;
+        float * state_out = src_alias ? (float *) src_alias->data : (out_ptr + out_size);
+        float * saved_ptr = src_saved ? (float *) src_saved->data : nullptr;
+        cudaStream_t stream = ctx.stream();
+
+        if (d == 128 && v == 64 && r == 3) {
+            constexpr int block_size    = 256;
+            constexpr int rows_per_warp = 4;
+            constexpr int blocks_per_h  = 64 / ((block_size / WARP_SIZE) * rows_per_warp);
+            delta_net_gdp_f32<128, 64, 3, block_size, rows_per_warp><<<(int) (h * blocks_per_h), block_size, 0, stream>>>(
+                    (const float *) src_mixed->data,
+                    (const float *) src_g->data,
+                    (const float *) src_beta->data,
+                    (const float *) src_state->data,
+                    out_ptr, state_out, saved_ptr, h, n_tokens);
+        } else {
+            const size_t smem = (size_t) (2 * d + d * v) * sizeof(float);
+            delta_net_gdp_generic_f32<<<(int) h, 256, smem, stream>>>(
+                    (const float *) src_mixed->data,
+                    (const float *) src_g->data,
+                    (const float *) src_beta->data,
+                    (const float *) src_state->data,
+                    out_ptr, state_out, saved_ptr, h, d, v, r, n_tokens);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const ggml_tensor * src0 = dst->src[0];  // q
     const ggml_tensor * src1 = dst->src[1];  // k
     const ggml_tensor * src2 = dst->src[2];  // v
@@ -781,14 +1107,16 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // Do not mistake [tokens, 1, heads, sequences] scalar decay for per-key
     // KDA when tokens == head_dim. KDA also has a full token axis.
     const bool kda = src3->ne[0] == head_dim && src3->ne[1] == n_tokens;
-    // Opt-in chunked TF32 WMMA prefill on Ampere+ (cc >= 800) via GDN_CHUNK=1.
-    // Default stays on delta_net_tiled_f32 which is faster at typical ubatch sizes (ub <= 1024).
-    static const bool _enable_chunk = []() {
+    // Chunked TF32 WMMA WY prefill on Ampere+ (cc >= 800): enabled by default for n_tokens >= 128
+    // (opt-out via GDN_CHUNK=0, or force down to n_tokens >= 64 via GDN_CHUNK=1).
+    static const int _gdn_chunk_mode = []() -> int {
         const char * e = std::getenv("GDN_CHUNK");
-        return e && *e && *e != '0';
+        if (!e || !*e) return 2; // auto: default on for n_tokens >= 128
+        return (*e == '0') ? 0 : 1;
     }();
     const int gdn_cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (_enable_chunk && gdn_cc >= 800 && !kda && n_tokens >= 64 && head_dim == 128 && src6 == nullptr &&
+    const int64_t gdn_chunk_min_toks = (_gdn_chunk_mode == 1) ? 64 : 128;
+    if (_gdn_chunk_mode != 0 && gdn_cc >= 800 && !kda && n_tokens >= gdn_chunk_min_toks && head_dim == 128 && src6 == nullptr &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous_rows(src2) &&
         ggml_is_contiguous(src5)) {
         ggml_tensor * src_q_mut    = dst->src[0];

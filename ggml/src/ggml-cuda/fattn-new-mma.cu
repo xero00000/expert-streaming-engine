@@ -2341,7 +2341,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ct
         }();
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];
-        if (!disable_native_qkv && dst->src[0]->ne[1] == 1 && ggml_nrows(K) >= 2048 && K->type == V->type &&
+        if (!disable_native_qkv && dst->src[0]->ne[1] <= ncols1 && ggml_nrows(K) >= 2048 && K->type == V->type &&
                 (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
                 fattn_mma_can_copy_rows(K) && (is_mla || fattn_mma_can_copy_rows(V)) &&
                 cp_async_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
@@ -2617,7 +2617,7 @@ bool ggml_cuda_flash_attn_ext_mma_new_sparse(ggml_backend_cuda_context & ctx, gg
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 8, true, false>(ctx, dst);
             return true;
         }
-        if (Q->ne[1] >= 8) {
+        if (gqa_ratio % 16 == 0 || Q->ne[1] >= 8) {
             ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 16, true, false>(ctx, dst);
             return true;
         }

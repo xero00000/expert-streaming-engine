@@ -11228,6 +11228,59 @@ struct ggml_tensor * ggml_delta_net(
     return result;
 }
 
+struct ggml_tensor * ggml_delta_net_gdp(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mixed,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta_raw,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * saved_steps,
+        int32_t               n_heads,
+        int32_t               head_k_dim,
+        int32_t               head_v_dim,
+        int32_t               householder_count) {
+    GGML_ASSERT(ggml_is_contiguous(mixed));
+    GGML_ASSERT(ggml_is_contiguous(g));
+    GGML_ASSERT(ggml_is_contiguous(beta_raw));
+    GGML_ASSERT(ggml_is_contiguous(state));
+    GGML_ASSERT(mixed->type == GGML_TYPE_F32 && g->type == GGML_TYPE_F32 &&
+                beta_raw->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_heads > 0 && head_k_dim > 0 && head_v_dim > 0 && householder_count >= 2);
+
+    const int64_t h        = n_heads;
+    const int64_t d        = head_k_dim;
+    const int64_t v        = head_v_dim;
+    const int64_t r        = householder_count;
+    const int64_t channels = h * (d + r * (d + v));
+    const int64_t n_tokens = mixed->ne[1];
+    GGML_ASSERT(mixed->ne[0] == channels && mixed->ne[2] == 1 && mixed->ne[3] == 1);
+    GGML_ASSERT(g->ne[0] == h && g->ne[1] == n_tokens);
+    GGML_ASSERT(beta_raw->ne[0] == h * r && beta_raw->ne[1] == n_tokens);
+
+    const int64_t output_size = v * h * n_tokens;
+    const int64_t state_size  = d * v * h;
+    GGML_ASSERT(ggml_nelements(state) == state_size);
+    if (saved_steps) {
+        GGML_ASSERT(saved_steps->type == GGML_TYPE_F32);
+        GGML_ASSERT(saved_steps->ne[0] >= (n_tokens - 1) * state_size);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_size + state_size);
+    result->op     = GGML_OP_DELTA_NET;
+    result->src[0] = mixed;
+    result->src[1] = mixed;
+    result->src[2] = mixed;
+    result->src[3] = g;
+    result->src[4] = beta_raw;
+    result->src[5] = state;
+    result->src[6] = saved_steps;
+    result->op_params[0] = n_heads;
+    result->op_params[1] = head_k_dim;
+    result->op_params[2] = householder_count;
+    result->op_params[3] = head_v_dim;
+    return result;
+}
+
 struct ggml_tensor * ggml_indexer_topk(
             struct ggml_context * ctx,
             struct ggml_tensor  * k,
@@ -26475,9 +26528,105 @@ static void ggml_compute_forward_kda_f32(int32_t ith, int32_t nth, struct ggml_t
     free(v_new_buf);
 }
 
+static void ggml_compute_forward_delta_net_gdp_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * src_mixed = dst->src[0];
+    const struct ggml_tensor * src_g     = dst->src[3];
+    const struct ggml_tensor * src_beta  = dst->src[4];
+    const struct ggml_tensor * src_state = dst->src[5];
+    const struct ggml_tensor * src_saved = dst->src[6];
+    const struct ggml_tensor * src_alias = dst->src[7];
+
+    const int64_t h        = dst->op_params[0];
+    const int64_t d        = dst->op_params[1];
+    const int64_t r        = dst->op_params[2];
+    const int64_t v        = dst->op_params[3];
+    const int64_t n_tokens = src_mixed->ne[1];
+    const int64_t channels = h * (d + r * (d + v));
+    const int64_t out_size = v * h * n_tokens;
+    const int64_t st_size  = d * v * h;
+
+    const float * mixed_data = (const float *) src_mixed->data;
+    const float * g_data     = (const float *) src_g->data;
+    const float * beta_data  = (const float *) src_beta->data;
+    const float * state_in   = (const float *) src_state->data;
+    float *       out_data   = (float *) dst->data;
+    float *       state_out  = src_alias ? (float *) src_alias->data : (out_data + out_size);
+    float *       saved_data = src_saved ? (float *) src_saved->data : NULL;
+
+    const float q_scale = 1.0f / sqrtf((float) d);
+    const float eps2    = 1e-12f;
+
+    float * s_buf = (float *) malloc((size_t) (d * v) * sizeof(float));
+    float * q_buf = (float *) malloc((size_t) d * sizeof(float));
+    float * k_buf = (float *) malloc((size_t) d * sizeof(float));
+
+    for (int64_t hi = params->ith; hi < h; hi += params->nth) {
+        const float * st_src = state_in + hi * d * v;
+        memcpy(s_buf, st_src, (size_t) (d * v) * sizeof(float));
+
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const float * row = mixed_data + t * channels;
+            const float exp_g = expf(g_data[t * h + hi]);
+            for (int64_t idx = 0; idx < d * v; ++idx) {
+                s_buf[idx] *= exp_g;
+            }
+
+            for (int64_t s = 0; s < r; ++s) {
+                const float * k_raw = row + h * d + (s * h + hi) * d;
+                const float * v_raw = row + h * d * (1 + r) + (s * h + hi) * v;
+                float k_ss = 0.0f;
+                for (int64_t i = 0; i < d; ++i) k_ss += k_raw[i] * k_raw[i];
+                const float k_inv = 1.0f / sqrtf(k_ss > eps2 ? k_ss : eps2);
+                for (int64_t i = 0; i < d; ++i) k_buf[i] = k_raw[i] * k_inv;
+
+                const float b_raw = beta_data[(t * r + s) * h + hi];
+                const float beta  = 1.0f / (1.0f + expf(-b_raw));
+
+                for (int64_t j = 0; j < v; ++j) {
+                    float * s_row = s_buf + j * d;
+                    float kv = 0.0f;
+                    for (int64_t i = 0; i < d; ++i) kv += s_row[i] * k_buf[i];
+                    const float delta = (v_raw[j] - kv) * beta;
+                    for (int64_t i = 0; i < d; ++i) s_row[i] += k_buf[i] * delta;
+                }
+            }
+
+            const float * q_raw = row + hi * d;
+            float q_ss = 0.0f;
+            for (int64_t i = 0; i < d; ++i) q_ss += q_raw[i] * q_raw[i];
+            const float q_inv = q_scale / sqrtf(q_ss > eps2 ? q_ss : eps2);
+            for (int64_t i = 0; i < d; ++i) q_buf[i] = q_raw[i] * q_inv;
+
+            float * o_row = out_data + t * (v * h) + hi * v;
+            for (int64_t j = 0; j < v; ++j) {
+                const float * s_row = s_buf + j * d;
+                float acc = 0.0f;
+                for (int64_t i = 0; i < d; ++i) acc += s_row[i] * q_buf[i];
+                o_row[j] = acc;
+            }
+
+            if (saved_data != NULL && t < n_tokens - 1) {
+                memcpy(saved_data + t * st_size + hi * d * v, s_buf, (size_t) (d * v) * sizeof(float));
+            }
+        }
+
+        memcpy(state_out + hi * d * v, s_buf, (size_t) (d * v) * sizeof(float));
+    }
+
+    free(k_buf);
+    free(q_buf);
+    free(s_buf);
+}
+
 static void ggml_compute_forward_delta_net_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
+    if (dst->op_params[2] >= 2) {
+        ggml_compute_forward_delta_net_gdp_f32(params, dst);
+        return;
+    }
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * src2 = dst->src[2];
@@ -26676,9 +26825,14 @@ int ggml_delta_net_find_state_cpy(const struct ggml_cgraph * cgraph, int i) {
     const struct ggml_tensor * q = dn->src[0];
     const struct ggml_tensor * v = dn->src[2];
 
-    // the sizes ggml_delta_net() allocated the result from - the total ties them to this node
-    const size_t tail_off   = ggml_row_size(GGML_TYPE_F32, v->ne[0] * v->ne[2] * q->ne[1] * q->ne[3]);
-    const size_t state_size = ggml_row_size(GGML_TYPE_F32, v->ne[0] * v->ne[0] * v->ne[2] * q->ne[3]);
+    // the sizes ggml_delta_net() / ggml_delta_net_gdp() allocated the result from - the total ties them to this node
+    const bool is_gdp = dn->op_params[2] >= 2;
+    const size_t tail_off   = is_gdp
+        ? ggml_row_size(GGML_TYPE_F32, (int64_t) dn->op_params[3] * dn->op_params[0] * q->ne[1])
+        : ggml_row_size(GGML_TYPE_F32, v->ne[0] * v->ne[2] * q->ne[1] * q->ne[3]);
+    const size_t state_size = is_gdp
+        ? ggml_row_size(GGML_TYPE_F32, (int64_t) dn->op_params[1] * dn->op_params[3] * dn->op_params[0])
+        : ggml_row_size(GGML_TYPE_F32, v->ne[0] * v->ne[0] * v->ne[2] * q->ne[3]);
 
     if (tail_off + state_size != ggml_nbytes(dn)) {
         return -1;
@@ -26706,7 +26860,7 @@ int ggml_delta_net_find_state_cpy(const struct ggml_cgraph * cgraph, int i) {
         // when compact deferred checkpointing is enabled): the fused kernel takes it
         // as a plain pointer, which on CUDA is covered by the graph check on src[5]/src[6]
         const bool dst_matches_src = (dst->data == dn->src[5]->data) ||
-            (dn->op_params[1] == 1 && dn->src[6] && dn->src[6]->data && dst->data == dn->src[6]->data);
+            (!is_gdp && dn->op_params[1] == 1 && dn->src[6] && dn->src[6]->data && dst->data == dn->src[6]->data);
         if (dst->type != GGML_TYPE_F32 || !dst->data || !ggml_is_contiguous(dst) ||
             ggml_nbytes(dst) != state_size || !dst_matches_src) {
             return -1;

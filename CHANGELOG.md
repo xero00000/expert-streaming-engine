@@ -6,6 +6,29 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-19
+
+### Added
+
+- **Hybrid CPU+GPU Zipf Prefill Split (`ggml/src/ggml-cuda/expert-cache-gpu.cu`)**:
+  - Counts exact per-expert token assignments (`gpu_expert_count_ubatch_kernel`) and offloads light-tail RAM-resident non-resident experts (`1..16` tokens) via lock-free dynamic work-stealing on the multi-core CPU worker pool in parallel with GPU Resident-`R` + heavy-expert chunks, with persistent per-thread scratch (`ESE_EXPERT_HYBRID_PREFILL=0` opt-out).
+  - Saves **93.5–107 GiB of PCIe DMA** on 16K NemoChonk-95B prefill and lifts NemoChonk-95B `pp512` **`+26.5%`** (`52.28 -> 66.16 t/s`, `124.75 t/s` `-r 3`) and `pp2048` **`+60.9%`** (`115.13 -> 185.28 t/s`, **`297.8 t/s` warm**).
+- **Native Rectangular `[d=128, v=64]` `r=3` Fused NemoChonk GDP Kernel (`ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/delta-net.cu`, `src/llama-delta-net.cpp`, `src/llama-hparams.h`, `src/llama.cpp`)**:
+  - Adds `ggml_delta_net_gdp` (specialized CUDA `delta_net_gdp_f32<128, 64, 3, 256, 4>` + CPU fallback + fused in-place state update) across all 33/41 NemoChonk GDP layers: eliminates 50% state zero-padding, 2 dummy `q=0` steps, 429 kernel launches/token, **-126 MiB** prefill compute VRAM, and **6× smaller** `per_step_ssm` MTP checkpoint buffers (`66.6 MiB` total, **80.6% MTP acceptance**).
+- **Native NemoChonk NoPE DSA Sparse Indexer (`top_k=2048`) & All-30-IQK Batched MoE MMVQ (`src/graphs/build_nemochonk.cpp`, `src/llama.cpp`, `ggml/src/ggml-cuda/{iqk_mmvq_templates.cuh,mmvq.cu,fattn-new-mma.cu}`)**:
+  - Wires NemoChonk's native NoPE DSA sparse indexer (`indexer_q_norm`, `indexer_attn_q_b`, `indexer_attn_k`, `indexer_k_norm`, `indexer_proj`, `ggml_indexer_topk` `top_k=2048`; opt-out `ESE_DISABLE_NEMOCHONK_DSA=1`) and unlocks native `D=256` MQA sparse MMA (`gqa_ratio % 16 == 0`), verified with **100% verbatim 16K NIAH recall** and **`31.91 t/s`** 16K decode (`+9.0%` vs `v2.6.0`).
+  - Adds batched MoE MMVQ (`n_tokens_moe`, `-1` zeroing, `-2` hit-preserve) for all 30 IQK quant types (`IQ3_K`, `IQ4_K`, `IQ1_KT`, etc.), unlocking CUDA Graphs, 2-Pass Overlap, and batched MTP verify for IQK MoE models.
+
+### Changed
+
+- **Compute Multipliers — Zero-Sync CUDA Runtime, Graphs, FlashAttention, FlashKV, DeltaNet WY & Desktop Parallel PLE `pread`**
+  (`ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/{graph.cuh,cpy.cu,fattn.cu,fattn-mma-f16.cu,fattn-new-mma.cu,mmq_id*,mmvq-templates.cuh,flash-kv-sparse.cu,delta-net.cu}`, `ggml/src/ggml-backend.cpp`, `src/llama.cpp`, `src/llama-build-context.cpp`, `src/llama-expert-cache.cpp`):
+  - Eliminates per-split `cudaStreamSynchronize` + heap `std::unordered_set` in `ggml_backend_cuda_copy_all_inputs`, adds `cpy_scan_uid` fast path in CUDA Graph validation, raises `_GraphedBreak` cap `64 -> 512`, adds `F16`/`BF16`/`I32` self-copy kernels for graph capture, and bumps `sched->splits[i].graph.uid` on active expert cache publish/rollback.
+  - Routes `Q->ne[1] == 1` quantized KV directly to `fattn_vec_f32` when `mma_f16` cannot run native Q-KV, lowers `min_rows_unpack` `8192 -> 512`, and unlocks native `D=512` `Q8_0`/`Q4_0` FA for `Q->ne[1] <= ncols1` MTP verify.
+  - Fixes `mmq_id_select_tile_ncols` (`n_experts_total`) and `compute_row_ids` `case 10:` (`write_inverse = true`), adds multi-col `MXFP4` MMVQ, overlaps Resident-`R` GPU compute before Chunk-0 `io_uring`, releases mailbox L2/P2P hits before victim absorption, and collapses Hybrid CPU decode barriers from `18–36` → **3/layer** with 2-CCD partitioning.
+  - Generalizes KV identity tracking to all non-recurrent models (O(1) sparse checks + surgical FlashKV VRAM tail invalidation on spec rollback), lowers FlashKV super-page threshold `8192 -> 2048` (>32K), enables Ampere+ DeltaNet chunked WY prefill by default for `n_tokens >= 128` (`GDN_CHUNK=0` opt-out), and enables desktop Linux 8-thread `pread_pool` for PLE `mmap`.
+  - Lifts `Qwen4-35B` GSQ MTP `2K tg128` **`+11.1%`** (`88.50 -> 98.35 t/s`), `16K tg128` **`+12.4%`** (`119.20 -> 133.99 t/s`), `16K pp` **`+3.2%`** (`1,603 -> 1,654 t/s`), and `NemoChonk-95B` `tg256` **`+12.3%`** (`23.53 -> 26.42 t/s`, **`37.67 t/s` warm**).
+
 ## [2.6.0] - 2026-12-18
 
 ### Added

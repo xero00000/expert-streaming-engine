@@ -186,7 +186,8 @@ int64_t mmq_id_select_tile_ncols(const mmq_args_id & args, int cc) {
     // MMA avoids 3x-6x wasted tile_y bandwidth and register spills. For heavy prefill
     // (avg > 16), retain the floor of 48 (granularity=16, ntx=2) to minimize weight
     // reloads on skewed hot experts.
-    const double avg = (double) args.ncols_dst / (double) args.nchannels_y;
+    const int64_t denom = args.n_experts_total > 0 ? args.n_experts_total : args.nchannels_y;
+    const double avg = (double) args.ncols_dst / (double) denom;
     int64_t target;
     if (!disable_few && avg <= 16.0) {
         const int64_t est = (int64_t) ceil(avg * 2.0);
@@ -393,7 +394,7 @@ void compute_row_ids(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst,
             break;
         case 10:
             launch_mmq_ids_helper<10> (ids, ids_src1, ids_dst, expert_bounds,
-                    ne02, ne12, n_expert_used, ne11, si1, sis1, false, stream);
+                    ne02, ne12, n_expert_used, ne11, si1, sis1, write_inverse, stream);
             break;
         case 16:
             launch_mmq_ids_helper<16> (ids, ids_src1, ids_dst, expert_bounds,
@@ -412,7 +413,8 @@ void compute_row_ids(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst,
 }
 
 void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        const ggml_tensor * ids_tensor, ggml_tensor * dst, char * ids_data, char * src1_quantized_data) {
+        const ggml_tensor * ids_tensor, ggml_tensor * dst, char * ids_data, char * src1_quantized_data,
+        int64_t total_experts_hint) {
     GGML_ASSERT(       src1->type == GGML_TYPE_F32);
     GGML_ASSERT(       dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids_tensor || ids_tensor->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -621,7 +623,7 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         physical_experts, physical_experts, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        use_stream_k, ne12};
+        use_stream_k, ne12, total_experts_hint > 0 ? total_experts_hint : physical_experts};
 
     //printf("ne00 = %ld, ne01 = %ld, ne_get_rows = %ld, s01 = %ld, s1 = %ld\n", ne00, ne01, ne_get_rows, s01, s1);
     //printf("ne02 = %ld, s02 = %ld, s12 = %ld, s2 = %ld\n", ne02, s02, s12, s2);

@@ -42,6 +42,9 @@ struct ggml_cuda_graph {
     std::vector<ggml_graph_node_properties> ggml_graph_properties;
     bool use_cpy_indirection = false;
     std::vector<char *> cpy_dest_ptrs;
+    uint64_t cpy_scan_uid = 0;
+    bool cpy_scan_graph_ok = true;
+    std::vector<int> cpy_node_indices;
     char ** dest_ptrs_d = nullptr;
     int dest_ptrs_size = 0;
     // Index to allow each cpy kernel to be aware of it's position within the graph

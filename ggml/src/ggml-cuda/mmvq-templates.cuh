@@ -749,6 +749,31 @@ static __device__ __forceinline__ void k_mmvq_accum_ncols(
             }
         }
         return;
+    } else if constexpr (type == GGML_TYPE_MXFP4 && ncols_y > 1) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            const block_mxfp4 * bq4 = (const block_mxfp4 *) vx + min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+            int sumi[ncols_y] = {0};
+#pragma unroll
+            for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+                const int2 v = get_int_from_table_16(get_int_b1(bq4->qs, kqs + l), kvalues_mxfp4);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const int * q8 = (const int *) y[j*blocks_per_col_y + kby].qs + kqs;
+                    sumi[j] = ggml_cuda_dp4a(v.x, q8[l + 0], sumi[j]);
+                    sumi[j] = ggml_cuda_dp4a(v.y, q8[l + 4], sumi[j]);
+                }
+            }
+            union { float f; uint32_t u; } helper;
+            helper.u = bq4->e ? uint32_t(bq4->e) << 23u : 0x00400000;
+            const float d_bx = 0.5f * helper.f;
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const float d = d_bx * __low2float(y[j*blocks_per_col_y + kby].ds);
+                tmp[j][i] += d * sumi[j];
+            }
+        }
+        return;
     } else {
         constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 #pragma unroll

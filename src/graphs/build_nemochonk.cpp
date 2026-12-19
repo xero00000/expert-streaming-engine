@@ -66,11 +66,54 @@ ggml_cgraph * llm_build_context::build_nemochonk_mtp() {
     ggml_tensor * attn_in = llm_build_norm(ctx0, inpSA, hparams, l.attn_norm, nullptr, LLM_NORM_RMS, cb, il);
     cb(attn_in, "attn_norm", il);
 
+    // NemoChonk MTP native NoPE DSA sparse indexer (top_k=2048)
+    ggml_tensor * kv_idx = nullptr;
+    ggml_tensor * idx_cache = (size_t) il < kv_self.kr_l.size() ? kv_self.kr_l[il] : nullptr;
+    if (idx_cache && l.indexer_attn_k && l.indexer_attn_q_b && l.indexer_proj) {
+        const int64_t n_ihead = hparams.indexer_n_head;
+        const int64_t d_idx   = hparams.indexer_head_size;
+        int64_t topk = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int64_t) hparams.indexer_top_k;
+        ggml_tensor * k_idx = llm_build_lora_mm(lctx, ctx0, l.indexer_attn_k, attn_in);
+        k_idx = llm_build_norm(ctx0, k_idx, hparams, l.indexer_k_norm, l.indexer_k_norm_b,
+                l.indexer_k_norm_b ? LLM_NORM : LLM_NORM_RMS, cb, il);
+        ggml_tensor * idx_w = ggml_view_2d(ctx0, idx_cache, d_idx, n_tokens, idx_cache->nb[1], kv_head * idx_cache->nb[1]);
+        ggml_tensor * cpy_idx = ggml_cpy(ctx0, k_idx, idx_w);
+        if ((size_t) il < lctx.dsa_cache_copies.size()) {
+            lctx.dsa_cache_copies[il].cpy  = cpy_idx;
+            lctx.dsa_cache_copies[il].step = idx_cache->nb[1];
+        }
+        ggml_build_forward_expand(gf, cpy_idx);
+
+        if (n_kv > topk && cparams.flash_attn && cparams.fused_idx_topk && KQ_mask != nullptr) {
+            ggml_tensor * q_in = l.indexer_q_norm
+                ? llm_build_norm(ctx0, attn_in, hparams, l.indexer_q_norm, l.indexer_q_norm_b,
+                        l.indexer_q_norm_b ? LLM_NORM : LLM_NORM_RMS, cb, il)
+                : attn_in;
+            ggml_tensor * q_idx = llm_build_lora_mm(lctx, ctx0, l.indexer_attn_q_b, q_in);
+            q_idx = ggml_reshape_3d(ctx0, q_idx, d_idx, n_ihead, n_tokens);
+            ggml_tensor * w_idx = llm_build_lora_mm(lctx, ctx0, l.indexer_proj, attn_in);
+            ggml_tensor * k_all_idx = ggml_view_2d(ctx0, idx_cache, d_idx, n_kv, idx_cache->nb[1], 0);
+            ggml_tensor * idx_mask = ggml_view_2d(ctx0, KQ_mask, n_kv, n_tokens, KQ_mask->nb[1], 0);
+            if (idx_mask->type != GGML_TYPE_F32) {
+                idx_mask = ggml_cast(ctx0, idx_mask, GGML_TYPE_F32);
+            }
+            ggml_tensor * sel_idx = ggml_indexer_topk(ctx0, k_all_idx, q_idx, w_idx, idx_mask, nullptr,
+                    GGML_UNARY_OP_RELU, (int) topk, 0, false, nullptr);
+            if (supports_op(sel_idx)) {
+                ggml_build_forward_expand(gf, sel_idx);
+                kv_idx = sel_idx;
+            }
+        }
+    }
+
     ggml_tensor * attn_out = build_std_attention(gf, /*attn_norm*/ nullptr, attn_in,
             /*inp_pos*/ nullptr, /*inp_out_ids*/ nullptr, /*rope_factors*/ nullptr,
-            KQ_mask, /*sinks*/ nullptr, /*inp_attn_scale*/ nullptr,
+            kv_idx ? nullptr : KQ_mask, /*sinks*/ nullptr, /*inp_attn_scale*/ nullptr,
             kq_scale, /*f_attn_scale*/ 0.0f, /*n_swa*/ 0, il,
-            /*do_rope*/ false, /*add_graph_split*/ false, /*add_input*/ false);
+            /*do_rope*/ false, /*add_graph_split*/ false, /*add_input*/ false,
+            /*is_norm*/ false, /*is_multi*/ false, /*post_norm*/ nullptr,
+            /*kv_il*/ -1, /*post_norm_eps*/ 0.0f, /*pnd*/ nullptr,
+            /*k_view*/ nullptr, /*v_view*/ nullptr, kv_idx);
     cb(attn_out, "attn_out", il);
 
     ggml_tensor * ffn_inp = ggml_add(ctx0, attn_out, inpSA);
@@ -224,12 +267,54 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
         if (hparams.is_recurrent(il)) {
             cur = delta.build_nemochonk_gdp(ctx0, gf, cur, nullptr, il, cb);
         } else {
-            // NoPE MQA attention (head_dim=256, n_head_kv=1)
+            // NoPE MQA attention (head_dim=256, n_head_kv=1) + native top_k=2048 DSA sparse indexer
+            ggml_tensor * kv_idx = nullptr;
+            ggml_tensor * idx_cache = (size_t) il < kv_self.kr_l.size() ? kv_self.kr_l[il] : nullptr;
+            if (idx_cache && l.indexer_attn_k && l.indexer_attn_q_b && l.indexer_proj) {
+                const int64_t n_ihead = hparams.indexer_n_head;
+                const int64_t d_idx   = hparams.indexer_head_size;
+                int64_t topk = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int64_t) hparams.indexer_top_k;
+                ggml_tensor * k_idx = llm_build_lora_mm(lctx, ctx0, l.indexer_attn_k, cur);
+                k_idx = llm_build_norm(ctx0, k_idx, hparams, l.indexer_k_norm, l.indexer_k_norm_b,
+                        l.indexer_k_norm_b ? LLM_NORM : LLM_NORM_RMS, cb, il);
+                ggml_tensor * idx_w = ggml_view_2d(ctx0, idx_cache, d_idx, n_tokens, idx_cache->nb[1], kv_head * idx_cache->nb[1]);
+                ggml_tensor * cpy_idx = ggml_cpy(ctx0, k_idx, idx_w);
+                if ((size_t) il < lctx.dsa_cache_copies.size()) {
+                    lctx.dsa_cache_copies[il].cpy  = cpy_idx;
+                    lctx.dsa_cache_copies[il].step = idx_cache->nb[1];
+                }
+                ggml_build_forward_expand(gf, cpy_idx);
+
+                if (n_kv > topk && cparams.flash_attn && cparams.fused_idx_topk && KQ_mask != nullptr) {
+                    ggml_tensor * q_in = l.indexer_q_norm
+                        ? llm_build_norm(ctx0, cur, hparams, l.indexer_q_norm, l.indexer_q_norm_b,
+                                l.indexer_q_norm_b ? LLM_NORM : LLM_NORM_RMS, cb, il)
+                        : cur;
+                    ggml_tensor * q_idx = llm_build_lora_mm(lctx, ctx0, l.indexer_attn_q_b, q_in);
+                    q_idx = ggml_reshape_3d(ctx0, q_idx, d_idx, n_ihead, n_tokens);
+                    ggml_tensor * w_idx = llm_build_lora_mm(lctx, ctx0, l.indexer_proj, cur);
+                    ggml_tensor * k_all_idx = ggml_view_2d(ctx0, idx_cache, d_idx, n_kv, idx_cache->nb[1], 0);
+                    ggml_tensor * idx_mask = ggml_view_2d(ctx0, KQ_mask, n_kv, n_tokens, KQ_mask->nb[1], 0);
+                    if (idx_mask->type != GGML_TYPE_F32) {
+                        idx_mask = ggml_cast(ctx0, idx_mask, GGML_TYPE_F32);
+                    }
+                    ggml_tensor * sel_idx = ggml_indexer_topk(ctx0, k_all_idx, q_idx, w_idx, idx_mask, nullptr,
+                            GGML_UNARY_OP_RELU, (int) topk, 0, false, nullptr);
+                    if (supports_op(sel_idx)) {
+                        ggml_build_forward_expand(gf, sel_idx);
+                        kv_idx = sel_idx;
+                    }
+                }
+            }
+
             cur = build_std_attention(gf, /*attn_norm*/ nullptr, cur,
                     /*inp_pos*/ nullptr, /*inp_out_ids*/ nullptr, /*rope_factors*/ nullptr,
-                    KQ_mask, /*sinks*/ nullptr, /*inp_attn_scale*/ nullptr,
+                    kv_idx ? nullptr : KQ_mask, /*sinks*/ nullptr, /*inp_attn_scale*/ nullptr,
                     kq_scale, /*f_attn_scale*/ 0.0f, /*n_swa*/ 0, il,
-                    /*do_rope*/ false, /*add_graph_split*/ false, /*add_input*/ false);
+                    /*do_rope*/ false, /*add_graph_split*/ false, /*add_input*/ false,
+                    /*is_norm*/ false, /*is_multi*/ false, /*post_norm*/ nullptr,
+                    /*kv_il*/ -1, /*post_norm_eps*/ 0.0f, /*pnd*/ nullptr,
+                    /*k_view*/ nullptr, /*v_view*/ nullptr, kv_idx);
             cb(cur, "attn_out", il);
         }
 

@@ -1171,14 +1171,23 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         if (!ggml_backend_buffer_is_cuda(inputs[j]->buffer) && !ggml_backend_buffer_is_host(inputs[j]->buffer)) return false;
         auto cuda_ctx = (ggml_backend_cuda_buffer_context *)input_copies[j]->buffer->context;
         if (!cuda_ctx || cuda_ctx->device != ctx.device) return false;
-        if (inputs[j]->flags & GGML_TENSOR_FLAG_INPUT) sync_after_copy = true;
+        if ((inputs[j]->flags & GGML_TENSOR_FLAG_INPUT) && ggml_backend_buffer_is_host(inputs[j]->buffer)) sync_after_copy = true;
     }
     ggml_tensor * experts[2] = { nullptr, nullptr };
     if (node0->op == GGML_OP_MUL_MAT_ID || node0->op == GGML_OP_MOE_FUSED_UP_GATE) {
         experts[0] = node0->src[0];
         if (node0->op == GGML_OP_MOE_FUSED_UP_GATE) experts[1] = node0->src[1];
     }
-    std::unordered_set<int> copied;
+    uint8_t copied_stack[64];
+    std::vector<uint8_t> copied_heap;
+    uint8_t * copied = copied_stack;
+    if (n_inputs > 64) {
+        copied_heap.assign((size_t) n_inputs, 0u);
+        copied = copied_heap.data();
+    } else {
+        std::memset(copied_stack, 0, (size_t) n_inputs);
+    }
+    int n_copied = 0;
     ggml_cuda_set_device(ctx.device);
     static const bool disable_async_p2p_handoff = []() {
         const char * e = std::getenv("ESE_CUDA_DISABLE_ASYNC_P2P_HANDOFF");
@@ -1193,7 +1202,8 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         if (ggml_backend_buffer_get_usage(inputs[j]->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
             sync_after_copy = true;
         }
-        copied.insert(j);
+        copied[j] = 1u;
+        ++n_copied;
     }
     // Synchronize host-to-device input copies BEFORE queuing cross-GPU
     // cudaStreamWaitEvent dependencies so synchronizing this device's H2D
@@ -1212,17 +1222,19 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
             printf("Oops: copying %s on same device %d?\n", inputs[j]->name, ctx.device);
             CUDA_CHECK(cudaMemcpyAsync(input_copies[j]->data, inputs[j]->data, ggml_nbytes(inputs[j]), cudaMemcpyDeviceToDevice, ctx.stream()));
         }
-        copied.insert(j);
+        copied[j] = 1u;
+        ++n_copied;
     }
-    std::unordered_set<int> event_recorded;
+    uint64_t event_recorded_mask = 0u;
     auto & info = ggml_cuda_info();
     for (int j = 0; j < n_inputs; ++j) {
-        if (copied.find(j) != copied.end()) continue;
+        if (copied[j]) continue;
         if (ggml_backend_buffer_is_host(inputs[j]->buffer)) continue; // experts have not been copied yet
         auto src_device = ((ggml_backend_cuda_buffer_context *)inputs[j]->buffer->context)->device;
         if (auto it = info.all_ctx.find(ctx.model); it != info.all_ctx.end()) {
             auto src_ctx = it->second[src_device];
-            if (auto it1 = event_recorded.find(src_device); it1 == event_recorded.end()) {
+            const uint64_t dev_bit = 1ULL << (unsigned) src_device;
+            if ((event_recorded_mask & dev_bit) == 0u) {
                 ggml_cuda_set_device(src_ctx->device);
                 if (!src_ctx->copy_event) {
                     CUDA_CHECK(cudaEventCreateWithFlags(&src_ctx->copy_event, cudaEventDisableTiming));
@@ -1230,16 +1242,17 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
                 CUDA_CHECK(cudaEventRecord(src_ctx->copy_event, src_ctx->stream()));
                 ggml_cuda_set_device(ctx.device);
                 CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), src_ctx->copy_event));
-                event_recorded.insert(src_device);
+                event_recorded_mask |= dev_bit;
             }
             CUDA_CHECK(cudaMemcpyAsync(input_copies[j]->data, inputs[j]->data, ggml_nbytes(inputs[j]),
                         cudaMemcpyDeviceToDevice, ctx.stream()));
-            copied.insert(j);
+            copied[j] = 1u;
+            ++n_copied;
         } else {
             GGML_ABORT("Fatal error");
         }
     }
-    if (!event_recorded.empty() && int(copied.size()) == n_inputs && !disable_async_p2p_handoff) {
+    if (event_recorded_mask != 0u && n_copied == n_inputs && !disable_async_p2p_handoff) {
         // Order any future work on each upstream device AFTER this device's
         // P2P copy finishes reading the source activation buffers, without
         // blocking the host thread so downstream CUDA graphs launch ahead of time.
@@ -1249,7 +1262,8 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         }
         CUDA_CHECK(cudaEventRecord(ctx.copy_event, ctx.stream()));
         auto & model_ctxs = info.all_ctx.at(ctx.model);
-        for (int src_device : event_recorded) {
+        for (int src_device = 0; src_device < GGML_CUDA_MAX_DEVICES; ++src_device) {
+            if ((event_recorded_mask & (1ULL << (unsigned) src_device)) == 0u) continue;
             auto src_ctx = model_ctxs[src_device];
             ggml_cuda_set_device(src_ctx->device);
             CUDA_CHECK(cudaStreamWaitEvent(src_ctx->stream(), ctx.copy_event));
@@ -1257,10 +1271,10 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         ggml_cuda_set_device(ctx.device);
         return true;
     }
-    if (sync_after_copy || !event_recorded.empty()) {
+    if (sync_after_copy || event_recorded_mask != 0u) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
     }
-    if (int(copied.size()) == n_inputs) return true;
+    if (n_copied == n_inputs) return true;
 
     // At this point the only inputs left to copy are experts on the host that we deferred further up
     // If node0 is not GGML_OP_MUL_MAT_ID or GGML_OP_MOE_FUSED_UP_GATE something went wrong with our logic
@@ -5486,8 +5500,8 @@ __global__ static void gpu_expert_fused_up_gate_fp16_bf16_id_kernel(
     }
 
     const size_t row_off = (size_t) expert * nb02 + (size_t) row * nb01;
-    const uint4  * wu_vec = reinterpret_cast<const uint4 *>(up_base   + row_off);
-    const uint4  * wg_vec = reinterpret_cast<const uint4 *>(gate_base + row_off);
+    const uint4  * wu_vec = reinterpret_cast<const uint4 *>(up_base + row_off);
+    const uint4  * wg_vec = (UNARY_KIND == 3) ? nullptr : reinterpret_cast<const uint4 *>(gate_base + row_off);
     const float4 * x_vec  = reinterpret_cast<const float4 *>(src1_base + (size_t) i_tok * nb12);
 
     const int32_t n8 = ne00 >> 3;
@@ -5511,23 +5525,27 @@ __global__ static void gpu_expert_fused_up_gate_fp16_bf16_id_kernel(
         acc_u = fmaf(u3.x, x1.z, acc_u);
         acc_u = fmaf(u3.y, x1.w, acc_u);
 
-        const uint4  gv = wg_vec[k];
-        const float2 g0 = ese_unpack_half2_bf16_or_f16(gv.x, IS_BF16);
-        const float2 g1 = ese_unpack_half2_bf16_or_f16(gv.y, IS_BF16);
-        const float2 g2 = ese_unpack_half2_bf16_or_f16(gv.z, IS_BF16);
-        const float2 g3 = ese_unpack_half2_bf16_or_f16(gv.w, IS_BF16);
-        acc_g = fmaf(g0.x, x0.x, acc_g);
-        acc_g = fmaf(g0.y, x0.y, acc_g);
-        acc_g = fmaf(g1.x, x0.z, acc_g);
-        acc_g = fmaf(g1.y, x0.w, acc_g);
-        acc_g = fmaf(g2.x, x1.x, acc_g);
-        acc_g = fmaf(g2.y, x1.y, acc_g);
-        acc_g = fmaf(g3.x, x1.z, acc_g);
-        acc_g = fmaf(g3.y, x1.w, acc_g);
+        if constexpr (UNARY_KIND != 3) {
+            const uint4  gv = wg_vec[k];
+            const float2 g0 = ese_unpack_half2_bf16_or_f16(gv.x, IS_BF16);
+            const float2 g1 = ese_unpack_half2_bf16_or_f16(gv.y, IS_BF16);
+            const float2 g2 = ese_unpack_half2_bf16_or_f16(gv.z, IS_BF16);
+            const float2 g3 = ese_unpack_half2_bf16_or_f16(gv.w, IS_BF16);
+            acc_g = fmaf(g0.x, x0.x, acc_g);
+            acc_g = fmaf(g0.y, x0.y, acc_g);
+            acc_g = fmaf(g1.x, x0.z, acc_g);
+            acc_g = fmaf(g1.y, x0.w, acc_g);
+            acc_g = fmaf(g2.x, x1.x, acc_g);
+            acc_g = fmaf(g2.y, x1.y, acc_g);
+            acc_g = fmaf(g3.x, x1.z, acc_g);
+            acc_g = fmaf(g3.y, x1.w, acc_g);
+        }
     }
 
     acc_u = warp_reduce_sum(acc_u);
-    acc_g = warp_reduce_sum(acc_g);
+    if constexpr (UNARY_KIND != 3) {
+        acc_g = warp_reduce_sum(acc_g);
+    }
     if (threadIdx.x == 0) {
         constexpr float GELU_COEF_A    = 0.044715f;
         constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
@@ -5541,6 +5559,12 @@ __global__ static void gpu_expert_fused_up_gate_fp16_bf16_id_kernel(
             }
         } else if constexpr (UNARY_KIND == 1) { // GELU
             out = 0.5f * acc_g * acc_u * (1.0f + tanhf(SQRT_2_OVER_PI * acc_g * (1.0f + GELU_COEF_A * acc_g * acc_g)));
+        } else if constexpr (UNARY_KIND == 3) { // RELU^2 with optional softcap
+            float v = acc_u;
+            if (limit >= 1e-6f && limit < 1e20f) {
+                v = limit * tanhf(v / limit);
+            }
+            out = v > 0.0f ? (v * v) : 0.0f;
         } else { // SWIGLU_OAI (alpha=1.702, limit=7.0)
             const float g = fminf(acc_g, 7.0f);
             const float u = fmaxf(-7.0f, fminf(7.0f, acc_u));
@@ -5982,7 +6006,9 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         ggml_backend_buffer_is_cuda(ids->buffer) &&
         ggml_backend_buffer_is_cuda(dst->buffer)) {
         const auto unary_op = (ggml_unary_op) dst->op_params[0];
-        if (unary_op == GGML_UNARY_OP_SILU || unary_op == GGML_UNARY_OP_GELU || unary_op == GGML_UNARY_OP_SWIGLU_OAI) {
+        const bool is_unary_relu_sqr = (unary_op == GGML_UNARY_OP_RELU && src0_2 == nullptr);
+        if (unary_op == GGML_UNARY_OP_SILU || unary_op == GGML_UNARY_OP_GELU ||
+            unary_op == GGML_UNARY_OP_SWIGLU_OAI || is_unary_relu_sqr) {
             const int device_id = ctx.device;
             auto * src0_1_ctx = (ggml_backend_cuda_buffer_context *) src0_1->buffer->context;
             auto * src0_2_ctx = src0_2 ? (ggml_backend_cuda_buffer_context *) src0_2->buffer->context : nullptr;
@@ -5993,12 +6019,12 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                 src1_ctx->device == device_id && ids_ctx->device == device_id && dst_ctx->device == device_id) {
                 cudaStream_t stream = ctx.stream(device_id, 0);
                 const int32_t n_ff = (int32_t) dst->ne[0];
-                const char * up_base   = src0_2
+                const char * up_base   = (src0_2 || is_unary_relu_sqr)
                     ? (const char *) src0_1->data
                     : ((const char *) src0_1->data + (size_t) n_ff * src0_1->nb[1]);
-                const char * gate_base = src0_2
-                    ? (const char *) src0_2->data
-                    : (const char *) src0_1->data;
+                const char * gate_base = is_unary_relu_sqr
+                    ? nullptr
+                    : (src0_2 ? (const char *) src0_2->data : (const char *) src0_1->data);
                 const float limit = *(const float *) (dst->op_params + 1);
                 const dim3 block(WARP_SIZE, 4);
                 const dim3 grid((unsigned int) ((n_ff + 3) / 4), (unsigned int) ids->ne[0], (unsigned int) src1->ne[2]);
@@ -6015,6 +6041,13 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                                 (int32_t) src0_1->ne[0], n_ff, (int32_t) src0_1->ne[2], limit);
                     } else if (unary_op == GGML_UNARY_OP_GELU) {
                         gpu_expert_fused_up_gate_fp16_bf16_id_kernel<BF, 1><<<grid, block, 0, stream>>>(
+                                up_base, gate_base, src0_1->nb[1], src0_1->nb[2],
+                                (const char *) src1->data, src1->nb[2],
+                                (const int32_t *) ids->data, ids_s1,
+                                (char *) dst->data, dst->nb[1], dst->nb[2],
+                                (int32_t) src0_1->ne[0], n_ff, (int32_t) src0_1->ne[2], limit);
+                    } else if (is_unary_relu_sqr) {
+                        gpu_expert_fused_up_gate_fp16_bf16_id_kernel<BF, 3><<<grid, block, 0, stream>>>(
                                 up_base, gate_base, src0_1->nb[1], src0_1->nb[2],
                                 (const char *) src1->data, src1->nb[2],
                                 (const int32_t *) ids->data, ids_s1,
@@ -6945,7 +6978,7 @@ static int ggml_cuda_try_fuse_delta_net_qk_norm(ggml_backend_cuda_context & ctx,
     }
 
     ggml_tensor * dn = cgraph->nodes[pos];
-    if (!dn || dn->op != GGML_OP_DELTA_NET) return -1;
+    if (!dn || dn->op != GGML_OP_DELTA_NET || dn->op_params[2] >= 2) return -1;
 
     const ggml_tensor * q_in    = dn->src[0];
     const ggml_tensor * k_in    = dn->src[1];
@@ -8328,7 +8361,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             const int64_t head_dim = dst->src[0]->ne[0];
             const int64_t n_tokens = dst->src[0]->ne[1];
             const ggml_tensor * g  = dst->src[3];
-            const bool is_ik_kda = g->ne[0] == n_tokens && g->ne[1] == head_dim &&
+            const bool is_ik_kda = dst->op_params[2] < 2 &&
+                                   g->ne[0] == n_tokens && g->ne[1] == head_dim &&
                                    (head_dim != n_tokens || g->nb[0] > g->nb[1]);
             const auto op_delta_net = is_ik_kda ? ggml_cuda_op_kda : ggml_cuda_op_delta_net;
             const int j = fusion ? ggml_delta_net_find_state_cpy(cgraph, i) : -1;
@@ -8972,11 +9006,22 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
     graph->cpy_dest_ptrs.clear();
 
-    const std::string gemma3n_per_layer_proj_src0_name = "inp_per_layer_selected";
-    const std::string gemma3n_per_layer_proj_src1_name = "per_layer_proj";
-    const std::string ffn_moe_gate_bias_prefix = "ffn_moe_gate_biased";
-    const std::string ffn_moe_up_bias_prefix = "ffn_moe_up_biased";
-    const std::string ffn_moe_down_bias_prefix = "ffn_moe_down_biased";
+    if (use_cuda_graph && cgraph->uid != 0 && graph->cpy_scan_uid == cgraph->uid) {
+        if (!graph->cpy_scan_graph_ok) {
+            graph->use_cpy_indirection = false;
+            return false;
+        }
+        graph->cpy_dest_ptrs.reserve(graph->cpy_node_indices.size());
+        for (int idx : graph->cpy_node_indices) {
+            ggml_tensor * node = cgraph->nodes[idx];
+            graph->cpy_dest_ptrs.push_back((char *) node->src[1]->data);
+        }
+        graph->use_cpy_indirection = true;
+        ggml_cuda_cpy_dest_ptrs_copy(graph, graph->cpy_dest_ptrs.data(), graph->cpy_dest_ptrs.size(), stream);
+        return true;
+    }
+
+    graph->cpy_node_indices.clear();
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -9071,6 +9116,7 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             // Store the pointers which are updated for each token, such that these can be sent
             // to the device and accessed using indirection from CUDA graph
             graph->cpy_dest_ptrs.push_back((char *) node->src[1]->data);
+            graph->cpy_node_indices.push_back(i);
 
             // store a pointer to each copy op CUDA kernel to identify it later
             void * ptr = ggml_cuda_cpy_fn(node->src[0], node->src[1]);
@@ -9084,6 +9130,11 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
         if (!use_cuda_graph) {
             break;
         }
+    }
+
+    if (cgraph->uid != 0) {
+        graph->cpy_scan_uid = cgraph->uid;
+        graph->cpy_scan_graph_ok = use_cuda_graph;
     }
 
     if (use_cuda_graph) {
@@ -10525,10 +10576,10 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             for (int k = 0; k < cgraph->n_nodes; ++k) {
                 if (cgraph->nodes[k] && cgraph->nodes[k]->op == GGML_OP_REDUCE) {
                     break_indices.push_back(k);
-                    if (break_indices.size() > 64u) break;
+                    if (break_indices.size() > 512u) break;
                 }
             }
-            if (!break_indices.empty() && break_indices.size() <= 64u) {
+            if (!break_indices.empty() && break_indices.size() <= 512u) {
                 int seg_start = 0;
                 for (size_t bi = 0; bi <= break_indices.size(); ++bi) {
                     const int seg_end = (bi < break_indices.size()) ? break_indices[bi] : cgraph->n_nodes;
@@ -10537,7 +10588,12 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
                         sub.size    = seg_end - seg_start;
                         sub.n_nodes = seg_end - seg_start;
                         sub.nodes   = cgraph->nodes + seg_start;
-                        sub.uid     = 0;
+                        if (cgraph->uid != 0) {
+                            uint64_t suid = cgraph->uid ^ ((uint64_t)(bi + 1) * 0x9e3779b97f4a7c15ULL);
+                            sub.uid = suid != 0 ? suid : 1ULL;
+                        } else {
+                            sub.uid = 0;
+                        }
                         const enum ggml_status sub_st = ggml_backend_cuda_graph_compute(backend, &sub);
                         if (sub_st != GGML_STATUS_SUCCESS) {
                             return sub_st;

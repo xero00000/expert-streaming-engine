@@ -2833,6 +2833,19 @@ extern "C" {
             struct ggml_tensor  * state,
             struct ggml_tensor  * saved_steps);
 
+    // Native rectangular Householder Gated Delta Product (GDP) fused op (e.g. NemoChonk d=128, v=64, r=3).
+    GGML_API struct ggml_tensor * ggml_delta_net_gdp(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mixed,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta_raw,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * saved_steps,
+            int32_t               n_heads,
+            int32_t               head_k_dim,
+            int32_t               head_v_dim,
+            int32_t               householder_count);
+
     GGML_API struct ggml_tensor * ggml_indexer_topk(
             struct ggml_context * ctx,
             struct ggml_tensor  * k,

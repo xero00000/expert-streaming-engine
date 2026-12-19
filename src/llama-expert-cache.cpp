@@ -170,8 +170,7 @@ struct file_source::impl {
     unsigned * cq_mask = nullptr;
     io_uring_cqe * cqes = nullptr;
     mutable std::mutex ring_mutex;
-#if defined(__ANDROID__)
-    // Persistent 4-thread parallel pread pool for UFS 4.0 QD=4 saturation (rootless-safe).
+    // Persistent multi-thread parallel pread pool for NVMe / UFS 4.0 random batch saturation.
     struct pread_pool {
         std::vector<std::thread> workers;
         std::mutex mtx;
@@ -270,7 +269,6 @@ struct file_source::impl {
     mutable std::unique_ptr<pread_pool> android_pool;
     mutable std::mutex android_pool_mutex;
     bool android_dontneed = false;
-#endif
 #endif
 
     impl(uint32_t id, source_identity identity, std::string path, read_backend backend) :
@@ -570,7 +568,6 @@ struct file_source::impl {
                 source_backend == read_backend::mmap &&
                 fd >= 0 &&
                 source_size > (64ULL << 20);
-#if defined(__ANDROID__)
             if ((source_backend == read_backend::pread || use_pread) && fd >= 0 && total >= 2) {
                 size_t total_bytes = 0;
                 for (size_t i = 0; i < total; ++i) total_bytes += requests[i].length;
@@ -581,6 +578,9 @@ struct file_source::impl {
                         if (const char * env_t = std::getenv("ESE_ANDROID_PREAD_THREADS")) {
                             const long v = std::strtol(env_t, nullptr, 10);
                             if (v >= 1 && v <= 16) n_io_threads = size_t(v);
+                        } else if (const char * env_t2 = std::getenv("ESE_PREAD_THREADS")) {
+                            const long v = std::strtol(env_t2, nullptr, 10);
+                            if (v >= 1 && v <= 16) n_io_threads = size_t(v);
                         }
                         android_pool = std::make_unique<pread_pool>();
                         android_pool->start(fd, android_dontneed, n_io_threads);
@@ -589,7 +589,6 @@ struct file_source::impl {
                     return;
                 }
             }
-#endif
             for (size_t i = 0; i < total; ++i) {
                 const source::read_request & request = requests[i];
                 if (request.length == 0) continue;

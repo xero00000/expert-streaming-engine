@@ -2730,7 +2730,8 @@ llm_expert_gating_func_type   gating_op,
                     (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
                     !expert_f32 && !weight_before_ffn &&
                     !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
-                    (up_gate_exps != nullptr || gate_exps != nullptr) &&
+                    (up_gate_exps != nullptr || gate_exps != nullptr ||
+                     (up_exps != nullptr && type_op == LLM_FFN_RELU_SQR)) &&
                     lctx.model.arch != LLM_ARCH_DEEPSEEK41 &&
                     lctx.model.hadamard_rotation(up_exps) == nullptr &&
                     lctx.model.hadamard_rotation(gate_exps) == nullptr &&

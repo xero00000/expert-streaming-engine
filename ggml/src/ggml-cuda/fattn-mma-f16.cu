@@ -161,7 +161,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         const char * e = std::getenv("ESE_CUDA_DISABLE_FATTN_NATIVE_QKV_PREFILL");
         return e && e[0] && e[0] != '0';
     }();
-    constexpr int min_rows_unpack = 8192;
+    constexpr int min_rows_unpack = 512;
     const bool native_qkv_ok = (D == 128 || D == 256) &&
                                ggml_nrows(K) >= min_rows_unpack &&
                                K->type == V->type &&

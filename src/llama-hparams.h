@@ -549,11 +549,11 @@ struct llama_hparams {
             if (ssm_householder_count > 0) {
                 // NemoChonk GDP recurrent state:
                 // 1) conv state: (d_conv - 1) * (q_dim + r * (q_dim + d_inner))
-                // 2) padded square delta-net state: d_state * d_state * n_group
+                // 2) native rectangular GDP state: d_state * d_inner (= d_state * head_v_dim * n_group)
                 const uint32_t q_dim          = ssm_d_state * ssm_n_group;
                 const uint32_t conv_dim       = q_dim + ssm_householder_count * (q_dim + ssm_d_inner);
                 const uint32_t conv_state_dim = (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * conv_dim;
-                const uint32_t ssm_state_dim  = ssm_d_state * ssm_d_state * ssm_n_group;
+                const uint32_t ssm_state_dim  = ssm_d_state * ssm_d_inner;
                 return conv_state_dim + ssm_state_dim;
             }
             // qwen3next recurrent state packs:
@@ -584,7 +584,7 @@ struct llama_hparams {
         if (ssm_householder_count > 1) {
             const uint32_t r = ssm_householder_count;
             uint32_t conv_dim      = (1 + r) * (uint32_t) nk * (uint32_t) head_k_dim + r * (uint32_t) nv * (uint32_t) head_v_dim;
-            uint32_t ssm_state_dim = (uint32_t) head_k_dim * (uint32_t) head_k_dim * (uint32_t) nk;
+            uint32_t ssm_state_dim = (uint32_t) head_k_dim * (uint32_t) head_v_dim * (uint32_t) nv;
             return {conv_dim, ssm_state_dim};
         }
         uint32_t conv_dim       = 2 * nk * head_k_dim + nv * head_v_dim;
