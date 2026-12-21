@@ -3,7 +3,7 @@
   <img src="docs/brand/ese-hero.svg" alt="ESE — Bigger AI. The PC you already own. Put your SSD, RAM and GPU to work together." width="1280">
 </picture>
 
-# ESE v2.7.0 · Bigger AI. Million-Token Context. Desktop & Android.
+# ESE v2.7.1 · Bigger AI. Million-Token Context. Desktop & Android.
 
 **Run 26B–56 GiB MoE models up to 1M-token contexts on consumer PCs — and run `Gemma-4-26B-A4B-It` (`49.46 tok/s` prefill, `14.46 tok/s` burst / `11.83 tok/s` sustained, `4.94×` faster TTFT via `FlashKV` UFS 4.0 prefix cache) & `Qwen4-35B-A3B` (`17.48 tok/s` warm in-RAM, `12.91 tok/s` UFS-streamed with SER) directly on Android flagships with ESE Studio Mobile, Saved Per-Model Profiles, and 1-Tap Hermes Mobile Quick-Connect.**
 
@@ -61,12 +61,12 @@ ESE Studio runs natively on Android (Tauri v2) with responsive mobile layouts, *
 
 ## Why ESE `v2.7.0`?
 
-Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while on 12 GB smartphones naive mmap crashes or thrashes UFS 4.0 to `< 1 tok/s`. ESE `v2.7.0` ships a **3-Wave Compute Multiplier sweep** (**Hybrid CPU+GPU Zipf Prefill Split** cutting 93.5–107 GiB of PCIe traffic and lifting `NemoChonk-95B` `pp2048` **`+60.9%`** / `297.8 t/s` warm & `pp512` up to **`2.39×`**, **Native Rectangular `[128, 64]` `r=3` Fused GDP Kernel** eliminating 429 kernel launches/token & 6× MTP checkpoint VRAM, **Native NemoChonk NoPE DSA Sparse Indexer (`top_k=2048`, 100% 16K NIAH)**, **All-30-IQK Batched MoE MMVQ**, **Zero-Sync CUDA Graphs + Default-On Ampere+ DeltaNet WY Prefill + Desktop 8-Thread PLE `pread`** lifting `Qwen4-35B` MTP **`+11.1%–+12.4%` TG** to **`133.99 t/s`** at 16K), alongside Day-One **Meta `Muse Glimmer 1.5` 30B**, **Android ARM64 ESE Studio Mobile**, and **`ESE-JCD5` Trellis quantization**:
+Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM hits a wall fast on consumer cards — while on 12 GB smartphones naive mmap crashes or thrashes UFS 4.0 to `< 1 tok/s`. ESE `v2.7.0` ships a **3-Wave Compute Multiplier sweep** (**Hybrid CPU+GPU Zipf Prefill Split** cutting 93.5–107 GiB of PCIe traffic and lifting `NemoChonk-95B` matched `-r 2` `pp2048` **`+60.9%`** / `297.8 t/s` warm & `pp512` **`+26.5%`** / `106.7 t/s` warm, **Native Rectangular `[128, 64]` `r=3` Fused GDP Kernel** eliminating 429 kernel launches/token & 6× MTP checkpoint VRAM, **Native NemoChonk NoPE DSA Sparse Indexer (`top_k=2048`, 100% 16K NIAH)**, **All-30-IQK Batched MoE MMVQ**, **Zero-Sync CUDA Graphs + Desktop 8-Thread PLE `pread`** lifting `Qwen4-35B` MTP **`+11.1%–+12.4%` TG** to **`133.99 t/s`** at 16K), alongside Day-One **Meta `Muse Glimmer 1.5` 30B**, **Android ARM64 ESE Studio Mobile**, and **`ESE-JCD5` Trellis quantization**:
 
 | Capability | What it does | Headline result (`v2.7.0`) |
 | --- | --- | --- |
-| **3-Wave Compute Multipliers: Hybrid Zipf Prefill, Native GDP, NoPE DSA & All-30-IQK Batched MMVQ (`v2.7.0`)** | Lock-free multi-core Hybrid CPU+GPU Zipf prefill split, native rectangular `[128, 64]` `r=3` fused GDP kernel (eliminating 429 launches/tok & 6× `per_step_ssm` VRAM), native NemoChonk NoPE DSA sparse indexer (`top_k=2048`), all-30-IQK batched MoE MMVQ, zero-sync CUDA split/graph path, default-on DeltaNet WY prefill, generalized FlashKV identity/super-page (`>32K`), & desktop 8-thread PLE `pread`. | **`NemoChonk-95B`**: **`+60.9%` `pp2048`** (`115.1 → 185.3 t/s`, **`297.8` warm**), **`+26.5%`–`2.39×` `pp512`**, **`+12.3%` `tg256`** (**`37.67` warm**), **`527.9 PP / 31.91 TG`** @ 16K (`93.5 GiB` PCIe saved, 100% NIAH, **80.6% MTP acc**); **`Qwen4-35B` MTP**: **`+12.4%` 16K TG** (`119.2 → 133.99 t/s`) & **`1,654.5 PP`**. |
-| **Day-One Meta `Muse Glimmer 1.5` 30B Full Stack (`v2.6.0`)** | Hybrid `Q4_1` global / `F16` SWA KV (`-ctks`/`-ctvs`) + default `Q4_1` CUDA FA, target & DFlash-2 `--swa-compress` (`45 MiB` cross-KV), batched 3D DFlash-2 selector lattice, dense-model spec-depth fix, 50L ViT-G/14 `muse-glimmer-1.5` vision projector, ATEM chat/tool parser & Jinja `sameas`. | **`71.36 tok/s`** code (**`2.27×`** vs `31.50` AR, `5.18 tok/step`, bit-exact greedy) + **`60.44 tok/s`** live GPU vision at **`128K`**, **`85.73 tok/s`** at **`256K`**, & **`69.85 tok/s`** at **`512K`** on-GPU across 25 GiB VRAM (`204.8×` SWA compress). |
+| **3-Wave Compute Multipliers: Hybrid Zipf Prefill, Native GDP, NoPE DSA & All-30-IQK Batched MMVQ (`v2.7.0`)** | Lock-free multi-core Hybrid CPU+GPU Zipf prefill split, native rectangular `[128, 64]` `r=3` fused GDP kernel (eliminating 429 launches/tok & 6× `per_step_ssm` VRAM), native NemoChonk NoPE DSA sparse indexer (`top_k=2048`), all-30-IQK batched MoE MMVQ, zero-sync CUDA split/graph path, generalized FlashKV identity/super-page (`>32K`), & desktop 8-thread PLE `pread`. | **`NemoChonk-95B`**: **`+60.9%` `pp2048`** (`115.1 → 185.3 t/s`, **`297.8` warm**), **`+26.5%` `pp512`** (`52.3 → 66.2 t/s`, `106.7` warm), **`+12.3%` `tg256`** (**`37.67` warm**), **`527.9 PP / 31.91 TG`** @ 16K (`93.5 GiB` PCIe saved, 100% NIAH, **80.6% MTP acc**); **`Qwen4-35B` MTP**: **`+12.4%` 16K TG** (`119.2 → 133.99 t/s`) & **`1,654.5 PP`**. |
+| **Day-One Meta `Muse Glimmer 1.5` 30B Full Stack (`v2.6.0`)** | Hybrid `Q4_1` global / `F16` SWA KV (`-ctks`/`-ctvs`) + default `Q4_1` CUDA FA, target & DFlash-2 `--swa-compress` (`45 MiB` cross-KV), batched 3D DFlash-2 selector lattice, dense-model spec-depth fix, 50L ViT-G/14 `muse-glimmer-1.5` vision projector, ATEM chat/tool parser & Jinja `sameas`. | **`71.36 tok/s`** code (**`2.27×`** vs `31.50` AR, `5.18 tok/step`, bit-exact greedy) + **`60.44 tok/s`** live GPU vision at **`128K`**, **`85.73 tok/s`** at **`256K`**, & **`69.85 tok/s`** at **`512K`** on-GPU across 25 GiB VRAM (`204.8×` SWA row compress). |
 | **Day-One `NemoChonk` 95B-A7B, Native 3-Token MTP & Physical-Core Hybrid CPU (`v2.5.0`)** | Full Mistral 5 hybrid GDP (`r=2`) + NoPE MQA + 512-expert `ReLU²`-softcap MoE, native C++ `tekken-num3`, recycled 3-token MTP with Householder-aware `per-step` GDP checkpoints, 2-tensor `RELU_SQR` GPU prefill streaming, Pre-Attention MoE overlap, and 15-core 1:1 physical-pinned R2 Hybrid CPU. | **`2.0×` PP** (`42.36 -> 85.32 tok/s`), **`26.26 tok/s`** (`~32–34` warm) at **`6.230` PPL** (`+0.055`, `95.65%` top-1, **`128K` FlashKV PASS**) on **[`NemoChonk-Nano-95B-A7B-Preview-ESE-GGUF`](https://huggingface.co/xero0000/NemoChonk-Nano-95B-A7B-Preview-ESE-GGUF)**, **`31.04 tok/s`** (`IQ3_K`), & **`75–80%`** MTP draft acceptance. |
 | **Android Flagship Engine, ESE Studio Mobile, Saved Profiles & Hermes Connect (`v2.4.1`)** | Native ARM64 `TurboKV` (`35.75 MiB` KV @ `8K`), ARM64 CRC32C `FlashKV` UFS 4.0 `io_uring` prefix cache, NEON `Trellis3` + router-triggered `MADV_WILLNEED`, Dynamic SER (`-ser 4,0.15`), Gemma-4 `900 MiB` compute diet (`ggml_softcap_inplace` + `-ub 128`), Thermal-Smart Root Boost 2.1 (`walt` + direct F2FS), Saved Per-Model Profiles, & 1-Tap Hermes Mobile Connect. | **`49.46 PP / 14.46 TG`** burst (`11.83` sustained, **`4.94×` faster TTFT** via `FlashKV`) on **`Gemma-4-26B-A4B-It`** (`7.49 GiB`, 12/12 pass); **`17.48 TG`** warm / **`12.91 TG`** UFS-streamed (`+56%` w/ SER) on `Qwen4-35B-A3B` on Galaxy S25 Ultra. |
 | **`ESE-JCD5` Multi-Pass Trellis + `IQ3_KS_R16` Mobile GGUFs (`v2.4.1`)** | 5-pass GPU/CPU Joint Scale + Codeword Coordinate Descent (`ESE_KT_JCD=5`) paired with width-704-native `IQ3_KS_R16` (`Gemma-4`) and F16 Engram/Q8_0 DeltaNet (`Qwen4`). | **`12/12 (100%)`** executable code/math/JSON at **`7.49 GiB`** (**[`Gemma-4-26B-A4B-It-ESE-Mobile-GGUF`](https://huggingface.co/xero0000/Gemma-4-26B-A4B-It-ESE-Mobile-GGUF)**, `157.5 tok/s` CUDA) & **`-0.1556` PPL** at **`9.46 GiB`** (**[`Qwen4-35B-A3B-ESE-Mobile-GGUF`](https://huggingface.co/xero0000/Qwen4-35B-A3B-ESE-Mobile-GGUF)**). |
@@ -74,8 +74,8 @@ Holding every MoE expert weight and every token of a 128K–1M KV cache in VRAM 
 | **2-Pass Overlap + Micro-Pass Overflow Verify inside 1 CUDA Graph** | Splits active routes into Pass-1 L1 hits and Pass-2 L1 misses (`-2` sentinel) AND slices tight-cache `n_tokens * k_used > n_slots` batches into multi-micro-passes inside **1 unbroken CUDA Graph** + `mmq-few-id` (`8/16/24/32`) & `float4` MoE finalize. | **`+6.6%` TG (`83.39 tok/s`)** on RTX 3080 `Gemma-4-26B` `suffix:6`; **`max_abs_diff = 0.0`** on 3-micro-pass overflow (`n_tok=6, n_slots=8`); **`+19.5%` TG** batched Hybrid CPU on RTX 3060 Ti x4. |
 | **Keyed Breakable CUDA Graphs, `FutureRelay` & Mapped Host PCIe AllReduce** | Partitions `SPLIT_MODE_GRAPH` around `GGML_OP_REDUCE` (`ESE_CUDA_BREAKABLE_GRAPHS=1`), pins async argmax D2H (`FutureRelay`), and runs 1-roundtrip mapped pinned-host AllReduce on non-P2P consumer multi-GPU rigs. | **`341.03 tok/s`** (`2/2` executable CUDA Graphs/GPU, 256/256 byte-exact) on 2-GPU `-sm graph -ts 1,1`; 3-GPU `--auto-vram` hits **`+86.8%` PP / `113.92 TG` at `0.00 GiB` pinned RAM**. |
 | **3-Stream Full-Duplex ARC FlashKV, Split-Tier K/V & `TurboKV 3.0`** | Full-duplex `H2D(L+1) || Compute(L) || D2H(L-1)` (`GGML_CUDA_FLASH_KV_D2H_STREAM`), **Split-Tier K-in-RAM / V-on-NVMe** (`--flash-kv-split-tier`), **ARC (`T1/T2/B1/B2`) + Lazy NVMe Offload**, and asymmetric `DK ≠ DV` + SM-aware `TurboKV 3.0`. | **1,044,368 tokens (1M) in `4.06 GiB` KV (`turbo3_tcq`) at `719.74 PP / 53.65 TG`** on single 10 GB RTX 3080 (**100% NIAH**); `~2×` fewer NVMe KV reads in Split-Tier (bit-exact `test-flash-kv-stream`). |
-| **Role-Tiered Radix CoW, Cascade Merge, Delta Re-RoPE, CacheBlend & Ragged Batching** | Role-tiered donor priority (`system > user > assistant`), `--cache-blend` 16-tok overlap planner, single-kernel `ggml_cuda_re_rope_delta`, `ggml_cuda_flash_attn_cascade_merge_f32`, and `ESE_RAGGED_PREFILL_DECODE=1`. | **`3.74×` faster 8K cold burst**, **`3.86×` less KV** (`1,453.5 MiB` saved zero-copy), **`4.34×` lower worst-case freeze**, and **`44.6 ms` median decode ITL** (`Gemma-4-26B -np 4`). |
-| **Universal Speculative 2.0 (`DSpark`, `DFlash2`, `SAM`, `rs_replay`) & Offline DWQ** | Fixed-window `DSpark` propose graph, `ESE_SPEC_RS_REPLAY=1` compact recurrent checkpoints, expert-aware tree pruner, Workspace `SAM`, and zero-runtime-cost `tools/ese_dwq_calibrate.py`. | **`2.00×`** (`DFlash2`), **`149.85 tok/s`** (`Qwen4-35B` `SAM -> MTP`), **`+68%`/slot** Workspace `SAM`, and **`33.2%` weighted-MSE reduction** via offline DWQ calibration. |
+| **Role-Tiered Radix CoW, Leader Coalescing & Interleaved Chunked Prefill** | Role-tiered donor priority (`system > user > assistant`), simultaneous burst leader coalescing, FlashStates recurrent checkpoint CoW, and interleaved chunked prefill (`--chunked-prefill-tokens`). | **`3.74×` faster 8K cold burst**, **`3.86×` less KV** (`1,453.5 MiB` saved zero-copy), **`4.34×` lower worst-case freeze**, and **`44.6 ms` median decode ITL** (`Gemma-4-26B -np 4`). |
+| **Universal Speculative 2.0 (`DSpark`, `DFlash2`, `SAM`, `rs_replay`) & Offline DWQ** | Fixed-window `DSpark` propose graph, `ESE_SPEC_RS_REPLAY=1` compact recurrent checkpoints, Workspace `SAM`, and zero-runtime-cost `tools/ese_dwq_calibrate.py`. | **`2.00×`** (`DFlash2`), **`149.85 tok/s`** (`Qwen4-35B` `SAM -> MTP`), **`+69.6%`/slot** (`36.2 → 61.4 tok/s`) Workspace `SAM`, and **`33.2%` weighted-MSE reduction** via offline DWQ calibration. |
 
 ---
 
@@ -169,16 +169,16 @@ These are actual interface captures.
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.7.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.7.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.7.1 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.7.1) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.7.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.7.0). Always verify checksums for the exact version you download.
+**Release:** the v2.7.1 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.7.1). Always verify checksums for the exact version you download.
 
-| Your system | v2.7.0 package |
+| Your system | v2.7.1 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.7.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_2.7.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_2.7.1_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_2.7.1_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -194,7 +194,7 @@ From a source checkout:
 ./ese serve /models/model.gguf # start the local OpenAI-compatible server
 ```
 
-Use ESE `v2.7.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
+Use ESE `v2.7.1`'s flagship capabilities directly with `llama-cli` / `llama-server`:
 
 ```bash
 # 0) Muse Glimmer 1.5 30B: 128K Hybrid Q4_1/F16 SWA KV + DFlash-2 + GPU Vision (71.4 tok/s)
@@ -240,6 +240,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 ## Go Deeper
 
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.7.1 Release Notes](docs/releases/v2.7.1.md) ·
 [v2.7.0 Release Notes](docs/releases/v2.7.0.md) ·
 [v2.6.0 Release Notes](docs/releases/v2.6.0.md) ·
 [v2.5.0 Release Notes](docs/releases/v2.5.0.md) ·

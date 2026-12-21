@@ -1029,6 +1029,119 @@ fn configure_hermes(command: &str, endpoint: &ModelEndpoint) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn path_within_appdir(path: &str, appdir: &str) -> bool {
+    let trimmed_appdir = appdir.trim_end_matches('/');
+    if trimmed_appdir.is_empty() {
+        return false;
+    }
+    let trimmed_path = path.trim_end_matches('/');
+    trimmed_path == trimmed_appdir
+        || trimmed_path
+            .strip_prefix(trimmed_appdir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sanitized_appimage_env_changes(
+    appdir: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, Option<String>)> {
+    let Some(appdir) = appdir.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Vec::new();
+    };
+    let mut changes = Vec::new();
+
+    // AppImage's AppRun sets PYTHONHOME="$APPDIR/usr/" without bundling a
+    // Python standard library, causing host python3 to crash with
+    // "ModuleNotFoundError: No module named 'encodings'".
+    if let Some(python_home) = lookup("PYTHONHOME") {
+        if path_within_appdir(&python_home, appdir) {
+            changes.push(("PYTHONHOME", None));
+        }
+    }
+
+    // Strip AppDir-internal paths that AppRun prepends for the GUI wrapper
+    // while preserving any host user entries. ESE's bundled llama-server uses
+    // $ORIGIN RPATH and tools/ese.py prepends its own build/bin directory to
+    // LD_LIBRARY_PATH, so removing $APPDIR/usr/lib prevents Ubuntu GUI libs
+    // from shadowing host libraries on other distros (e.g. Arch/EndeavourOS).
+    for key in [
+        "PYTHONPATH",
+        "LD_LIBRARY_PATH",
+        "PERLLIB",
+        "QT_PLUGIN_PATH",
+        "GTK_PATH",
+        "GSETTINGS_SCHEMA_DIR",
+        "GIO_EXTRA_MODULES",
+    ] {
+        let Some(value) = lookup(key) else {
+            continue;
+        };
+        let parts: Vec<&str> = value.split(':').collect();
+        let had_appdir = parts
+            .iter()
+            .any(|part| !part.is_empty() && path_within_appdir(part, appdir));
+        if !had_appdir {
+            continue;
+        }
+        let filtered: Vec<&str> = parts
+            .into_iter()
+            .filter(|part| !part.is_empty() && !path_within_appdir(part, appdir))
+            .collect();
+        if filtered.is_empty() {
+            changes.push((key, None));
+        } else {
+            changes.push((key, Some(filtered.join(":"))));
+        }
+    }
+
+    changes
+}
+
+pub(crate) fn sanitize_process_command(command: &mut ProcessCommand) {
+    #[cfg(target_os = "linux")]
+    {
+        let appdir = std::env::var("APPDIR").ok();
+        for (key, value) in
+            sanitized_appimage_env_changes(appdir.as_deref(), |name| std::env::var(name).ok())
+        {
+            match value {
+                Some(replacement) => {
+                    command.env(key, replacement);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn sanitize_pty_command(command: &mut CommandBuilder) {
+    #[cfg(target_os = "linux")]
+    {
+        let appdir = std::env::var("APPDIR").ok();
+        for (key, value) in
+            sanitized_appimage_env_changes(appdir.as_deref(), |name| std::env::var(name).ok())
+        {
+            match value {
+                Some(replacement) => command.env(key, replacement),
+                None => command.env_remove(key),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+    }
+}
+
 fn process_command(command: &str, arguments: &[&str]) -> ProcessCommand {
     #[cfg(target_os = "windows")]
     if Path::new(command).extension().is_some_and(|extension| {
@@ -1040,6 +1153,7 @@ fn process_command(command: &str, arguments: &[&str]) -> ProcessCommand {
         return process;
     }
     let mut process = ProcessCommand::new(command);
+    sanitize_process_command(&mut process);
     process.args(arguments);
     process
 }
@@ -1371,6 +1485,7 @@ fn terminal_command(command: &str, arguments: &[String]) -> CommandBuilder {
         return builder;
     }
     let mut builder = CommandBuilder::new(command);
+    sanitize_pty_command(&mut builder);
     builder.args(arguments);
     builder
 }
@@ -1695,7 +1810,9 @@ fn parse_gpu_consumers(output: &str) -> Vec<(u32, String, u64)> {
 }
 
 fn external_gpu_consumers() -> Vec<(u32, String, u64)> {
-    ProcessCommand::new("nvidia-smi")
+    let mut command = ProcessCommand::new("nvidia-smi");
+    sanitize_process_command(&mut command);
+    command
         .args([
             "--query-compute-apps=pid,process_name,used_memory",
             "--format=csv,noheader,nounits",
@@ -2131,5 +2248,65 @@ mod tests {
         assert_eq!(plan.promoted_context, 117_760);
         assert_eq!(plan.trial_count, 14);
         assert!(plan.requires_exclusive_gpu);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_child_env_strips_mount_python_and_preserves_host_entries() {
+        let appdir = "/tmp/.mount_ESE-StmPbbcD";
+        let env = HashMap::from([
+            ("PYTHONHOME", "/tmp/.mount_ESE-StmPbbcD/usr/"),
+            (
+                "PYTHONPATH",
+                "/tmp/.mount_ESE-StmPbbcD/usr/share/pyshared/:",
+            ),
+            (
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_ESE-StmPbbcD/usr/lib:/opt/cuda/lib64:/tmp/.mount_ESE-StmPbbcD/usr/lib/x86_64-linux-gnu",
+            ),
+            (
+                "GSETTINGS_SCHEMA_DIR",
+                "/tmp/.mount_ESE-StmPbbcD/usr/share/glib-2.0/schemas",
+            ),
+        ]);
+
+        let changes = sanitized_appimage_env_changes(Some(appdir), |key| {
+            env.get(key).map(|value| (*value).to_owned())
+        });
+
+        assert_eq!(
+            changes,
+            vec![
+                ("PYTHONHOME", None),
+                ("PYTHONPATH", None),
+                ("LD_LIBRARY_PATH", Some("/opt/cuda/lib64".into())),
+                ("GSETTINGS_SCHEMA_DIR", None),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_child_env_preserves_custom_python_outside_appdir() {
+        let appdir = "/tmp/.mount_ESE-StmPbbcD";
+        let env = HashMap::from([
+            ("PYTHONHOME", "/opt/custom-python"),
+            (
+                "PYTHONPATH",
+                "/tmp/.mount_ESE-StmPbbcD/usr/share/pyshared/:/home/user/pylibs",
+            ),
+            ("LD_LIBRARY_PATH", "/usr/local/lib"),
+        ]);
+
+        let changes = sanitized_appimage_env_changes(Some(appdir), |key| {
+            env.get(key).map(|value| (*value).to_owned())
+        });
+
+        assert_eq!(
+            changes,
+            vec![("PYTHONPATH", Some("/home/user/pylibs".into()))]
+        );
+        assert!(sanitized_appimage_env_changes(None, |_| Some("/tmp/.mount_x/usr".into())).is_empty());
+        assert!(!path_within_appdir("/tmp/.mount_ESE-StmPbbcD-other/usr", appdir));
     }
 }

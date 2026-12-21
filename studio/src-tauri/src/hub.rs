@@ -257,7 +257,9 @@ fn hardware(_ese_binary: &Path) -> Result<HardwareSummary, String> {
 
 #[cfg(not(target_os = "android"))]
 fn hardware(ese_binary: &Path) -> Result<HardwareSummary, String> {
-    let output = Command::new(ese_binary)
+    let mut command = Command::new(ese_binary);
+    crate::sanitize_process_command(&mut command);
+    let output = command
         .args(["doctor", "--json"])
         .output()
         .map_err(|error| format!("could not inspect ESE hardware: {error}"))?;

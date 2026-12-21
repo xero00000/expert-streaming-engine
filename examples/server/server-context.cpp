@@ -2995,8 +2995,8 @@ void server_context::system_prompt_update() {
             }
         }
 
-        // assign the system KV cache to all parallel sequences
-        for (int32_t i = 1; i <= params_base.n_parallel; ++i) {
+        // assign the system KV cache to all parallel sequences (slots are 0..n_parallel-1)
+        for (int32_t i = 1; i < params_base.n_parallel; ++i) {
             llama_kv_cache_seq_cp(ctx, 0, i, -1, -1);
         }
     }

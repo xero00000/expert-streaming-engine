@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getBundleType, getVersion } from "@tauri-apps/api/app";
@@ -203,6 +203,23 @@ function App() {
     return Number.isFinite(stored) && stored >= 140 ? stored : 320;
   });
   const terminalHistory = useRef(new Map<string, string>());
+  const terminalListeners = useRef(new Map<string, Set<(chunk: string) => void>>());
+  const exitedSessions = useRef(new Set<string>());
+  const getTerminalHistory = useCallback((sessionId: string) => terminalHistory.current.get(sessionId) ?? "", []);
+  const subscribeTerminalOutput = useCallback((sessionId: string, listener: (chunk: string) => void) => {
+    let listeners = terminalListeners.current.get(sessionId);
+    if (!listeners) {
+      listeners = new Set();
+      terminalListeners.current.set(sessionId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = terminalListeners.current.get(sessionId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) terminalListeners.current.delete(sessionId);
+    };
+  }, []);
   const [preset, setPreset] = useState("standard");
   const [advanced, setAdvanced] = useState(false);
   const [objective, setObjective] = useState("balanced");
@@ -235,7 +252,7 @@ function App() {
   const [chatDraft, setChatDraft] = useState("");
   const [chatRunning, setChatRunning] = useState(false);
   const [chatRequestId, setChatRequestId] = useState<string>();
-  const [appVersion, setAppVersion] = useState("2.7.0");
+  const [appVersion, setAppVersion] = useState("2.7.1");
   const [pendingUpdate, setPendingUpdate] = useState<Update>();
   const [updateState, setUpdateState] = useState<UpdateState>("idle");
   const [updateDetail, setUpdateDetail] = useState("Check GitHub Releases for a signed ESE Studio and runtime update.");
@@ -307,8 +324,10 @@ function App() {
     register(listen<{ sessionId: string; data: string }>("terminal-output", ({ payload }) => {
       const previous = terminalHistory.current.get(payload.sessionId) ?? "";
       terminalHistory.current.set(payload.sessionId, (previous + payload.data).slice(-2_000_000));
+      terminalListeners.current.get(payload.sessionId)?.forEach((listener) => listener(payload.data));
     }));
     register(listen<string>("terminal-exit", ({ payload }) => {
+      exitedSessions.current.add(payload);
       setTabs((items) => items.map((item) => item.sessionId === payload ? { ...item, status: "exited" } : item));
     }));
     register(listen<{ sessionId: string; name: string; command: string }>("terminal-restored", ({ payload }) => {
@@ -458,7 +477,8 @@ function App() {
         resourcePlan: undefined,
       } : undefined;
       const sessionId = await invoke<string>("launch_terminal", { request: { command: profile.command, args: profile.args, workingDirectory: profile.workingDirectory, columns: 110, rows: 32, role, appId: profile.id, endpointAware: profile.endpointAware, modelEndpoint } });
-      setTabs((items) => items.map((item) => item.id === id ? { ...item, sessionId, status: "running" } : item));
+      const status = exitedSessions.current.has(sessionId) ? "exited" : "running";
+      setTabs((items) => items.map((item) => item.id === id ? { ...item, sessionId, status } : item));
     } catch (error) {
       setTabs((items) => items.filter((item) => item.id !== id));
       setActiveTab(previousActive);
@@ -469,7 +489,11 @@ function App() {
 
   const closeTab = async (tab: TerminalTab) => {
     if (tab.sessionId && native) await invoke("stop_terminal", { sessionId: tab.sessionId }).catch(() => undefined);
-    if (tab.sessionId) terminalHistory.current.delete(tab.sessionId);
+    if (tab.sessionId) {
+      terminalHistory.current.delete(tab.sessionId);
+      terminalListeners.current.delete(tab.sessionId);
+      exitedSessions.current.delete(tab.sessionId);
+    }
     const remaining = tabs.filter((item) => item.id !== tab.id);
     setTabs(remaining); setActiveTab(remaining[remaining.length - 1]?.id); if (!remaining.length) setTerminalOpen(false);
   };
@@ -873,7 +897,7 @@ function App() {
           </div>}
         </section>
 
-        {terminalOpen && <section className="terminal-drawer"><div className="terminal-resize-handle" role="separator" aria-label="Resize terminal" aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={Math.max(140, window.innerHeight - 170)} aria-valuenow={clampTerminalHeight(terminalHeight)} tabIndex={0} onPointerDown={beginTerminalResize} onDoubleClick={() => setTerminalHeight(320)} onKeyDown={(event) => { if (event.key === "ArrowUp") { event.preventDefault(); setTerminalHeight((height) => clampTerminalHeight(height + 24)); } else if (event.key === "ArrowDown") { event.preventDefault(); setTerminalHeight((height) => clampTerminalHeight(height - 24)); } }}><span /></div><div className="terminal-tabs">{tabs.map((tab) => <div className={`terminal-tab ${activeTab === tab.id ? "active" : ""}`} key={tab.id}><button className="terminal-tab-select" onClick={() => setActiveTab(tab.id)} aria-label={`${tab.name}, ${tab.status}`}><SquareTerminal size={13} /><span>{tab.name}</span><i className={tab.status} /></button><button className="terminal-tab-close" onClick={() => void closeTab(tab)} aria-label={`Close ${tab.name}`} title={`Close ${tab.name}`}><X size={12} /></button></div>)}<button className="terminal-collapse" onClick={() => setTerminalOpen(false)} aria-label="Collapse terminal" title="Collapse terminal"><ChevronDown size={15} /></button></div>{currentTab && <TerminalPane tab={currentTab} history={currentTab.sessionId ? terminalHistory.current.get(currentTab.sessionId) : ""} />}</section>}
+        {terminalOpen && <section className="terminal-drawer"><div className="terminal-resize-handle" role="separator" aria-label="Resize terminal" aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={Math.max(140, window.innerHeight - 170)} aria-valuenow={clampTerminalHeight(terminalHeight)} tabIndex={0} onPointerDown={beginTerminalResize} onDoubleClick={() => setTerminalHeight(320)} onKeyDown={(event) => { if (event.key === "ArrowUp") { event.preventDefault(); setTerminalHeight((height) => clampTerminalHeight(height + 24)); } else if (event.key === "ArrowDown") { event.preventDefault(); setTerminalHeight((height) => clampTerminalHeight(height - 24)); } }}><span /></div><div className="terminal-tabs">{tabs.map((tab) => <div className={`terminal-tab ${activeTab === tab.id ? "active" : ""}`} key={tab.id}><button className="terminal-tab-select" onClick={() => setActiveTab(tab.id)} aria-label={`${tab.name}, ${tab.status}`}><SquareTerminal size={13} /><span>{tab.name}</span><i className={tab.status} /></button><button className="terminal-tab-close" onClick={() => void closeTab(tab)} aria-label={`Close ${tab.name}`} title={`Close ${tab.name}`}><X size={12} /></button></div>)}<button className="terminal-collapse" onClick={() => setTerminalOpen(false)} aria-label="Collapse terminal" title="Collapse terminal"><ChevronDown size={15} /></button></div>{currentTab && <TerminalPane tab={currentTab} getHistory={getTerminalHistory} subscribeOutput={subscribeTerminalOutput} />}</section>}
         {!terminalOpen && tabs.length > 0 && <button className="terminal-restore" onClick={() => setTerminalOpen(true)} aria-label="Show terminal"><SquareTerminal size={14} /><span>{currentTab?.name ?? "Terminal"}</span><i>{tabs.length}</i><ChevronUp size={14} /></button>}
       </main>
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">

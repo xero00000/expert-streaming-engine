@@ -95,7 +95,9 @@ fn ram_gib() -> Option<u64> {
 }
 
 fn gpus() -> Vec<String> {
-    let Ok(output) = Command::new("nvidia-smi")
+    let mut command = Command::new("nvidia-smi");
+    crate::sanitize_process_command(&mut command);
+    let Ok(output) = command
         .args([
             "--query-gpu=name,memory.total,compute_cap,driver_version",
             "--format=csv,noheader,nounits",

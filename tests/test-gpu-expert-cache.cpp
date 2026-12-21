@@ -57,7 +57,9 @@ static void fill_tensor_quant_or_f16(ggml_tensor * t, uint32_t seed) {
     } else if (t->type == GGML_TYPE_BF16) {
         ggml_fp32_to_bf16_row(f32.data(), reinterpret_cast<ggml_bf16_t *>(t->data), (int64_t) f32.size());
     } else {
-        ggml_quantize_chunk(t->type, f32.data(), t->data, 0, nrows, ne0, nullptr, nullptr);
+        ggml_quantize_init(t->type);
+        std::vector<float> imat((size_t) ne0, 1.0f);
+        ggml_quantize_chunk(t->type, f32.data(), t->data, 0, nrows, ne0, imat.data(), nullptr);
     }
 }
 
@@ -2357,9 +2359,8 @@ static int test_cross_layer_l2_prefetch(ggml_backend_t cuda_backend, int dev) {
 //     and n_tokens = 4 (with cross-token duplicate hits, duplicate misses, and -1 sentinel IDs)
 //   - All-miss cold step, mixed hit+miss step, all-hit step, and sentinel step inside 1 CUDA Graph!
 static int test_two_pass_hit_miss_overlap(
-        ggml_backend_t cuda_backend, int dev, ggml_type wtype, int n_tokens) {
-    const int n_embd   = 128;
-    const int n_ff     = 64;
+        ggml_backend_t cuda_backend, int dev, ggml_type wtype, int n_tokens,
+        int n_embd = 128, int n_ff = 64) {
     const int n_expert = 16;
     const int n_slots  = 8;
     const int k_used   = 4;
@@ -2511,8 +2512,9 @@ static int test_two_pass_hit_miss_overlap(
               "two-pass GPU parity mismatch (%s, n_tok=%d): max_abs_diff=%g",
               ggml_type_name(wtype), n_tokens, worst_diff);
     } else {
-        // Slow-PCIe GPU auto-selected R2 hybrid CPU path; verify tight numerical parity.
-        const float rel_tol = (wtype == GGML_TYPE_Q4_0) ? 2.5e-2f : 1.0e-2f;
+        // Slow-PCIe GPU auto-selected R2 hybrid CPU path; verify tight numerical parity
+        // (CPU Q8_K vs GPU Q8_1 activation quantization differs by ~1-2.5% on quantized weights).
+        const float rel_tol = ggml_is_quantized(wtype) ? 3.0e-2f : 1.0e-2f;
         CHECK(worst_rel < rel_tol,
               "two-pass/hybrid parity mismatch (%s, n_tok=%d): rel=%g",
               ggml_type_name(wtype), n_tokens, worst_rel);
@@ -2836,6 +2838,12 @@ int main() {
     if (test_two_pass_hit_miss_overlap(cuda_backend, dev, GGML_TYPE_Q4_0, 4) != 0) return 1;
     if (test_two_pass_hit_miss_overlap(cuda_backend, dev, GGML_TYPE_BF16, 1) != 0) return 1;
     if (test_two_pass_hit_miss_overlap(cuda_backend, dev, GGML_TYPE_BF16, 4) != 0) return 1;
+    // Exercise specialized IQ2/IQ3 MoE MMVQ kernels (ncols=2*QK_K=512, nrows>=256)
+    // with 2-pass hit-preserve (-2) and miss (-1) sentinels across n_tokens={1,4}.
+    for (ggml_type iq_t : { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
+        if (test_two_pass_hit_miss_overlap(cuda_backend, dev, iq_t, 1, 512, 512) != 0) return 1;
+        if (test_two_pass_hit_miss_overlap(cuda_backend, dev, iq_t, 4, 512, 512) != 0) return 1;
+    }
     if (test_expert_store_slot_packed(cuda_backend, dev) != 0) return 1;
     if (test_micro_pass_overflow_decode(cuda_backend, dev) != 0) return 1;
     if (n_dev >= 2) {

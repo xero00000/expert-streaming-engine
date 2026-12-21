@@ -6,6 +6,19 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-21
+
+### Fixed
+
+- **ESE Studio Linux AppImage Python Environment & Terminal Output Race (GitHub Issue #28)** (`studio/src-tauri/src/{lib.rs,hub.rs,sweep.rs,telemetry.rs}`, `studio/src/{App.tsx,components/TerminalPane.tsx}`):
+  - Sanitizes AppImage-injected `PYTHONHOME`, `PYTHONPATH`, `LD_LIBRARY_PATH`, and related `$APPDIR`-rooted environment paths on every child process spawned by ESE Studio (`ese`, `llama-server`, `hermes`, `nvidia-smi`, and terminal apps) while preserving user-configured host paths, fixing `Fatal Python error: Failed to import encodings module` on Linux AppImage launches.
+  - Replaces `TerminalPane`'s async `listen("terminal-output")` registration with a synchronous subscription bus in `App.tsx` and tracks early `terminal-exit` events so fast-exiting commands never leave a blank first terminal tab or stuck `running` status.
+- **Specialized IQ2/IQ3 MoE MMVQ `-2` Hit-Preserve Sentinel** (`ggml/src/ggml-cuda/template-instances/mmvq-instance-{iq2_xxs,iq2_xs,iq2_s,iq3_xxs,iq3_s}.cu`, `tests/test-gpu-expert-cache.cpp`):
+  - Handles `i02 == -2` (early `return;`) before `if (i02 < 0)` zeroing across all 8 specialized fused up+gate and subwarp16 MoE MMVQ kernels so Pass-2 miss replay and micro-pass overflow decode never overwrite Pass-1 hit outputs; adds bit-exact (`max_abs_diff = 0.0`) 2-pass regression tests across all 5 IQ2/IQ3 formats.
+- **DeltaNet Prefill Default (`GDN_CHUNK`) & Server System-Prompt CoW Loop** (`ggml/src/ggml-cuda/delta-net.cu`, `examples/server/server-context.cpp`):
+  - Reverts Ampere+ chunked DeltaNet WY prefill back to opt-in (`GDN_CHUNK=1`) after matched RTX 3080 A/B confirmed `delta_net_tiled_f32` is `+3.8%` (`-ub 1024`) to `+5.0%` (`-ub 2048`) faster while saving `~128 MiB` scratch VRAM and 6 launches/layer.
+  - Fixes an off-by-one loop bound (`i < params_base.n_parallel`) in `server_context::system_prompt_update()` so system-prompt KV CoW copies only to valid slot sequence IDs `0..n_parallel-1`.
+
 ## [2.7.0] - 2026-12-19
 
 ### Added

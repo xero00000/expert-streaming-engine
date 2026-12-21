@@ -1107,16 +1107,17 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // Do not mistake [tokens, 1, heads, sequences] scalar decay for per-key
     // KDA when tokens == head_dim. KDA also has a full token axis.
     const bool kda = src3->ne[0] == head_dim && src3->ne[1] == n_tokens;
-    // Chunked TF32 WMMA WY prefill on Ampere+ (cc >= 800): enabled by default for n_tokens >= 128
-    // (opt-out via GDN_CHUNK=0, or force down to n_tokens >= 64 via GDN_CHUNK=1).
+    // Chunked TF32 WMMA WY prefill on Ampere+ (cc >= 800): opt-in via GDN_CHUNK=1.
+    // Matched RTX 3080 (sm_86) A/B on Qwen4-35B confirmed delta_net_tiled_f32 is
+    // +3.8% (-ub 1024) to +5.0% (-ub 2048) faster than GDN_CHUNK=1 while avoiding
+    // ~128 MiB extra scratch VRAM and 6 extra kernel launches/layer.
     static const int _gdn_chunk_mode = []() -> int {
         const char * e = std::getenv("GDN_CHUNK");
-        if (!e || !*e) return 2; // auto: default on for n_tokens >= 128
-        return (*e == '0') ? 0 : 1;
+        if (!e || !*e || *e == '0') return 0; // default off: delta_net_tiled_f32 is faster
+        return 1;
     }();
     const int gdn_cc = ggml_cuda_info().devices[ctx.device].cc;
-    const int64_t gdn_chunk_min_toks = (_gdn_chunk_mode == 1) ? 64 : 128;
-    if (_gdn_chunk_mode != 0 && gdn_cc >= 800 && !kda && n_tokens >= gdn_chunk_min_toks && head_dim == 128 && src6 == nullptr &&
+    if (_gdn_chunk_mode != 0 && gdn_cc >= 800 && !kda && n_tokens >= 64 && head_dim == 128 && src6 == nullptr &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous_rows(src2) &&
         ggml_is_contiguous(src5)) {
         ggml_tensor * src_q_mut    = dst->src[0];

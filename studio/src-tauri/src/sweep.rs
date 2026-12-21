@@ -679,6 +679,7 @@ fn run_trial(
     let trial = (|| -> Result<Option<f64>, String> {
         let port = free_port()?;
         let mut plan_cmd = Command::new(ese_binary);
+        crate::sanitize_process_command(&mut plan_cmd);
         plan_cmd
             .arg("plan")
             .arg(model)
@@ -721,7 +722,9 @@ fn run_trial(
         result.tensor_split = command_argument(arguments, &["--tensor-split", "-ts"]);
         let log = File::create(&log_path).map_err(|error| error.to_string())?;
         let error_log = log.try_clone().map_err(|error| error.to_string())?;
-        let mut child = Command::new(program)
+        let mut child_cmd = Command::new(program);
+        crate::sanitize_process_command(&mut child_cmd);
+        let mut child = child_cmd
             .args(arguments)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error_log))

@@ -54,6 +54,9 @@ static __global__ void k_iq3xxs_moe_subwarp16_same_exp(
 
     float * cdst = (float *)((char *) dst + token_idx * nb2_tok + ie * nb2);
     const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 == -2) {
+        return; // hit-preserve sentinel: keep Pass-1 / prior micro-pass output
+    }
     if (i02 < 0) {
         if (sub_lane == 0) {
 #pragma unroll
@@ -138,6 +141,9 @@ static __global__ void k_iq3xxs_moe_fused_ug_same_exp(
 
     float * cdst = (float *)((char *) dst + token_idx * nb2_tok + ie * nb2);
     const int i02 = *(const int *)(ids_data + token_idx * ids_nb1 + ie * ids_nb0);
+    if (i02 == -2) {
+        return; // hit-preserve sentinel: keep Pass-1 / prior micro-pass output
+    }
     if (i02 < 0) {
         if (threadIdx.x == 0) {
 #pragma unroll
