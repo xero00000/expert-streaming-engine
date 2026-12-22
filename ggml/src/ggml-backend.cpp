@@ -25,7 +25,10 @@
 #include <atomic>
 #include <chrono>
 #include <barrier>
+#include <condition_variable>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <type_traits>
 #include <thread>
 #include <unordered_map>
@@ -1629,6 +1632,70 @@ struct ggml_backend_sched {
     uint32_t op_offload[(GGML_OP_COUNT + 31)/32];
 
     std::vector<std::thread> workers;
+    struct sas_worker_pool {
+        std::vector<std::thread> threads;
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::function<void(int)> fn;
+        uint64_t epoch = 0;
+        int n_active = 0;
+        int n_done = 0;
+        bool stop = false;
+
+        void run(int n, const std::function<void(int)> & task) {
+            if (n <= 0) return;
+            if ((int) threads.size() < n) {
+                const int old_n = (int) threads.size();
+                threads.reserve((size_t) n);
+                for (int idx = old_n; idx < n; ++idx) {
+                    threads.emplace_back([this, idx]() {
+                        uint64_t seen = 0;
+                        while (true) {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_work.wait(lk, [&]() { return stop || epoch != seen; });
+                            if (stop) return;
+                            seen = epoch;
+                            const bool run_me = idx < n_active;
+                            auto local_fn = fn;
+                            lk.unlock();
+                            if (run_me) {
+                                local_fn(idx);
+                            }
+                            lk.lock();
+                            if (++n_done == (int) threads.size()) {
+                                cv_done.notify_one();
+                            }
+                        }
+                    });
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fn = task;
+                n_active = n;
+                n_done = 0;
+                ++epoch;
+            }
+            cv_work.notify_all();
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return n_done == (int) threads.size(); });
+            fn = nullptr;
+        }
+
+        void shutdown() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            for (auto & t : threads) {
+                if (t.joinable()) t.join();
+            }
+            threads.clear();
+        }
+    };
+    std::unique_ptr<sas_worker_pool> sas_pool;
     std::vector<ggml_status> statuses;
     std::vector<std::vector<ggml_backend_sched_split*>> backend_splits;
     std::array<bool, GGML_SCHED_MAX_BACKENDS> needs_sync;
@@ -6863,9 +6930,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         };
 
-        for (int i = 0; i < sched->n_backends; ++i) sched->workers.emplace_back(compute, i);
-        for (auto & w : sched->workers) w.join();
-        sched->workers.clear();
+        if (!sched->sas_pool) {
+            sched->sas_pool = std::make_unique<ggml_backend_sched::sas_worker_pool>();
+        }
+        sched->sas_pool->run(sched->n_backends, compute);
         }
         for (auto status : sched->statuses) {
             if (status != GGML_STATUS_SUCCESS) {
@@ -7119,6 +7187,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
+    }
+    if (sched->sas_pool) {
+        sched->sas_pool->shutdown();
+        sched->sas_pool.reset();
     }
     if (sched->active_expert_cache_transaction &&
             !ggml_backend_sched_expert_cache_finalize(

@@ -446,10 +446,11 @@ static bool ese_cuda_vec4_norm_enabled() {
     return enabled;
 }
 
-template <int block_size, int max_vecs, bool grouped, bool exact>
+template <int block_size, int max_vecs, bool grouped, bool exact, bool emit_q8_1 = false>
 static __global__ void fused_rms_norm_f32_vec4_gen(
         const float * x, const float * __restrict__ y, float * dst,
-        const int ncols, const int ngroups, const float eps) {
+        const int ncols, const int ngroups, const float eps,
+        block_q8_1 * __restrict__ q8_1_dst = nullptr) {
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int nvec = ncols >> 2;
@@ -494,19 +495,73 @@ static __global__ void fused_rms_norm_f32_vec4_gen(
     const float scale = rsqrtf(tmp / ncols + eps);
     const float4 * y4 = reinterpret_cast<const float4 *>(y + (grouped ? (size_t) ncols * (row % ngroups) : 0));
     float4 * dst4 = reinterpret_cast<float4 *>(dst + (size_t) row * ncols);
+    const int lane8 = tid & 7;
+    const int64_t row_ib_base = (int64_t) row * (ncols / QK8_1);
 
 #pragma unroll
     for (int v = 0; v < max_vecs; ++v) {
         const int col4 = tid + v * block_size;
-        if constexpr (exact) {
+        float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const bool active = exact || (col4 < nvec);
+        if (active) {
             const float4 yi = y4[col4];
-            dst4[col4] = make_float4(scale * yi.x * vx[v].x, scale * yi.y * vx[v].y,
-                                     scale * yi.z * vx[v].z, scale * yi.w * vx[v].w);
-        } else if (col4 < nvec) {
-            const float4 yi = y4[col4];
-            dst4[col4] = make_float4(scale * yi.x * vx[v].x, scale * yi.y * vx[v].y,
-                                     scale * yi.z * vx[v].z, scale * yi.w * vx[v].w);
+            out = make_float4(scale * yi.x * vx[v].x, scale * yi.y * vx[v].y,
+                              scale * yi.z * vx[v].z, scale * yi.w * vx[v].w);
+            dst4[col4] = out;
         }
+        if constexpr (emit_q8_1) {
+            // 8 consecutive threads x float4 = 32 consecutive floats = 1 exact block_q8_1.
+            // Execute warp shuffle unconditionally across all 32 lanes (ncols % 32 == 0 guarantees
+            // all 8 threads of any 8-lane sub-group share identical `active`).
+            float amax = fmaxf(fmaxf(fabsf(out.x), fabsf(out.y)), fmaxf(fabsf(out.z), fabsf(out.w)));
+            float qsum = (out.x + out.y) + (out.z + out.w);
+#pragma unroll
+            for (int mask = 4; mask >= 1; mask >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, mask, 8));
+                qsum += __shfl_xor_sync(0xffffffff, qsum, mask, 8);
+            }
+            if (active) {
+                const float d = amax / 127.0f;
+                const int64_t ib = row_ib_base + (col4 >> 3);
+                const int base_q = lane8 << 2;
+                q8_1_dst[ib].qs[base_q + 0] = amax == 0.0f ? 0 : (int8_t)roundf(out.x / d);
+                q8_1_dst[ib].qs[base_q + 1] = amax == 0.0f ? 0 : (int8_t)roundf(out.y / d);
+                q8_1_dst[ib].qs[base_q + 2] = amax == 0.0f ? 0 : (int8_t)roundf(out.z / d);
+                q8_1_dst[ib].qs[base_q + 3] = amax == 0.0f ? 0 : (int8_t)roundf(out.w / d);
+                if (lane8 == 0) {
+                    reinterpret_cast<half &>(q8_1_dst[ib].ds.x) = d;
+                    reinterpret_cast<half &>(q8_1_dst[ib].ds.y) = qsum;
+                }
+            }
+        }
+    }
+}
+
+static __global__ void fused_grouped_rms_norm_64_q8_1(
+        const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ngroups, const float eps, block_q8_1 * __restrict__ q8_1_dst) {
+    // 64 threads = 2 warps = 2 exact block_q8_1 per 64-element head (NemoChonk GDP v=64!)
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x; // 0..63
+    const float xi = x[(size_t) row * 64 + tid];
+    float tmp = warp_reduce_sum(xi * xi);
+    __shared__ float s_sum[2];
+    const int wid = tid >> 5;
+    const int lid = tid & 31;
+    if (lid == 0) s_sum[wid] = tmp;
+    __syncthreads();
+    const float scale = rsqrtf((s_sum[0] + s_sum[1]) / 64.0f + eps);
+    const float out = scale * y[(size_t) (row % ngroups) * 64 + tid] * xi;
+    dst[(size_t) row * 64 + tid] = out;
+
+    const float amax = warp_reduce_max(fabsf(out));
+    const float qsum = warp_reduce_sum(out);
+    const float d = amax / 127.0f;
+    const int64_t ib = (int64_t) row * 2 + wid;
+    q8_1_dst[ib].qs[lid] = amax == 0.0f ? 0 : (int8_t)roundf(out / d);
+    if (lid == 0) {
+        reinterpret_cast<half &>(q8_1_dst[ib].ds.x) = d;
+        reinterpret_cast<half &>(q8_1_dst[ib].ds.y) = qsum;
     }
 }
 
@@ -1375,6 +1430,22 @@ bool ggml_cuda_op_fused_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tens
         if (ne00 % ngroups != 0) return false;
         const int ncols = (int)(ne00 / ngroups);
         const int nrows = (int)(ggml_nrows(src0) * ngroups);
+        if (ncols == 64 && WARP_SIZE == QK8_1) {
+            fused_grouped_rms_norm_64_q8_1<<<nrows, 64, 0, stream>>>(x, y, d, ngroups, eps, q8);
+            return true;
+        }
+        if (ncols == 128) {
+            fused_rms_norm_f32_vec4_gen< 32, 1, true, true, true><<<nrows,  32, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8);
+            return true;
+        }
+        if (ncols == 256) {
+            fused_rms_norm_f32_vec4_gen< 64, 1, true, true, true><<<nrows,  64, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8);
+            return true;
+        }
+        if (ncols == 512) {
+            fused_rms_norm_f32_vec4_gen<128, 1, true, true, true><<<nrows, 128, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8);
+            return true;
+        }
         if (ncols == 1024) {
             fused_rms_norm_f32_vec4<256, 1, true, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8);
             return true;
@@ -1385,6 +1456,14 @@ bool ggml_cuda_op_fused_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tens
         }
         if (ncols == 4096) {
             fused_rms_norm_f32_vec4<256, 4, true, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8);
+            return true;
+        }
+        if ((ncols % QK8_1) == 0 && ncols > 1024 && ncols <= 8192) {
+            if (ncols <= 2048) { fused_rms_norm_f32_vec4_gen<256, 2, true, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8); return true; }
+            if (ncols <= 3072) { fused_rms_norm_f32_vec4_gen<256, 3, true, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8); return true; }
+            if (ncols <= 4096) { fused_rms_norm_f32_vec4_gen<256, 4, true, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8); return true; }
+            if (ncols <= 6144) { fused_rms_norm_f32_vec4_gen<256, 6, true, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8); return true; }
+            fused_rms_norm_f32_vec4_gen<256, 8, true, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, ngroups, eps, q8);
             return true;
         }
         return false;
@@ -1402,6 +1481,20 @@ bool ggml_cuda_op_fused_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tens
     }
     if (ncols == 4096) {
         fused_rms_norm_f32_vec4<256, 4, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8);
+        return true;
+    }
+    if ((ncols % QK8_1) == 0 && ncols >= 128 && ncols <= 8192) {
+        if (ncols == 128)  { fused_rms_norm_f32_vec4_gen< 32, 1, false, true,  true><<<nrows,  32, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols == 256)  { fused_rms_norm_f32_vec4_gen< 64, 1, false, true,  true><<<nrows,  64, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols == 512)  { fused_rms_norm_f32_vec4_gen<128, 1, false, true,  true><<<nrows, 128, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols == 3072) { fused_rms_norm_f32_vec4_gen<256, 3, false, true,  true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols == 5120) { fused_rms_norm_f32_vec4_gen<256, 5, false, true,  true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols <  1024) { fused_rms_norm_f32_vec4_gen<256, 1, false, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols <  2048) { fused_rms_norm_f32_vec4_gen<256, 2, false, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols <  3072) { fused_rms_norm_f32_vec4_gen<256, 3, false, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols <  4096) { fused_rms_norm_f32_vec4_gen<256, 4, false, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        if (ncols <= 6144) { fused_rms_norm_f32_vec4_gen<256, 6, false, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8); return true; }
+        fused_rms_norm_f32_vec4_gen<256, 8, false, false, true><<<nrows, 256, 0, stream>>>(x, y, d, ncols, 1, eps, q8);
         return true;
     }
     return false;

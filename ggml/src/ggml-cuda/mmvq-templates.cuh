@@ -1181,6 +1181,18 @@ static __global__ void mul_mat_vec_q_moe(
     const int token_idx = packed_rows
         ? (n_tokens_moe == 1 ? 0 : (threadIdx.y & 1))
         : (int) threadIdx.y;
+    constexpr bool use_smem_grid = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
+    constexpr int smem_grid_n = type == GGML_TYPE_IQ3_XXS ? 256 : (type == GGML_TYPE_IQ3_S ? 512 : 1);
+    __shared__ uint32_t s_grid[smem_grid_n];
+    if constexpr (use_smem_grid) {
+        const int flat_tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        const int flat_nth = blockDim.y * WARP_SIZE;
+        const uint32_t * g_src = type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+        for (int idx = flat_tid; idx < smem_grid_n; idx += flat_nth) {
+            s_grid[idx] = g_src[idx];
+        }
+        __syncthreads();
+    }
     if constexpr (!packed_rows) {
         if (token_idx >= n_tokens_moe) {
             return;
@@ -1227,7 +1239,14 @@ static __global__ void mul_mat_vec_q_moe(
         const int kqs = vdr * (threadIdx.x % (qi / vdr));
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(cx, &y[kby], min(row0 + i, nrows_x - 1) * blocks_per_row_x + kbx, kqs);
+            const int blk_idx = min(row0 + i, nrows_x - 1) * blocks_per_row_x + kbx;
+            if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                tmp[i] += vec_dot_iq3_xxs_q8_1_smem(cx, &y[kby], blk_idx, kqs, s_grid);
+            } else if constexpr (type == GGML_TYPE_IQ3_S) {
+                tmp[i] += vec_dot_iq3_s_q8_1_smem(cx, &y[kby], blk_idx, kqs, s_grid);
+            } else {
+                tmp[i] += vec_dot_q_cuda(cx, &y[kby], blk_idx, kqs);
+            }
         }
     }
 

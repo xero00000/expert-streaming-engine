@@ -1207,9 +1207,13 @@ ggml_tensor * delta_net::build_nemochonk_gdp_core(ggml_context * ctx0, ggml_cgra
 
     // Mamba2-style output gate FIRST, then per-head RMS norm, then ssm_norm scale, then wo
     ggml_tensor * gate_out = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.attn_gate, cur);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, gate_out));
-    out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tok), hparams.f_norm_rms_eps);
-    out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v * h, n_tok), l.ssm_norm);
+    out = ggml_fused_mul_unary(ctx0, gate_out, out, GGML_UNARY_OP_SILU);
+    if (l.ssm_norm->ne[0] == v * h && (v % 32) == 0) {
+        out = ggml_fused_grouped_rms_norm(ctx0, out, l.ssm_norm, hparams.f_norm_rms_eps, h);
+    } else {
+        out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tok), hparams.f_norm_rms_eps);
+        out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v * h, n_tok), l.ssm_norm);
+    }
     out = llm_build_context::llm_build_lora_mm(lctx, ctx0, l.wo, out);
     if (inp_out_ids != nullptr) {
         out = ggml_get_rows(ctx0, out, inp_out_ids);

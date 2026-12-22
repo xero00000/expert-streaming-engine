@@ -9433,10 +9433,16 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
             }
         }
     }
-    // one pass over the cells fills the misses; a decode step misses at most n per sequence
+    // one pass over the cells fills the misses; a decode step misses at most n per sequence.
+    // The predecessors of a decode step were usually written last, so walk down from used_max
+    // (no cell at or above used_max is in use); a (seq, pos) pair lives in at most one cell,
+    // so the scan direction does not change the result.
     if (!missing.empty()) {
-        for (uint32_t c = 0; c < kv.size; ++c) {
-            const auto & cell = kv.cells[c];
+        const uint32_t scan_end = kv.n > 0
+            ? std::min<uint32_t>(kv.size, std::max<uint32_t>(kv.n, kv.head + n_tokens))
+            : kv.size;
+        for (uint32_t c = scan_end; c > 0; --c) {
+            const auto & cell = kv.cells[c - 1];
             if (cell.pos < 0 || cell.tok < 0) continue;
             for (const llama_seq_id s : cell.seq_id) {
                 const int64_t k = key(s, cell.pos);
@@ -11865,9 +11871,9 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
         if (lctx.cparams.mtp && lctx.model.output != nullptr && lctx.model.output->buffer != nullptr) {
             dev_hosts_mtp = (ggml_backend_buffer_get_type(lctx.model.output->buffer) == ggml_backend_cuda_buffer_type(dev));
         }
-        const size_t mtp_decode_extra = dev_hosts_mtp ? (256ULL * 1024ULL * 1024ULL) : 0u;
-        const size_t spec_verify_extra = (u_batch.n_tokens > 1 || lctx.dflash.capture != nullptr)
-            ? (64ULL * 1024ULL * 1024ULL) : 0u;
+        const size_t mtp_decode_extra = dev_hosts_mtp ? (384ULL * 1024ULL * 1024ULL) : 0u;
+        const size_t spec_verify_extra = (lctx.cparams.mtp || u_batch.n_tokens > 1 || lctx.dflash.capture != nullptr)
+            ? (192ULL * 1024ULL * 1024ULL) : 0u;
         const size_t base_floor = std::max<size_t>(
                 (size_t) lctx.cparams.expert_vram_reserve_bytes,
                 384ULL * 1024ULL * 1024ULL);
@@ -12783,8 +12789,7 @@ static int llama_decode_internal(
             }();
             const uint32_t next_cur = cur_token + n_tokens;
             const uint32_t rem_tok  = (next_cur < n_tokens_all) ? (n_tokens_all - next_cur) : 0u;
-            const uint32_t next_n   = std::min<uint32_t>(n_ubatch, rem_tok);
-            if (!disable_dsv41_skip && next_n > (uint32_t) cparams.dsv41_replay_keep) {
+            if (!disable_dsv41_skip && rem_tok > (uint32_t) cparams.dsv41_replay_keep) {
                 bool same_seq = true;
                 const llama_seq_id cur_seq =
                     (u_batch.seq_id && u_batch.n_seq_id && u_batch.n_seq_id[0] == 1 && u_batch.seq_id[0])
@@ -12800,8 +12805,8 @@ static int llama_decode_internal(
                 }
                 bool next_tail_ok = true;
                 if (same_seq && batch_all.logits) {
-                    const uint32_t next_keep_start = next_cur + next_n - (uint32_t) cparams.dsv41_replay_keep;
-                    for (uint32_t i = next_cur; i < next_keep_start; ++i) {
+                    const uint32_t keep_start = n_tokens_all - (uint32_t) cparams.dsv41_replay_keep;
+                    for (uint32_t i = next_cur; i < keep_start; ++i) {
                         if (batch_all.logits[i] != 0) {
                             next_tail_ok = false;
                             break;
@@ -12841,7 +12846,22 @@ static int llama_decode_internal(
             tim1 = ggml_time_us();
 #endif
             if (!ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
-                if (!llama_refresh_compute_budgets(lctx) || !ggml_backend_sched_alloc_graph(lctx.sched, gf)) {
+                bool alloc_ok = llama_refresh_compute_budgets(lctx) && ggml_backend_sched_alloc_graph(lctx.sched, gf);
+#ifdef GGML_USE_CUDA
+                if (!alloc_ok && lctx.gpu_expert_cache.decode_reclaimed) {
+                    LLAMA_LOG_WARN("%s: graph alloc failed after decode VRAM expansion; emergency-shrinking VMM expert cache to base slots\n", __func__);
+                    if (llama_gpu_expert_cache_restore_for_prefill(lctx)) {
+                        lctx.reset_scheduler();
+                        ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
+                        gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
+                        if (gf != nullptr) {
+                            alloc_ok = ggml_backend_sched_alloc_graph(lctx.sched, gf) ||
+                                       (llama_refresh_compute_budgets(lctx) && ggml_backend_sched_alloc_graph(lctx.sched, gf));
+                        }
+                    }
+                }
+#endif
+                if (!alloc_ok) {
                     return GGML_STATUS_ALLOC_FAILED;
                 }
             }

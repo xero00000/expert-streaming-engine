@@ -286,11 +286,38 @@ nvme_live_streamer::nvme_live_streamer(const nvme_live_stream_config & config) {
     if (config.swap_dir.empty()) {
         throw std::invalid_argument("nvme_live_streamer: swap_dir must not be empty");
     }
-    bool split_tier_env = false;
+    int split_tier_override = -1; // -1=auto, 0=off, 1=on
     if (const char * ev = std::getenv("ESE_FLASH_KV_SPLIT_TIER")) {
-        split_tier_env = (ev[0] != '\0' && std::strcmp(ev, "0") != 0);
+        if (ev[0] != '\0') {
+            split_tier_override = (std::strcmp(ev, "0") == 0) ? 0 : 1;
+        }
     }
-    split_tier_k_ram_ = config.split_tier_k_ram || split_tier_env;
+    split_tier_k_ram_ = config.split_tier_k_ram || (split_tier_override == 1);
+    if (!split_tier_k_ram_ && split_tier_override != 0 && !config.layers.empty()) {
+        size_t total_k_ram = 0;
+        for (const auto & lay : config.layers) {
+            total_k_ram += align_up_4k(lay.k_bytes);
+        }
+        // Auto-enable Split-Tier (K in pinned RAM, V on NVMe) for real long-context workloads
+        // (>= 64 MiB K plane) when full K fits comfortably in <= 25% of available host RAM.
+        size_t avail_ram = 0;
+#ifdef __linux__
+        if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    avail_ram = (size_t) kb * 1024u;
+                    break;
+                }
+            }
+            std::fclose(f);
+        }
+#endif
+        if (avail_ram > 0 && total_k_ram >= (64ULL << 20) && total_k_ram <= avail_ram / 4u) {
+            split_tier_k_ram_ = true;
+        }
+    }
 
     if (config.layers.empty()) {
         throw std::invalid_argument("nvme_live_streamer: layers must not be empty");

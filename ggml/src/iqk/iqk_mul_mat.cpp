@@ -260,7 +260,7 @@ struct MulMat {
         constexpr int k_min_nrc_y = 16;
 #else
         auto q8_k_type = GGML_TYPE_Q8_K_R8;
-        constexpr int k_min_nrc_y = 32;
+        constexpr int k_min_nrc_y = 16;
 #endif
         switch (type) {
             case GGML_TYPE_IQ2_XXS: return nrc_y >= 32 ? q8_k_type : type;
@@ -269,47 +269,47 @@ struct MulMat {
             case GGML_TYPE_IQ2_XS_R4: return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ2_S  : return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_IQ2_S_R4: return nrc_y >= 16 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_XXS: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_XXS_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_XXS: return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_XXS_R4: return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_IQ4_XS : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
-            case GGML_TYPE_IQ4_XS_R8: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_S  : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_S_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ4_XS_R8: return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_S  : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_S_R4: return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q2_K   : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q2_K_R4: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q3_K   : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q3_K_R4: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q4_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q4_K_R4: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_Q5_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q5_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_Q2_K   : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_Q2_K_R4: return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_Q3_K   : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_Q3_K_R4: return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_Q4_K   : return nrc_y >= 16 ? GGML_TYPE_Q8_1    : type;
+            case GGML_TYPE_Q4_K_R4: return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_Q5_K   : return nrc_y >= 16 ? GGML_TYPE_Q8_1    : type;
+            case GGML_TYPE_Q5_K_R4: return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_Q6_K   : return nrc_y >= 64 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_Q6_K_R4: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_KS : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_K  : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_K_R4: return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ2_KL : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_KS : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_K  : return nrc_y >= 32 ? q8_k_type : type;
-            case GGML_TYPE_IQ3_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_KS : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_K  : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_K_R4: return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ2_KL : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_KS : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_K  : return nrc_y >= 16 ? q8_k_type : type;
+            case GGML_TYPE_IQ3_K_R4: return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_IQ4_KS : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
-            case GGML_TYPE_IQ4_KS_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ4_KS_R4: return nrc_y >= 16 ? q8_k_type : type;
 #ifdef HAVE_FANCY_SIMD
             case GGML_TYPE_IQ4_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ5_KS_R16: return nrc_y >= 32 ? q8_k_type : type;
 #endif
             case GGML_TYPE_IQ4_KSS: return nrc_y >= k_min_nrc_y ? q8_k_type : type;
             case GGML_TYPE_IQ4_K  : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
-            case GGML_TYPE_IQ4_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ4_K_R4: return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_IQ5_KS : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
-            case GGML_TYPE_IQ5_KS_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ5_KS_R4: return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_IQ5_K  : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
-            case GGML_TYPE_IQ5_K_R4: return nrc_y >= 32 ? q8_k_type : type;
+            case GGML_TYPE_IQ5_K_R4: return nrc_y >= 16 ? q8_k_type : type;
             case GGML_TYPE_IQ6_K  : return nrc_y >= k_min_nrc_y ? q8_k_type : type;
-            case GGML_TYPE_Q4_1   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q5_1   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
+            case GGML_TYPE_Q4_1   : return nrc_y >= 16 ? GGML_TYPE_Q8_1    : type;
+            case GGML_TYPE_Q5_1   : return nrc_y >= 16 ? GGML_TYPE_Q8_1    : type;
 #ifdef HAVE_FANCY_SIMD
             case GGML_TYPE_Q4_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R16 : type;
             case GGML_TYPE_Q4_0_R8 : return nrc_y >= 128 ? GGML_TYPE_Q8_0_R16 : type;
@@ -323,15 +323,15 @@ struct MulMat {
             case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R16 : type;
             case GGML_TYPE_NVFP4_KS: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R16 : type;
 #else
-            case GGML_TYPE_Q4_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_IQ4_NL_R4: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_Q5_0_R4: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_Q4_0   : return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_IQ4_NL_R4: return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_Q5_0_R4: return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_Q6_0_R4: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_Q5_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_Q5_0   : return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_Q6_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_NVFP4_KS: return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_IQ4_NL : return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_MXFP4  : return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_NVFP4_KS: return nrc_y >= 16 ? GGML_TYPE_Q8_0_R8 : type;
 #endif
 #ifdef HAVE_FANCY_SIMD
             case GGML_TYPE_Q8_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R16 : type;

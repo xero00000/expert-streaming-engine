@@ -111,14 +111,34 @@ static __global__ void fused_mul_sigmoid_f32(const float * x, const float * y, f
     dst[i] = y[i] / (1.0f + expf(-x[i]));
 }
 
-static __global__ void fused_mul_sigmoid_f32_q8_1(
+template <int op_kind>
+static __global__ void fused_mul_unary_f32_q8_1(
         const float * __restrict__ x, const float * __restrict__ y,
-        float * __restrict__ dst, block_q8_1 * __restrict__ q8_1_dst, const int64_t nelem) {
+        float * __restrict__ dst, block_q8_1 * __restrict__ q8_1_dst, const int64_t nelem, float limit) {
     const int64_t i = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= nelem) {
         return;
     }
-    const float xi = y[i] / (1.0f + expf(-x[i]));
+    const float xv = x[i];
+    const float yv = y[i];
+    float xi;
+    if constexpr (op_kind == 0) {
+        // SIGMOID
+        xi = yv / (1.0f + expf(-xv));
+    } else if constexpr (op_kind == 1) {
+        // SILU
+        float g = xv / (1.0f + expf(-xv));
+        g = fminf(g, limit);
+        xi = g * fmaxf(-limit, fminf(limit, yv));
+    } else if constexpr (op_kind == 2) {
+        // RELU (including ReLU^2 when x == y)
+        xi = fmaxf(xv, 0.0f) * yv;
+    } else {
+        // GELU
+        constexpr float GELU_COEF_A    = 0.044715f;
+        constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+        xi = 0.5f * xv * yv * (1.0f + tanhf(SQRT_2_OVER_PI * xv * (1.0f + GELU_COEF_A * xv * xv)));
+    }
     dst[i] = xi;
 
     const float amax = warp_reduce_max(fabsf(xi));
@@ -554,7 +574,12 @@ bool ggml_cuda_op_fused_mul_sigmoid_q8_1(ggml_backend_cuda_context & ctx, ggml_t
     }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-    if (!src0 || !src1 || (ggml_unary_op)dst->op_params[0] != GGML_UNARY_OP_SIGMOID) {
+    if (!src0 || !src1) {
+        return false;
+    }
+    const ggml_unary_op op = (ggml_unary_op) dst->op_params[0];
+    if (op != GGML_UNARY_OP_SIGMOID && op != GGML_UNARY_OP_SILU &&
+        op != GGML_UNARY_OP_RELU && op != GGML_UNARY_OP_GELU) {
         return false;
     }
     if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
@@ -566,10 +591,29 @@ bool ggml_cuda_op_fused_mul_sigmoid_q8_1(ggml_backend_cuda_context & ctx, ggml_t
     if (nelem <= 0 || (nelem % QK8_1) != 0) {
         return false;
     }
+    float limit = INFINITY;
+    if (op == GGML_UNARY_OP_SILU) {
+        memcpy(&limit, (const char *) dst->op_params + sizeof(int32_t), sizeof(float));
+        if (!(limit > 0.0f)) limit = INFINITY;
+    }
     const int num_blocks = (int)((nelem + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE);
-    fused_mul_sigmoid_f32_q8_1<<<num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream()>>>(
-            (const float *)src0->data, (const float *)src1->data,
-            (float *)dst->data, (block_q8_1 *)q8_1_dst, nelem);
+    if (op == GGML_UNARY_OP_SIGMOID) {
+        fused_mul_unary_f32_q8_1<0><<<num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream()>>>(
+                (const float *)src0->data, (const float *)src1->data,
+                (float *)dst->data, (block_q8_1 *)q8_1_dst, nelem, limit);
+    } else if (op == GGML_UNARY_OP_SILU) {
+        fused_mul_unary_f32_q8_1<1><<<num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream()>>>(
+                (const float *)src0->data, (const float *)src1->data,
+                (float *)dst->data, (block_q8_1 *)q8_1_dst, nelem, limit);
+    } else if (op == GGML_UNARY_OP_RELU) {
+        fused_mul_unary_f32_q8_1<2><<<num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream()>>>(
+                (const float *)src0->data, (const float *)src1->data,
+                (float *)dst->data, (block_q8_1 *)q8_1_dst, nelem, limit);
+    } else {
+        fused_mul_unary_f32_q8_1<3><<<num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream()>>>(
+                (const float *)src0->data, (const float *)src1->data,
+                (float *)dst->data, (block_q8_1 *)q8_1_dst, nelem, limit);
+    }
     return true;
 }
 
@@ -1030,12 +1074,22 @@ static __global__ void scaled_sigmoid_kernel(const T * x, T * dst, const int k, 
     dst[i] = (T)(s_after / (1.0f + expf(-s_before * (float)x[i])));
 }
 
+template <typename T>
+static __global__ void scaled_tanh_kernel(const T * x, T * dst, const int k, float s_before, float s_after) {
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+    dst[i] = (T)(s_after * tanhf(s_before * (float)x[i]));
+}
+
 bool ggml_cuda_op_scale_unary_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (dst->op != GGML_OP_SCALE) return false;
     auto unary = dst->src[0];
     if (unary->op != GGML_OP_UNARY) return false;
     auto unary_op = (ggml_unary_op)unary->op_params[0];
-    if (unary_op != GGML_UNARY_OP_SOFTPLUS && unary_op != GGML_UNARY_OP_SIGMOID) return false;
+    if (unary_op != GGML_UNARY_OP_SOFTPLUS && unary_op != GGML_UNARY_OP_SIGMOID && unary_op != GGML_UNARY_OP_TANH) return false;
     auto src = unary->src[0];
     if (src->op != GGML_OP_SCALE) return false;
     auto src0 = src->src[0];
@@ -1054,6 +1108,12 @@ bool ggml_cuda_op_scale_unary_scale(ggml_backend_cuda_context & ctx, ggml_tensor
             scaled_softplus_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream()>>>((const half *)src0->data, (half *)dst->data, nelem, s_before, s_after);
         } else {
             scaled_softplus_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream()>>>((const float *)src0->data, (float *)dst->data, nelem, s_before, s_after);
+        }
+    } else if (unary_op == GGML_UNARY_OP_TANH) {
+        if (src0->type == GGML_TYPE_F16) {
+            scaled_tanh_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream()>>>((const half *)src0->data, (half *)dst->data, nelem, s_before, s_after);
+        } else {
+            scaled_tanh_kernel<<<num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream()>>>((const float *)src0->data, (float *)dst->data, nelem, s_before, s_after);
         }
     } else {
         if (src0->type == GGML_TYPE_F16) {
@@ -1190,7 +1250,19 @@ static __global__ void k_fused_softplus(int ne0, int nelem, const float * a, con
     dst[i] = c[i0] * op_softplus(a[i] + b[i0]);
 }
 
-void ggml_cuda_fused_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static __global__ void k_fused_softplus_clamped(
+        int ne0, int nelem, const float * a, const float * b, const float * c, float * dst,
+        float cmin, float cmax) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= nelem) {
+        return;
+    }
+    int i0 = i % ne0;
+    float v = c[i0] * op_softplus(a[i] + b[i0]);
+    dst[i] = fminf(fmaxf(v, cmin), cmax);
+}
+
+void ggml_cuda_fused_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * clamp_dst) {
     constexpr int kBlockSize = 256;
     auto m = dst;
     auto u = dst->src[0];
@@ -1206,8 +1278,17 @@ void ggml_cuda_fused_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     int nelem = ggml_nelements(a->src[0]);
     int nblock = (nelem + kBlockSize - 1)/kBlockSize;
-    k_fused_softplus<<<nblock, kBlockSize, 0, ctx.stream()>>>(a->src[0]->ne[0], nelem,
-            (const float *)a->src[0]->data, (const float *)a->src[1]->data, (const float *)m->src[1]->data, (float *)dst->data);
+    if (clamp_dst != nullptr) {
+        float cmin = 0.0f, cmax = 0.0f;
+        memcpy(&cmin, (const char *) clamp_dst->op_params + 0,             sizeof(float));
+        memcpy(&cmax, (const char *) clamp_dst->op_params + sizeof(float), sizeof(float));
+        k_fused_softplus_clamped<<<nblock, kBlockSize, 0, ctx.stream()>>>(a->src[0]->ne[0], nelem,
+                (const float *)a->src[0]->data, (const float *)a->src[1]->data, (const float *)m->src[1]->data,
+                (float *)clamp_dst->data, cmin, cmax);
+    } else {
+        k_fused_softplus<<<nblock, kBlockSize, 0, ctx.stream()>>>(a->src[0]->ne[0], nelem,
+                (const float *)a->src[0]->data, (const float *)a->src[1]->data, (const float *)m->src[1]->data, (float *)dst->data);
+    }
 }
 
 static __global__ void k_fused_softplus_strided(

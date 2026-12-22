@@ -2899,6 +2899,54 @@ static void ese_bf16_batch_cleanup(ggml_backend_cuda_context * ctx) {
 }
 #endif
 
+static __global__ void k_small_mm_f32(
+        const float * __restrict__ w, // [K, M] row-major (M rows of length K)
+        const float * __restrict__ x, // [K, N] (N columns of length K)
+        float       * __restrict__ y, // [ldc, N]
+        const int K, const int M, const int64_t N, const int64_t ldc) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= N) return;
+    float xv[8];
+    const float * xc = x + col * K;
+    for (int k = 0; k < K; ++k) {
+        xv[k] = xc[k];
+    }
+    float * yc = y + col * ldc;
+    for (int m = 0; m < M; ++m) {
+        const float * wm = w + m * K;
+        float s = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            s = fmaf(wm[k], xv[k], s);
+        }
+        yc[m] = s;
+    }
+}
+
+static __global__ void k_hc_write_f32(
+        const float * __restrict__ w0, // [K0, M]
+        const float * __restrict__ x0, // [K0, N]
+        const float * __restrict__ w1, // [K1, M]
+        const float * __restrict__ x1, // [K1, N]
+        float       * __restrict__ y,  // [M,  N]
+        const int K0, const int K1, const int M, const int64_t N) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= N) return;
+    float xv0[8], xv1[8];
+    const float * x0c = x0 + col * K0;
+    const float * x1c = x1 + col * K1;
+    for (int k = 0; k < K0; ++k) xv0[k] = x0c[k];
+    for (int k = 0; k < K1; ++k) xv1[k] = x1c[k];
+    float * yc = y + col * M;
+    for (int m = 0; m < M; ++m) {
+        const float * w0m = w0 + m * K0;
+        const float * w1m = w1 + m * K1;
+        float s = 0.0f;
+        for (int k = 0; k < K0; ++k) s = fmaf(w0m[k], xv0[k], s);
+        for (int k = 0; k < K1; ++k) s = fmaf(w1m[k], xv1[k], s);
+        yc[m] = s;
+    }
+}
+
 void ggml_cuda_op_mul_mat_cublas(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
@@ -2922,6 +2970,21 @@ void ggml_cuda_op_mul_mat_cublas(
     // ldc == nrows of the matrix that cuBLAS writes into
     int64_t ldc = id == ctx.device ? ne0 : row_diff;
 
+    // Fast tiny-K F32 matmul (NemoChonk 3-stream hc_read/hc_write & DSV4 4-stream HC):
+    // bypasses cuBLAS handle/workspace overhead and streams at full HBM bandwidth!
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ne00 >= 1 && ne00 <= 8 && row_diff >= 1 && row_diff <= 8 &&
+        ne00 == ne10 && src1_ncols > 0 && ggml_is_contiguous(src0)) {
+        constexpr int kBlock = 256;
+        const int64_t nblocks = (src1_ncols + kBlock - 1) / kBlock;
+        if (nblocks <= 2147483647LL) {
+            k_small_mm_f32<<<(unsigned) nblocks, kBlock, 0, stream>>>(
+                    (const float *) src0_dd_i, src1_ddf_i, dst_dd_i,
+                    (int) ne00, (int) row_diff, src1_ncols, ldc);
+            return;
+        }
+    }
+
     const int compute_capability = ggml_cuda_info().devices[id].cc;
 
     if (compute_capability >= CC_AMPERE && src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
@@ -2938,7 +3001,12 @@ void ggml_cuda_op_mul_mat_cublas(
         const nv_bfloat16 * src1_ptr = src1->type == GGML_TYPE_BF16 ? (const nv_bfloat16 *) src1_ddf_i : src1_as_bf16.get();
         const nv_bfloat16 * src0_ptr = (const nv_bfloat16 *)src0_dd_i;
         ggml_cuda_pool_alloc<nv_bfloat16> dst_bf16(ctx.pool(id));
-        const bool direct_f32_out = dst->op_params[0] == GGML_PREC_F32_ACC;
+        static const bool disable_bf16_direct_f32 = []() {
+            const char * e = std::getenv("ESE_CUDA_DISABLE_BF16_DIRECT_F32");
+            return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+        }();
+        const bool direct_f32_out = dst->op_params[0] == GGML_PREC_F32_ACC ||
+            (!disable_bf16_direct_f32 && dst->op_params[0] == GGML_PREC_DEFAULT);
         void * dst_ptr = direct_f32_out ? (void *) dst_dd_i : (void *) dst_bf16.alloc(row_diff*src1_ncols);
 
         const float alpha_f32 = 1.0f;
@@ -6486,8 +6554,11 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
 
         if (next && !hada && next->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(next->src[0]->type) &&
             ggml_cuda_can_use_mmq_id(next->src[0]->type, cc, src1->ne[2])) {
-            //ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, (char *)ids_device.get(), nullptr);
-            ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, nullptr, nullptr);
+            // Reuse expert_bounds and ids_dst from up+gate: down's input dst has ne[1] == n_ids,
+            // so down's ids_src1 is identical to up+gate's ids_dst (saves full compute_row_ids!).
+            CUDA_CHECK(cudaMemcpyAsync(ids_src1, ids_dst, (size_t) ne_get_rows * sizeof(int32_t),
+                    cudaMemcpyDeviceToDevice, stream));
+            ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, (char *) ids_device.get(), nullptr);
             return i+1;
         }
 
@@ -7422,7 +7493,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (fusion && i + 2 < cgraph->n_nodes &&
                 cgraph->nodes[i+1]->op == GGML_OP_ADD &&
                 cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
-                cgraph->nodes[i+2]->op_params[0] < 2 &&
+                cgraph->nodes[i+2]->op_params[1] == 0 &&
                 ggml_is_contiguous(dst->src[0]) &&
                 ggml_is_contiguous(dst->src[1]) &&
                 dst->src[0]->type == GGML_TYPE_F32 &&               // with split mode "attn" we can end up having f16
@@ -7443,18 +7514,56 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 cgraph->nodes[i+1]->src[0] == cgraph->nodes[i] &&
                 ggml_nrows(cgraph->nodes[i+0]->src[1]) == 1 &&
                 ggml_nrows(cgraph->nodes[i+2]->src[1]) == 1) {
-                ggml_cuda_fused_softplus(ctx, cgraph->nodes[i+2]);
-                i += 2;
+                if (i + 3 < cgraph->n_nodes &&
+                    cgraph->nodes[i+3]->op == GGML_OP_CLAMP &&
+                    cgraph->nodes[i+3]->src[0] == cgraph->nodes[i+2] &&
+                    cgraph->nodes[i+3]->type == GGML_TYPE_F32 &&
+                    !(cgraph->nodes[i+2]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    ops_are_same_device(cgraph, i, i+3)) {
+                    ggml_cuda_fused_softplus(ctx, cgraph->nodes[i+2], cgraph->nodes[i+3]);
+                    i += 3;
+                } else {
+                    ggml_cuda_fused_softplus(ctx, cgraph->nodes[i+2]);
+                    i += 2;
+                }
             }
-            else if (false && fusion && i + 1 < cgraph->n_nodes &&
+            else if (fusion && i + 1 < cgraph->n_nodes &&
                 cgraph->nodes[i+1]->op == GGML_OP_FUSED_RMS_NORM &&
-                cgraph->nodes[i+1]->op_params[0] < 2 &&
+                cgraph->nodes[i+1]->op_params[1] == 0 &&
+                dst->src[0]->type == GGML_TYPE_F32 &&
+                dst->src[1]->type == GGML_TYPE_F32 &&
+                dst->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i+1]->src[1]->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i+1]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(dst) &&
                 ggml_is_contiguous(dst->src[0]) &&
                 ggml_is_contiguous(dst->src[1]) &&
                 ggml_are_same_shape(dst->src[0], dst->src[1]) &&
-                dst == cgraph->nodes[i+1]->src[0] && ops_are_same_device(cgraph, i, i+1)) {
-                ggml_cuda_op_fused_add_rms_norm(ctx, dst, cgraph->nodes[i+1]);
-                ++i;
+                ggml_are_same_shape(dst->src[0], dst) &&
+                dst->ne[0] == cgraph->nodes[i+1]->src[1]->ne[0] &&
+                (dst->ne[0] % WARP_SIZE) == 0 &&
+                ggml_nrows(cgraph->nodes[i+1]->src[1]) == 1 &&
+                dst == cgraph->nodes[i+1]->src[0] &&
+                cgraph->nodes[i+1]->data != dst->data &&
+                ops_are_same_device(cgraph, i, i+1)) {
+                const char * rms_d   = (const char *) cgraph->nodes[i+1]->data;
+                const char * add_d   = (const char *) dst->data;
+                const char * s0_d    = (const char *) dst->src[0]->data;
+                const char * s1_d    = (const char *) dst->src[1]->data;
+                const size_t nbytes  = ggml_nbytes(dst);
+                auto partial_or_hit  = [&](const char * a, const char * b) {
+                    return (a < b + nbytes && b < a + nbytes);
+                };
+                if (!partial_or_hit(rms_d, add_d) &&
+                    (!partial_or_hit(rms_d, s0_d) || rms_d == s0_d) &&
+                    (!partial_or_hit(rms_d, s1_d) || rms_d == s1_d) &&
+                    (!partial_or_hit(add_d, s0_d) || add_d == s0_d) &&
+                    (!partial_or_hit(add_d, s1_d) || add_d == s1_d)) {
+                    ggml_cuda_op_fused_add_rms_norm(ctx, dst, cgraph->nodes[i+1]);
+                    ++i;
+                } else {
+                    ggml_cuda_op_add(ctx, dst);
+                }
             } else {
                 ggml_cuda_op_add(ctx, dst);
             }
@@ -7603,8 +7712,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             }
             if (!fused_hc) {
                 bool emitted_q8 = false;
+                const ggml_unary_op fmu_op = (ggml_unary_op) dst->op_params[0];
                 if (fusion && WARP_SIZE == QK8_1 &&
-                        (ggml_unary_op)dst->op_params[0] == GGML_UNARY_OP_SIGMOID &&
+                        (fmu_op == GGML_UNARY_OP_SIGMOID || fmu_op == GGML_UNARY_OP_SILU ||
+                         fmu_op == GGML_UNARY_OP_RELU    || fmu_op == GGML_UNARY_OP_GELU) &&
                         dst->src[1] && ggml_are_same_shape(dst->src[0], dst->src[1])) {
                     const ggml_tensor * q8_consumer = ggml_cuda_find_upcoming_mmvq_reshaped_consumer(ctx, cgraph, i, dst);
                     if (q8_consumer) {
@@ -7906,7 +8017,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 if (fusion && i + 2 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_ADD &&
                     cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
-                    dst->src[0]->ne[1] == 1 &&
                     dst->src[0]->type != GGML_TYPE_Q8_0 && // In case someone has decided to use Q8_0 as the graph reduce type
                     cgraph->nodes[i+1]->src[0] == dst &&
                     cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
@@ -8016,7 +8126,55 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 GGML_CUDA_LOG_ERROR("%s: cannot compute %s: src0->ne[3] = %" PRId64 ", src1->ne[3] = %" PRId64 " - fallback to CPU\n", __func__, dst->name, dst->src[0]->ne[3], dst->src[1]->ne[3]);
                 return false;
             } else {
-                i = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, cgraph, i);
+                bool fused_hc_write = false;
+                // Fused hyper-connection write: ADD(MUL_MAT(mix [K0,M], streams [K0,N]), MUL_MAT(w [K1,M], u [K1,N]))
+                // Collapses 2 cuBLAS GEMMs + 1 ADD into 1 bandwidth-optimal kernel (saves 160 launches/tok on NemoChonk!).
+                if (fusion && i + 2 < cgraph->n_nodes &&
+                    cgraph->nodes[i+1]->op == GGML_OP_MUL_MAT &&
+                    cgraph->nodes[i+2]->op == GGML_OP_ADD &&
+                    !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    !(cgraph->nodes[i+1]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    ops_are_same_device(cgraph, i, i+2)) {
+                    ggml_tensor * m0 = dst;
+                    ggml_tensor * m1 = cgraph->nodes[i+1];
+                    ggml_tensor * ad = cgraph->nodes[i+2];
+                    if (((ad->src[0] == m0 && ad->src[1] == m1) || (ad->src[0] == m1 && ad->src[1] == m0)) &&
+                        m0->type == GGML_TYPE_F32 && m1->type == GGML_TYPE_F32 && ad->type == GGML_TYPE_F32 &&
+                        m0->src[0]->type == GGML_TYPE_F32 && m0->src[1]->type == GGML_TYPE_F32 &&
+                        m1->src[0]->type == GGML_TYPE_F32 && m1->src[1]->type == GGML_TYPE_F32 &&
+                        !ggml_backend_buft_is_cuda_split(m0->src[0]->buffer->buft) &&
+                        !ggml_backend_buft_is_cuda_split(m1->src[0]->buffer->buft) &&
+                        m0->src[0]->ne[0] >= 1 && m0->src[0]->ne[0] <= 8 &&
+                        m0->src[0]->ne[1] >= 1 && m0->src[0]->ne[1] <= 8 &&
+                        m1->src[0]->ne[0] >= 1 && m1->src[0]->ne[0] <= 8 &&
+                        m1->src[0]->ne[1] == m0->src[0]->ne[1] &&
+                        m0->src[1]->ne[1] == m1->src[1]->ne[1] &&
+                        m0->src[0]->ne[2] == 1 && m0->src[0]->ne[3] == 1 &&
+                        m0->src[1]->ne[2] == 1 && m0->src[1]->ne[3] == 1 &&
+                        m1->src[0]->ne[2] == 1 && m1->src[0]->ne[3] == 1 &&
+                        m1->src[1]->ne[2] == 1 && m1->src[1]->ne[3] == 1 &&
+                        ggml_is_contiguous(m0->src[0]) && ggml_is_contiguous(m0->src[1]) &&
+                        ggml_is_contiguous(m1->src[0]) && ggml_is_contiguous(m1->src[1]) &&
+                        ggml_is_contiguous(ad) && ggml_are_same_shape(m0, ad) &&
+                        ad->data != m0->src[1]->data && ad->data != m1->src[1]->data) {
+                        const int64_t N = m0->src[1]->ne[1];
+                        constexpr int kBlock = 256;
+                        const int64_t nblocks = (N + kBlock - 1) / kBlock;
+                        if (N > 0 && nblocks <= 2147483647LL) {
+                            k_hc_write_f32<<<(unsigned) nblocks, kBlock, 0, ctx.stream()>>>(
+                                    (const float *) m0->src[0]->data, (const float *) m0->src[1]->data,
+                                    (const float *) m1->src[0]->data, (const float *) m1->src[1]->data,
+                                    (float *) ad->data,
+                                    (int) m0->src[0]->ne[0], (int) m1->src[0]->ne[0],
+                                    (int) m0->src[0]->ne[1], N);
+                            i += 2;
+                            fused_hc_write = true;
+                        }
+                    }
+                }
+                if (!fused_hc_write) {
+                    i = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, cgraph, i);
+                }
             }
             break;
         case GGML_OP_MUL_MAT_ID:

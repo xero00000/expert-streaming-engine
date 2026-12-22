@@ -571,7 +571,7 @@ struct file_source::impl {
             if ((source_backend == read_backend::pread || use_pread) && fd >= 0 && total >= 2) {
                 size_t total_bytes = 0;
                 for (size_t i = 0; i < total; ++i) total_bytes += requests[i].length;
-                if (total_bytes >= 32768) {
+                if (total >= 4 || total_bytes >= 32768) {
                     std::lock_guard<std::mutex> pool_lk(android_pool_mutex);
                     if (!android_pool) {
                         size_t n_io_threads = 8;

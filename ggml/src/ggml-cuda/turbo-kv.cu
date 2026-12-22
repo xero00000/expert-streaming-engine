@@ -1429,9 +1429,9 @@ static __device__ __forceinline__ float turbo_alibi_slope(uint32_t h, float max_
     return powf(h < n_head_log2 ? m0 : m1, static_cast<float>(h < n_head_log2 ? h + 1 : 2 * (h - n_head_log2) + 1));
 }
 
-// Fast specialized D = 128 kernel with GQA head sharing (up to 4 query heads share every K/V load & unpack)
-// and optional FlashDecoding Split-K across blockIdx.z.
-template<int format_k, int format_v>
+// Fast specialized D = 128 kernel with GQA head sharing (G_MAX=4 or G_MAX=8 for GQA>=8,
+// halving KV HBM reads on Qwen4/Qwen3/Llama-3!) + deferred-exp online softmax + FlashDecoding Split-K.
+template<int format_k, int format_v, int G_MAX = 4>
 static __global__ void __launch_bounds__(128)
 k_turbo_flash_attn_d128(
         const char * __restrict__ q_data,
@@ -1475,7 +1475,6 @@ k_turbo_flash_attn_d128(
         int32_t n_splits) {
     constexpr int qk = GGML_TURBO_KV_BLOCK_ELEMENTS; // 128
     constexpr int N_WARPS = 4;
-    constexpr int G_MAX = 4;
 
     const int tid      = threadIdx.x; // 0..127
     const int warp_id  = tid >> 5;    // 0..3
@@ -1505,7 +1504,7 @@ k_turbo_flash_attn_d128(
     turbo_load_codebook<format_k>(s_cb_k, tid, qk);
     turbo_load_codebook<format_v>(s_cb_v, tid, qk);
 
-    // Step 1: Cooperatively pre-rotate Q for all g_cnt query heads ONCE.
+    // Step 1: Cooperatively pre-rotate Q for all g_cnt query heads ONCE and fold scale into q_reg.
     float q_reg[G_MAX][4];
     float slope[G_MAX];
     for (int g = 0; g < g_cnt; ++g) {
@@ -1515,10 +1514,10 @@ k_turbo_flash_attn_d128(
         s_buf[tid] = q_ptr[tid];
         __syncthreads();
         turbo_rotate_forward_128<(format_k > 8)>(s_buf, s_q[g], tid);
-        q_reg[g][0] = s_q[g][lane * 4 + 0];
-        q_reg[g][1] = s_q[g][lane * 4 + 1];
-        q_reg[g][2] = s_q[g][lane * 4 + 2];
-        q_reg[g][3] = s_q[g][lane * 4 + 3];
+        q_reg[g][0] = s_q[g][lane * 4 + 0] * scale;
+        q_reg[g][1] = s_q[g][lane * 4 + 1] * scale;
+        q_reg[g][2] = s_q[g][lane * 4 + 2] * scale;
+        q_reg[g][3] = s_q[g][lane * 4 + 3] * scale;
         slope[g]    = turbo_alibi_slope(static_cast<uint32_t>(head), max_bias, m0, m1, n_head_log2);
     }
 
@@ -1570,7 +1569,7 @@ k_turbo_flash_attn_d128(
             float dot = fmaf(q_reg[g][0], kv[0],
                         fmaf(q_reg[g][1], kv[1],
                         fmaf(q_reg[g][2], kv[2], q_reg[g][3] * kv[3])));
-            float score = warp_reduce_sum(dot) * scale;
+            float score = warp_reduce_sum(dot);
             if (logit_softcap != 0.0f) {
                 score = logit_softcap * tanhf(score / logit_softcap);
             }
@@ -1578,15 +1577,23 @@ k_turbo_flash_attn_d128(
                 score += slope[g] * m_raw;
             }
 
-            const float new_max = fmaxf(m[g], score);
-            const float rescale = (l[g] > 0.0f) ? __expf(m[g] - new_max) : 0.0f;
-            const float weight  = __expf(score - new_max);
-            m[g] = new_max;
-            l[g] = fmaf(l[g], rescale, weight);
-            v_acc[g][0] = fmaf(v_acc[g][0], rescale, vv[0] * weight);
-            v_acc[g][1] = fmaf(v_acc[g][1], rescale, vv[1] * weight);
-            v_acc[g][2] = fmaf(v_acc[g][2], rescale, vv[2] * weight);
-            v_acc[g][3] = fmaf(v_acc[g][3], rescale, vv[3] * weight);
+            // Deferred-exp online softmax: skips rescale __expf and 4x v_acc*=rescale on 95%+ of keys!
+            if (score > m[g]) {
+                const float rescale = (l[g] > 0.0f) ? __expf(m[g] - score) : 0.0f;
+                m[g] = score;
+                l[g] = fmaf(l[g], rescale, 1.0f);
+                v_acc[g][0] = fmaf(v_acc[g][0], rescale, vv[0]);
+                v_acc[g][1] = fmaf(v_acc[g][1], rescale, vv[1]);
+                v_acc[g][2] = fmaf(v_acc[g][2], rescale, vv[2]);
+                v_acc[g][3] = fmaf(v_acc[g][3], rescale, vv[3]);
+            } else {
+                const float weight = __expf(score - m[g]);
+                l[g] += weight;
+                v_acc[g][0] = fmaf(vv[0], weight, v_acc[g][0]);
+                v_acc[g][1] = fmaf(vv[1], weight, v_acc[g][1]);
+                v_acc[g][2] = fmaf(vv[2], weight, v_acc[g][2]);
+                v_acc[g][3] = fmaf(vv[3], weight, v_acc[g][3]);
+            }
         }
     }
 
@@ -1851,11 +1858,16 @@ k_turbo_flash_attn_multi(
                 if (logit_softcap != 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
                 if (mask) score += slope[g] * m_raw;
 
-                const float new_max = fmaxf(m[g], score);
-                rescale[g] = (l[g] > 0.0f) ? __expf(m[g] - new_max) : 0.0f;
-                weight[g]  = __expf(score - new_max);
-                m[g] = new_max;
-                l[g] = fmaf(l[g], rescale[g], weight[g]);
+                if (score > m[g]) {
+                    rescale[g] = (l[g] > 0.0f) ? __expf(m[g] - score) : 0.0f;
+                    weight[g]  = 1.0f;
+                    m[g] = score;
+                    l[g] = fmaf(l[g], rescale[g], 1.0f);
+                } else {
+                    rescale[g] = 1.0f;
+                    weight[g]  = __expf(score - m[g]);
+                    l[g] += weight[g];
+                }
             }
         }
 
@@ -2584,7 +2596,9 @@ static void launch_turbo_flash_attn_d128(
     const ggml_tensor * kv_idx = dst->src[5];
 
     const int gqa_ratio = int(q->ne[2] / k->ne[2]);
-    const int n_groups_per_kv = (gqa_ratio + 3) / 4;
+    const bool use_g8 = (gqa_ratio >= 8);
+    const int g_max = use_g8 ? 8 : 4;
+    const int n_groups_per_kv = (gqa_ratio + g_max - 1) / g_max;
     const int groups_y = int(k->ne[2] * n_groups_per_kv * q->ne[3]);
     const int n_base_ctas = int(q->ne[1]) * groups_y;
     const int n_iter_keys = kv_idx ? int(kv_idx->ne[0]) : int(k->ne[1]);
@@ -2600,28 +2614,53 @@ static void launch_turbo_flash_attn_d128(
     }
 
     const dim3 blocks(int(q->ne[1]), groups_y, n_splits);
-    k_turbo_flash_attn_d128<format_k, format_v><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
-        static_cast<const char *>(q->data),
-        static_cast<const char *>(k->data),
-        static_cast<const char *>(v->data),
-        mask ? static_cast<const char *>(mask->data) : nullptr,
-        sinks ? static_cast<const float *>(sinks->data) : nullptr,
-        kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
-        static_cast<float *>(dst->data),
-        n_splits > 1 ? partial_v.get() : nullptr,
-        n_splits > 1 ? partial_ml.get() : nullptr,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
-        int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
-        v->nb[1], v->nb[2], v->nb[3],
-        mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
-        kv_idx ? int32_t(kv_idx->ne[0]) : 0,
-        kv_idx ? int32_t(kv_idx->ne[2]) : 1,
-        kv_idx ? int32_t(kv_idx->ne[3]) : 1,
-        kv_idx ? kv_idx->nb[1] : 0,
-        kv_idx ? kv_idx->nb[2] : 0,
-        kv_idx ? kv_idx->nb[3] : 0,
-        n_splits);
+    if (use_g8) {
+        k_turbo_flash_attn_d128<format_k, format_v, 8><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+            static_cast<const char *>(q->data),
+            static_cast<const char *>(k->data),
+            static_cast<const char *>(v->data),
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
+            static_cast<float *>(dst->data),
+            n_splits > 1 ? partial_v.get() : nullptr,
+            n_splits > 1 ? partial_ml.get() : nullptr,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
+            int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
+            v->nb[1], v->nb[2], v->nb[3],
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            kv_idx ? int32_t(kv_idx->ne[0]) : 0,
+            kv_idx ? int32_t(kv_idx->ne[2]) : 1,
+            kv_idx ? int32_t(kv_idx->ne[3]) : 1,
+            kv_idx ? kv_idx->nb[1] : 0,
+            kv_idx ? kv_idx->nb[2] : 0,
+            kv_idx ? kv_idx->nb[3] : 0,
+            n_splits);
+    } else {
+        k_turbo_flash_attn_d128<format_k, format_v, 4><<<blocks, GGML_TURBO_KV_BLOCK_ELEMENTS, 0, ctx.stream()>>>(
+            static_cast<const char *>(q->data),
+            static_cast<const char *>(k->data),
+            static_cast<const char *>(v->data),
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            sinks ? static_cast<const float *>(sinks->data) : nullptr,
+            kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
+            static_cast<float *>(dst->data),
+            n_splits > 1 ? partial_v.get() : nullptr,
+            n_splits > 1 ? partial_ml.get() : nullptr,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
+            int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
+            v->nb[1], v->nb[2], v->nb[3],
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            kv_idx ? int32_t(kv_idx->ne[0]) : 0,
+            kv_idx ? int32_t(kv_idx->ne[2]) : 1,
+            kv_idx ? int32_t(kv_idx->ne[3]) : 1,
+            kv_idx ? kv_idx->nb[1] : 0,
+            kv_idx ? kv_idx->nb[2] : 0,
+            kv_idx ? kv_idx->nb[3] : 0,
+            n_splits);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     if (n_splits > 1) {

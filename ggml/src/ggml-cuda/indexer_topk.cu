@@ -450,12 +450,49 @@ bool ggml_cuda_select_top_k(const float * score, int * dst, int ncols, int nrows
 #endif
 }
 
-static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, int * sorted, int * dst,
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
+#    define GGML_CUDA_USE_CUB
+#endif
+
+#ifdef GGML_CUDA_USE_CUB
+#include <cub/cub.cuh>
+#if (CCCL_MAJOR_VERSION > 3 || \
+    (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION > 4) || \
+    (CCCL_MAJOR_VERSION == 3 && CCCL_MINOR_VERSION == 4 && CCCL_PATCH_VERSION >= 3))
+#define CUB_TOP_K_AVAILABLE
+#include <cuda/iterator>
+using namespace cub;
+static void cub_topk_select(ggml_backend_cuda_context & ctx, int ncols, int k, const float * src, int * dst) {
+    auto req   = cuda::execution::require(cuda::execution::determinism::not_guaranteed,
+                                          cuda::execution::output_ordering::unsorted);
+    auto s_env = cuda::stream_ref{ctx.stream()};
+    auto env   = cuda::std::execution::env{s_env, req};
+
+    auto indexes_in = cuda::make_counting_iterator(0);
+
+    size_t storage_bytes = 0;
+    CUDA_CHECK(DeviceTopK::MaxPairs(nullptr, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+
+    ggml_cuda_pool_alloc<uint8_t> temp_storage_alloc(ctx.pool(), storage_bytes);
+    auto temp_storage = temp_storage_alloc.get();
+
+    CUDA_CHECK(DeviceTopK::MaxPairs(temp_storage, storage_bytes, src, cuda::discard_iterator(), indexes_in, dst, ncols, k, env));
+}
+#endif
+#endif
+
+static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, [[maybe_unused]] int * sorted, int * dst,
         int ncols, int nrows, int n_top_k) {
-    // a single row is faster on the CUB radix sort
+    // a single row is faster on CUB DeviceTopK::MaxPairs or CUB radix sort
     if (ggml_cuda_select_top_k(score, dst, ncols, nrows, n_top_k, n_top_k, ctx.stream())) {
         return;
     }
+#ifdef CUB_TOP_K_AVAILABLE
+    if (nrows == 1 && ncols >= 2*n_top_k) {
+        cub_topk_select(ctx, ncols, n_top_k, score, dst);
+        return;
+    }
+#endif
     argsort_f32_i32_cuda_cub(ctx.pool(), score, sorted, ncols, nrows, GGML_SORT_ORDER_DESC, ctx.stream());
     CUDA_CHECK(cudaGetLastError());
     k_copy_topk<<<nrows, 256, 0, ctx.stream()>>>(sorted, dst, ncols, n_top_k);
@@ -1099,12 +1136,55 @@ static __global__ void k_visible_topk_to_index(int ne0, int ntopk, int ntok, int
     }
 }
 
+static __global__ void k_visible_topk_to_index_unsorted(int ne0, int ntopk, int ntok,
+        size_t nb01, size_t nb11, size_t nb1,
+        const char * __restrict__ n_visible, const char * __restrict__ topk, int * __restrict__ idx) {
+    __shared__ int n_on;
+
+    const int row = blockIdx.x;
+    int * idx_r = (int *)((char *)idx + row*nb1);
+
+    if (row >= ntok) {
+        for (int j = threadIdx.x; j < ne0; j += blockDim.x) idx_r[j] = -1;
+        return;
+    }
+
+    if (threadIdx.x == 0) n_on = 0;
+    __syncthreads();
+
+    const int n = *(const int *)(n_visible + row*nb01);
+    const int * t = (const int *)(topk + row*nb11);
+    for (int j = threadIdx.x; j < ntopk; j += blockDim.x) {
+        const int c = t[j];
+        if (c >= 0 && c < n) {
+            const int s = atomicAdd(&n_on, 1);
+            if (s < ne0) idx_r[s] = c;
+        }
+    }
+    __syncthreads();
+
+    const int cnt = n_on < ne0 ? n_on : ne0;
+    for (int j = cnt + threadIdx.x; j < ne0; j += blockDim.x) {
+        idx_r[j] = -1;
+    }
+}
+
 void ggml_cuda_op_mask_to_index(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     auto src = dst->src[0];
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     if (src->type == GGML_TYPE_I32 && src->ne[0] == 1) {
         auto topk = dst->src[1];
         GGML_ASSERT(topk != nullptr && topk->type == GGML_TYPE_I32);
+        static const bool force_sort = []() {
+            const char * e = std::getenv("ESE_CUDA_SORT_QSA_INDEX");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
+        if (!force_sort) {
+            k_visible_topk_to_index_unsorted<<<dst->ne[1], 256, 0, ctx.stream()>>>(
+                dst->ne[0], topk->ne[0], src->ne[1], src->nb[1], topk->nb[1], dst->nb[1],
+                (const char *)src->data, (const char *)topk->data, (int *)dst->data);
+            return;
+        }
         int P = 1;
         const int need = (int) std::max(dst->ne[0], topk->ne[0]);
         while (P < need) P *= 2;

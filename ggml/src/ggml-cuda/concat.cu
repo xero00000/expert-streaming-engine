@@ -244,6 +244,17 @@ static __global__ void concat_f32_dim0_transposed(
     }
 }
 
+static __global__ void k_concat_contig_u32(
+        const uint32_t * __restrict__ src0,
+        const uint32_t * __restrict__ src1,
+        uint32_t       * __restrict__ dst,
+        const size_t n0,
+        const size_t total) {
+    const size_t i = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (i >= total) return;
+    dst[i] = (i < n0) ? src0[i] : src1[i - n0];
+}
+
 void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -262,6 +273,21 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         (dim == 3 || (dim == 2 && dst->ne[3] == 1) || (dim == 1 && dst->ne[2]*dst->ne[3] == 1))) {
         const size_t size0 = ggml_nbytes(src0);
         const size_t size1 = ggml_nbytes(src1);
+        const size_t total_bytes = size0 + size1;
+        // Kernel-only contiguous concat: avoids 2x cudaMemcpyAsync D2D nodes that force
+        // CUDA Graph full re-instantiation on address/shape updates!
+        if ((size0 & 3u) == 0u && (size1 & 3u) == 0u &&
+            (((uintptr_t) dst->data | (uintptr_t) src0->data | (uintptr_t) src1->data) & 3u) == 0u &&
+            total_bytes > 0u && (total_bytes >> 2) <= (size_t) INT32_MAX * 256u) {
+            const size_t n0    = size0 >> 2;
+            const size_t total = total_bytes >> 2;
+            constexpr int kBlock = 256;
+            const unsigned nblocks = (unsigned) ((total + kBlock - 1u) / kBlock);
+            k_concat_contig_u32<<<nblocks, kBlock, 0, stream>>>(
+                    (const uint32_t *) src0->data, (const uint32_t *) src1->data,
+                    (uint32_t *) dst->data, n0, total);
+            return;
+        }
         CUDA_CHECK(cudaMemcpyAsync((char *)dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *)dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
         return;

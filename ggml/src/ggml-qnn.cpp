@@ -28,6 +28,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE)
+#include <arm_neon.h>
+#endif
 #include <dlfcn.h>
 #include <mutex>
 #include <string>
@@ -297,9 +300,28 @@ static bool qnn_exec_matmul_f16_locked(
         return false;
     }
 
-    for (size_t i = 0; i < n_out; ++i) {
-        C_nm[i] = ggml_fp16_to_fp32(ctx->scratch_c[i]);
+    const ggml_fp16_t * src_f16 = ctx->scratch_c.data();
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE)
+    const size_t n_vec = n_out & ~(size_t) 7u;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (n_out >= 16384)
+#endif
+    for (size_t i = 0; i < n_vec; i += 8) {
+        const float16x8_t h8 = vld1q_f16(reinterpret_cast<const __fp16 *>(src_f16 + i));
+        vst1q_f32(C_nm + i,     vcvt_f32_f16(vget_low_f16(h8)));
+        vst1q_f32(C_nm + i + 4, vcvt_f32_f16(vget_high_f16(h8)));
     }
+    for (size_t i = n_vec; i < n_out; ++i) {
+        C_nm[i] = ggml_fp16_to_fp32(src_f16[i]);
+    }
+#else
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (n_out >= 16384)
+#endif
+    for (size_t i = 0; i < n_out; ++i) {
+        C_nm[i] = ggml_fp16_to_fp32(src_f16[i]);
+    }
+#endif
     return true;
 }
 

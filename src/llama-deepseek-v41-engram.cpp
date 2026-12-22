@@ -1,5 +1,6 @@
 #include "llama-deepseek-v41-engram.h"
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -119,16 +120,37 @@ void engram_decode_fp8(const uint8_t * row, size_t bytes, float * output, size_t
     if (row == nullptr || output == nullptr || bytes != 264 || count != 256) {
         throw std::invalid_argument("Engram FP8 row requires 264 bytes and 256 output values");
     }
-    for (size_t i = 0; i < 256; ++i) {
-        uint8_t value = row[i];
-        int exponent = (value >> 3) & 15;
-        int mantissa = value & 7;
-        float decoded = exponent == 15 && mantissa == 7 ? std::numeric_limits<float>::quiet_NaN() :
-            exponent == 0 ? std::ldexp(float(mantissa), -9) : std::ldexp(1.0f + mantissa / 8.0f, exponent - 7);
-        if (value & 128) decoded = -decoded;
-        uint8_t scale_byte = row[256 + i / 32];
-        float scale = scale_byte == 255 ? std::numeric_limits<float>::quiet_NaN() : std::ldexp(1.0f, int(scale_byte) - 127);
-        output[i] = decoded * scale;
+    static const std::array<float, 256> fp8_e4m3_lut = []() {
+        std::array<float, 256> table{};
+        for (int v = 0; v < 256; ++v) {
+            const int exponent = (v >> 3) & 15;
+            const int mantissa = v & 7;
+            float decoded = (exponent == 15 && mantissa == 7)
+                ? std::numeric_limits<float>::quiet_NaN()
+                : (exponent == 0
+                    ? std::ldexp(float(mantissa), -9)
+                    : std::ldexp(1.0f + mantissa / 8.0f, exponent - 7));
+            if (v & 128) decoded = -decoded;
+            table[v] = decoded;
+        }
+        return table;
+    }();
+    static const std::array<float, 256> scale_e8m0_lut = []() {
+        std::array<float, 256> table{};
+        for (int s = 0; s < 256; ++s) {
+            table[s] = (s == 255)
+                ? std::numeric_limits<float>::quiet_NaN()
+                : std::ldexp(1.0f, s - 127);
+        }
+        return table;
+    }();
+    for (size_t g = 0; g < 8; ++g) {
+        const float scale = scale_e8m0_lut[row[256 + g]];
+        const uint8_t * src = row + g * 32;
+        float * dst = output + g * 32;
+        for (size_t j = 0; j < 32; ++j) {
+            dst[j] = fp8_e4m3_lut[src[j]] * scale;
+        }
     }
 }
 

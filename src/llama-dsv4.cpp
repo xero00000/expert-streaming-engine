@@ -401,11 +401,14 @@ static bool dsv4_build_raw_context(
 
     raw.n_kv = 0;
 
+    const uint32_t slot_end = kv.n > 0
+        ? std::min<uint32_t>(kv.size, std::max<uint32_t>(kv.n, kv.head + (uint32_t) std::max<int32_t>(0, batch.n_tokens)))
+        : kv.size;
     for (size_t s = 0; s < raw.sinfo_read.n_stream(); ++s) {
         const llama_seq_id seq_id = read_seq_ids[s];
         raw.sinfo_read.idxs[s].clear();
         int32_t count = 0;
-        for (uint32_t slot = 0; slot < kv.size; ++slot) {
+        for (uint32_t slot = 0; slot < slot_end; ++slot) {
             const llama_kv_cell & cell = kv.cells[slot];
             if (cell.is_empty() || cell.pos < 0) {
                 continue;

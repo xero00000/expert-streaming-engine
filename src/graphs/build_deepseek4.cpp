@@ -684,7 +684,13 @@ static ggml_tensor * dsv4_build_attn(
             cur->src[5] = selected;
         }
         ggml_flash_attn_ext_add_sinks(cur, sinks);
-        ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+        static const bool force_dsv4_fa_f32 = []() {
+            const char * e = std::getenv("ESE_DSV4_FA_F32");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
+        if (force_dsv4_fa_f32) {
+            ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+        }
         ggml_build_forward_expand(gf, cur);
         return ggml_reshape_2d(ctx, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
     }
