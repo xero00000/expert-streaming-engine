@@ -2,6 +2,7 @@
 
 #include <type_traits>
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 
 #ifdef IQK_IMPLEMENT
@@ -27,6 +28,12 @@ struct NVFP4RequantTables {
     }
 };
 const NVFP4RequantTables k_nvfp4_requant;
+
+inline int32_t iqk_load_i32_unaligned(const void * ptr) {
+    int32_t value;
+    std::memcpy(&value, ptr, sizeof(value));
+    return value;
+}
 
 inline float nvfp4_requant_scale(const uint8_t * sb, float s1, float s2, int a1, int a2, float * c) {
     const float max1 = s1*a1, max2 = s2*a2;
@@ -1959,14 +1966,14 @@ static inline void mul_mat_q8_0_r8_q8_2_avx2(int n, const void * vx, size_t bx, 
 inline __m512i qx_r8_q8_dot_product(const __m512i * qx, const int8_t * y) {
     auto s0 = _mm512_setzero_si512();
     auto s1 = _mm512_setzero_si512();
-    s0 = _mm512_dpbusd_epi32(s0, qx[0], _mm512_set1_epi32(*(const int32_t *)(y +  0)));
-    s1 = _mm512_dpbusd_epi32(s1, qx[1], _mm512_set1_epi32(*(const int32_t *)(y +  4)));
-    s0 = _mm512_dpbusd_epi32(s0, qx[2], _mm512_set1_epi32(*(const int32_t *)(y +  8)));
-    s1 = _mm512_dpbusd_epi32(s1, qx[3], _mm512_set1_epi32(*(const int32_t *)(y + 12)));
-    s0 = _mm512_dpbusd_epi32(s0, qx[4], _mm512_set1_epi32(*(const int32_t *)(y + 16)));
-    s1 = _mm512_dpbusd_epi32(s1, qx[5], _mm512_set1_epi32(*(const int32_t *)(y + 20)));
-    s0 = _mm512_dpbusd_epi32(s0, qx[6], _mm512_set1_epi32(*(const int32_t *)(y + 24)));
-    s1 = _mm512_dpbusd_epi32(s1, qx[7], _mm512_set1_epi32(*(const int32_t *)(y + 28)));
+    s0 = _mm512_dpbusd_epi32(s0, qx[0], _mm512_set1_epi32(iqk_load_i32_unaligned(y +  0)));
+    s1 = _mm512_dpbusd_epi32(s1, qx[1], _mm512_set1_epi32(iqk_load_i32_unaligned(y +  4)));
+    s0 = _mm512_dpbusd_epi32(s0, qx[2], _mm512_set1_epi32(iqk_load_i32_unaligned(y +  8)));
+    s1 = _mm512_dpbusd_epi32(s1, qx[3], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 12)));
+    s0 = _mm512_dpbusd_epi32(s0, qx[4], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 16)));
+    s1 = _mm512_dpbusd_epi32(s1, qx[5], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 20)));
+    s0 = _mm512_dpbusd_epi32(s0, qx[6], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 24)));
+    s1 = _mm512_dpbusd_epi32(s1, qx[7], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 28)));
     return _mm512_add_epi32(s0, s1);
 }
 inline __m256i qx_r8_q8_dot_product(const __m256i * qx, const int8_t * y) {
@@ -3376,8 +3383,8 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2(int n, const void * vx, size_t bx, co
                         const float yd = d8[4*iy + k];
                         __m256i sum = _mm256_setzero_si256();
                         for (int p = 0; p < 4; ++p) {
-                            const __m256i yS = _mm256_set1_epi32(*(const int32_t *)(yqs + 4*p));
-                            const __m256i yT = _mm256_set1_epi32(*(const int32_t *)(yqs + 16 + 4*p));
+                            const __m256i yS = _mm256_set1_epi32(iqk_load_i32_unaligned(yqs + 4*p));
+                            const __m256i yT = _mm256_set1_epi32(iqk_load_i32_unaligned(yqs + 16 + 4*p));
                             const __m256i yUA = _mm256_abs_epi8(yS);
                             const __m256i yUB = _mm256_abs_epi8(yT);
                             sum = _mm256_add_epi32(sum, _mm256_madd_epi16(m1i,
@@ -3427,8 +3434,8 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2(int n, const void * vx, size_t bx, co
                     const float yd = GGML_FP16_TO_FP32(y[ib].d);
                     __m256i sum = _mm256_setzero_si256();
                     for (int p = 0; p < 4; ++p) {
-                        const __m256i yS = _mm256_set1_epi32(*(const int32_t *)(yqs + 4*p));
-                        const __m256i yT = _mm256_set1_epi32(*(const int32_t *)(yqs + 16 + 4*p));
+                        const __m256i yS = _mm256_set1_epi32(iqk_load_i32_unaligned(yqs + 4*p));
+                        const __m256i yT = _mm256_set1_epi32(iqk_load_i32_unaligned(yqs + 16 + 4*p));
                         const __m256i yUA = _mm256_abs_epi8(yS);
                         const __m256i yUB = _mm256_abs_epi8(yT);
                         sum = _mm256_add_epi32(sum, _mm256_madd_epi16(m1i,
@@ -3479,20 +3486,20 @@ static void mul_mat_iq3ks_r16_q8_2_x4_avx512(int n, const void * vx, size_t bx, 
         auto sumi2 = _mm512_setzero_si512();
         qx[0] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_slli_epi16(lbits1, 0), m3), _mm512_and_si512(_mm512_slli_epi16(hbits, 2), m4)));
         qx[1] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lbits1, 2), m3), _mm512_and_si512(_mm512_slli_epi16(hbits, 1), m4)));
-        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[0], _mm512_set1_epi32(*(const int32_t *)(y +  0)));
-        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[1], _mm512_set1_epi32(*(const int32_t *)(y +  4)));
+        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[0], _mm512_set1_epi32(iqk_load_i32_unaligned(y +  0)));
+        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[1], _mm512_set1_epi32(iqk_load_i32_unaligned(y +  4)));
         qx[2] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lbits1, 4), m3), _mm512_and_si512(_mm512_slli_epi16(hbits, 0), m4)));
         qx[3] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lbits1, 6), m3), _mm512_and_si512(_mm512_srli_epi16(hbits, 1), m4)));
-        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[2], _mm512_set1_epi32(*(const int32_t *)(y +  8)));
-        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[3], _mm512_set1_epi32(*(const int32_t *)(y + 12)));
+        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[2], _mm512_set1_epi32(iqk_load_i32_unaligned(y +  8)));
+        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[3], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 12)));
         qx[4] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lbits2, 0), m3), _mm512_and_si512(_mm512_srli_epi16(hbits, 2), m4)));
         qx[5] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lbits2, 2), m3), _mm512_and_si512(_mm512_srli_epi16(hbits, 3), m4)));
-        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[4], _mm512_set1_epi32(*(const int32_t *)(y + 16)));
-        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[5], _mm512_set1_epi32(*(const int32_t *)(y + 20)));
+        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[4], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 16)));
+        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[5], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 20)));
         qx[6] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lbits2, 4), m3), _mm512_and_si512(_mm512_srli_epi16(hbits, 4), m4)));
         qx[7] = _mm512_shuffle_epi8(values, _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lbits2, 6), m3), _mm512_and_si512(_mm512_srli_epi16(hbits, 5), m4)));
-        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[6], _mm512_set1_epi32(*(const int32_t *)(y + 24)));
-        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[7], _mm512_set1_epi32(*(const int32_t *)(y + 28)));
+        sumi1 = _mm512_dpbusd_epi32(sumi1, qx[6], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 24)));
+        sumi2 = _mm512_dpbusd_epi32(sumi2, qx[7], _mm512_set1_epi32(iqk_load_i32_unaligned(y + 28)));
         return _mm512_add_epi32(sumi1, sumi2);
     };
 
