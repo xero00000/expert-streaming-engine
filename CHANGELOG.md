@@ -6,6 +6,17 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.8.1] - 2026-12-22
+
+### Fixed
+
+- **Gemma 4 `--dry-run` / `--memory-policy` Crash & `--jinja` Support (GitHub Issue #29)** (`src/llama.cpp`, `common/common.{h,cpp}`, `examples/server/server-context.cpp`, `tools/ese.py`, `studio/src/{flash-kv.ts,App.tsx}`, `tests/test_ese_launcher.py`, `studio/tests/flash-kv.test.mjs`):
+  - Skips Gemma 4 router gate scaling (`llm_scale_gate_inp_s`), Qwen3.5/DFlash output requantization (`llm_requantize_output_tensor`), and BitNet scale reads during `dry_run` and guards against null tensor buffers (`!tensor->buffer`), fixing `GGML_ASSERT(buf != NULL && "tensor buffer not set")` when launching `Gemma-4-26B-A4B` through ESE Studio, Config Sweeper, or `--memory-policy`.
+  - Auto-enables Jinja chat templates for `gemma4` in `llama-server` (with `--no-jinja` override), auto-includes `--jinja` in `ese plan` / `ese serve` for `gemma4` and GGUFs with `tokenizer.chat_template` (plus first-class `--jinja` / `--no-jinja` CLI flags), and adds a **Jinja chat templates (`--jinja`)** selector in ESE Studio Settings.
+- **IQ3_KS_R16 UBSAN Misaligned Load, Q2_0 CPU `vec_dot_type` & Hybrid Slot Guard** (`ggml/src/iqk/iqk_gemm_legacy_quants.cpp`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Uses `std::memcpy`-based `iqk_load_i32_unaligned` for `iq3_ks_r16` `block_q8_0::qs` tail reads so Clang ASAN/UBSAN `test-expert-cache` passes cleanly.
+  - Sets `GGML_TYPE_Q2_0` CPU `vec_dot_type` to `Q8_0` and guards multi-token hybrid slot overflow.
+
 ## [2.8.0] - 2026-12-22
 
 ### Added
