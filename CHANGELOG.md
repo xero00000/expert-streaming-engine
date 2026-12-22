@@ -6,6 +6,23 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-22
+
+### Added
+
+- **Pass 1 & Pass 2 Lossless Compute Multipliers — CUDA Kernels, MoE Streaming, Multi-GPU P2P & Speculative Decoding**
+  (`ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/{iqk_mmvq_templates.cuh,mmq.cuh,mmq_id.cu,mmq_id_common.cuh,mmvq-templates.cuh,norm.cu,unary.cu,concat.cu,cpy.cu,fma.cu,quantize.cu,indexer_topk.cu,turbo-kv.cu,expert-cache-gpu.cu}`, `ggml/src/ggml-backend.cpp`, `ggml/src/ggml.c`, `ggml/src/iqk/{iqk_flash_attn.cpp,iqk_gemm_legacy_quants.cpp,iqk_mul_mat.cpp}`, `src/llama.cpp`, `src/llama-deepseek-v41-{engram,dspark}.cpp`, `src/llama-delta-net.cpp`, `src/llama-dsv4.cpp`, `src/llama-expert-cache.cpp`, `src/llama-flash-kv-nvme-stream.cpp`, `src/graphs/{build_nemochonk.cpp,build_qwen4exp.cpp,build_qwen35.cpp,build_deepseek4.cpp}`):
+  - **CUDA MoE & Kernel Fusions**: 1-warp batched IQK MMVQ kernels (`iqk_mmvq_templates.cuh`), MMQ XY-tile scheduling (`mmq.cuh`, `mmq_id_common.cuh`), fused NemoChonk `norm`/`unary`/`concat`/`fma` micro-kernels, `TurboKV` GQA8 vector path, and FlashKV Phase 6C SuperPage 160K acceleration (`165.3 us -> 126.2–133.6 us`).
+  - **Multi-GPU P2P Donor Unlock & 3-Way Hybrid Overlap**: Unlocks P2P VRAM overflow donation from fast-PCIe (`>= 12 GB/s`) partial-cache GPUs with spare slack VRAM to slow-PCIe peers, adds slow-PCIe 3-Way Hybrid CPU + 2-Pass GPU overlap, skips wasted D2H eviction writes for 1-hit probation victims once L2 is full, protects target L1 experts from draft-only miss eviction, and preserves L3/CCD-local physical core ordering.
+  - **Zero-Sync 4-Slot Pinned H2D Staging Ring**: Eliminates per-split blocking `cudaStreamSynchronize` on small (`<= 256 KiB`) non-weight host inputs across multi-split CPU-MoE graphs (`+7.2%` vs `v2.7.1`, `+13.6%` matched vs Pass 1 on Qwen4-35B `tg128`), plus opt-in non-P2P BF16 wire compression (`ESE_CUDA_BF16_WIRE=1`).
+  - **Lossless MTP Shortlist, Lean-MTP & Fused GPU DSpark**: Adds top-64K MTP draft vocab shortlist (`ESE_MTP_DRAFT_VOCAB=65536`, verified 100% bit-exact on Qwen4 & NemoChonk, `~2–3.8×` smaller MTP `lm_head` on CPU/mobile) + GPU `ggml_argmax` across Qwen4/NemoChonk/Qwen3.5 MoE, lossless lean-MTP (`ESE_MTP_EXPERTS=4` default on NemoChonk: `-20.7%` draft latency, `19.42 -> 19.66 t/s`, `71` vs `70` accepted tokens; opt-in `0` default on fine-grained 256-expert models), Qwen3.5 `PREFETCH_LOOKAHEAD`, Qwen4 QSA `block_mask` caching, masked CPU MoE empty-ID early exit (`ggml.c`), and fused 5-step GPU Markov DSpark (`~8 MiB -> 20 B` single readback).
+  - **Mobile / Vulkan / QNN Acceleration**: OpenMP parallel FP32/quant→FP16 weight & activation conversion in `ggml-qnn.cpp`, removal of invalid dynamic `[[unroll]]` across 11 Vulkan K-quant/IQ-quant GEMV shaders (fixing Adreno 830 QGP compiler fallbacks), and Vulkan `{RMS_NORM, MUL}` fusion in `ggml-vulkan.cpp`.
+  - **Measured Speedups (`-ub 1024 -r 3`)**: Lifts 3-GPU `NemoChonk-95B` (`-ncmoe 41 --defer-experts`) **`pp512 +70.0%`** (`58.10 -> 98.78 t/s`), **`pp2048 +7.7%`** (`114.17 -> 123.00 t/s`), **`tg256 +4.9%`** (`16.83 -> 17.65 t/s`, **`19.66 t/s`** with MTP), and RTX 3080 `Qwen4-35B` (`-ncmoe 40`) **`tg128 +7.2%`** (`32.16 -> 34.48 t/s`, **`36.14 t/s`** with MTP).
+
+### Changed
+
+- **Pre-Push CI Guard (`scripts/pre-push-check.sh`)**: Adds local CI pre-flight script verifying Studio Rust `fmt`/`clippy -D warnings`/unit tests, non-interactive frontend `tsc`/`vite build`/tests, `check-docs.py`, and `test_release_assets.py` before pushing.
+
 ## [2.7.1] - 2026-12-21
 
 ### Fixed
