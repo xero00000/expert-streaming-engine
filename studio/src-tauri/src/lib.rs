@@ -2306,7 +2306,12 @@ mod tests {
             changes,
             vec![("PYTHONPATH", Some("/home/user/pylibs".into()))]
         );
-        assert!(sanitized_appimage_env_changes(None, |_| Some("/tmp/.mount_x/usr".into())).is_empty());
-        assert!(!path_within_appdir("/tmp/.mount_ESE-StmPbbcD-other/usr", appdir));
+        assert!(
+            sanitized_appimage_env_changes(None, |_| Some("/tmp/.mount_x/usr".into())).is_empty()
+        );
+        assert!(!path_within_appdir(
+            "/tmp/.mount_ESE-StmPbbcD-other/usr",
+            appdir
+        ));
     }
 }
