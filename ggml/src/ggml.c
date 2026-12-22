@@ -20148,6 +20148,28 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_moe_prefetch_kernel_hook(dst, ith);
     }
 
+    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
+
+    // shared IDs let each worker skip activation quantization and row bookkeeping without a flag or barrier
+    bool has_active_ids = false;
+    for (int64_t iid1 = 0; iid1 < ids->ne[1] && !has_active_ids; ++iid1) {
+        for (int id = 0; id < n_ids; ++id) {
+            const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+            if (i02 >= 0 && i02 < n_as) {
+                has_active_ids = true;
+                break;
+            }
+        }
+    }
+    if (!has_active_ids) {
+        for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
+            for (int id = 0; id < n_ids; ++id) {
+                memset((char *)dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
+            }
+        }
+        return;
+    }
+
     char * wdata_src1_end = (src1->type == vec_dot_type) ?
             (char *) params->wdata :
             (char *) params->wdata + GGML_PAD(ggml_row_size(vec_dot_type, src1->ne[0])*ggml_nrows(src1), sizeof(int64_t));
@@ -20183,13 +20205,6 @@ static void ggml_compute_forward_mul_mat_id(
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[matrix_row_offsets[row_id] + (i1)]
 
-    if (ids->ne[1] != dst->ne[2] && ith == 0) {
-        fprintf(stderr, "ggml MUL_MAT_ID route/output mismatch: dst=%s ne2=%lld ids=%s ne=[%lld,%lld] src0=%s src1=%s\n",
-                ggml_get_name(dst), (long long) dst->ne[2], ggml_get_name(ids),
-                (long long) ids->ne[0], (long long) ids->ne[1],
-                ggml_get_name(src0), ggml_get_name(src1));
-    }
-    GGML_ASSERT(ids->ne[1] == dst->ne[2]);
     for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
         for (int id = 0; id < n_ids; ++id) {
             const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);

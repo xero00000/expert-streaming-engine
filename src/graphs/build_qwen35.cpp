@@ -3,6 +3,9 @@
 #include "../llama-context.h"
 #include "../llama-delta-net.h"
 
+#include <cstdlib>
+#include <cstring>
+
 ggml_cgraph * llm_build_context::build_qwen35moe() {
 
     ggml_cgraph * gf = new_graph_custom();
@@ -39,6 +42,52 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
 
         const int n_transformer_layers = n_layer - hparams.nextn_predict_layers;
         for (int il = 0; il < n_transformer_layers; ++il) {
+            // Pre-attention cross-layer lookahead router for GPU-resident expert prefetch:
+            // computes predicted routing logits from pre-attention hidden state so predicted
+            // misses stream over PCIe concurrently with DeltaNet / Full Attention!
+            if (n_tokens == 1 && lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
+                lctx.lora_adapters.empty() && !lctx.moe_cache &&
+                il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
+                lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
+                lctx.gpu_expert_cache.layers[(size_t) il].n_slots >= (uint32_t) n_expert_used &&
+                lctx.gpu_expert_cache.layers[(size_t) il].n_slots < (uint32_t) n_expert &&
+                model.layers[il].ffn_gate_inp != nullptr &&
+                model.layers[il].ffn_gate_inp->buffer != nullptr &&
+                !ggml_backend_buffer_is_host(model.layers[il].ffn_gate_inp->buffer) &&
+                model.layers[il].ffn_norm != nullptr) {
+                static const int lookahead_mode = []() -> int {
+                    const char * e = std::getenv("ESE_EXPERT_GPU_LOOKAHEAD");
+                    if (!e || !e[0] || std::strcmp(e, "auto") == 0) return -1;
+                    if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
+                    if (std::strcmp(e, "probe") == 0 || std::strcmp(e, "2") == 0) return 2;
+                    if (std::strcmp(e, "full") == 0 || std::strcmp(e, "adaptive") == 0 || std::strcmp(e, "3") == 0) return 3;
+                    return 1;
+                }();
+                const bool is_full_attn = !hparams.is_recurrent(il);
+                const auto & ge_lay = lctx.gpu_expert_cache.layers[(size_t) il];
+                const bool auto_profitable = is_full_attn && ge_lay.bytes_per_slot >= (2ULL << 20) &&
+                                             (ge_lay.n_slots * 100u < (uint32_t) n_expert * 30u);
+                const bool layer_want_la = (lookahead_mode == 1 || lookahead_mode == 2) ||
+                                           (lookahead_mode == 3 && is_full_attn) ||
+                                           (lookahead_mode == -1 && auto_profitable);
+                if (layer_want_la) {
+                    ggml_tensor * pred_in = llm_build_norm(ctx0, inpL, hparams, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, cb, il);
+                    ggml_tensor * pred_logits = llm_build_lora_mm(lctx, ctx0, model.layers[il].ffn_gate_inp, pred_in);
+                    ggml_build_forward_expand(gf, pred_logits);
+                    const uint32_t adaptive_pf = is_full_attn ? (n_kv > 32768 ? 3u : 2u) : 1u;
+                    ggml_gpu_expert_step pf_step = {};
+                    pf_step.cache                = lctx.gpu_expert_cache.handle;
+                    pf_step.layer_idx            = il;
+                    pf_step.device               = ge_lay.device;
+                    pf_step.n_expert_used        = (uint32_t) n_expert_used;
+                    pf_step.n_tokens             = 1u;
+                    pf_step.ids_row_stride_elems = adaptive_pf;
+                    pf_step.mode                 = GGML_GPU_EXPERT_STEP_PREFETCH_LOOKAHEAD;
+                    pf_step.ids_tensor           = pred_logits;
+                    pf_step.route_ready_node     = pred_logits;
+                    lctx.gpu_expert_steps.push_back(pf_step);
+                }
+            }
 
             if (hparams.is_recurrent(il)) {
                 cur = delta.build_layer_attn_linear(ctx0, gf, inpL, il == n_transformer_layers - 1 && !lctx.cparams.mtp ? inp_out_ids : nullptr, il, cb);
@@ -226,6 +275,20 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 
+    int64_t mtp_n_expert_used = n_expert_used;
+    if (mtp_n_expert_used >= 6) {
+        static const int64_t mtp_k = []() -> int64_t {
+            const char * e = std::getenv("ESE_MTP_EXPERTS");
+            if (e && e[0]) {
+                const int v = std::atoi(e);
+                return v > 0 ? (int64_t) v : 0;
+            }
+            return 0; // Full experts by default on fine-grained MoE; opt-in ESE_MTP_EXPERTS=4 for CPU-only
+        }();
+        if (mtp_k > 0 && mtp_k < mtp_n_expert_used) {
+            mtp_n_expert_used = mtp_k;
+        }
+    }
     cur = llm_build_std_moe_ffn(ctx0, lctx, mtp_layer.ffn_norm, cur,
             mtp_layer.ffn_gate_inp,  nullptr,
             mtp_layer.ffn_up_exps,   nullptr,
@@ -235,7 +298,7 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
             mtp_layer.ffn_up_shexp,    nullptr,
             mtp_layer.ffn_gate_shexp,  nullptr,
             mtp_layer.ffn_down_shexp,  nullptr,
-            n_expert, n_expert_used,
+            n_expert, mtp_n_expert_used,
             LLM_FFN_SILU, true, false, 0.0f,
             LLM_EXPERT_GATING_FUNC_SOFTMAX,
             LLM_FFN_SILU, cb, il, gf, true, mtp_layer.ffn_up_gate_exps, nullptr, mtp_layer.ffn_gate_inp_shexp);
@@ -250,8 +313,31 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
     // MTP reads this after graph compute (chained drafts); do not recycle its buffer
     ggml_set_output(cur);
 
-    cur = build_output(lctx, ctx0, cur, model.output_mtp, cb);
+    ggml_tensor * out_w = model.output_mtp;
+    const bool use_mtp_argmax = lctx.mtp_argmax_only && n_outputs == 1;
+    if (use_mtp_argmax && out_w != nullptr && lctx.lora_adapters.empty() && out_w->ne[1] > 65536) {
+        static const int64_t draft_vocab = []() -> int64_t {
+            const char * e = std::getenv("ESE_MTP_DRAFT_VOCAB");
+            if (e && e[0]) {
+                const int v = std::atoi(e);
+                return v > 0 ? (int64_t) v : 0;
+            }
+            return 65536;
+        }();
+        if (draft_vocab > 0 && draft_vocab < out_w->ne[1]) {
+            out_w = ggml_view_2d(ctx0, out_w, out_w->ne[0], draft_vocab, out_w->nb[1], 0);
+        }
+    }
+    cur = build_output(lctx, ctx0, cur, out_w, cb);
     cb(cur, "result_output", -1);
+    if (use_mtp_argmax && cur->type == GGML_TYPE_F32) {
+        ggml_tensor * argmax = ggml_argmax(ctx0, cur);
+        cb(argmax, "result_mtp_argmax", -1);
+        ggml_set_output(argmax);
+        ggml_build_forward_expand(gf, argmax);
+        lctx.mtp_argmax_tensor = argmax;
+        return argmax;
+    }
 
     return cur;
 }
@@ -319,8 +405,31 @@ struct ggml_tensor * llm_build_context::build_qwen35_mtp(
     // MTP reads this after graph compute (chained drafts); do not recycle its buffer
     ggml_set_output(cur);
 
-    cur = build_output(lctx, ctx0, cur, model.output_mtp, cb);
+    ggml_tensor * out_w = model.output_mtp;
+    const bool use_mtp_argmax = lctx.mtp_argmax_only && n_outputs == 1;
+    if (use_mtp_argmax && out_w != nullptr && lctx.lora_adapters.empty() && out_w->ne[1] > 65536) {
+        static const int64_t draft_vocab = []() -> int64_t {
+            const char * e = std::getenv("ESE_MTP_DRAFT_VOCAB");
+            if (e && e[0]) {
+                const int v = std::atoi(e);
+                return v > 0 ? (int64_t) v : 0;
+            }
+            return 65536;
+        }();
+        if (draft_vocab > 0 && draft_vocab < out_w->ne[1]) {
+            out_w = ggml_view_2d(ctx0, out_w, out_w->ne[0], draft_vocab, out_w->nb[1], 0);
+        }
+    }
+    cur = build_output(lctx, ctx0, cur, out_w, cb);
     cb(cur, "result_output", -1);
+    if (use_mtp_argmax && cur->type == GGML_TYPE_F32) {
+        ggml_tensor * argmax = ggml_argmax(ctx0, cur);
+        cb(argmax, "result_mtp_argmax", -1);
+        ggml_set_output(argmax);
+        ggml_build_forward_expand(gf, argmax);
+        lctx.mtp_argmax_tensor = argmax;
+        return argmax;
+    }
 
     return cur;
 }

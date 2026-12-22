@@ -536,17 +536,26 @@ static enum ggml_status GGML_CALL ggml_backend_qnn_graph_compute(ggml_backend_t 
                     ptr_a = it->second.data();
                 } else {
                     std::vector<ggml_fp16_t> buf(n_elems);
-                    std::vector<float> tmp_row(K);
                     const auto to_float = ggml_internal_get_type_traits(src0->type).to_float;
-                    for (int r = 0; r < M; ++r) {
-                        const char * row_p = static_cast<const char *>(src0->data) + r * src0->nb[1];
-                        if (src0->type == GGML_TYPE_F32) {
-                            ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(row_p), buf.data() + (size_t) r * K, K);
-                        } else if (to_float) {
-                            to_float(row_p, tmp_row.data(), K);
-                            ggml_fp32_to_fp16_row(tmp_row.data(), buf.data() + (size_t) r * K, K);
-                        } else {
-                            return GGML_STATUS_FAILED;
+                    if (src0->type != GGML_TYPE_F32 && !to_float) {
+                        return GGML_STATUS_FAILED;
+                    }
+#ifdef _OPENMP
+                    #pragma omp parallel if (M >= 64)
+#endif
+                    {
+                        std::vector<float> tmp_row(src0->type == GGML_TYPE_F32 ? 0 : K);
+#ifdef _OPENMP
+                        #pragma omp for schedule(static)
+#endif
+                        for (int r = 0; r < M; ++r) {
+                            const char * row_p = static_cast<const char *>(src0->data) + (size_t) r * src0->nb[1];
+                            if (src0->type == GGML_TYPE_F32) {
+                                ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(row_p), buf.data() + (size_t) r * K, K);
+                            } else {
+                                to_float(row_p, tmp_row.data(), K);
+                                ggml_fp32_to_fp16_row(tmp_row.data(), buf.data() + (size_t) r * K, K);
+                            }
                         }
                     }
                     if (it != ctx->weight_f16_cache.end()) {
@@ -559,17 +568,26 @@ static enum ggml_status GGML_CALL ggml_backend_qnn_graph_compute(ggml_backend_t 
                 }
             } else {
                 ctx->scratch_a.resize(n_elems);
-                std::vector<float> tmp_row(K);
                 const auto to_float = ggml_internal_get_type_traits(src0->type).to_float;
-                for (int r = 0; r < M; ++r) {
-                    const char * row_p = static_cast<const char *>(src0->data) + r * src0->nb[1];
-                    if (src0->type == GGML_TYPE_F32) {
-                        ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(row_p), ctx->scratch_a.data() + (size_t) r * K, K);
-                    } else if (to_float) {
-                        to_float(row_p, tmp_row.data(), K);
-                        ggml_fp32_to_fp16_row(tmp_row.data(), ctx->scratch_a.data() + (size_t) r * K, K);
-                    } else {
-                        return GGML_STATUS_FAILED;
+                if (src0->type != GGML_TYPE_F32 && !to_float) {
+                    return GGML_STATUS_FAILED;
+                }
+#ifdef _OPENMP
+                #pragma omp parallel if (M >= 64)
+#endif
+                {
+                    std::vector<float> tmp_row(src0->type == GGML_TYPE_F32 ? 0 : K);
+#ifdef _OPENMP
+                    #pragma omp for schedule(static)
+#endif
+                    for (int r = 0; r < M; ++r) {
+                        const char * row_p = static_cast<const char *>(src0->data) + (size_t) r * src0->nb[1];
+                        if (src0->type == GGML_TYPE_F32) {
+                            ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(row_p), ctx->scratch_a.data() + (size_t) r * K, K);
+                        } else {
+                            to_float(row_p, tmp_row.data(), K);
+                            ggml_fp32_to_fp16_row(tmp_row.data(), ctx->scratch_a.data() + (size_t) r * K, K);
+                        }
                     }
                 }
                 ptr_a = ctx->scratch_a.data();
@@ -581,8 +599,11 @@ static enum ggml_status GGML_CALL ggml_backend_qnn_graph_compute(ggml_backend_t 
             ptr_b = static_cast<const ggml_fp16_t *>(src1->data);
         } else {
             ctx->scratch_b.resize((size_t) N * K);
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if ((size_t) N * K >= 16384)
+#endif
             for (int r = 0; r < N; ++r) {
-                const float * row_p = reinterpret_cast<const float *>(static_cast<const char *>(src1->data) + r * src1->nb[1]);
+                const float * row_p = reinterpret_cast<const float *>(static_cast<const char *>(src1->data) + (size_t) r * src1->nb[1]);
                 ggml_fp32_to_fp16_row(row_p, ctx->scratch_b.data() + (size_t) r * K, K);
             }
             ptr_b = ctx->scratch_b.data();

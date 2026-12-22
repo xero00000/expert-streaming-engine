@@ -10343,9 +10343,32 @@ static bool ggml_vk_is_empty(ggml_tensor * node) {
 }
 
 static bool ggml_vk_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
-    //if (!ggml_can_fuse(cgraph, node_idx, ops)) {
+    if (ops.size() != 2 || node_idx < 0 || node_idx + 1 >= cgraph->n_nodes) {
         return false;
-    //}
+    }
+    const ggml_tensor * op0 = cgraph->nodes[node_idx];
+    const ggml_tensor * op1 = cgraph->nodes[node_idx + 1];
+    if (op0->op != ops.begin()[0] || op1->op != ops.begin()[1]) {
+        return false;
+    }
+    if ((op0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return false;
+    }
+    if (op1->src[0] != op0 && op1->src[1] != op0) {
+        return false;
+    }
+    // Ensure op0 is not consumed by any later node in this graph
+    for (int k = node_idx + 2; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * nk = cgraph->nodes[k];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (nk->src[s] == op0) {
+                return false;
+            }
+        }
+        if (nk->view_src == op0) {
+            return false;
+        }
+    }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
         // additional constraints specific to this fusion

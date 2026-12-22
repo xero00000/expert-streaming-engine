@@ -67,6 +67,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mma.h>
 #include <cstring>
 #include <string>
@@ -3387,12 +3388,13 @@ __global__ void gpu_expert_gather_misses_uva_kernel(
         const int32_t * __restrict__ d_peer_expert_to_slot,
         unsigned long long * __restrict__ d_stats,
         uint64_t expert_total_bytes,
-        uint32_t n_components,
+        uint32_t comp_begin,
+        uint32_t comp_end,
         gather_component_args comp0,
         gather_component_args comp1,
         gather_component_args comp2) {
     const int32_t n_misses = *d_n_misses;
-    if (n_misses <= 0) {
+    if (n_misses <= 0 || comp_begin >= comp_end) {
         return;
     }
 
@@ -3409,11 +3411,11 @@ __global__ void gpu_expert_gather_misses_uva_kernel(
         const int32_t peer_s   = (packed >= 0) ? (packed & 0x00FFFFFF) : -1;
         const bool    use_peer = (pidx >= 0 && pidx < gpu_expert_layer_state::k_max_peers &&
                                   peer_s >= 0 && comps[0].peer_bases[pidx] != nullptr);
-        if (use_peer && gtid == 0 && d_stats != nullptr) {
+        if (use_peer && comp_begin == 0u && gtid == 0 && d_stats != nullptr) {
             d_stats[14] += 1ULL;
             d_stats[15] += (unsigned long long) expert_total_bytes;
         }
-        for (uint32_t c = 0; c < n_components; ++c) {
+        for (uint32_t c = comp_begin; c < comp_end; ++c) {
             const size_t sb = comps[c].slice_bytes;
             const uint8_t * src = use_peer
                 ? (comps[c].peer_bases[pidx] + (size_t) peer_s * sb)
@@ -5108,14 +5110,19 @@ struct alignas(64) bounce_mailbox_slot {
     int32_t           n_misses;
     int32_t           layer_entry;
     int32_t           evict_count;
+    uint32_t          want_matrix_pipe;
     int32_t           miss_expert[GGML_GPU_EXPERT_MAX_TOPK];
     int32_t           miss_slot[GGML_GPU_EXPERT_MAX_TOPK];
     int32_t           miss_evicted[GGML_GPU_EXPERT_MAX_TOPK];
     int32_t           evict_expert[k_mailbox_max_evict];
+    int32_t           evict_slot[k_mailbox_max_evict];
 
     // Host -> GPU reply (separate cache line to prevent false sharing)
-    alignas(64) volatile uint32_t done_flag; // 0 = pending, 1 = ready
+    alignas(64) volatile uint32_t done_flag; // 0 = pending, 1 = all ready
+    volatile uint32_t ug_done_flag;          // 0 = pending, 1 = up+gate ready (Stage 0)
     volatile uint32_t evict_consumed_seq;    // Host -> GPU ack once h_evict_staging has been absorbed into L2
+    volatile uint32_t l2_full;               // 1 when L2 is full with hot slots (skip cold-probation D2H!)
+    volatile uint32_t ug_ready_all;          // 1 if Stage 0 already carries all components (e.g. multi-chunk)
     volatile uint32_t chunk_seq;             // monotonic chunk generation for multi-chunk overflow
     volatile uint32_t has_more;              // 0 = final chunk (99.99%), 1 = more chunks follow
     volatile uint32_t chunk_ack;             // GPU -> Host ack when multi-chunk overflow finishes a chunk
@@ -5132,37 +5139,31 @@ struct mailbox_vram_args {
 };
 
 __global__ void gpu_expert_evict_to_staging_kernel(
-        const int32_t * __restrict__ d_n_misses,
-        const int32_t * __restrict__ d_miss_slot,
-        const int32_t * __restrict__ d_miss_evicted,
-        uint8_t       * __restrict__ d_evict_staging,
-        int32_t                      n_expert,
-        int32_t                      n_slots,
-        int32_t                      evict_cap,
-        size_t                       evict_stride,
-        mailbox_vram_args            vargs) {
-    const int32_t n_m = *d_n_misses;
-    if (n_m <= 0 || d_evict_staging == nullptr || evict_cap <= 0 || d_miss_evicted == nullptr) {
+        const bounce_mailbox_slot * __restrict__ slot,
+        uint8_t                   * __restrict__ d_evict_staging,
+        int32_t                                  n_slots,
+        int32_t                                  evict_cap,
+        size_t                                   evict_stride,
+        mailbox_vram_args                        vargs) {
+    const int32_t ev_cnt = slot->evict_count;
+    if (ev_cnt <= 0 || d_evict_staging == nullptr || evict_cap <= 0) {
         return;
     }
-    const int32_t capped = n_m < GGML_GPU_EXPERT_MAX_TOPK ? n_m : GGML_GPU_EXPERT_MAX_TOPK;
+    const int32_t capped = ev_cnt < evict_cap ? ev_cnt : evict_cap;
     const size_t  gtid   = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
     const size_t  gstride= (size_t) gridDim.x  * (size_t) blockDim.x;
 
-    int32_t v_idx = 0;
-    for (int32_t m = 0; m < capped && v_idx < evict_cap; ++m) {
-        const int32_t ev = d_miss_evicted[m];
-        const int32_t sl = d_miss_slot[m];
-        if (ev < 0 || ev >= n_expert || sl < 0 || sl >= n_slots) {
+    for (int32_t v = 0; v < capped; ++v) {
+        const int32_t sl = slot->evict_slot[v];
+        if (sl < 0 || sl >= n_slots) {
             continue;
         }
-        uint8_t * dst_base = d_evict_staging + (size_t) v_idx * evict_stride;
+        uint8_t * dst_base = d_evict_staging + (size_t) v * evict_stride;
         for (uint32_t c = 0; c < vargs.n_components; ++c) {
             const size_t sb = vargs.slice_bytes[c];
             const uint8_t * src = vargs.vram_base[c] + (size_t) sl * sb;
             copy_slice_cooperative(dst_base + vargs.comp_off[c], src, sb, gtid, gstride);
         }
-        v_idx++;
     }
 }
 
@@ -5171,12 +5172,14 @@ __global__ void gpu_expert_mailbox_ring_kernel(
         const int32_t       * __restrict__ d_miss_expert,
         const int32_t       * __restrict__ d_miss_slot,
         const int32_t       * __restrict__ d_miss_evicted,
+        const uint8_t       * __restrict__ d_expert_freq,
         uint32_t            * __restrict__ d_req_seq,
         bounce_mailbox_slot * __restrict__ slot,
         int32_t                            layer_entry,
         int32_t                            n_expert,
         int32_t                            n_slots,
-        int32_t                            evict_cap) {
+        int32_t                            evict_cap,
+        uint32_t                           want_matrix_pipe) {
     const int32_t lane = (int32_t) threadIdx.x;
     int32_t n_m = 0;
     if (lane == 0) {
@@ -5191,9 +5194,12 @@ __global__ void gpu_expert_mailbox_ring_kernel(
     if (n_m <= 0) {
         if (lane == 0) {
             slot->n_misses     = 0;
+            slot->evict_count  = 0;
             slot->gather_count = 0u;
             slot->has_more     = 0u;
+            slot->ug_ready_all = 1u;
             __threadfence_system();
+            slot->ug_done_flag = 1u;
             slot->done_flag    = 1u;
             __threadfence_system();
         }
@@ -5217,20 +5223,33 @@ __global__ void gpu_expert_mailbox_ring_kernel(
             }
             __threadfence_system();
         }
+        const bool l2_full = (slot->l2_full != 0u);
         int32_t v_cnt = 0;
         if (evict_cap > 0 && d_miss_evicted != nullptr) {
             for (int32_t m = 0; m < n_m && v_cnt < evict_cap; ++m) {
                 const int32_t ev = slot->miss_evicted[m];
                 const int32_t sl = slot->miss_slot[m];
-                if (ev >= 0 && ev < n_expert && sl >= 0 && sl < n_slots) {
-                    slot->evict_expert[v_cnt++] = ev;
+                if (ev < 0 || ev >= n_expert || sl < 0 || sl >= n_slots) {
+                    continue;
                 }
+                // Drop cold 1-hit probation D2H once L2 is full of proven hot experts:
+                // CMS admission filter (admit_min=2) would reject these anyway, so skipping
+                // avoids wasted D2H PCIe bandwidth and evict_consumed_seq stalls!
+                if (l2_full && d_expert_freq != nullptr && d_expert_freq[ev] < 2u) {
+                    continue;
+                }
+                slot->evict_expert[v_cnt] = ev;
+                slot->evict_slot[v_cnt]   = sl;
+                v_cnt++;
             }
         }
-        slot->layer_entry = layer_entry;
-        slot->n_misses    = n_m;
-        slot->evict_count = v_cnt;
-        slot->done_flag   = 0u;
+        slot->layer_entry      = layer_entry;
+        slot->n_misses         = n_m;
+        slot->evict_count      = v_cnt;
+        slot->want_matrix_pipe = want_matrix_pipe;
+        slot->ug_ready_all     = 0u;
+        slot->ug_done_flag     = 0u;
+        slot->done_flag        = 0u;
         __threadfence_system();
         const uint32_t next_seq = (*d_req_seq) + 1u;
         *d_req_seq    = next_seq;
@@ -5242,11 +5261,23 @@ __global__ void gpu_expert_mailbox_ring_kernel(
 __global__ void gpu_expert_evict_done_kernel(
         bounce_mailbox_slot * __restrict__ slot) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
-        if (slot->n_misses > 0) {
+        if (slot->n_misses > 0 && slot->evict_count > 0) {
             __threadfence_system();
             slot->evict_done_seq = slot->req_seq;
             __threadfence_system();
         }
+    }
+}
+
+__global__ void gpu_expert_mailbox_await_ug_fallback_kernel(
+        bounce_mailbox_slot * __restrict__ slot) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        while (slot->ug_done_flag == 0u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+            __nanosleep(500);
+#endif
+        }
+        __threadfence_system();
     }
 }
 
@@ -5265,10 +5296,14 @@ __global__ void gpu_expert_mailbox_await_fallback_kernel(
 __global__ void gpu_expert_gather_mailbox_uva_kernel(
         bounce_mailbox_slot * __restrict__ slot,
         uint32_t            * __restrict__ d_gather_barrier,
-        mailbox_vram_args                  vargs) {
+        mailbox_vram_args                  vargs,
+        uint32_t                           comp_begin,
+        uint32_t                           comp_end,
+        uint32_t                           stage_idx) {
     __shared__ uint32_t s_gather_count;
     __shared__ uint32_t s_has_more;
     __shared__ uint32_t s_cur_chunk;
+    __shared__ uint32_t s_ug_ready_all;
     __shared__ int32_t  s_dst_slot;
     __shared__ uint64_t s_src_ptrs[GGML_GPU_EXPERT_MAX_COMPONENTS];
 
@@ -5280,14 +5315,20 @@ __global__ void gpu_expert_gather_mailbox_uva_kernel(
             s_gather_count = slot->gather_count;
             s_has_more     = slot->has_more;
             s_cur_chunk    = slot->chunk_seq;
+            s_ug_ready_all = slot->ug_ready_all;
         }
         __syncthreads();
         const uint32_t n_gather = s_gather_count;
+        if (stage_idx != 0u && (s_ug_ready_all != 0u || n_gather == 0u)) {
+            return;
+        }
+        const uint32_t c0 = (stage_idx == 0u && s_ug_ready_all != 0u) ? 0u : comp_begin;
+        const uint32_t c1 = (stage_idx == 0u && s_ug_ready_all != 0u) ? vargs.n_components : comp_end;
 
         for (uint32_t m = 0; m < n_gather; ++m) {
             if (threadIdx.x == 0) {
                 s_dst_slot = slot->gather_slot[m];
-                for (uint32_t c = 0; c < vargs.n_components; ++c) {
+                for (uint32_t c = c0; c < c1; ++c) {
                     s_src_ptrs[c] = slot->gather_src_devptr[m][c];
                 }
             }
@@ -5296,7 +5337,7 @@ __global__ void gpu_expert_gather_mailbox_uva_kernel(
             if (dst_s < 0) {
                 continue;
             }
-            for (uint32_t c = 0; c < vargs.n_components; ++c) {
+            for (uint32_t c = c0; c < c1; ++c) {
                 const uint8_t * src = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(s_src_ptrs[c]));
                 if (!src) continue;
                 const size_t sb = vargs.slice_bytes[c];
@@ -5306,8 +5347,8 @@ __global__ void gpu_expert_gather_mailbox_uva_kernel(
             __syncthreads();
         }
 
-        // Common path (99.99%): single chunk -> zero extra atomics, immediate return!
-        if (s_has_more == 0u) {
+        // Common path (99.99%): single chunk or Stage 1 down-only -> immediate return!
+        if (stage_idx != 0u || s_has_more == 0u) {
             return;
         }
 
@@ -5317,6 +5358,7 @@ __global__ void gpu_expert_gather_mailbox_uva_kernel(
             const uint32_t done = atomicAdd(d_gather_barrier, 1u) + 1u;
             if (done == gridDim.x) {
                 *d_gather_barrier = 0u;
+                slot->ug_done_flag = 0u;
                 slot->done_flag = 0u;
                 __threadfence_system();
                 slot->chunk_ack = s_cur_chunk;
@@ -5373,9 +5415,10 @@ struct bounce_mailbox_worker {
     struct dev_state {
         bool                  active            = false;
         int                   device            = -1;
-        bounce_mailbox_slot * h_slot            = nullptr;
-        uint64_t              dev_slot_ptr      = 0ULL;
-        uint64_t              dev_done_flag_ptr = 0ULL;
+        bounce_mailbox_slot * h_slot               = nullptr;
+        uint64_t              dev_slot_ptr         = 0ULL;
+        uint64_t              dev_done_flag_ptr    = 0ULL;
+        uint64_t              dev_ug_done_flag_ptr = 0ULL;
         uint32_t            * d_req_seq         = nullptr;
         uint32_t            * d_gather_barrier  = nullptr;
         uint8_t             * h_l3_staging      = nullptr;
@@ -5417,6 +5460,7 @@ struct bounce_mailbox_worker {
     std::unique_ptr<direct_io_uring_ctx>  dio_ring;
 #endif
     std::vector<direct_io_req>            dio_reqs;
+    std::vector<direct_io_req>            dio_reqs_down;
 
     bool init(
             const std::vector<int> & devices_used,
@@ -5480,14 +5524,16 @@ struct bounce_mailbox_worker {
             }
             std::memset(slot_raw, 0, sizeof(bounce_mailbox_slot));
             ds.h_slot = reinterpret_cast<bounce_mailbox_slot *>(slot_raw);
-            ds.h_slot->done_flag = 1u;
+            ds.h_slot->done_flag    = 1u;
+            ds.h_slot->ug_done_flag = 1u;
             void * d_slot = nullptr;
             if (cudaHostGetDevicePointer(&d_slot, slot_raw, 0) != cudaSuccess || !d_slot) {
                 (void) cudaGetLastError();
                 return false;
             }
-            ds.dev_slot_ptr      = (uint64_t) reinterpret_cast<uintptr_t>(d_slot);
-            ds.dev_done_flag_ptr = ds.dev_slot_ptr + (uint64_t) offsetof(bounce_mailbox_slot, done_flag);
+            ds.dev_slot_ptr         = (uint64_t) reinterpret_cast<uintptr_t>(d_slot);
+            ds.dev_done_flag_ptr    = ds.dev_slot_ptr + (uint64_t) offsetof(bounce_mailbox_slot, done_flag);
+            ds.dev_ug_done_flag_ptr = ds.dev_slot_ptr + (uint64_t) offsetof(bounce_mailbox_slot, ug_done_flag);
             pinned_bytes += sizeof(bounce_mailbox_slot);
 
             if (cudaMalloc(&ds.d_req_seq, sizeof(uint32_t)) != cudaSuccess) {
@@ -5625,8 +5671,10 @@ struct bounce_mailbox_worker {
         if (n_m <= 0 || entry < 0 || !layers_vec || (size_t) entry >= layers_vec->size()) {
             slot->gather_count = 0u;
             slot->has_more     = 0u;
+            slot->ug_ready_all = 1u;
             std::atomic_thread_fence(std::memory_order_release);
             ese_atomic_store_u32_release(&slot->evict_consumed_seq, ds.last_seq);
+            ese_atomic_store_u32_release(&slot->ug_done_flag, 1u);
             ese_atomic_store_u32_release(&slot->done_flag, 1u);
             return;
         }
@@ -5781,13 +5829,26 @@ struct bounce_mailbox_worker {
             ese_atomic_store_u32_release(&slot->evict_consumed_seq, cur_req_seq);
         };
 
+        const bool req_mp = (slot->want_matrix_pipe != 0u && st.desc.n_components >= 2u);
+        auto update_l2_full_hint = [&]() {
+            if (has_l2) {
+                std::lock_guard<std::mutex> lk(*st.l2.mu);
+                slot->l2_full = (st.l2.pool->used_slots >= st.l2.pool->n_slots && st.l2.pool->hot_count > 0u) ? 1u : 0u;
+            } else {
+                slot->l2_full = 0u;
+            }
+        };
+
         if (l3_cnt == 0) {
             // L2/P2P-hit fast path: release GPU gather immediately, then absorb victims into L2 in parallel!
             slot->gather_count = g_cnt;
             slot->has_more     = 0u;
+            slot->ug_ready_all = req_mp ? 0u : 1u;
             std::atomic_thread_fence(std::memory_order_release);
+            ese_atomic_store_u32_release(&slot->ug_done_flag, 1u);
             ese_atomic_store_u32_release(&slot->done_flag, 1u);
             absorb_victims();
+            update_l2_full_hint();
             if (miss_snap_cnt > 0) {
 #ifdef __linux__
                 cross_pf.maybe_launch(dio_ring.get(), entry, miss_snap, miss_snap_cnt, ds.device);
@@ -5808,6 +5869,7 @@ struct bounce_mailbox_worker {
                 g_cnt = 0u;
             }
             dio_reqs.clear();
+            dio_reqs_down.clear();
             size_t buf_off = 0;
             int32_t batch_end = m_idx;
             bool can_dio = direct_io_on;
@@ -5816,6 +5878,7 @@ struct bounce_mailbox_worker {
 #else
             can_dio = false;
 #endif
+            const bool split_dio_mp = req_mp && first_batch && can_dio && st.store_file_idx < 0 && st.desc.n_components >= 2u;
             struct staged_exp {
                 int32_t e;
                 int32_t sl;
@@ -5882,7 +5945,8 @@ struct bounce_mailbox_worker {
                         const uint64_t aoff = foff & ~(uint64_t) (k_dio_align - 1u);
                         const size_t   lead = (size_t) (foff - aoff);
                         const size_t   alen = (lead + sb + k_dio_align - 1u) & ~(k_dio_align - 1u);
-                        append_split_dio_reqs(dio_reqs, st.direct_file_idx[c], aoff, alen, lead + sb,
+                        auto & req_vec = (split_dio_mp && c + 1u == st.desc.n_components) ? dio_reqs_down : dio_reqs;
+                        append_split_dio_reqs(req_vec, st.direct_file_idx[c], aoff, alen, lead + sb,
                                               ds.h_l3_staging + buf_off, ds.l3_buf_index);
                         se.hptrs[c] = ds.h_l3_staging + buf_off + lead;
                         se.dptrs[c] = ds.dev_l3_staging + (uint64_t) (buf_off + lead);
@@ -5902,9 +5966,86 @@ struct bounce_mailbox_worker {
                 }
                 slot->gather_count = first_batch ? g_cnt : 0u;
                 slot->has_more     = 0u;
+                slot->ug_ready_all = 1u;
                 std::atomic_thread_fence(std::memory_order_release);
+                ese_atomic_store_u32_release(&slot->ug_done_flag, 1u);
                 ese_atomic_store_u32_release(&slot->done_flag, 1u);
                 break;
+            }
+
+            const bool has_more_batches = (batch_end < l3_cnt);
+            const bool do_two_stage_mp  = split_dio_mp && can_dio && !has_more_batches &&
+                                          !dio_reqs.empty() && !dio_reqs_down.empty();
+            if (do_two_stage_mp) {
+#ifdef __linux__
+                auto ov_fn = [&]() {
+                    if (!victims_absorbed) {
+                        absorb_victims();
+                        victims_absorbed = true;
+                    }
+                };
+                bool ug_ok = dio_ring->read_batch_with_overlap(dio_reqs.data(), dio_reqs.size(), ov_fn);
+                if (!ug_ok) {
+                    for (int32_t j = 0; j < s_cnt; ++j) {
+                        for (uint32_t c = 0; c + 1u < st.desc.n_components; ++c) {
+                            const size_t sb = st.desc.slice_bytes[c];
+                            const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[c]) + (size_t) staged[j].e * sb;
+                            std::memcpy(const_cast<uint8_t *>(staged[j].hptrs[c]), hsrc, sb);
+                        }
+                    }
+                }
+                if (!victims_absorbed) {
+                    absorb_victims();
+                    victims_absorbed = true;
+                }
+                for (int32_t j = 0; j < s_cnt; ++j) {
+                    slot->gather_slot[g_cnt] = staged[j].sl;
+                    for (uint32_t c = 0; c < st.desc.n_components; ++c) {
+                        slot->gather_src_devptr[g_cnt][c] = staged[j].dptrs[c];
+                    }
+                    g_cnt++;
+                }
+                const uint32_t this_chunk = ++ds.chunk_seq;
+                slot->gather_count = g_cnt;
+                slot->has_more     = 0u;
+                slot->ug_ready_all = 0u;
+                slot->chunk_seq    = this_chunk;
+                std::atomic_thread_fence(std::memory_order_release);
+                // Stage 0 ready: GPU gathers up+gate & immediately runs Pass-2 up+gate while down reads from NVMe!
+                ese_atomic_store_u32_release(&slot->ug_done_flag, 1u);
+
+                const bool down_ok = dio_ring->read_batch(dio_reqs_down.data(), dio_reqs_down.size());
+                if (!down_ok) {
+                    const uint32_t dc = st.desc.n_components - 1u;
+                    const size_t sb = st.desc.slice_bytes[dc];
+                    for (int32_t j = 0; j < s_cnt; ++j) {
+                        const uint8_t * hsrc = reinterpret_cast<const uint8_t *>(st.desc.host_data[dc]) + (size_t) staged[j].e * sb;
+                        std::memcpy(const_cast<uint8_t *>(staged[j].hptrs[dc]), hsrc, sb);
+                    }
+                }
+                if (ug_ok && down_ok) {
+                    uint64_t bsum = (uint64_t) s_cnt * st.expert_total_bytes;
+                    if (p_dio_reads) p_dio_reads->fetch_add((uint64_t) (dio_reqs.size() + dio_reqs_down.size()), std::memory_order_relaxed);
+                    if (p_dio_bytes) p_dio_bytes->fetch_add(bsum, std::memory_order_relaxed);
+                }
+                if (has_l2 && !excl_l2) {
+                    std::lock_guard<std::mutex> lk(*st.l2.mu);
+                    for (int32_t j = 0; j < s_cnt; ++j) {
+                        (void) st.l2.insert_locked(staged[j].e, staged[j].hptrs, st.desc.slice_bytes,
+                                                   st.desc.n_components, /*allow_sync=*/false, ds.device, protect_e, false);
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                ese_atomic_store_u32_release(&slot->done_flag, 1u);
+                m_idx = batch_end;
+                first_batch = false;
+                break;
+#endif
+            }
+
+            // Recombine any split dio_reqs_down if multi-chunk overflow occurred
+            if (!dio_reqs_down.empty()) {
+                dio_reqs.insert(dio_reqs.end(), dio_reqs_down.begin(), dio_reqs_down.end());
             }
 
             bool dio_ok = false;
@@ -5947,7 +6088,6 @@ struct bounce_mailbox_worker {
                 }
             }
 
-            const bool has_more_batches = (batch_end < l3_cnt);
             if (!victims_absorbed) {
                 absorb_victims();
                 victims_absorbed = true;
@@ -5962,8 +6102,10 @@ struct bounce_mailbox_worker {
             const uint32_t this_chunk = ++ds.chunk_seq;
             slot->gather_count = g_cnt;
             slot->has_more     = has_more_batches ? 1u : 0u;
+            slot->ug_ready_all = (has_more_batches || !req_mp) ? 1u : 0u;
             slot->chunk_seq    = this_chunk;
             std::atomic_thread_fence(std::memory_order_release);
+            ese_atomic_store_u32_release(&slot->ug_done_flag, 1u);
             ese_atomic_store_u32_release(&slot->done_flag, 1u);
 
             if (has_more_batches) {
@@ -5976,6 +6118,7 @@ struct bounce_mailbox_worker {
             m_idx = batch_end;
             first_batch = false;
         }
+        update_l2_full_hint();
         // Launch non-blocking L -> L+1 NVMe->L2 prefetch strictly AFTER releasing the GPU!
         if (miss_snap_cnt > 0) {
 #ifdef __linux__
@@ -6130,6 +6273,7 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
         const int32_t   * __restrict__ d_ids,
         const float     * __restrict__ d_x_in,
         int32_t         * __restrict__ d_remap_ids,
+        int32_t         * __restrict__ d_remap_misses,
         int32_t         * __restrict__ d_expert_to_slot,
         int32_t         * __restrict__ d_slot_to_expert,
         uint32_t        * __restrict__ d_slot_last_used,
@@ -6170,6 +6314,7 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
     __shared__ int32_t  s_dup_of[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int16_t  s_cpu_uid[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_gpu_miss_pos[GGML_GPU_EXPERT_MAX_TOPK];
+    __shared__ uint8_t  s_is_gpu_miss[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_n_gpu_misses;
     __shared__ int32_t  s_n_cpu_unique;
     __shared__ int32_t  s_n_cpu_routes;
@@ -6218,9 +6363,10 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
     for (int32_t j = lane; j < total_k; j += WARP_SIZE) {
         const int32_t t  = j / n_expert_used;
         const int32_t kp = j - t * n_expert_used;
-        s_ids[j]     = d_ids[t * ids_row_stride + kp];
-        s_dup_of[j]  = -1;
-        s_cpu_uid[j] = -1;
+        s_ids[j]         = d_ids[t * ids_row_stride + kp];
+        s_dup_of[j]      = -1;
+        s_cpu_uid[j]     = -1;
+        s_is_gpu_miss[j] = 0u;
     }
     __syncwarp();
 
@@ -6278,11 +6424,26 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
                 // Count total occurrences of expert `e` across the entire verify batch so all
                 // tokens routed to `e` execute together on CPU (1 weight read -> multi-token GEMM)
                 // or promote together to GPU L1 with zero partial assignment.
+                // Also detect draft-only misses (n_tokens > 1 and expert only routed by tokens t >= 1):
+                // route draft-only misses to CPU without inflating freq so rejected draft tokens
+                // never evict hot target L1 experts!
+                const int32_t t0_j = j / n_expert_used;
+                bool touched_tok0 = (t0_j == 0);
                 int32_t occ = 1;
                 for (int32_t q = j + 1; q < total_k; ++q) {
-                    if (s_ids[q] == e) occ++;
+                    if (s_ids[q] == e) {
+                        occ++;
+                        if ((q / n_expert_used) == 0) touched_tok0 = true;
+                    }
                 }
-                if (f < promote_freq_thresh && cpu_u < k_hybrid_max_routes && (cpu_r + occ) <= k_hybrid_max_routes) {
+                const bool draft_only_miss = (n_tokens > 1 && !touched_tok0);
+                if (draft_only_miss && f > 1u) {
+                    // Undo the speculative freq increment above so rejected drafts don't pollute LFU
+                    f -= 1u;
+                    d_expert_freq[e] = (uint8_t) f;
+                }
+                if ((draft_only_miss || f < promote_freq_thresh) &&
+                    cpu_u < k_hybrid_max_routes && (cpu_r + occ) <= k_hybrid_max_routes) {
                     const int32_t t  = j / n_expert_used;
                     const int32_t kp = j - t * n_expert_used;
                     s_slot[j]                      = -1;
@@ -6428,6 +6589,7 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
                 d_slot_hits[f_slot]       = 0u;
                 d_slot_prefetched[f_slot] = 0u;
                 s_slot[j]                 = f_slot;
+                s_is_gpu_miss[j]          = 1u;
                 d_miss_expert[m]          = e;
                 d_miss_slot[m]            = f_slot;
                 if (d_miss_evicted != nullptr) d_miss_evicted[m] = old_e;
@@ -6436,10 +6598,26 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
         }
     }
 
-    // Step 4: Write d_remap_ids (-1 for CPU-computed cold misses so GPU MMVQ/MMQ skips them!)
+    // Step 4: Write d_remap_ids (-1 for CPU-computed cold misses and Pass-2 hot misses!).
+    // When d_remap_misses != nullptr (3-Way Hybrid + 2-Pass Overlap):
+    //   - L1 hits:       d_remap_ids = slot, d_remap_misses = -2 (preserve Pass 1)
+    //   - Cold CPU miss: d_remap_ids = -1,   d_remap_misses = -2 (CPU scatter writes after Pass 2)
+    //   - Hot GPU miss:  d_remap_ids = -1,   d_remap_misses = slot (compute in Pass 2 after DMA!)
     for (int32_t j = lane; j < total_k; j += WARP_SIZE) {
-        const int32_t dup = s_dup_of[j];
-        d_remap_ids[j]    = (dup >= 0) ? s_slot[dup] : s_slot[j];
+        const int32_t dup  = s_dup_of[j];
+        const int32_t root = (dup >= 0) ? dup : j;
+        const int32_t sl   = s_slot[root];
+        if (d_remap_misses != nullptr) {
+            if (s_is_gpu_miss[root] != 0u) {
+                d_remap_ids[j]    = -1;
+                d_remap_misses[j] = sl;
+            } else {
+                d_remap_ids[j]    = sl;
+                d_remap_misses[j] = -2;
+            }
+        } else {
+            d_remap_ids[j] = sl;
+        }
     }
     if (lane == 0) {
         *d_n_misses = n_gm;
@@ -6817,6 +6995,7 @@ struct hybrid_cpu_worker {
     uint8_t                             * h_l3_buf      = nullptr;
     size_t                                l3_buf_bytes  = 0;
     std::vector<direct_io_req>            dio_reqs;
+    std::vector<direct_io_req>            dio_reqs_down;
 
     // Scratch buffers owned by master thread
     std::vector<uint8_t>                  q_x_up;
@@ -6888,18 +7067,30 @@ struct hybrid_cpu_worker {
         std::vector<int> cpus;
 #ifdef __linux__
         std::set<std::pair<int, int>> seen_cores;
+        std::map<std::pair<int, int>, std::vector<int>> l3_domains;
         const unsigned max_c = std::min<unsigned>(256u, std::max<unsigned>(1u, std::thread::hardware_concurrency() * 2u));
         for (unsigned c = 0; c < max_c; ++c) {
-            char p_pkg[128], p_core[128];
+            char p_pkg[128], p_core[128], p_l3[128];
             std::snprintf(p_pkg,  sizeof(p_pkg),  "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", c);
             std::snprintf(p_core, sizeof(p_core), "/sys/devices/system/cpu/cpu%u/topology/core_id", c);
+            std::snprintf(p_l3,   sizeof(p_l3),   "/sys/devices/system/cpu/cpu%u/cache/index3/id", c);
             FILE * f1 = std::fopen(p_pkg, "r");
             FILE * f2 = std::fopen(p_core, "r");
-            int pkg = 0, core = -1;
-            if (f1) { (void) std::fscanf(f1, "%d", &pkg);  std::fclose(f1); }
-            if (f2) { (void) std::fscanf(f2, "%d", &core); std::fclose(f2); }
+            FILE * f3 = std::fopen(p_l3, "r");
+            int pkg = 0, core = -1, l3_id = 0;
+            if (f1) { (void) std::fscanf(f1, "%d", &pkg);   std::fclose(f1); }
+            if (f2) { (void) std::fscanf(f2, "%d", &core);  std::fclose(f2); }
+            if (f3) { (void) std::fscanf(f3, "%d", &l3_id); std::fclose(f3); }
             if (core >= 0 && seen_cores.insert({pkg, core}).second) {
-                cpus.push_back((int) c);
+                l3_domains[{pkg, l3_id}].push_back((int) c);
+            }
+        }
+        // Keep contiguous CCD-local physical core order when using all/almost all physical cores
+        // (avoids cross-CCD Infinity Fabric ping-pong in hybrid GEMV), and only round-robin across
+        // L3/CCD domains when a caller explicitly uses a smaller subset of cores.
+        for (const auto & kv : l3_domains) {
+            for (int c : kv.second) {
+                cpus.push_back(c);
             }
         }
 #endif
@@ -7704,7 +7895,8 @@ static void dispatch_gather_misses(
         gpu_expert_layer_state & st,
         cudaStream_t stream,
         uint32_t gather_blocks,
-        const ese_cond_capture & cond_cap = {}) {
+        const ese_cond_capture & cond_cap = {},
+        cudaEvent_t ug_done_event = nullptr) {
     if (cache->uva_mode) {
         gather_component_args cargs[GGML_GPU_EXPERT_MAX_COMPONENTS] = {};
         const bool has_peer = (st.n_peers > 0u && st.d_peer_expert_to_slot != nullptr);
@@ -7721,11 +7913,41 @@ static void dispatch_gather_misses(
         const int32_t * p_peer_map = has_peer ? st.d_peer_expert_to_slot : nullptr;
         unsigned long long * p_stats = st.d_stats;
         uint64_t exp_bytes = st.expert_total_bytes;
+        if (ug_done_event != nullptr && st.desc.n_components >= 2u) {
+            const uint32_t ug_end = st.desc.n_components - 1u;
+            gpu_expert_gather_misses_uva_kernel<<<gather_blocks, k_gather_threads, 0, stream>>>(
+                    st.d_n_misses,
+                    st.d_miss_expert,
+                    st.d_miss_slot,
+                    p_peer_map,
+                    p_stats,
+                    exp_bytes,
+                    0u,
+                    ug_end,
+                    cargs[0],
+                    cargs[1],
+                    cargs[2]);
+            CUDA_CHECK(cudaEventRecord(ug_done_event, stream));
+            gpu_expert_gather_misses_uva_kernel<<<gather_blocks, k_gather_threads, 0, stream>>>(
+                    st.d_n_misses,
+                    st.d_miss_expert,
+                    st.d_miss_slot,
+                    p_peer_map,
+                    p_stats,
+                    exp_bytes,
+                    ug_end,
+                    st.desc.n_components,
+                    cargs[0],
+                    cargs[1],
+                    cargs[2]);
+            return;
+        }
         if (cond_cap.handle != 0ULL && cond_cap.graph != nullptr) {
             const int32_t * p_n_misses = st.d_n_misses;
             const int32_t * p_miss_e   = st.d_miss_expert;
             const int32_t * p_miss_s   = st.d_miss_slot;
-            uint32_t        n_comp     = st.desc.n_components;
+            uint32_t        comp_begin = 0u;
+            uint32_t        comp_end   = st.desc.n_components;
             void * kargs[] = {
                 (void *) &p_n_misses,
                 (void *) &p_miss_e,
@@ -7733,7 +7955,8 @@ static void dispatch_gather_misses(
                 (void *) &p_peer_map,
                 (void *) &p_stats,
                 (void *) &exp_bytes,
-                (void *) &n_comp,
+                (void *) &comp_begin,
+                (void *) &comp_end,
                 (void *) &cargs[0],
                 (void *) &cargs[1],
                 (void *) &cargs[2],
@@ -7753,6 +7976,7 @@ static void dispatch_gather_misses(
                 p_peer_map,
                 p_stats,
                 exp_bytes,
+                0u,
                 st.desc.n_components,
                 cargs[0],
                 cargs[1],
@@ -7780,32 +8004,32 @@ static void dispatch_gather_misses(
         const bool want_evict = st.l2.active() && cache->mailbox_worker->exclusive_l2 &&
                                 ds.dev_evict_staging != 0ULL && ds.evict_cap > 0;
         const int32_t ev_cap = want_evict ? ds.evict_cap : 0;
+        const bool want_mp   = (ug_done_event != nullptr && st.desc.n_components >= 2u);
 
         // 1) Ring lock-free UVA doorbell FIRST so host NVMe io_uring starts immediately!
-        //    (On all-hit layers, sets done_flag=1 with 0 host wakeup!)
+        //    (On all-hit layers, sets ug_done_flag=done_flag=1 with 0 host wakeup!)
         auto * dev_slot = reinterpret_cast<bounce_mailbox_slot *>(static_cast<uintptr_t>(ds.dev_slot_ptr));
         gpu_expert_mailbox_ring_kernel<<<1, k_resolve_threads, 0, stream>>>(
                 st.d_n_misses,
                 st.d_miss_expert,
                 st.d_miss_slot,
                 st.d_miss_evicted,
+                st.d_expert_freq,
                 ds.d_req_seq,
                 dev_slot,
                 layer_entry,
                 (int32_t) st.desc.n_expert,
                 (int32_t) st.desc.n_slots,
-                ev_cap);
+                ev_cap,
+                want_mp ? 1u : 0u);
 
-        // 2) Copy evicted L1 victims into mapped pinned staging OVERLAPPED with NVMe io_uring,
+        // 2) Copy non-cold evicted L1 victims into mapped pinned staging OVERLAPPED with NVMe io_uring,
         //    strictly BEFORE gather overwrites the VRAM slots!
         if (want_evict) {
             const uint32_t ev_blocks = std::min<uint32_t>(gather_blocks, 16u);
             gpu_expert_evict_to_staging_kernel<<<ev_blocks, k_gather_threads, 0, stream>>>(
-                    st.d_n_misses,
-                    st.d_miss_slot,
-                    st.d_miss_evicted,
+                    dev_slot,
                     reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(ds.dev_evict_staging)),
-                    (int32_t) st.desc.n_expert,
                     (int32_t) st.desc.n_slots,
                     ev_cap,
                     ds.evict_stride,
@@ -7813,19 +8037,45 @@ static void dispatch_gather_misses(
             gpu_expert_evict_done_kernel<<<1, 1, 0, stream>>>(dev_slot);
         }
 
-        // 3) Zero-SM-occupancy command-processor wait on done_flag == 1 (passes instantly on all-hit!).
+        // 3) SM-throttled non-temporal L1-bypassing UVA gather from P2P / L2 pinned RAM / fixed L3 staging!
+        const int32_t safe_blocks = std::max<int32_t>(1, std::min<int32_t>(
+                gather_blocks, ggml_cuda_info().devices[st.desc.device].nsm));
+        if (want_mp) {
+            const uint32_t ug_end = st.desc.n_components - 1u;
+            if (!ese_try_stream_wait_value32_eq(stream, ds.dev_ug_done_flag_ptr, 1u)) {
+                gpu_expert_mailbox_await_ug_fallback_kernel<<<1, 1, 0, stream>>>(dev_slot);
+            }
+            gpu_expert_gather_mailbox_uva_kernel<<<safe_blocks, k_gather_threads, 0, stream>>>(
+                    dev_slot,
+                    ds.d_gather_barrier,
+                    vargs,
+                    0u,
+                    ug_end,
+                    /*stage_idx=*/0u);
+            CUDA_CHECK(cudaEventRecord(ug_done_event, stream));
+            if (!ese_try_stream_wait_value32_eq(stream, ds.dev_done_flag_ptr, 1u)) {
+                gpu_expert_mailbox_await_fallback_kernel<<<1, 1, 0, stream>>>(dev_slot);
+            }
+            gpu_expert_gather_mailbox_uva_kernel<<<safe_blocks, k_gather_threads, 0, stream>>>(
+                    dev_slot,
+                    ds.d_gather_barrier,
+                    vargs,
+                    ug_end,
+                    st.desc.n_components,
+                    /*stage_idx=*/1u);
+            return;
+        }
+
         if (!ese_try_stream_wait_value32_eq(stream, ds.dev_done_flag_ptr, 1u)) {
             gpu_expert_mailbox_await_fallback_kernel<<<1, 1, 0, stream>>>(dev_slot);
         }
-
-        // 4) SM-throttled non-temporal L1-bypassing UVA gather from P2P / L2 pinned RAM / fixed L3 staging!
-        // Cap blocks <= nsm so every block is guaranteed co-resident if multi-chunk overflow triggers.
-        const int32_t safe_blocks = std::max<int32_t>(1, std::min<int32_t>(
-                gather_blocks, ggml_cuda_info().devices[st.desc.device].nsm));
         gpu_expert_gather_mailbox_uva_kernel<<<safe_blocks, k_gather_threads, 0, stream>>>(
                 dev_slot,
                 ds.d_gather_barrier,
-                vargs);
+                vargs,
+                0u,
+                st.desc.n_components,
+                /*stage_idx=*/0u);
         return;
     }
 
@@ -8345,27 +8595,45 @@ static int32_t get_policy_d_max_misses() {
     return val;
 }
 
-static bool is_matrix_pipeline_enabled() {
-    static const bool enabled = []() {
+static int get_matrix_pipeline_mode() {
+    static const int mode = []() {
         const char * e = std::getenv("ESE_EXPERT_MATRIX_PIPELINE");
-        if (e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0)) {
-            return false;
+        if (e != nullptr) {
+            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) {
+                return 0;
+            }
+            if (std::strcmp(e, "force") == 0 || std::strcmp(e, "2") == 0) {
+                return 2;
+            }
         }
-        return true;
+        return 1;
     }();
-    return enabled;
+    return mode;
 }
 
 bool ggml_cuda_gpu_expert_is_matrix_pipelined(const ggml_gpu_expert_step & step) {
-    if (!is_matrix_pipeline_enabled() || !step.cache ||
-        step.cache->uva_mode || step.cache->mailbox_worker != nullptr || step.cache->pf_worker == nullptr) {
+    const int mode = get_matrix_pipeline_mode();
+    if (mode == 0 || !step.cache) {
         return false;
     }
     if (step.layer_idx < 0 || (size_t) step.layer_idx >= step.cache->layer_to_entry.size()) return false;
     const int32_t entry = step.cache->layer_to_entry[(size_t) step.layer_idx];
     if (entry < 0 || (size_t) entry >= step.cache->layers.size()) return false;
     const gpu_expert_layer_state & st = step.cache->layers[(size_t) entry];
-    return st.desc.n_components >= 2u && step.cache->direct_io_enabled && st.store_file_idx < 0;
+    if (st.desc.n_components < 2u) return false;
+    // Graphed 3-tier mailbox & UVA paths: single fused Pass-2 gather+compute beats splitting
+    // NVMe io_uring & GPU gather into two barriers (+1.0 t/s on 3-GPU NemoChonk); keep 2-stage
+    // opt-in via ESE_EXPERT_MATRIX_PIPELINE=force for ultra-large (>16 MiB) experts on slow PCIe.
+    if (step.cache->mailbox_worker != nullptr &&
+        st.desc.device >= 0 && st.desc.device < GGML_CUDA_MAX_DEVICES &&
+        step.cache->mailbox_worker->devs[st.desc.device].active) {
+        return mode >= 2;
+    }
+    if (step.cache->uva_mode) {
+        return mode >= 2;
+    }
+    // Legacy non-graphed bounce pf_worker path:
+    return step.cache->pf_worker != nullptr && step.cache->direct_io_enabled && st.store_file_idx < 0;
 }
 
 void ggml_cuda_gpu_expert_wait_ug_host(struct ggml_cuda_gpu_expert_cache * cache) {
@@ -8487,8 +8755,23 @@ bool ggml_cuda_gpu_expert_can_two_pass(const ggml_gpu_expert_step & step) {
         !step.ids_tensor || !step.ids_tensor->data) {
         return false;
     }
-    if (ggml_cuda_gpu_expert_is_hybrid_step(step) || ggml_cuda_gpu_expert_micro_pass_count(step) > 1) {
+    if (ggml_cuda_gpu_expert_micro_pass_count(step) > 1) {
         return false;
+    }
+    if (ggml_cuda_gpu_expert_is_hybrid_step(step)) {
+        const int32_t dev = (step.layer_idx >= 0 && (size_t) step.layer_idx < step.cache->layer_to_entry.size() &&
+                             step.cache->layer_to_entry[(size_t) step.layer_idx] >= 0)
+            ? step.cache->layers[(size_t) step.cache->layer_to_entry[(size_t) step.layer_idx]].desc.device
+            : -1;
+        const double h2d = (step.cache->hybrid_worker != nullptr && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES)
+            ? step.cache->hybrid_worker->devs[dev].h2d_gbps
+            : 20.0;
+        // On fast PCIe 4.0 x16 (>= 12 GB/s, both UVA and L2-backed mailbox), 1-pass Hybrid avoids
+        // redundant Pass-2 launches & preserves fused up_gate+down on layers where cold misses go to CPU.
+        // Keep 3-Way Hybrid + 2-Pass active on slow-PCIe (< 12 GB/s) devices where hot-miss DMA dominates!
+        if (h2d >= 12.0) {
+            return false;
+        }
     }
     ggml_cuda_gpu_expert_cache * cache = step.cache;
     if (step.layer_idx < 0 || (size_t) step.layer_idx >= cache->layer_to_entry.size()) {
@@ -8672,6 +8955,7 @@ static bool dispatch_hybrid_resolve(
         const ggml_gpu_expert_step & step,
         const int32_t              * d_ids,
         int32_t                    * d_remap,
+        int32_t                    * d_remap_misses,
         int32_t                      k_used,
         cudaStream_t                 compute_stream) {
     if (!ggml_cuda_gpu_expert_is_hybrid_step(step)) {
@@ -8704,6 +8988,7 @@ static bool dispatch_hybrid_resolve(
             d_ids,
             reinterpret_cast<const float *>(x_in->data),
             d_remap,
+            d_remap_misses,
             st.d_expert_to_slot,
             st.d_slot_to_expert,
             st.d_slot_last_used,
@@ -8854,7 +9139,7 @@ void ggml_cuda_gpu_expert_prepare(
         ? ese_try_create_stream_cond_handle(compute_stream, st.desc.device)
         : ese_cond_capture{};
 
-    if (dispatch_hybrid_resolve(cache, st, entry, step, d_ids, d_remap, k_used, compute_stream)) {
+    if (dispatch_hybrid_resolve(cache, st, entry, step, d_ids, d_remap, /*d_remap_misses=*/nullptr, k_used, compute_stream)) {
         dispatch_gather_misses(cache, st, compute_stream, get_gather_blocks());
         return;
     }
@@ -8939,9 +9224,9 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
         : ese_cond_capture{};
 
     // 1) Resolve on compute_stream immediately while step.ids_tensor->data is live!
-    const bool hybrid_used = dispatch_hybrid_resolve(cache, st, entry, step, d_ids, d_remap, k_used, compute_stream);
+    int32_t * d_remap_misses_arg = (two_pass && st.d_remap_misses != nullptr) ? st.d_remap_misses : nullptr;
+    const bool hybrid_used = dispatch_hybrid_resolve(cache, st, entry, step, d_ids, d_remap, d_remap_misses_arg, k_used, compute_stream);
     if (!hybrid_used) {
-        int32_t * d_remap_misses_arg = (two_pass && st.d_remap_misses != nullptr) ? st.d_remap_misses : nullptr;
         gpu_expert_resolve_kernel<<<1, k_resolve_threads, 0, compute_stream>>>(
                 d_ids,
                 d_remap,
@@ -8999,7 +9284,8 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
         cache->pf_worker->submit({ &st, aux_stream, done_event, ug_done_event, max_demand, /*is_demand=*/true });
         return;
     }
-    dispatch_gather_misses(cache, st, aux_stream, get_overlap_gather_blocks(), hybrid_used ? ese_cond_capture{} : cond_cap);
+    dispatch_gather_misses(cache, st, aux_stream, get_overlap_gather_blocks(),
+                           hybrid_used ? ese_cond_capture{} : cond_cap, ug_done_event);
     CUDA_CHECK(cudaEventRecord(done_event, aux_stream));
 }
 

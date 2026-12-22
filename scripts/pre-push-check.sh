@@ -35,7 +35,7 @@ fi
 
 if [ "$RUN_FRONTEND" = "1" ]; then
     echo "[pre-push] Running Studio frontend build & tests..."
-    (cd studio && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 npm run build && npm test)
+    (cd studio && CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm exec tsc --noEmit && pnpm exec vite build && npm test)
 fi
 
 if [ "$RUN_DOCS" = "1" ]; then

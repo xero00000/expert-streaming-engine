@@ -636,6 +636,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                             if (block_mask->type != GGML_TYPE_F32) {
                                 block_mask = ggml_cast(ctx0, block_mask, GGML_TYPE_F32);
                             }
+                            input.block_mask = block_mask;
                         }
                         if (block_keys->type != GGML_TYPE_F32) {
                             block_keys = ggml_cast(ctx0, block_keys, GGML_TYPE_F32);
@@ -720,12 +721,26 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 layer.qwen4exp_hc_ffn_up, layer.qwen4exp_hc_ffn_inject,
                 hidden_size, stream_count, hparams.f_norm_rms_eps);
         cb(ffn_gr.mixed_input, "qwen4exp_ffn_input", il);
+        int64_t layer_n_expert_used = n_expert_used;
+        if (is_mtp && n_expert_used >= 6) {
+            static const int64_t mtp_k = []() -> int64_t {
+                const char * e = std::getenv("ESE_MTP_EXPERTS");
+                if (e && e[0]) {
+                    const int v = std::atoi(e);
+                    return v > 0 ? (int64_t) v : 0;
+                }
+                return 0; // Full experts by default on fine-grained 256-expert models; opt-in ESE_MTP_EXPERTS=4 for CPU-only
+            }();
+            if (mtp_k > 0 && mtp_k < n_expert_used) {
+                layer_n_expert_used = mtp_k;
+            }
+        }
         block_output = llm_build_std_moe_ffn(ctx0, lctx, nullptr, ffn_gr.mixed_input,
                 layer.ffn_gate_inp, nullptr,
                 layer.ffn_up_exps, nullptr, layer.ffn_gate_exps, nullptr,
                 layer.ffn_down_exps, nullptr, nullptr,
                 layer.ffn_up_shexp, nullptr, layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr, n_expert, n_expert_used,
+                layer.ffn_down_shexp, nullptr, n_expert, layer_n_expert_used,
                 LLM_FFN_SILU, true, false, 0.0f,
                 LLM_EXPERT_GATING_FUNC_SOFTMAX, LLM_FFN_SILU,
                 cb, il, gf, false, nullptr, nullptr, layer.ffn_gate_inp_shexp);
@@ -821,9 +836,24 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         ggml_build_forward_expand(gf, output);
         return gf;
     }
-    output = build_output(lctx, ctx0, output, model.output, nullptr, cb);
+    ggml_tensor * out_w = model.output;
+    const bool use_mtp_argmax = is_mtp && lctx.mtp_argmax_only && n_outputs == 1;
+    if (use_mtp_argmax && out_w != nullptr && lctx.lora_adapters.empty() && out_w->ne[1] > 65536) {
+        static const int64_t draft_vocab = []() -> int64_t {
+            const char * e = std::getenv("ESE_MTP_DRAFT_VOCAB");
+            if (e && e[0]) {
+                const int v = std::atoi(e);
+                return v > 0 ? (int64_t) v : 0;
+            }
+            return 65536; // Lossless top-64K BPE prefix shortlist for MTP argmax (~3.8x faster lm_head!)
+        }();
+        if (draft_vocab > 0 && draft_vocab < out_w->ne[1]) {
+            out_w = ggml_view_2d(ctx0, out_w, out_w->ne[0], draft_vocab, out_w->nb[1], 0);
+        }
+    }
+    output = build_output(lctx, ctx0, output, out_w, nullptr, cb);
     cb(output, "result_output", -1);
-    if (is_mtp && lctx.mtp_argmax_only && n_outputs == 1 && output->type == GGML_TYPE_F32) {
+    if (use_mtp_argmax && output->type == GGML_TYPE_F32) {
         ggml_tensor * argmax = ggml_argmax(ctx0, output);
         cb(argmax, "result_mtp_argmax", -1);
         ggml_set_output(argmax);

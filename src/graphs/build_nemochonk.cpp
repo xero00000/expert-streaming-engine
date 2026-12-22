@@ -55,7 +55,21 @@ ggml_cgraph * llm_build_context::build_nemochonk_mtp() {
     ggml_tensor * moe_sel    = l.ffn_exp_probs_b
         ? ggml_add(ctx0, hparams.router_bias_on_logits ? moe_logits : moe_probs, l.ffn_exp_probs_b)
         : moe_probs;
-    ggml_tensor * moe_topk   = ggml_top_k(ctx0, moe_sel, hparams.n_expert_used_layer(il));
+    int64_t mtp_n_expert_used = hparams.n_expert_used_layer(il);
+    if (mtp_n_expert_used >= 6) {
+        static const int64_t mtp_k = []() -> int64_t {
+            const char * e = std::getenv("ESE_MTP_EXPERTS");
+            if (e && e[0]) {
+                const int v = std::atoi(e);
+                return v > 0 ? (int64_t) v : 0;
+            }
+            return 4; // Lossless: MTP is purely a drafter verified by exact trunk
+        }();
+        if (mtp_k > 0 && mtp_k < mtp_n_expert_used) {
+            mtp_n_expert_used = mtp_k;
+        }
+    }
+    ggml_tensor * moe_topk   = ggml_top_k(ctx0, moe_sel, mtp_n_expert_used);
 
     ggml_tensor * moe_latent = llm_build_lora_mm(lctx, ctx0, l.ffn_latent_down, shortcut);
     cb(moe_latent, "ffn_latent_down", il);
@@ -138,7 +152,7 @@ ggml_cgraph * llm_build_context::build_nemochonk_mtp() {
             nullptr,
             l.ffn_down_exps,
             l.ffn_exp_probs_b,
-            hparams.n_expert, hparams.n_expert_used_layer(il),
+            hparams.n_expert, mtp_n_expert_used,
             LLM_FFN_RELU_SQR,
             hparams.expert_weights_norm,
             hparams.expert_weights_scale > 0.0f,
@@ -176,8 +190,31 @@ ggml_cgraph * llm_build_context::build_nemochonk_mtp() {
     ggml_set_output(cur);
     ggml_build_forward_expand(gf, cur);
 
-    cur = build_output(lctx, ctx0, cur, model.output, nullptr, cb);
+    ggml_tensor * out_w = model.output;
+    const bool use_mtp_argmax = lctx.mtp_argmax_only && n_outputs == 1;
+    if (use_mtp_argmax && out_w != nullptr && lctx.lora_adapters.empty() && out_w->ne[1] > 65536) {
+        static const int64_t draft_vocab = []() -> int64_t {
+            const char * e = std::getenv("ESE_MTP_DRAFT_VOCAB");
+            if (e && e[0]) {
+                const int v = std::atoi(e);
+                return v > 0 ? (int64_t) v : 0;
+            }
+            return 65536;
+        }();
+        if (draft_vocab > 0 && draft_vocab < out_w->ne[1]) {
+            out_w = ggml_view_2d(ctx0, out_w, out_w->ne[0], draft_vocab, out_w->nb[1], 0);
+        }
+    }
+    cur = build_output(lctx, ctx0, cur, out_w, nullptr, cb);
     cb(cur, "result_output", -1);
+    if (use_mtp_argmax && cur->type == GGML_TYPE_F32) {
+        ggml_tensor * argmax = ggml_argmax(ctx0, cur);
+        cb(argmax, "result_mtp_argmax", -1);
+        ggml_set_output(argmax);
+        ggml_build_forward_expand(gf, argmax);
+        lctx.mtp_argmax_tensor = argmax;
+        return gf;
+    }
     ggml_build_forward_expand(gf, cur);
     return gf;
 }

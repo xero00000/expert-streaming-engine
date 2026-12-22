@@ -16617,7 +16617,13 @@ static struct llama_context * llama_init_from_model(
                                     });
                                     for (int donor : donor_order) {
                                         if (constrained_by_dev.empty()) break;
-                                        if (!dev_fully_resident[(size_t) donor] || dev_backends[(size_t) donor] == nullptr) {
+                                        if (dev_backends[(size_t) donor] == nullptr) {
+                                            continue;
+                                        }
+                                        const float donor_bw = p2p_dev_bw[(size_t) donor];
+                                        // Allow both fully-resident GPUs AND fast-PCIe partial-cache GPUs with spare slack VRAM
+                                        // to donate overflow slots to slower-PCIe constrained peers.
+                                        if (!dev_fully_resident[(size_t) donor] && donor_bw < 12.0f) {
                                             continue;
                                         }
                                         size_t d_free = 0, d_total = 0;
@@ -16626,7 +16632,6 @@ static struct llama_context * llama_init_from_model(
                                             continue;
                                         }
                                         size_t donor_budget = d_free - peer_reserve;
-                                        const float donor_bw = p2p_dev_bw[(size_t) donor];
                                         for (int32_t dst_dev : dst_order) {
                                             if (dst_dev == donor || !ggml_backend_cuda_gpu_expert_can_peer(dst_dev, donor)) {
                                                 continue;

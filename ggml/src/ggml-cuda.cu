@@ -757,6 +757,57 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device, const void * mo
     }
 }
 
+struct ese_cuda_xfer_state {
+    static constexpr int    k_h2d_stage_slots = 4;
+    static constexpr size_t k_h2d_stage_bytes = 256u * 1024u;
+    uint8_t *   h2d_stage_buf[k_h2d_stage_slots]  = { nullptr };
+    cudaEvent_t h2d_stage_ev[k_h2d_stage_slots]   = { nullptr };
+    bool        h2d_stage_busy[k_h2d_stage_slots] = { false };
+    int         h2d_stage_cursor = 0;
+    void *      wire_bf16_buf    = nullptr;
+    size_t      wire_bf16_bytes  = 0;
+};
+
+static std::mutex g_ese_xfer_mu;
+static std::unordered_map<const ggml_backend_cuda_context *, std::unique_ptr<ese_cuda_xfer_state>> g_ese_xfer_map;
+
+static ese_cuda_xfer_state & ese_get_xfer_state(const ggml_backend_cuda_context & ctx) {
+    std::lock_guard<std::mutex> lk(g_ese_xfer_mu);
+    auto & ptr = g_ese_xfer_map[&ctx];
+    if (!ptr) {
+        ptr = std::make_unique<ese_cuda_xfer_state>();
+    }
+    return *ptr;
+}
+
+static void ese_destroy_xfer_state(const ggml_backend_cuda_context * ctx) {
+    std::unique_ptr<ese_cuda_xfer_state> st;
+    {
+        std::lock_guard<std::mutex> lk(g_ese_xfer_mu);
+        auto it = g_ese_xfer_map.find(ctx);
+        if (it == g_ese_xfer_map.end()) return;
+        st = std::move(it->second);
+        g_ese_xfer_map.erase(it);
+    }
+    if (!st) return;
+    if (st->wire_bf16_buf != nullptr) {
+        CUDA_CHECK(cudaFree(st->wire_bf16_buf));
+        st->wire_bf16_buf   = nullptr;
+        st->wire_bf16_bytes = 0;
+    }
+    for (int s = 0; s < ese_cuda_xfer_state::k_h2d_stage_slots; ++s) {
+        if (st->h2d_stage_ev[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(st->h2d_stage_ev[s]));
+            st->h2d_stage_ev[s] = nullptr;
+        }
+        if (st->h2d_stage_buf[s] != nullptr) {
+            CUDA_CHECK(cudaFreeHost(st->h2d_stage_buf[s]));
+            st->h2d_stage_buf[s] = nullptr;
+        }
+        st->h2d_stage_busy[s] = false;
+    }
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     ggml_cuda_set_device(device);
@@ -805,6 +856,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         copy_buffer = nullptr;
         copy_size = 0;
     }
+    ese_destroy_xfer_state(this);
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
     ese_bf16_batch_cleanup(this);
 #endif
@@ -1131,6 +1183,70 @@ static bool is_cuda_registered_host_ptr(const void * ptr) {
     return false;
 }
 
+static __global__ void k_wire_f32_to_bf16(const float * __restrict__ src, uint16_t * __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const uint32_t u = __float_as_uint(src[i]);
+        const uint32_t exp_bits = u & 0x7f800000u;
+        if (exp_bits == 0x7f800000u) {
+            dst[i] = (uint16_t) ((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
+        } else {
+            const uint32_t lsb = (u >> 16) & 1u;
+            dst[i] = (uint16_t) ((u + 0x7fffu + lsb) >> 16);
+        }
+    }
+}
+
+static __global__ void k_wire_bf16_to_f32(const uint16_t * __restrict__ src, float * __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __uint_as_float(((uint32_t) src[i]) << 16);
+    }
+}
+
+static bool ese_cuda_devices_can_peer_cached(int dst_dev, int src_dev) {
+    static int cache[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES];
+    static bool initialized = false;
+    if (!initialized) {
+        std::memset(cache, -1, sizeof(cache));
+        initialized = true;
+    }
+    if (dst_dev < 0 || dst_dev >= GGML_CUDA_MAX_DEVICES || src_dev < 0 || src_dev >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    if (dst_dev == src_dev) return true;
+    int & v = cache[dst_dev][src_dev];
+    if (v < 0) {
+        int can_p = 0;
+        if (cudaDeviceCanAccessPeer(&can_p, dst_dev, src_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            can_p = 0;
+        }
+        v = can_p ? 1 : 0;
+    }
+    return v == 1;
+}
+
+static bool ese_cuda_ensure_wire_bf16_buf(ggml_backend_cuda_context & c, size_t need_bytes) {
+    auto & xs = ese_get_xfer_state(c);
+    if (need_bytes <= xs.wire_bf16_bytes && xs.wire_bf16_buf != nullptr) {
+        return true;
+    }
+    ggml_cuda_set_device(c.device);
+    if (xs.wire_bf16_buf != nullptr) {
+        CUDA_CHECK(cudaFree(xs.wire_bf16_buf));
+        xs.wire_bf16_buf   = nullptr;
+        xs.wire_bf16_bytes = 0;
+    }
+    const size_t alloc_sz = (need_bytes + 65535u) & ~(size_t) 65535u;
+    if (cudaMalloc(&xs.wire_bf16_buf, alloc_sz) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    xs.wire_bf16_bytes = alloc_sz;
+    return true;
+}
+
 GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,
         ggml_tensor ** inputs, ggml_tensor ** input_copies, const ggml_tensor * node0, bool has_lru_cache) {
     if (n_inputs < 1) return true;
@@ -1193,17 +1309,76 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         const char * e = std::getenv("ESE_CUDA_DISABLE_ASYNC_P2P_HANDOFF");
         return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
     }();
-    // First copy all host inputs that are not experts
+    // First copy all host inputs that are not experts.
+    // Use a 4-slot pinned host staging ring for small non-weight host inputs (<= 256 KiB total)
+    // so downstream GPUs never stall the CPU on cudaStreamSynchronize(ctx.stream())!
+    size_t stage_need_bytes = 0;
     for (int j = 0; j < n_inputs; ++j) {
         if (!ggml_backend_buffer_is_host(inputs[j]->buffer)) continue;
         if (input_copies[j] == experts[0] || input_copies[j] == experts[1]) continue;
-        CUDA_CHECK(cudaMemcpyAsync(input_copies[j]->data, inputs[j]->data, ggml_nbytes(inputs[j]), cudaMemcpyHostToDevice, ctx.stream()));
-        // The scheduler can reuse host intermediates as soon as this split is submitted.
-        if (ggml_backend_buffer_get_usage(inputs[j]->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-            sync_after_copy = true;
+        const bool needs_sync_copy =
+            (inputs[j]->flags & GGML_TENSOR_FLAG_INPUT) ||
+            (ggml_backend_buffer_get_usage(inputs[j]->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (needs_sync_copy) {
+            stage_need_bytes = (stage_need_bytes + 63u) & ~(size_t) 63u;
+            stage_need_bytes += ggml_nbytes(inputs[j]);
+        }
+    }
+    auto & ctx_xs = ese_get_xfer_state(ctx);
+    bool use_pinned_ring = (!disable_async_p2p_handoff &&
+                            stage_need_bytes > 0 &&
+                            stage_need_bytes <= ese_cuda_xfer_state::k_h2d_stage_bytes);
+    int stage_slot = -1;
+    size_t stage_off = 0;
+    if (use_pinned_ring) {
+        stage_slot = ctx_xs.h2d_stage_cursor & (ese_cuda_xfer_state::k_h2d_stage_slots - 1);
+        if (ctx_xs.h2d_stage_buf[stage_slot] == nullptr) {
+            void * raw = nullptr;
+            if (cudaHostAlloc(&raw, ese_cuda_xfer_state::k_h2d_stage_bytes, cudaHostAllocPortable) == cudaSuccess && raw != nullptr) {
+                ctx_xs.h2d_stage_buf[stage_slot] = reinterpret_cast<uint8_t *>(raw);
+                CUDA_CHECK(cudaEventCreateWithFlags(&ctx_xs.h2d_stage_ev[stage_slot], cudaEventDisableTiming));
+                ctx_xs.h2d_stage_busy[stage_slot] = false;
+            } else {
+                (void) cudaGetLastError();
+                use_pinned_ring = false;
+            }
+        }
+        if (use_pinned_ring) {
+            if (ctx_xs.h2d_stage_busy[stage_slot]) {
+                CUDA_CHECK(cudaEventSynchronize(ctx_xs.h2d_stage_ev[stage_slot]));
+                ctx_xs.h2d_stage_busy[stage_slot] = false;
+            }
+            ctx_xs.h2d_stage_cursor++;
+        }
+    }
+    if (use_pinned_ring) {
+        sync_after_copy = false;
+    }
+    for (int j = 0; j < n_inputs; ++j) {
+        if (!ggml_backend_buffer_is_host(inputs[j]->buffer)) continue;
+        if (input_copies[j] == experts[0] || input_copies[j] == experts[1]) continue;
+        const size_t nb = ggml_nbytes(inputs[j]);
+        const bool needs_sync_copy =
+            (inputs[j]->flags & GGML_TENSOR_FLAG_INPUT) ||
+            (ggml_backend_buffer_get_usage(inputs[j]->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (use_pinned_ring && needs_sync_copy && nb > 0) {
+            stage_off = (stage_off + 63u) & ~(size_t) 63u;
+            uint8_t * dst_p = ctx_xs.h2d_stage_buf[stage_slot] + stage_off;
+            std::memcpy(dst_p, inputs[j]->data, nb);
+            CUDA_CHECK(cudaMemcpyAsync(input_copies[j]->data, dst_p, nb, cudaMemcpyHostToDevice, ctx.stream()));
+            stage_off += nb;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(input_copies[j]->data, inputs[j]->data, nb, cudaMemcpyHostToDevice, ctx.stream()));
+            if (needs_sync_copy) {
+                sync_after_copy = true;
+            }
         }
         copied[j] = 1u;
         ++n_copied;
+    }
+    if (use_pinned_ring && stage_off > 0) {
+        CUDA_CHECK(cudaEventRecord(ctx_xs.h2d_stage_ev[stage_slot], ctx.stream()));
+        ctx_xs.h2d_stage_busy[stage_slot] = true;
     }
     // Synchronize host-to-device input copies BEFORE queuing cross-GPU
     // cudaStreamWaitEvent dependencies so synchronizing this device's H2D
@@ -1225,8 +1400,70 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         copied[j] = 1u;
         ++n_copied;
     }
+    static const bool enable_bf16_wire = []() {
+        const char * e = std::getenv("ESE_CUDA_BF16_WIRE");
+        return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0);
+    }();
     uint64_t event_recorded_mask = 0u;
     auto & info = ggml_cuda_info();
+    // Pre-pass: compress large (>= 256 KiB) non-P2P cross-GPU F32 tensors to BF16 on src_device
+    // BEFORE recording src_ctx->copy_event, halving PCIe x1/x4 handoff latency with full FP32 range!
+    struct wire_job {
+        int    j;
+        int    src_dev;
+        size_t src_off;
+        size_t dst_off;
+        int64_t ne;
+    };
+    wire_job wire_jobs[16];
+    int n_wire_jobs = 0;
+    if (enable_bf16_wire) {
+        auto it_m = info.all_ctx.find(ctx.model);
+        if (it_m != info.all_ctx.end()) {
+            size_t total_src_wire[GGML_CUDA_MAX_DEVICES] = {};
+            size_t total_dst_wire = 0;
+            for (int j = 0; j < n_inputs && n_wire_jobs < 16; ++j) {
+                if (copied[j] || ggml_backend_buffer_is_host(inputs[j]->buffer)) continue;
+                if (inputs[j]->type != GGML_TYPE_F32 || input_copies[j]->type != GGML_TYPE_F32) continue;
+                if (!ggml_is_contiguous(inputs[j]) || !ggml_is_contiguous(input_copies[j])) continue;
+                const size_t nb = ggml_nbytes(inputs[j]);
+                if (nb < 262144u) continue;
+                const int src_device = ((ggml_backend_cuda_buffer_context *)inputs[j]->buffer->context)->device;
+                if (src_device == ctx.device || ese_cuda_devices_can_peer_cached(ctx.device, src_device)) continue;
+                const int64_t ne = ggml_nelements(inputs[j]);
+                const size_t bf16_nb = (size_t) ne * sizeof(uint16_t);
+                const size_t s_off = (total_src_wire[src_device] + 255u) & ~(size_t) 255u;
+                const size_t d_off = (total_dst_wire + 255u) & ~(size_t) 255u;
+                wire_jobs[n_wire_jobs++] = { j, src_device, s_off, d_off, ne };
+                total_src_wire[src_device] = s_off + bf16_nb;
+                total_dst_wire             = d_off + bf16_nb;
+            }
+            if (n_wire_jobs > 0) {
+                bool alloc_ok = ese_cuda_ensure_wire_bf16_buf(ctx, total_dst_wire);
+                for (int d = 0; d < GGML_CUDA_MAX_DEVICES && alloc_ok; ++d) {
+                    if (total_src_wire[d] > 0) {
+                        alloc_ok = ese_cuda_ensure_wire_bf16_buf(*it_m->second[d], total_src_wire[d]);
+                    }
+                }
+                if (alloc_ok) {
+                    for (int w = 0; w < n_wire_jobs; ++w) {
+                        const auto & wj = wire_jobs[w];
+                        auto * src_ctx = it_m->second[wj.src_dev];
+                        auto & src_xs  = ese_get_xfer_state(*src_ctx);
+                        ggml_cuda_set_device(src_ctx->device);
+                        const int blocks = (int) ((wj.ne + 255) / 256);
+                        k_wire_f32_to_bf16<<<blocks, 256, 0, src_ctx->stream()>>>(
+                                reinterpret_cast<const float *>(inputs[wj.j]->data),
+                                reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(src_xs.wire_bf16_buf) + wj.src_off),
+                                wj.ne);
+                    }
+                    ggml_cuda_set_device(ctx.device);
+                } else {
+                    n_wire_jobs = 0;
+                }
+            }
+        }
+    }
     for (int j = 0; j < n_inputs; ++j) {
         if (copied[j]) continue;
         if (ggml_backend_buffer_is_host(inputs[j]->buffer)) continue; // experts have not been copied yet
@@ -1244,8 +1481,26 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
                 CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), src_ctx->copy_event));
                 event_recorded_mask |= dev_bit;
             }
-            CUDA_CHECK(cudaMemcpyAsync(input_copies[j]->data, inputs[j]->data, ggml_nbytes(inputs[j]),
-                        cudaMemcpyDeviceToDevice, ctx.stream()));
+            int wire_idx = -1;
+            for (int w = 0; w < n_wire_jobs; ++w) {
+                if (wire_jobs[w].j == j) { wire_idx = w; break; }
+            }
+            if (wire_idx >= 0) {
+                const auto & wj = wire_jobs[wire_idx];
+                auto & src_xs = ese_get_xfer_state(*src_ctx);
+                uint8_t * dst_bf16 = reinterpret_cast<uint8_t *>(ctx_xs.wire_bf16_buf) + wj.dst_off;
+                const uint8_t * src_bf16 = reinterpret_cast<const uint8_t *>(src_xs.wire_bf16_buf) + wj.src_off;
+                CUDA_CHECK(cudaMemcpyPeerAsync(dst_bf16, ctx.device, src_bf16, src_device,
+                            (size_t) wj.ne * sizeof(uint16_t), ctx.stream()));
+                const int blocks = (int) ((wj.ne + 255) / 256);
+                k_wire_bf16_to_f32<<<blocks, 256, 0, ctx.stream()>>>(
+                        reinterpret_cast<const uint16_t *>(dst_bf16),
+                        reinterpret_cast<float *>(input_copies[j]->data),
+                        wj.ne);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(input_copies[j]->data, inputs[j]->data, ggml_nbytes(inputs[j]),
+                            cudaMemcpyDeviceToDevice, ctx.stream()));
+            }
             copied[j] = 1u;
             ++n_copied;
         } else {

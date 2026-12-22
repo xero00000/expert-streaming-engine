@@ -61,6 +61,7 @@ struct dspark::impl {
         ggml_tensor * mask_input = nullptr;
         std::array<ggml_tensor *, 3> cache_inputs{};
         ggml_tensor * logits = nullptr;
+        ggml_tensor * draft_ids = nullptr;
     } propose_cache;
 
     struct cached_markov_graph {
@@ -270,7 +271,21 @@ struct dspark::impl {
             // Draft-only approximation: BF16 weights with F32 accumulation avoid
             // a second 2.5 GiB F32 target-head copy. Verification is unchanged.
             propose_cache.logits = g.linear(hidden, target.dsv41_tensors.at("output"), false, false);
-            g.output(propose_cache.logits);
+            // Fuse all 5 Markov steps + argmax directly on GPU: replaces ~8 MiB D2H logits/bias
+            // transfers + 5 host syncs per draft round with ONE 20-byte int32 readback!
+            ggml_tensor * prev_tok = ggml_view_2d(ctx, propose_cache.tokens, 1, 1, propose_cache.tokens->nb[1], 0);
+            ggml_tensor * draft_chain = nullptr;
+            for (int i = 0; i < n; ++i) {
+                auto * embed  = ggml_get_rows(ctx, w(2, "markov_embd"), prev_tok);
+                auto * bias   = g.linear(ggml_cast(ctx, embed, GGML_TYPE_F32), w(2, "markov_head"), false, false);
+                auto * base_i = ggml_view_1d(ctx, propose_cache.logits, c.vocabulary, (size_t) i * propose_cache.logits->nb[1]);
+                auto * total  = ggml_add(ctx, base_i, ggml_reshape_1d(ctx, bias, c.vocabulary));
+                ggml_tensor * next_tok = ggml_argmax(ctx, total);
+                draft_chain = (i == 0) ? next_tok : ggml_concat(ctx, draft_chain, next_tok, 0);
+                prev_tok = ggml_reshape_2d(ctx, next_tok, 1, 1);
+            }
+            propose_cache.draft_ids = draft_chain;
+            g.output(propose_cache.draft_ids);
             check(ggml_backend_sched_alloc_graph(sched.get(), propose_cache.gf), "DSpark propose graph allocation failed");
             propose_cache.cached_len = win_cap;
         }
@@ -299,30 +314,12 @@ struct dspark::impl {
             ggml_backend_tensor_set(propose_cache.cache_inputs[s], pad_win.data(), 0, pad_win.size() * sizeof(float));
         }
         check(ggml_backend_sched_graph_compute(sched.get(), propose_cache.gf) == GGML_STATUS_SUCCESS, "DSpark propose execution failed");
-        std::vector<float> base_logits = read_f32(propose_cache.logits);
-
-        // Persistent Markov head graph (built & allocated once across the entire session).
-        if (!markov_cache.ready) {
-            ggml_backend_sched_reset(sched_markov.get());
-            markov_cache.ctx.reset(ggml_init({ggml_tensor_overhead() * 1024 + ggml_graph_overhead_custom(1024, false), nullptr, true}));
-            check(bool(markov_cache.ctx), "DSpark markov graph metadata allocation failed");
-            markov_cache.gf = ggml_new_graph_custom(markov_cache.ctx.get(), 1024, false);
-            graph_builder g(*this, markov_cache.ctx.get(), markov_cache.gf);
-            markov_cache.tid = g.input(GGML_TYPE_I32, 1, 1, "dspark_markov_token");
-            auto embed = ggml_get_rows(markov_cache.ctx.get(), w(2,"markov_embd"), markov_cache.tid);
-            markov_cache.bias = g.linear(ggml_cast(markov_cache.ctx.get(), embed, GGML_TYPE_F32), w(2,"markov_head"), false, false);
-            g.output(markov_cache.bias);
-            check(ggml_backend_sched_alloc_graph(sched_markov.get(), markov_cache.gf), "DSpark markov graph allocation failed");
-            markov_cache.ready = true;
-        }
+        std::vector<int32_t> drafted(n, 0);
+        ggml_backend_tensor_get(propose_cache.draft_ids, drafted.data(), 0, drafted.size() * sizeof(int32_t));
         std::vector<llama_token> result;
         result.reserve(block);
         for (int i = 0; i < block; ++i) {
-            ggml_backend_tensor_set(markov_cache.tid, &known, 0, sizeof(known));
-            check(ggml_backend_sched_graph_compute(sched_markov.get(), markov_cache.gf) == GGML_STATUS_SUCCESS, "DSpark markov execution failed");
-            auto values = read_f32(markov_cache.bias);
-            for (size_t j = 0; j < values.size(); ++j) values[j] += base_logits[size_t(i) * c.vocabulary + j];
-            known = std::max_element(values.begin(), values.end()) - values.begin(); result.push_back(known);
+            result.push_back((llama_token) drafted[i]);
         }
         return result;
     }
