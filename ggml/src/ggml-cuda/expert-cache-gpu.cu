@@ -8928,6 +8928,7 @@ bool ggml_cuda_gpu_expert_is_hybrid_step(const ggml_gpu_expert_step & step) {
     const int32_t n_ff   = (int32_t) fnode->ne[0];
     if (k_used <= 0 || k_used > k_hybrid_max_k ||
         (int32_t) step.n_tokens * k_used > (int32_t) GGML_GPU_EXPERT_MAX_TOPK ||
+        (step.n_tokens > 1u && (int32_t) step.n_tokens * k_used > (int32_t) st.desc.n_slots) ||
         n_embd <= 0 || n_embd > k_hybrid_max_embd ||
         n_ff <= 0 ||
         dnode->ne[0] != (int64_t) n_embd ||
