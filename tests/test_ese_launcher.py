@@ -1665,6 +1665,98 @@ class LauncherTests(unittest.TestCase):
         # Exact 1.5 GiB non-expert size frees ~2.5 GiB more KV VRAM headroom than the 4 GiB total/4 heuristic.
         self.assertGreater((plan_exact.flash_kv_vram_mib or 0), (plan_heur.flash_kv_vram_mib or 0) + 2000)
 
+    def test_jinja_auto_enabled_for_gemma4_and_chat_templates_and_cli_controllable(self) -> None:
+        hw = hardware(8, ram_available=32)
+        gemma4_moe = ModelInfo(
+            requested_path=Path("/gemma-4-26b-a4b.gguf"),
+            shards=(Path("/gemma-4-26b-a4b.gguf"),),
+            total_bytes=16 * GIB,
+            metadata={
+                "general.architecture": "gemma4",
+                "gemma4.block_count": 30,
+                "gemma4.expert_count": 128,
+                "gemma4.expert_used_count": 8,
+            },
+        )
+        gemma4_plan = build_launch_plan(
+            model=gemma4_moe, hardware=hw, binary=Path("/server"), policy="auto",
+        )
+        self.assertIn("--jinja", gemma4_plan.arguments)
+        self.assertNotIn("--no-jinja", gemma4_plan.arguments)
+
+        templated_dense = ModelInfo(
+            requested_path=Path("/instruct.gguf"),
+            shards=(Path("/instruct.gguf"),),
+            total_bytes=4 * GIB,
+            metadata={
+                "general.architecture": "llama",
+                "llama.block_count": 32,
+                "tokenizer.chat_template": "{% for message in messages %}{{ message['content'] }}{% endfor %}",
+            },
+        )
+        templated_plan = build_launch_plan(
+            model=templated_dense, hardware=hw, binary=Path("/server"), policy="resident",
+        )
+        self.assertIn("--jinja", templated_plan.arguments)
+
+        # Opting out via jinja=False emits --no-jinja and suppresses --jinja.
+        opted_out = build_launch_plan(
+            model=gemma4_moe, hardware=hw, binary=Path("/server"), policy="auto", jinja=False,
+        )
+        self.assertNotIn("--jinja", opted_out.arguments)
+        self.assertIn("--no-jinja", opted_out.arguments)
+
+        # Bare model without chat template omits --jinja by default, adds it when requested.
+        bare_default = build_launch_plan(
+            model=dense_model(), hardware=hw, binary=Path("/server"), policy="resident",
+        )
+        self.assertNotIn("--jinja", bare_default.arguments)
+        bare_forced = build_launch_plan(
+            model=dense_model(), hardware=hw, binary=Path("/server"), policy="resident", jinja=True,
+        )
+        self.assertIn("--jinja", bare_forced.arguments)
+
+        # Forwarded native --jinja / --no-jinja after -- is never duplicated.
+        dedup = build_launch_plan(
+            model=gemma4_moe, hardware=hw, binary=Path("/server"), policy="auto",
+            jinja=True, extra_args=("--jinja",),
+        )
+        self.assertEqual(dedup.arguments.count("--jinja"), 1)
+        native_off = build_launch_plan(
+            model=gemma4_moe, hardware=hw, binary=Path("/server"), policy="auto",
+            extra_args=("--no-jinja",),
+        )
+        self.assertNotIn("--jinja", native_off.arguments)
+        self.assertEqual(native_off.arguments.count("--no-jinja"), 1)
+
+        # CLI accepts first-class --jinja and --no-jinja on plan and serve.
+        parser = _make_parser()
+        with tempfile.TemporaryDirectory() as temp:
+            model_path = Path(temp) / "gemma-4-12b-it.gguf"
+            write_minimal_gguf(
+                model_path,
+                {
+                    "general.architecture": "gemma4",
+                    "gemma4.block_count": 30,
+                    "tokenizer.chat_template": "<|turn>user\n{{ messages[0]['content'] }}<turn|>",
+                },
+            )
+            for subcmd, extra_cli, expected_flag, forbidden_flag in [
+                ("plan", [], "--jinja", "--no-jinja"),
+                ("serve", ["--jinja"], "--jinja", "--no-jinja"),
+                ("serve", ["--no-jinja"], "--no-jinja", "--jinja"),
+            ]:
+                with self.subTest(subcmd=subcmd, extra_cli=extra_cli):
+                    parsed = parser.parse_args([subcmd, str(model_path), *extra_cli])
+                    parsed.extra = ()
+                    with (
+                        mock.patch("tools.ese._resolve_binary", return_value=Path("/server")),
+                        mock.patch("tools.ese._hardware_for_server", return_value=hw),
+                    ):
+                        plan = _plan_from_args(parsed)
+                    self.assertIn(expected_flag, plan.arguments)
+                    self.assertNotIn(forbidden_flag, plan.arguments)
+
 
 if __name__ == "__main__":
     unittest.main()

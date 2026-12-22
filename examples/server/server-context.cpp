@@ -506,10 +506,12 @@ void server_context::init() {
     const int32_t n_ctx_slot = n_ctx / params_base.n_parallel;
 
     const char * model_arch = llama_model_arch_string(model);
-    if (!params_base.use_jinja && model_arch != nullptr &&
-            (std::string(model_arch) == "lfm2" || std::string(model_arch) == "lfm2moe")) {
-        params_base.use_jinja = true;
-        SRV_WRN("%s\n", "LFM2 model detected: enabling Jinja chat templates automatically");
+    if (!params_base.use_jinja && !params_base.no_jinja && model_arch != nullptr) {
+        const std::string arch_str(model_arch);
+        if (arch_str == "lfm2" || arch_str == "lfm2moe" || arch_str == "gemma4") {
+            params_base.use_jinja = true;
+            SRV_WRN("%s model detected: enabling Jinja chat templates automatically\n", arch_str.c_str());
+        }
     }
 
     if (!system_prompt.empty() &&

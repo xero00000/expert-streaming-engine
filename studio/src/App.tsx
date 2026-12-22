@@ -9,7 +9,7 @@ import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronU
 import { TerminalPane } from "./components/TerminalPane";
 import { MissionControlPane } from "./components/MissionControlPane";
 import { HotspotPane } from "./components/HotspotPane";
-import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
+import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type JinjaTemplateMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
 import { privacySafeError } from "./privacy";
 import { checkPackageUpdate, manualUpdateInstructions } from "./update-policy";
 import type { AppProfile, ChatStatus, DownloadStatus, HotspotStatus, HubModel, HubModelDetails, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
@@ -872,6 +872,7 @@ function App() {
                 </div>
                 <div className="advanced-fields">
                   <label className="field"><span>NVMe disk pool (MiB)</span><input type="number" min="256" step="1024" disabled={!flashKv.prefixDir.trim()} value={flashKv.diskMib ?? ""} onChange={(event) => setFlashKv((current) => ({ ...current, diskMib: event.target.value === "" ? null : Math.max(1, Math.round(Number(event.target.value) || 256)) }))} placeholder="16384" aria-label="FlashKV NVMe disk pool in MiB" /></label>
+                  <label className="field"><span>Jinja chat templates (--jinja)</span><select value={flashKv.jinjaMode} onChange={(event) => setFlashKv((current) => ({ ...current, jinjaMode: event.target.value as JinjaTemplateMode }))} aria-label="Jinja chat templates"><option value="auto">Auto (Gemma 4 &amp; GGUF chat templates)</option><option value="on">Force on (--jinja)</option><option value="off">Off (--no-jinja)</option></select></label>
                 </div>
                 <div className="config-path"><small>Launcher flags</small><code>{buildFlashKvArgs(flashKv).join(" ") || "auto (streams automatically only if estimated KV exceeds VRAM headroom)"}</code></div>
               </section>

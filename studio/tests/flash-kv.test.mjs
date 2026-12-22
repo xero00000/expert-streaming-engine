@@ -85,6 +85,7 @@ test("parseFlashKvSettings recovers gracefully from corrupt or partial JSON", ()
       expertL2RamMib: null,
       radixPrefixSharing: true,
       chunkedPrefillTokens: null,
+      jinjaMode: "auto",
       prefixDir: "/nvme/kv",
       ramMib: null,
       diskMib: null,
@@ -229,5 +230,36 @@ test("v2.0.0 auto-vram, 3-tier L2 RAM cap, workspace SAM, Radix CoW, and chunked
       samWorkspaceDir: "/src/repo",
     }),
     "FlashKV: Auto overflow · Workspace SAM · Auto-VRAM VMM · L2 RAM 6144 MiB",
+  );
+});
+
+test("Jinja chat template mode maps cleanly to --jinja / --no-jinja launcher flags", () => {
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, jinjaMode: "auto" }),
+    [],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, jinjaMode: "on" }),
+    ["--jinja"],
+  );
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, jinjaMode: "off" }),
+    ["--no-jinja"],
+  );
+  assert.equal(
+    summarizeFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS, jinjaMode: "on" }),
+    "FlashKV: Auto overflow · Jinja on",
+  );
+  assert.equal(
+    summarizeFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS, jinjaMode: "off" }),
+    "FlashKV: Auto overflow · Jinja off",
+  );
+  assert.deepEqual(
+    parseFlashKvSettings(JSON.stringify({ jinjaMode: "on" })),
+    { ...DEFAULT_FLASH_KV_SETTINGS, jinjaMode: "on" },
+  );
+  assert.deepEqual(
+    parseFlashKvSettings(JSON.stringify({ jinjaMode: "bogus" })),
+    DEFAULT_FLASH_KV_SETTINGS,
   );
 });

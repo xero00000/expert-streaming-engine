@@ -153,6 +153,11 @@ class ModelInfo:
         text = f"{self.architecture} {self.name}".lower()
         return any(token in text for token in ("moe", "mixtral", "gpt-oss", "deepseek"))
 
+    @property
+    def has_chat_template(self) -> bool:
+        template = self.metadata.get("tokenizer.chat_template")
+        return isinstance(template, str) and bool(template.strip())
+
 
 @dataclasses.dataclass(frozen=True)
 class HardwareInfo:
@@ -1559,6 +1564,7 @@ def build_launch_plan(
     flash_kv_top_k_pages: int | None = None,
     flash_kv_stream: bool = False,
     auto_flash_kv: bool = True,
+    jinja: bool | None = None,
     extra_args: Sequence[str] = (),
 ) -> LaunchPlan:
     placement = _native_placement(
@@ -1662,6 +1668,14 @@ def build_launch_plan(
         "-ctv",
         kv,
     ])
+    extra_set = set(placement.extra_args)
+    if "--jinja" not in extra_set and "--no-jinja" not in extra_set:
+        if jinja is True:
+            args.append("--jinja")
+        elif jinja is False:
+            args.append("--no-jinja")
+        elif model.architecture == "gemma4" or model.has_chat_template:
+            args.append("--jinja")
     env: dict[str, str] = {}
     if split:
         args.extend(("--tensor-split", split))
@@ -1807,7 +1821,6 @@ def build_launch_plan(
     args.extend(placement.extra_args)
 
     # ESE FlashKV planning: prefix cache options + automatic/explicit live CUDA KV streaming.
-    extra_set = set(placement.extra_args)
     native_has_nkvo = "-nkvo" in extra_set or "--no-kv-offload" in extra_set
     native_has_stream = "--flash-kv-stream" in extra_set or "--flash-kv-vram-mib" in extra_set
 
@@ -3029,6 +3042,20 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="disable automatic FlashKV live streaming when KV cache overflows VRAM",
     )
+    jinja_group = parser.add_mutually_exclusive_group()
+    jinja_group.add_argument(
+        "--jinja",
+        dest="jinja",
+        action="store_true",
+        default=None,
+        help="enable llama-server Jinja chat templates (auto-enabled for Gemma 4 and GGUFs with tokenizer.chat_template)",
+    )
+    jinja_group.add_argument(
+        "--no-jinja",
+        dest="jinja",
+        action="store_false",
+        help="disable Jinja chat templates (overrides automatic detection)",
+    )
     parser.add_argument("--json", action="store_true")
 
 
@@ -3214,6 +3241,7 @@ def _plan_from_args(
         ),
         flash_kv_stream=getattr(args, "flash_kv_stream", False),
         auto_flash_kv=not getattr(args, "no_auto_flash_kv", False),
+        jinja=getattr(args, "jinja", None),
         extra_args=args.extra,
     )
     plan = build_launch_plan(**plan_arguments)

@@ -2,6 +2,7 @@ export type FlashKvStreamMode = "auto" | "all" | "budget" | "off";
 export type ExpertVramCacheMode = "auto" | "custom" | "off";
 export type KvCacheType = "auto" | "f16" | "q8_0" | "q4_0" | "turbo4_0" | "turbo3_tcq";
 export type SelfSpecMode = "off" | "sam";
+export type JinjaTemplateMode = "auto" | "on" | "off";
 
 export interface FlashKvSettings {
   streamMode: FlashKvStreamMode;
@@ -17,6 +18,7 @@ export interface FlashKvSettings {
   expertL2RamMib: number | null;
   radixPrefixSharing: boolean;
   chunkedPrefillTokens: number | null;
+  jinjaMode: JinjaTemplateMode;
   prefixDir: string;
   ramMib: number | null;
   diskMib: number | null;
@@ -38,6 +40,7 @@ export const DEFAULT_FLASH_KV_SETTINGS: FlashKvSettings = {
   expertL2RamMib: null,
   radixPrefixSharing: true,
   chunkedPrefillTokens: null,
+  jinjaMode: "auto",
   prefixDir: "",
   ramMib: 2048,
   diskMib: 16384,
@@ -72,6 +75,12 @@ function normalizeSelfSpecMode(value: unknown): SelfSpecMode {
     : DEFAULT_FLASH_KV_SETTINGS.specMode;
 }
 
+function normalizeJinjaTemplateMode(value: unknown): JinjaTemplateMode {
+  return value === "auto" || value === "on" || value === "off"
+    ? value
+    : DEFAULT_FLASH_KV_SETTINGS.jinjaMode;
+}
+
 function normalizePositiveInt(value: unknown, fallback: number, min = 1): number {
   const numeric = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(numeric)) return fallback;
@@ -103,6 +112,7 @@ export function sanitizeFlashKvSettings(raw: Partial<FlashKvSettings> | null | u
     expertL2RamMib: raw.expertL2RamMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.expertL2RamMib : normalizeOptionalInt(raw.expertL2RamMib, 0),
     radixPrefixSharing: typeof raw.radixPrefixSharing === "boolean" ? raw.radixPrefixSharing : DEFAULT_FLASH_KV_SETTINGS.radixPrefixSharing,
     chunkedPrefillTokens: raw.chunkedPrefillTokens === undefined ? DEFAULT_FLASH_KV_SETTINGS.chunkedPrefillTokens : normalizeOptionalInt(raw.chunkedPrefillTokens, 32),
+    jinjaMode: normalizeJinjaTemplateMode(raw.jinjaMode),
     prefixDir: typeof raw.prefixDir === "string" ? raw.prefixDir.trim() : "",
     ramMib: raw.ramMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.ramMib : normalizeOptionalInt(raw.ramMib, 0),
     diskMib: raw.diskMib === undefined ? DEFAULT_FLASH_KV_SETTINGS.diskMib : normalizeOptionalInt(raw.diskMib, 1),
@@ -168,6 +178,12 @@ export function buildFlashKvArgs(settings: FlashKvSettings): string[] {
     args.push("--chunked-prefill-tokens", String(clean.chunkedPrefillTokens));
   }
 
+  if (clean.jinjaMode === "on") {
+    args.push("--jinja");
+  } else if (clean.jinjaMode === "off") {
+    args.push("--no-jinja");
+  }
+
   if (clean.prefixDir) {
     args.push("--flash-kv-dir", clean.prefixDir);
     if (clean.hostBudgetMib !== null && clean.streamMode !== "off") {
@@ -219,6 +235,11 @@ export function summarizeFlashKv(settings: FlashKvSettings): string {
   }
   if (clean.chunkedPrefillTokens !== null) {
     parts.push(`Chunked PP ${clean.chunkedPrefillTokens}`);
+  }
+  if (clean.jinjaMode === "on") {
+    parts.push("Jinja on");
+  } else if (clean.jinjaMode === "off") {
+    parts.push("Jinja off");
   }
   if (clean.prefixDir) {
     if (clean.hostBudgetMib !== null && clean.streamMode !== "off") {

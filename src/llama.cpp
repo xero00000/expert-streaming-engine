@@ -6120,7 +6120,7 @@ static void llm_load_print_meta(llama_model_loader & ml, llama_model & model) {
 }
 
 static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type) {
-    if (new_type == GGML_TYPE_COUNT || !model.output) return;
+    if (new_type == GGML_TYPE_COUNT || !model.output || !model.output->buffer) return;
     if (model.output_mtp && model.output_mtp != model.output) {
         LLAMA_LOG_WARN("%s: MTP output tensor is already present => not requantizing\n", __func__);
         return;
@@ -7146,7 +7146,7 @@ static void llm_scale_gate_inp_s(llama_model & model, bool uses_mmap) {
     int n_host = 0;
     for (auto & l : model.layers) {
         auto gis = l.ffn_gate_inp_s;
-        if (!gis) continue;
+        if (!gis || !gis->buffer) continue;
         bool is_host = ggml_backend_buffer_is_host(gis->buffer);
         if (is_host) {
             if (uses_mmap) {
@@ -7177,7 +7177,7 @@ static void llm_scale_gate_inp_s(llama_model & model, bool uses_mmap) {
         auto ptr = model.aux_buffer.data();
         for (auto & l : model.layers) {
             auto gis = l.ffn_gate_inp_s;
-            if (!gis) continue;
+            if (!gis || !gis->buffer) continue;
             if (ggml_backend_buffer_is_host(gis->buffer)) {
                 auto val = (const float *)gis->data;
                 for (int j = 0; j < hparams.n_embd; ++j) ptr[j] = val[j] * scale;
@@ -8926,13 +8926,13 @@ static bool llm_load_tensors(
     if (!dry_run && model.arch == LLM_ARCH_OPENPANGU) {
         llm_prepare_openpangu_param_sinks(model);
     }
-    if (model.arch == LLM_ARCH_GEMMA4) {
+    if (!dry_run && model.arch == LLM_ARCH_GEMMA4) {
         llm_scale_gate_inp_s(model, use_mmap_buffer);
     }
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
     }
-    if ((model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
+    if (!dry_run && (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || llm_arch_is_dflash_family(model.arch)) && extra_output_type != GGML_TYPE_COUNT) {
         llm_requantize_output_tensor(model, extra_output_type);
     }
 
@@ -9021,9 +9021,9 @@ static bool llm_load_tensors(
         LLAMA_LOG_INFO("============ Repacked %d tensors (%d skipped file-aliased)\n", n_repacked, n_skipped);
     }
 
-    if (model.arch == LLM_ARCH_BITNET) {
+    if (!dry_run && model.arch == LLM_ARCH_BITNET) {
         auto set_scale = [] (ggml_tensor * w, ggml_tensor * s) {
-            if (!s) {
+            if (!s || !s->buffer) {
                 float one = 1;
                 std::memcpy(w->op_params, &one, sizeof(one));
                 return;
