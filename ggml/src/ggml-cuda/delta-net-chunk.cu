@@ -19,12 +19,32 @@
 #define GGML_CUDA_CC_IS_MTHREADS(cc) false
 #endif
 
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define GDN_WMMA_AVAILABLE 1
-static constexpr int WM = 16, WN = 16, WK = 8;
+#define GDN_WMMA_USE_BF16  1
+using gdn_tc_t = __nv_bfloat16;
+static constexpr int WM = 16, WN = 16, WK = 16;
+#elif !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750)
+#define GDN_WMMA_AVAILABLE 1
+#define GDN_WMMA_USE_BF16  0
+using gdn_tc_t = half;
+static constexpr int WM = 16, WN = 16, WK = 16;
 #else
 #define GDN_WMMA_AVAILABLE 0
+#define GDN_WMMA_USE_BF16  0
+using gdn_tc_t = half;
+static constexpr int WM = 16, WN = 16, WK = 16;
 #endif
+
+static_assert(sizeof(gdn_tc_t) == sizeof(uint16_t), "gdn_tc_t must be 16-bit");
+
+__device__ __forceinline__ gdn_tc_t gdn_f2tc(float x) {
+#if GDN_WMMA_USE_BF16
+    return __float2bfloat16(x);
+#else
+    return __float2half(fminf(fmaxf(x, -65000.0f), 65000.0f));
+#endif
+}
 
 // 2026-05-26: ik_llama.cpp passes raw beta to ggml_delta_net (no sigmoid in graph
 // builder); the sequential kernel applies sigmoid internally. Mainline llama.cpp
@@ -62,8 +82,8 @@ __device__ __forceinline__ void dot_init(
 template<int M, int N, int K_DIM,
          typename A_LAYOUT, typename B_LAYOUT>
 __device__ __forceinline__ void dot_mma(
-    const float * smem_a, int lda,
-    const float * smem_b, int ldb,
+    const gdn_tc_t * smem_a, int lda,
+    const gdn_tc_t * smem_b, int ldb,
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator, WM, WN, WK, float> acc[],
     const int my_tiles[],
     int n_my
@@ -77,14 +97,14 @@ __device__ __forceinline__ void dot_mma(
             const int tm = my_tiles[tt] / tiles_n;
             const int tn = my_tiles[tt] % tiles_n;
 
-            fragment<matrix_a, WM, WN, WK, precision::tf32, A_LAYOUT> a_frag;
-            fragment<matrix_b, WM, WN, WK, precision::tf32, B_LAYOUT> b_frag;
+            fragment<matrix_a, WM, WN, WK, gdn_tc_t, A_LAYOUT> a_frag;
+            fragment<matrix_b, WM, WN, WK, gdn_tc_t, B_LAYOUT> b_frag;
 
-            const float * a_ptr = std::is_same_v<A_LAYOUT, col_major>
+            const gdn_tc_t * a_ptr = std::is_same_v<A_LAYOUT, col_major>
                 ? smem_a + tm * WM + kk * lda
                 : smem_a + kk + tm * WM * lda;
 
-            const float * b_ptr = std::is_same_v<B_LAYOUT, col_major>
+            const gdn_tc_t * b_ptr = std::is_same_v<B_LAYOUT, col_major>
                 ? smem_b + kk + tn * WN * ldb
                 : smem_b + tn * WN + kk * ldb;
 
@@ -346,14 +366,14 @@ static __global__ void compute_kkt_cuda(float * Akk, float * Akq, const float * 
         using namespace nvcuda::wmma;
         constexpr int NW  = 256 / 32;
         constexpr int TPW = dot_max_tpw<CS, CS, NW>();
-        constexpr int KP  = S_v + 1;
+        constexpr int KP  = S_v + 8; // 16-byte aligned for 16-bit WMMA, avoids smem bank conflicts
 
-        extern __shared__ float s_dyn[];
-        float * smem_k   = s_dyn;
-        float * smem_q   = s_dyn + KP * CS;
-        float * smem_g   = s_dyn + 2 * KP * CS;
-        float * smem_b   = s_dyn + 2 * KP * CS + CS;
-        float * smem_tmp = s_dyn + 2 * KP * CS + 2 * CS;
+        extern __shared__ char s_dyn_raw[];
+        gdn_tc_t * smem_k   = reinterpret_cast<gdn_tc_t *>(s_dyn_raw);
+        gdn_tc_t * smem_q   = smem_k + KP * CS;
+        float    * smem_g   = reinterpret_cast<float *>(smem_q + KP * CS);
+        float    * smem_b   = smem_g + CS;
+        float    * smem_tmp = smem_b + CS;
 
         const int warp_id = tid / 32;
         const int lane_id = tid % 32;
@@ -361,8 +381,8 @@ static __global__ void compute_kkt_cuda(float * Akk, float * Akq, const float * 
         for (int i = tid; i < (int)S_v * (int)CS; i += blockDim.x * blockDim.y) {
             const int d = i % (int)S_v;
             const int t = i / (int)S_v;
-            smem_k[d + t * KP] = k[t * sk2 + d];
-            smem_q[d + t * KP] = q[t * sk2 + d];
+            smem_k[d + t * KP] = gdn_f2tc(k[t * sk2 + d]);
+            smem_q[d + t * KP] = gdn_f2tc(q[t * sk2 + d]);
         }
         if (tid < (int)CS) {
             smem_g[tid] = g_cs[tid];
@@ -495,7 +515,7 @@ static __global__ void compute_wu_cuda(
     k_cd    += h_idx * sd1 + c_idx * sd2 + s_idx * sd3;
     v_new   += h_idx * sd1 + c_idx * sd2 + s_idx * sd3;
 
-    __shared__ float A_s[CS * CS];
+    __shared__ alignas(16) gdn_tc_t A_s[CS * CS];
     __shared__ float sc_kcd[CS];
     __shared__ float sc_vnew[CS];
 
@@ -503,7 +523,11 @@ static __global__ void compute_wu_cuda(
 
     static_assert(CS * CS % 4 == 0, "CS*CS must be divisible by 4");
     for (int i = tid; i < (int)(CS * CS) / 4; i += blockDim.x) {
-        reinterpret_cast<float4 *>(A_s)[i] = reinterpret_cast<const float4 *>(A)[i];
+        const float4 a4 = reinterpret_cast<const float4 *>(A)[i];
+        A_s[4 * i + 0] = gdn_f2tc(a4.x);
+        A_s[4 * i + 1] = gdn_f2tc(a4.y);
+        A_s[4 * i + 2] = gdn_f2tc(a4.z);
+        A_s[4 * i + 3] = gdn_f2tc(a4.w);
     }
 
     if (tid < CS) {
@@ -518,17 +542,18 @@ static __global__ void compute_wu_cuda(
         using namespace nvcuda::wmma;
         constexpr int NW  = 256 / 32;
         constexpr int TPW = dot_max_tpw<S_v, CS, NW>();
-        constexpr int KP  = CS + 1;
+        constexpr int KP  = CS + 8;
 
         extern __shared__ float s_dyn[];
-        float * s_buf = s_dyn;
+        float    * s_buf_f  = s_dyn;
+        gdn_tc_t * s_buf_tc = reinterpret_cast<gdn_tc_t *>(s_dyn);
 
         const int warp_id = tid / 32;
 
         for (int i = tid; i < (int)CS * (int)S_v; i += blockDim.x) {
             const int kk = i % (int)CS;
             const int d  = i / (int)CS;
-            s_buf[kk + d * KP] = k[kk * sk2 + d] * sc_kcd[kk];
+            s_buf_tc[kk + d * KP] = gdn_f2tc(k[kk * sk2 + d] * sc_kcd[kk]);
         }
         __syncthreads();
 
@@ -536,7 +561,7 @@ static __global__ void compute_wu_cuda(
         int tiles[TPW];
         int n_tiles;
         dot_init<S_v, CS, NW>(warp_id, acc, tiles, n_tiles);
-        dot_mma<S_v, CS, CS, row_major, col_major>(s_buf, KP, A_s, CS, acc, tiles, n_tiles);
+        dot_mma<S_v, CS, CS, row_major, col_major>(s_buf_tc, KP, A_s, CS, acc, tiles, n_tiles);
 
         constexpr int tn_dim = CS / WN;
         __syncthreads();
@@ -544,12 +569,12 @@ static __global__ void compute_wu_cuda(
         for (int tt = 0; tt < n_tiles; tt++) {
             const int tm = tiles[tt] / tn_dim;
             const int tn = tiles[tt] % tn_dim;
-            store_matrix_sync(s_buf + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
+            store_matrix_sync(s_buf_f + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
         }
         __syncthreads();
         // Clamp in shared memory and write coalesced float4 to global k_cd ONCE (no DRAM round-trip).
         for (int i = tid; i < (int)(CS * S_v) / 4; i += blockDim.x) {
-            float4 v4 = reinterpret_cast<const float4 *>(s_buf)[i];
+            float4 v4 = reinterpret_cast<const float4 *>(s_buf_f)[i];
             v4.x = isfinite(v4.x) ? fminf(fmaxf(v4.x, -1e6f), 1e6f) : 0.0f;
             v4.y = isfinite(v4.y) ? fminf(fmaxf(v4.y, -1e6f), 1e6f) : 0.0f;
             v4.z = isfinite(v4.z) ? fminf(fmaxf(v4.z, -1e6f), 1e6f) : 0.0f;
@@ -561,23 +586,23 @@ static __global__ void compute_wu_cuda(
         for (int i = tid; i < (int)CS * (int)S_v; i += blockDim.x) {
             const int kk = i % (int)CS;
             const int d  = i / (int)CS;
-            s_buf[kk + d * KP] = v[kk * sv2 + d] * sc_vnew[kk];
+            s_buf_tc[kk + d * KP] = gdn_f2tc(v[kk * sv2 + d] * sc_vnew[kk]);
         }
         __syncthreads();
 
         dot_init<S_v, CS, NW>(warp_id, acc, tiles, n_tiles);
-        dot_mma<S_v, CS, CS, row_major, col_major>(s_buf, KP, A_s, CS, acc, tiles, n_tiles);
+        dot_mma<S_v, CS, CS, row_major, col_major>(s_buf_tc, KP, A_s, CS, acc, tiles, n_tiles);
 
         __syncthreads();
 #pragma unroll
         for (int tt = 0; tt < n_tiles; tt++) {
             const int tm = tiles[tt] / tn_dim;
             const int tn = tiles[tt] % tn_dim;
-            store_matrix_sync(s_buf + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
+            store_matrix_sync(s_buf_f + tm * WM + tn * WN * S_v, acc[tt], S_v, mem_col_major);
         }
         __syncthreads();
         for (int i = tid; i < (int)(CS * S_v) / 4; i += blockDim.x) {
-            float4 v4 = reinterpret_cast<const float4 *>(s_buf)[i];
+            float4 v4 = reinterpret_cast<const float4 *>(s_buf_f)[i];
             v4.x = isfinite(v4.x) ? fminf(fmaxf(v4.x, -1e6f), 1e6f) : 0.0f;
             v4.y = isfinite(v4.y) ? fminf(fmaxf(v4.y, -1e6f), 1e6f) : 0.0f;
             v4.z = isfinite(v4.z) ? fminf(fmaxf(v4.z, -1e6f), 1e6f) : 0.0f;
@@ -595,7 +620,7 @@ static __global__ void compute_state_fused_cuda(
     const float * __restrict__ k_cd,
     const float * __restrict__ g_cs,
     const float * __restrict__ state_in,
-    float * __restrict__ states_out,
+    uint16_t * __restrict__ states_out,
     float * __restrict__ state_final,
     int64_t sk1, int64_t sk2, int64_t sk3,
     int64_t ng1, int64_t ng3,
@@ -604,15 +629,22 @@ static __global__ void compute_state_fused_cuda(
     int64_t H_k, int64_t rq1, int repeat_type) {
 #if GDN_WMMA_AVAILABLE
 
-    constexpr int SP = BV + 1;
-    constexpr int BP = K  + 1;
-    constexpr int VP = BV + 1;
+    // Keep recurrent state in FULL FP32 across chunks (zero drift) while running WMMA in BF16/FP16.
+    // Total smem = 16384 + 8192 + 17408 + 8192 = 50176 B (49.0 KiB -> 2 CTAs/SM on sm_86, fits sm_75!).
+    constexpr int SP    = BV;       // 32 (linear access, zero bank conflicts)
+    constexpr int SPT   = BV;       // 32 (16-byte aligned for 16-bit WMMA)
+    constexpr int BP    = K + 8;    // 136 (16-byte aligned, avoids bank conflicts)
+    constexpr int VP_F  = BV;       // 32 (32*64*4 = 8192 B)
+    constexpr int VP_TC = BV + 8;   // 40 (40*64*2 = 5120 B <= 8192 B, overlaid via reg-staging)
+    constexpr int N_VE  = (BV * CS) / 256;
 
-    extern __shared__ float smem[];
-    float * smem_state = smem;
-    float * smem_buf   = smem + K * SP;
-    float * smem_vbuf  = smem + K * SP + BP * CS;
-    float * smem_tmp   = smem + K * SP + BP * CS + VP * CS;
+    extern __shared__ char smem_raw[];
+    float    * smem_state    = reinterpret_cast<float *>(smem_raw);
+    gdn_tc_t * smem_state_tc = reinterpret_cast<gdn_tc_t *>(smem_state + K * SP);
+    gdn_tc_t * smem_buf      = smem_state_tc + K * SPT;
+    float    * smem_vbuf_f   = reinterpret_cast<float *>(smem_buf + BP * CS);
+    gdn_tc_t * smem_vbuf_tc  = reinterpret_cast<gdn_tc_t *>(smem_vbuf_f);
+    float    * smem_tmp      = reinterpret_cast<float *>(smem_buf); // 8192 B <= 17408 B, used after GEMM #2
 
     const int v_block = blockIdx.x;
     const int h_idx   = blockIdx.y;
@@ -633,13 +665,15 @@ static __global__ void compute_state_fused_cuda(
     __syncthreads();
 
     for (int c = 0; c < (int)n_chunks; c++) {
-        float * s_out = states_out + (hs * n_chunks + c) * K * K;
+        gdn_tc_t * s_out = reinterpret_cast<gdn_tc_t *>(states_out + (hs * n_chunks + c) * K * K);
 #pragma unroll
         for (int i = 0; i < K * BV; i += blockDim.x) {
             const int i0 = i + tid;
             const int m = i0 % BV;
             const int k = i0 / BV;
-            s_out[(v_start + m) + k * K] = smem_state[k * SP + m];
+            const gdn_tc_t st_tc = gdn_f2tc(smem_state[k * SP + m]);
+            smem_state_tc[k * SPT + m] = st_tc;
+            s_out[(v_start + m) + k * K] = st_tc;
         }
 
         const float * kcd_ptr = k_cd + h_idx * sd1 + c * sd2 + s_idx * sd3;
@@ -649,10 +683,10 @@ static __global__ void compute_state_fused_cuda(
             const int t  = i / (K / 4);
             float4 val = reinterpret_cast<const float4 *>(kcd_ptr + t * K)[k4];
             const int k = k4 * 4;
-            smem_buf[(k + 0) + t * BP] = val.x;
-            smem_buf[(k + 1) + t * BP] = val.y;
-            smem_buf[(k + 2) + t * BP] = val.z;
-            smem_buf[(k + 3) + t * BP] = val.w;
+            smem_buf[(k + 0) + t * BP] = gdn_f2tc(val.x);
+            smem_buf[(k + 1) + t * BP] = gdn_f2tc(val.y);
+            smem_buf[(k + 2) + t * BP] = gdn_f2tc(val.z);
+            smem_buf[(k + 3) + t * BP] = gdn_f2tc(val.w);
         }
         __syncthreads();
 
@@ -665,29 +699,37 @@ static __global__ void compute_state_fused_cuda(
             int tiles[TPW];
             int n_tiles;
             dot_init<BV, CS, NW>(tid / 32, acc, tiles, n_tiles);
-            dot_mma<BV, CS, K, col_major, col_major>(smem_state, SP, smem_buf, BP, acc, tiles, n_tiles);
+            dot_mma<BV, CS, K, col_major, col_major>(smem_state_tc, SPT, smem_buf, BP, acc, tiles, n_tiles);
 
             constexpr int tn_dim = CS / WN;
 #pragma unroll
             for (int tt = 0; tt < n_tiles; tt++) {
                 const int tm = tiles[tt] / tn_dim;
                 const int tn = tiles[tt] % tn_dim;
-                store_matrix_sync(smem_vbuf + tm * WM + tn * WN * VP, acc[tt], VP, mem_col_major);
+                store_matrix_sync(smem_vbuf_f + tm * WM + tn * WN * VP_F, acc[tt], VP_F, mem_col_major);
             }
         }
         __syncthreads();
 
         float * vnew_ptr = v_new + h_idx * sd1 + c * sd2 + s_idx * sd3;
+        float vd_reg[N_VE];
 #pragma unroll
-        for (int i = 0; i < BV * CS; i += blockDim.x) {
-            const int i0 = i + tid;
+        for (int u = 0; u < N_VE; ++u) {
+            const int i0 = u * 256 + tid;
             const int m = i0 % BV;
             const int t = i0 / BV;
-            // 2026-05-26: clamp vd to prevent unbounded growth from chained GEMMs.
-            float vd = vnew_ptr[(v_start + m) + t * K] - smem_vbuf[m + t * VP];
+            float vd = vnew_ptr[(v_start + m) + t * K] - smem_vbuf_f[m + t * VP_F];
             vd = isfinite(vd) ? fminf(fmaxf(vd, -1e6f), 1e6f) : 0.0f;
-            smem_vbuf[m + t * VP] = vd;
+            vd_reg[u] = vd;
             vnew_ptr[(v_start + m) + t * K] = vd;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < N_VE; ++u) {
+            const int i0 = u * 256 + tid;
+            const int m = i0 % BV;
+            const int t = i0 / BV;
+            smem_vbuf_tc[m + t * VP_TC] = gdn_f2tc(vd_reg[u]);
         }
 
         const int hk_idx = repeat_type == 0 ? h_idx / (int)rq1 : h_idx % (int)H_k;
@@ -699,9 +741,7 @@ static __global__ void compute_state_fused_cuda(
             const int i0 = i + tid;
             const int k = i0 % K;
             const int t = i0 / K;
-            // 2026-05-26: match sequential kernel's fminf(g, 50) clamp to prevent
-            // expf overflow for heads where cumsum-g exceeds typical range.
-            smem_buf[k + t * BP] = k_ch[k + t * sk2] * expf(fminf(g_last - g_ch[t], 50.0f));
+            smem_buf[k + t * BP] = gdn_f2tc(k_ch[k + t * sk2] * expf(fminf(g_last - g_ch[t], 50.0f)));
         }
         __syncthreads();
 
@@ -718,7 +758,8 @@ static __global__ void compute_state_fused_cuda(
             int tiles[TPW];
             int n_tiles;
             dot_init<K, BV, NW>(warp_id, acc, tiles, n_tiles);
-            dot_mma<K, BV, CS, col_major, row_major>(smem_buf, BP, smem_vbuf, VP, acc, tiles, n_tiles);
+            dot_mma<K, BV, CS, col_major, row_major>(smem_buf, BP, smem_vbuf_tc, VP_TC, acc, tiles, n_tiles);
+            __syncthreads(); // Ensure all warps finish reading smem_buf before reusing it as smem_tmp
 
             constexpr int tn_dim = BV / WN;
 #pragma unroll
@@ -735,10 +776,6 @@ static __global__ void compute_state_fused_cuda(
                 for (int i = lane_id; i < WM * WN; i += 32) {
                     const int dk = i / WN;
                     const int dm = i % WN;
-                    // 2026-05-26: match sequential kernel's [-1e6, 1e6] state clamp,
-                    // plus explicit NaN→0 (fminf/fmaxf propagate NaN). Without this,
-                    // a single NaN seed (e.g. from 0*Inf in upstream GEMM) corrupts
-                    // all subsequent chunks for that head.
                     float _ns =
                         gate * smem_state[(k_off + dk) * SP + (m_off + dm)]
                             + smem_tmp[warp_id * WM * WN + i];
@@ -767,7 +804,7 @@ static __global__ void compute_output_cuda(
     const float * __restrict__ q,
     const float * __restrict__ v_delta,
     const float * __restrict__ Akq,
-    const float * __restrict__ states,
+    const uint16_t * __restrict__ states,
     const float * __restrict__ g_cs,
     float * __restrict__ output,
     int64_t sq1, int64_t sq2, int64_t sq3,
@@ -784,7 +821,7 @@ static __global__ void compute_output_cuda(
     const int tid   = threadIdx.x;
     const int64_t hs = (int64_t)s_idx * H + h_idx;
 
-    const float * chunk_state = states + (hs * n_chunks + c_idx) * S_v * S_v;
+    const uint16_t * chunk_state = states + (hs * n_chunks + c_idx) * S_v * S_v;
     const float * chunk_vd = v_delta + h_idx * sd1 + c_idx * sd2 + s_idx * sd3;
     const float * chunk_akq = Akq + ((int64_t)s_idx * H * n_chunks + h_idx * n_chunks + c_idx) * CS * CS;
     const float * chunk_g = g_cs + h_idx * ng1 + s_idx * ng3 + c_idx * CS;
@@ -792,31 +829,36 @@ static __global__ void compute_output_cuda(
     const float * q_base = q + hk_idx * sq1 + s_idx * sq3 + c_idx * (int64_t)CS * sq2;
     float * out_base = output + h_idx * S_v + s_idx * n_tokens * S_v * H + c_idx * (int64_t)CS * S_v * H;
 
-    __shared__ float s_akq[CS * CS];
+    __shared__ alignas(16) gdn_tc_t s_akq[CS * CS];
     __shared__ float s_gexp[CS];
 
-    extern __shared__ float s_dyn[];
-    float * s_state = s_dyn;
+    extern __shared__ char s_dyn_raw[];
+    gdn_tc_t * s_state = reinterpret_cast<gdn_tc_t *>(s_dyn_raw);
 
-    static_assert(CS * CS % 4 == 0 && S_v * S_v % 4 == 0, "sizes must be divisible by 4 for float4 loads");
+    static_assert(CS * CS % 4 == 0 && S_v * S_v % 8 == 0, "sizes must be divisible for vectorized loads");
     for (int i = tid; i < (int)(CS * CS) / 4; i += blockDim.x) {
-        reinterpret_cast<float4 *>(s_akq)[i] = reinterpret_cast<const float4 *>(chunk_akq)[i];
+        const float4 a4 = reinterpret_cast<const float4 *>(chunk_akq)[i];
+        s_akq[4 * i + 0] = gdn_f2tc(a4.x);
+        s_akq[4 * i + 1] = gdn_f2tc(a4.y);
+        s_akq[4 * i + 2] = gdn_f2tc(a4.z);
+        s_akq[4 * i + 3] = gdn_f2tc(a4.w);
     }
     if (tid < (int)CS) {
         s_gexp[tid] = expf(fminf(chunk_g[tid], 50.0f));
     }
-    for (int i = tid; i < (int)(S_v * S_v) / 4; i += blockDim.x) {
-        reinterpret_cast<float4 *>(s_state)[i] = reinterpret_cast<const float4 *>(chunk_state)[i];
+    // 128-bit direct load of pre-converted 16-bit chunk state (half DRAM traffic, zero conversion!)
+    for (int i = tid; i < (int)(S_v * S_v) / 8; i += blockDim.x) {
+        reinterpret_cast<uint4 *>(s_state)[i] = reinterpret_cast<const uint4 *>(chunk_state)[i];
     }
     __syncthreads();
 
     {
         using namespace nvcuda::wmma;
         constexpr int SW  = 32;
-        constexpr int SWP = SW + 1;
-        constexpr int VDP = S_v + 1;
+        constexpr int SWP = SW + 8;   // 40 (16-byte aligned)
+        constexpr int VDP = S_v + 8;  // 136 (16-byte aligned)
 
-        float * s_tile = s_dyn + S_v * S_v;
+        gdn_tc_t * s_tile = s_state + S_v * S_v;
 
         const int warp_id = tid / 32;
         const int lane_id = tid % 32;
@@ -831,7 +873,7 @@ static __global__ void compute_output_cuda(
             for (int i = tid; i < SW * (int)CS; i += blockDim.x) {
                 const int j = i % SW;
                 const int t = i / SW;
-                s_tile[j + t * SWP] = q_base[(kk + j) + t * sq2] * s_gexp[t] * scale;
+                s_tile[j + t * SWP] = gdn_f2tc(q_base[(kk + j) + t * sq2] * s_gexp[t] * scale);
             }
             __syncthreads();
 
@@ -842,16 +884,16 @@ static __global__ void compute_output_cuda(
             __syncthreads();
         }
 
-        float * s_vd = s_state;
+        gdn_tc_t * s_vd = s_state;
         for (int i = tid; i < (int)(S_v / 4) * (int)CS; i += blockDim.x) {
             const int d4 = i % (S_v / 4);
             const int t  = i / (S_v / 4);
             float4 val = reinterpret_cast<const float4 *>(chunk_vd + t * S_v)[d4];
             const int d = d4 * 4;
-            s_vd[(d + 0) + t * VDP] = val.x;
-            s_vd[(d + 1) + t * VDP] = val.y;
-            s_vd[(d + 2) + t * VDP] = val.z;
-            s_vd[(d + 3) + t * VDP] = val.w;
+            s_vd[(d + 0) + t * VDP] = gdn_f2tc(val.x);
+            s_vd[(d + 1) + t * VDP] = gdn_f2tc(val.y);
+            s_vd[(d + 2) + t * VDP] = gdn_f2tc(val.z);
+            s_vd[(d + 3) + t * VDP] = gdn_f2tc(val.w);
         }
         __syncthreads();
 
@@ -860,7 +902,7 @@ static __global__ void compute_output_cuda(
             s_akq, CS,
             acc, tiles, n_tiles);
 
-        float * s_wtmp = s_tile;
+        float * s_wtmp = reinterpret_cast<float *>(s_tile);
         constexpr int tiles_n = CS / WN;
 #pragma unroll
         for (int tt = 0; tt < n_tiles; tt++) {
@@ -996,8 +1038,8 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     {
         dim3 grid(H, n_chunks, n_seqs);
-        constexpr int KP = 128 + 1;
-        constexpr int kkt_smem_bytes = (2 * KP * CS + 2 * CS + 8 * 16 * 16) * sizeof(float);
+        constexpr int KP = 128 + 8;
+        constexpr int kkt_smem_bytes = (2 * KP * CS) * (int)sizeof(uint16_t) + (2 * CS + 8 * 16 * 16) * (int)sizeof(float);
         dim3 block(256, 1, 1);
         CUDA_SET_SHARED_MEMORY_LIMIT((compute_kkt_cuda<CS, 128>), kkt_smem_bytes);
         switch (S_v) {
@@ -1032,7 +1074,7 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
         dim3 grid(H, n_chunks, n_seqs);
         dim3 block(256, 1, 1);
-        constexpr int wu_smem_bytes = (CS + 1) * 128 * (int)sizeof(float);
+        constexpr int wu_smem_bytes = CS * 128 * (int)sizeof(float);
         CUDA_SET_SHARED_MEMORY_LIMIT((compute_wu_cuda<128, CS>), wu_smem_bytes);
         compute_wu_cuda<128, CS><<<grid, block, wu_smem_bytes, ctx.stream()>>>(k_d, v_d, Akk.get(), b_d, gate_csum.get(), k_cd.get(), v_new.get(),
             sq1, sq2, sq3,
@@ -1045,12 +1087,13 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     constexpr int BV = 32;
-    ggml_cuda_pool_alloc<float> states(ctx.pool(), S_v * S_v * n_chunks * H * n_seqs);
+    ggml_cuda_pool_alloc<uint16_t> states(ctx.pool(), S_v * S_v * n_chunks * H * n_seqs);
     ggml_cuda_pool_alloc<float> state_out(ctx.pool(), n_tail > 0 ? S_v * S_v * H * n_seqs : 0);
     float * chunk_state_final = n_tail > 0 ? state_out.get() : state_dst;
 
     {
-        constexpr int smem_bytes = (128 * (BV + 1) + (128 + 1) * CS + (BV + 1) * CS + 8 * 16 * 16) * sizeof(float);
+        constexpr int smem_bytes = (128 * BV + BV * CS) * (int)sizeof(float)
+                                 + (128 * BV + (128 + 8) * CS) * (int)sizeof(uint16_t);
         CUDA_SET_SHARED_MEMORY_LIMIT((compute_state_fused_cuda<128, BV, CS>), smem_bytes);
 
         dim3 grid(128 / BV, H, n_seqs);  // (4, H, n_seqs)
@@ -1067,7 +1110,7 @@ void delta_net_chunk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     {
-        constexpr int output_smem_bytes = (128 * 128 + 33 * 64) * (int)sizeof(float);
+        constexpr int output_smem_bytes = (128 * 128) * (int)sizeof(uint16_t) + (8 * 16 * 16) * (int)sizeof(float);
         CUDA_SET_SHARED_MEMORY_LIMIT((compute_output_cuda<CS, 128>), output_smem_bytes);
 
         dim3 grid(H, n_seqs, n_chunks);

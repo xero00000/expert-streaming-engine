@@ -1561,6 +1561,822 @@ static __global__ void fused_mul_mat_vec_q_moe(
     }
 }
 
+// =============================================================================
+// Wave-3 Expert-Grouped Multi-Col MoE MMVQ (T = 2..8):
+// Loads each unique active expert's weight row ONCE into registers and dots
+// against 1..4 tokens simultaneously (looping in 4-col chunks for count = 5..8),
+// cutting DRAM expert weight reads from T * top_k down to U(T) (1.5x-2.0x+ fewer!).
+// 100% CUDA-Graph-capture safe, zero host sync, preserves ESE -2 miss sentinel.
+// =============================================================================
+
+template <ggml_type type, int ncols_y>
+static __device__ __forceinline__ void k_mmvq_accum_ptrs(
+    const void * __restrict__ vx,
+    const block_q8_1 * const (&y_cols)[ncols_y],
+    const int row_idx, const int blocks_per_row_x,
+    const int kbx, const int kby, const int kqs,
+    float (&tmp)[ncols_y],
+    const uint32_t * __restrict__ s_grid = nullptr,
+    const uint2 * __restrict__ s_grid2 = nullptr) {
+
+    const int blk_idx = row_idx * blocks_per_row_x + kbx;
+
+    if constexpr (type == GGML_TYPE_IQ4_XS && ncols_y > 1) {
+        const block_iq4_xs * bq4 = (const block_iq4_xs *) vx + blk_idx;
+        const int ls = ((bq4->scales_l[kqs/8] >> (kqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (kqs/2)) & 0x03) << 4);
+        const int ls_signed = ls - 32;
+        const float d_bx = __half2float(bq4->d);
+        int sumi[ncols_y] = {0};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int2 v = get_int_from_table_16(get_int_b4(bq4->qs, kqs + k));
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const block_q8_1 * yj = y_cols[j] + kby + kqs/4;
+                const int u0 = get_int_b4(yj->qs, k + 0);
+                const int u1 = get_int_b4(yj->qs, k + 4);
+                sumi[j] = ggml_cuda_dp4a(v.x, u0, sumi[j]);
+                sumi[j] = ggml_cuda_dp4a(v.y, u1, sumi[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const float d = d_bx * __low2float((y_cols[j] + kby + kqs/4)->ds);
+            tmp[j] += d * (sumi[j] * ls_signed);
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_Q4_K && ncols_y > 1) {
+        const int bq8_offset = QR4_K * ((kqs/2) / (QI8_1/2));
+        const int q_sub = (kqs/2) % 4;
+        const int sc_j = bq8_offset / 2;
+        const block_q4_K * bq4_K = (const block_q4_K *) vx + blk_idx;
+        const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * q_sub);
+        const int vl0 = q4[0], vl1 = q4[4];
+        const int v00 = vl0 & 0x0F0F0F0F;
+        const int v10 = vl1 & 0x0F0F0F0F;
+        const int v01 = (vl0 >> 4) & 0x0F0F0F0F;
+        const int v11 = (vl1 >> 4) & 0x0F0F0F0F;
+
+        const uint16_t * scales = (const uint16_t *) bq4_K->scales;
+        uint16_t aux[2];
+        if (sc_j < 2) {
+            aux[0] = scales[sc_j + 0] & 0x3f3f;
+            aux[1] = scales[sc_j + 2] & 0x3f3f;
+        } else {
+            aux[0] = ((scales[sc_j + 2] >> 0) & 0x0f0f) | ((scales[sc_j - 2] & 0xc0c0) >> 2);
+            aux[1] = ((scales[sc_j + 2] >> 4) & 0x0f0f) | ((scales[sc_j - 0] & 0xc0c0) >> 2);
+        }
+        const uint8_t * sc = (const uint8_t *) aux;
+        const uint8_t * m  = sc + 2;
+        const float2 dm4f = __half22float2(bq4_K->dm);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const block_q8_1 * yj0 = y_cols[j] + kby + bq8_offset + 0;
+            const block_q8_1 * yj1 = yj0 + 1;
+            const int * q8_0 = (const int *) yj0->qs + q_sub;
+            const int * q8_1 = (const int *) yj1->qs + q_sub;
+            const int u00 = q8_0[0], u10 = q8_0[4];
+            const int u01 = q8_1[0], u11 = q8_1[4];
+            const float d8_0 = __low2float(yj0->ds);
+            const float d8_1 = __low2float(yj1->ds);
+            const int dot1_0 = ggml_cuda_dp4a(v10, u10, ggml_cuda_dp4a(v00, u00, 0));
+            const int dot2_0 = ggml_cuda_dp4a(0x01010101, u10, ggml_cuda_dp4a(0x01010101, u00, 0));
+            const int dot1_1 = ggml_cuda_dp4a(v11, u11, ggml_cuda_dp4a(v01, u01, 0));
+            const int dot2_1 = ggml_cuda_dp4a(0x01010101, u11, ggml_cuda_dp4a(0x01010101, u01, 0));
+            const float sumf_d = d8_0 * (dot1_0 * sc[0]) + d8_1 * (dot1_1 * sc[1]);
+            const float sumf_m = d8_0 * (dot2_0 * m[0])  + d8_1 * (dot2_1 * m[1]);
+            tmp[j] += dm4f.x * sumf_d - dm4f.y * sumf_m;
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_Q5_K && ncols_y > 1) {
+        const int bq8_offset = QR5_K * ((kqs/2) / (QI8_1/2));
+        const int q_sub = (kqs/2) % 4;
+        const int sc_j = bq8_offset / 2;
+        const block_q5_K * bq5_K = (const block_q5_K *) vx + blk_idx;
+        const int * ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * q_sub);
+        const int * qh = (const int *)(bq5_K->qh + 4 * q_sub);
+        const int vl0 = ql[0], vl1 = ql[4];
+        const int vh0 = qh[0] >> bq8_offset;
+        const int vh1 = qh[4] >> bq8_offset;
+        const int v00 = (vl0 & 0x0F0F0F0F) | ((vh0 << 4) & 0x10101010);
+        const int v10 = (vl1 & 0x0F0F0F0F) | ((vh1 << 4) & 0x10101010);
+        const int v01 = ((vl0 >> 4) & 0x0F0F0F0F) | ((vh0 << 3) & 0x10101010);
+        const int v11 = ((vl1 >> 4) & 0x0F0F0F0F) | ((vh1 << 3) & 0x10101010);
+
+        const uint16_t * scales = (const uint16_t *) bq5_K->scales;
+        uint16_t aux[2];
+        if (sc_j < 2) {
+            aux[0] = scales[sc_j + 0] & 0x3f3f;
+            aux[1] = scales[sc_j + 2] & 0x3f3f;
+        } else {
+            aux[0] = ((scales[sc_j + 2] >> 0) & 0x0f0f) | ((scales[sc_j - 2] & 0xc0c0) >> 2);
+            aux[1] = ((scales[sc_j + 2] >> 4) & 0x0f0f) | ((scales[sc_j - 0] & 0xc0c0) >> 2);
+        }
+        const uint8_t * sc = (const uint8_t *) aux;
+        const uint8_t * m  = sc + 2;
+        const float2 dm5f = __half22float2(bq5_K->dm);
+        const float dsc0 = dm5f.x * float(sc[0]);
+        const float dsc1 = dm5f.x * float(sc[1]);
+        const float dm0  = dm5f.y * float(m[0]);
+        const float dm1  = dm5f.y * float(m[1]);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const block_q8_1 * yj0 = y_cols[j] + kby + bq8_offset + 0;
+            const block_q8_1 * yj1 = yj0 + 1;
+            const int * q8_0 = (const int *) yj0->qs + q_sub;
+            const int * q8_1 = (const int *) yj1->qs + q_sub;
+            const int u00 = q8_0[0], u10 = q8_0[4];
+            const int u01 = q8_1[0], u11 = q8_1[4];
+            const float d8_0 = __low2float(yj0->ds);
+            const float d8_1 = __low2float(yj1->ds);
+            const float d8_dot2_0 = d8_0 * float(ggml_cuda_dp4a(0x01010101, u00, ggml_cuda_dp4a(0x01010101, u10, 0)));
+            const float d8_dot2_1 = d8_1 * float(ggml_cuda_dp4a(0x01010101, u01, ggml_cuda_dp4a(0x01010101, u11, 0)));
+            const int dot1_0 = ggml_cuda_dp4a(v00, u00, ggml_cuda_dp4a(v10, u10, 0));
+            const int dot1_1 = ggml_cuda_dp4a(v01, u01, ggml_cuda_dp4a(v11, u11, 0));
+            tmp[j] += (d8_0 * (dsc0 * float(dot1_0)) - dm0 * d8_dot2_0)
+                    + (d8_1 * (dsc1 * float(dot1_1)) - dm1 * d8_dot2_1);
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_Q6_K && ncols_y > 1) {
+        const int bq8_offset   = 2 * QR6_K * (kqs / (QI6_K/2)) + (kqs % (QI6_K/2)) / (QI6_K/4);
+        const int scale_offset = (QI6_K/4) * (kqs / (QI6_K/2)) + (kqs % (QI6_K/2)) / (QI6_K/8);
+        const int vh_shift     = 2 * ((kqs % (QI6_K/2)) / (QI6_K/4));
+        const int qh_idx       = (QI6_K/4) * (kqs / (QI6_K/2)) + kqs % (QI6_K/4);
+        const int q8_iqs       = kqs % QI8_1;
+        const block_q6_K * bq6_K = (const block_q6_K *) vx + blk_idx;
+        const int vl = get_int_b2(bq6_K->ql, kqs);
+        const int vh = get_int_b2(bq6_K->qh, qh_idx) >> vh_shift;
+        const float d = __half2float(bq6_K->d);
+        const float dsc0 = d * float(bq6_K->scales[scale_offset + 0]);
+        const float dsc1 = d * float(bq6_K->scales[scale_offset + 4]);
+        const int vi0 = __vsubss4((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030), 0x20202020);
+        const int vi1 = __vsubss4(((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030), 0x20202020);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const block_q8_1 * yj = y_cols[j] + kby + bq8_offset;
+            const int u0 = get_int_b4(yj[0].qs, q8_iqs);
+            const int u1 = get_int_b4(yj[2].qs, q8_iqs);
+            const float d8_0 = __low2float(yj[0].ds);
+            const float d8_1 = __low2float(yj[2].ds);
+            tmp[j] += dsc0 * (d8_0 * ggml_cuda_dp4a(vi0, u0, 0))
+                    + dsc1 * (d8_1 * ggml_cuda_dp4a(vi1, u1, 0));
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_Q8_0 && ncols_y > 1) {
+        const block_q8_0 * bq8 = (const block_q8_0 *) vx + blk_idx;
+        const int v0 = get_int_b2(bq8->qs, kqs + 0);
+        const int v1 = get_int_b2(bq8->qs, kqs + 1);
+        const float dx = __half2float(bq8->d);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const block_q8_1 * yj = y_cols[j] + kby;
+            const int u0 = get_int_b4(yj->qs, kqs + 0);
+            const int u1 = get_int_b4(yj->qs, kqs + 1);
+            const float d8 = __low2float(yj->ds);
+            const int sumi = ggml_cuda_dp4a(v1, u1, ggml_cuda_dp4a(v0, u0, 0));
+            tmp[j] += (dx * d8) * float(sumi);
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ4_NL && ncols_y > 1) {
+        const block_iq4_nl * bq4 = (const block_iq4_nl *) vx + blk_idx;
+        int sumi[ncols_y] = {0};
+#pragma unroll
+        for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+            const int2 v = get_int_from_table_16(get_int_b2(bq4->qs, kqs + l));
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const int * q8 = (const int *) (y_cols[j] + kby)->qs + kqs;
+                sumi[j] = ggml_cuda_dp4a(v.x, q8[l + 0], sumi[j]);
+                sumi[j] = ggml_cuda_dp4a(v.y, q8[l + 4], sumi[j]);
+            }
+        }
+        const float d_bx = __half2float(bq4->d);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const float d = d_bx * __low2float((y_cols[j] + kby)->ds);
+            tmp[j] += d * sumi[j];
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_MXFP4 && ncols_y > 1) {
+        const block_mxfp4 * bq4 = (const block_mxfp4 *) vx + blk_idx;
+        int sumi[ncols_y] = {0};
+#pragma unroll
+        for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+            const int2 v = get_int_from_table_16(get_int_b1(bq4->qs, kqs + l), kvalues_mxfp4);
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const int * q8 = (const int *) (y_cols[j] + kby)->qs + kqs;
+                sumi[j] = ggml_cuda_dp4a(v.x, q8[l + 0], sumi[j]);
+                sumi[j] = ggml_cuda_dp4a(v.y, q8[l + 4], sumi[j]);
+            }
+        }
+        union { float f; uint32_t u; } helper;
+        helper.u = bq4->e ? uint32_t(bq4->e) << 23u : 0x00400000;
+        const float d_bx = 0.5f * helper.f;
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const float d = d_bx * __low2float((y_cols[j] + kby)->ds);
+            tmp[j] += d * sumi[j];
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        if constexpr (ncols_y == 1) {
+            tmp[0] += vec_dot_iq3_s_q8_1_smem(vx, y_cols[0] + kby, blk_idx, kqs, s_grid);
+        } else {
+            const int iq_half = kqs / 2;
+            const int sc_idx  = kqs / 4;
+            const int sc_shift = (kqs << 1) & 0x04;
+            const block_iq3_s * bq3 = (const block_iq3_s *) vx + blk_idx;
+            const int2 qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
+            const uint8_t * qs = (const uint8_t *) &qs_packed;
+            const int qh = bq3->qh[iq_half];
+            const int signs_packed_32 = get_int_b2(bq3->signs, iq_half);
+            const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+            int sumi[ncols_y] = {0};
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                const uint32_t g0 = s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+                const uint32_t g1 = s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+                const uint32_t sp = signs_packed_8[l0 / 2];
+                const int grid_l = mmvq_apply_iq_signs_reg(g0, sp);
+                const int grid_h = mmvq_apply_iq_signs_reg(g1, sp >> 4);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const block_q8_1 * yj = y_cols[j] + kby + iq_half;
+                    const int u0 = get_int_b4(yj->qs, l0 + 0);
+                    const int u1 = get_int_b4(yj->qs, l0 + 1);
+                    sumi[j] = ggml_cuda_dp4a(grid_l, u0, sumi[j]);
+                    sumi[j] = ggml_cuda_dp4a(grid_h, u1, sumi[j]);
+                }
+            }
+            const int ls = 1 + 2*((bq3->scales[sc_idx] >> sc_shift) & 0x0F);
+            const float d_bx = __half2float(bq3->d);
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const float d = d_bx * __low2float((y_cols[j] + kby + iq_half)->ds);
+                tmp[j] += d * (sumi[j] * ls);
+            }
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        if constexpr (ncols_y == 1) {
+            tmp[0] += vec_dot_iq3_xxs_q8_1_smem(vx, y_cols[0] + kby, blk_idx, kqs, s_grid);
+        } else {
+            const int iq_half = kqs / 2;
+            const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vx + blk_idx;
+            const int2 q3_packed = make_int2(get_int_b2(bq3->qs, kqs), get_int_b2(bq3->qs, kqs + 1));
+            const uint8_t * q3 = (const uint8_t *) &q3_packed;
+            const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + iq_half);
+            int sumi[ncols_y] = {0};
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                const uint32_t g0 = s_grid[q3[l0 + 0]];
+                const uint32_t g1 = s_grid[q3[l0 + 1]];
+                const uint32_t sp = ggml_cuda_ksigns_packed((aux32 >> (7*l0/2)) & 0x7Fu);
+                const int grid_l = mmvq_apply_iq_signs_reg(g0, sp);
+                const int grid_h = mmvq_apply_iq_signs_reg(g1, sp >> 4);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    const block_q8_1 * yj = y_cols[j] + kby + iq_half;
+                    const int u0 = get_int_b4(yj->qs, l0 + 0);
+                    const int u1 = get_int_b4(yj->qs, l0 + 1);
+                    sumi[j] = ggml_cuda_dp4a(grid_l, u0, sumi[j]);
+                    sumi[j] = ggml_cuda_dp4a(grid_h, u1, sumi[j]);
+                }
+            }
+            const int ls = aux32 >> 28;
+            const float ls_scale = (2*ls + 1) * 0.25f;
+            const float d_bx = __half2float(bq3->d);
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const float d = d_bx * __low2float((y_cols[j] + kby + iq_half)->ds);
+                tmp[j] += d * (ls_scale * sumi[j]);
+            }
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS && ncols_y > 1) {
+        const int iq_half = kqs / 2;
+        const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vx + blk_idx;
+        const int q2 = get_int_b2(bq2->qs, kqs);
+        const uint8_t * aux8 = (const uint8_t *) &q2;
+        const uint32_t aux32 = get_int_b2(bq2->qs, kqs + 1);
+        int sumi[ncols_y] = {0};
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 gp = s_grid2 ? s_grid2[aux8[k0/2]] : ((const uint2 *) iq2xxs_grid)[aux8[k0/2]];
+            const uint32_t sp = ggml_cuda_ksigns_packed((aux32 >> (7*k0/2)) & 0x7Fu);
+            const int grid0 = mmvq_apply_iq_signs_reg(gp.x, sp);
+            const int grid1 = mmvq_apply_iq_signs_reg(gp.y, sp >> 4);
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const block_q8_1 * yj = y_cols[j] + kby + iq_half;
+                const int u0 = get_int_b4(yj->qs, k0 + 0);
+                const int u1 = get_int_b4(yj->qs, k0 + 1);
+                sumi[j] = ggml_cuda_dp4a(grid0, u0, sumi[j]);
+                sumi[j] = ggml_cuda_dp4a(grid1, u1, sumi[j]);
+            }
+        }
+        const int ls = aux32 >> 28;
+        const float d_bx = __half2float(bq2->d);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const int s = (ls*sumi[j] + sumi[j]/2)/4;
+            const float d = d_bx * __low2float((y_cols[j] + kby + iq_half)->ds);
+            tmp[j] += d * s;
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS && ncols_y > 1) {
+        const int iq_half = kqs / 2;
+        const block_iq2_xs * bq2 = (const block_iq2_xs *) vx + blk_idx;
+        const int2 q2_packed = make_int2(get_int_b2(bq2->qs, kqs + 0), get_int_b2(bq2->qs, kqs + 1));
+        const uint16_t * q2 = (const uint16_t *) &q2_packed;
+        const int ls0 = bq2->scales[iq_half] & 0x0F;
+        const int ls1 = bq2->scales[iq_half] >> 4;
+        int sumi0[ncols_y] = {0};
+        int sumi1[ncols_y] = {0};
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 gp = ((const uint2 *) iq2xs_grid)[q2[l0/2] & 0x000001FF];
+            const uint32_t sp = ggml_cuda_ksigns_packed(q2[l0/2] >> 9);
+            const int grid_l = mmvq_apply_iq_signs_reg(gp.x, sp);
+            const int grid_h = mmvq_apply_iq_signs_reg(gp.y, sp >> 4);
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const block_q8_1 * yj = y_cols[j] + kby + iq_half;
+                const int u0 = get_int_b4(yj->qs, l0 + 0);
+                const int u1 = get_int_b4(yj->qs, l0 + 1);
+                if (l0 < 4) {
+                    sumi0[j] = ggml_cuda_dp4a(grid_l, u0, sumi0[j]);
+                    sumi0[j] = ggml_cuda_dp4a(grid_h, u1, sumi0[j]);
+                } else {
+                    sumi1[j] = ggml_cuda_dp4a(grid_l, u0, sumi1[j]);
+                    sumi1[j] = ggml_cuda_dp4a(grid_h, u1, sumi1[j]);
+                }
+            }
+        }
+        const float d_bx = __half2float(bq2->d);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const int s = (sumi0[j]*ls0 + sumi1[j]*ls1 + (sumi0[j] + sumi1[j])/2)/4;
+            const float d = d_bx * __low2float((y_cols[j] + kby + iq_half)->ds);
+            tmp[j] += d * s;
+        }
+        return;
+    } else if constexpr (type == GGML_TYPE_IQ2_S && ncols_y > 1) {
+        const int iq_half = kqs / 2;
+        const block_iq2_s * bq2 = (const block_iq2_s *) vx + blk_idx;
+        const int qs_packed = get_int_b2(bq2->qs, iq_half);
+        const uint8_t * qs = (const uint8_t *) &qs_packed;
+        const int qh = bq2->qh[iq_half];
+        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + iq_half);
+        const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+        const int ls0 = bq2->scales[iq_half] & 0x0F;
+        const int ls1 = bq2->scales[iq_half] >> 4;
+        int sumi0[ncols_y] = {0};
+        int sumi1[ncols_y] = {0};
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 gp = ((const uint2 *) iq2s_grid)[qs[l0/2] | ((qh << (8 - l0)) & 0x300)];
+            const uint32_t sp = signs_packed_8[l0/2];
+            const int grid_l = mmvq_apply_iq_signs_reg(gp.x, sp);
+            const int grid_h = mmvq_apply_iq_signs_reg(gp.y, sp >> 4);
+#pragma unroll
+            for (int j = 0; j < ncols_y; ++j) {
+                const block_q8_1 * yj = y_cols[j] + kby + iq_half;
+                const int u0 = get_int_b4(yj->qs, l0 + 0);
+                const int u1 = get_int_b4(yj->qs, l0 + 1);
+                if (l0 < 4) {
+                    sumi0[j] = ggml_cuda_dp4a(grid_l, u0, sumi0[j]);
+                    sumi0[j] = ggml_cuda_dp4a(grid_h, u1, sumi0[j]);
+                } else {
+                    sumi1[j] = ggml_cuda_dp4a(grid_l, u0, sumi1[j]);
+                    sumi1[j] = ggml_cuda_dp4a(grid_h, u1, sumi1[j]);
+                }
+            }
+        }
+        const float d_bx = __half2float(bq2->d);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            const int s = (sumi0[j]*ls0 + sumi1[j]*ls1 + (sumi0[j] + sumi1[j])/2)/4;
+            const float d = d_bx * __low2float((y_cols[j] + kby + iq_half)->ds);
+            tmp[j] += d * s;
+        }
+        return;
+    } else {
+        constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            tmp[j] += vec_dot_q_cuda(vx, y_cols[j] + kby, blk_idx, kqs);
+        }
+    }
+}
+
+template <ggml_type type, int COLS>
+static __device__ __forceinline__ void k_fused_moe_grouped_cols4(
+    const char * __restrict__ cx_u, const char * __restrict__ cx_g,
+    const void * __restrict__ vy, float * __restrict__ dst,
+    const float local_bias_u, const float local_bias_g, const bool has_bias_u,
+    const uint32_t slots_word,
+    const int row, const int nrows_dst, const int blocks_per_row_x,
+    const uint64_t nb12, const uint64_t nb2, const uint64_t nb1_tok, const uint64_t nb2_tok,
+    const ggml_unary_op unary_op, const float limit,
+    const uint32_t * __restrict__ s_grid, const uint2 * __restrict__ s_grid2) {
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
+
+    const block_q8_1 * y_cols[COLS];
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) {
+        const uint32_t sp = (slots_word >> (j * 8)) & 0xFFu;
+        y_cols[j] = (const block_q8_1 *)((const char *)vy + (sp >> 4) * nb1_tok + (sp & 0x0Fu) * nb12);
+    }
+
+    float tmp_u[COLS] = {0.0f};
+    float tmp_g[COLS] = {0.0f};
+    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+        k_mmvq_accum_ptrs<type, COLS>(cx_u, y_cols, row, blocks_per_row_x, kbx, kby, kqs, tmp_u, s_grid, s_grid2);
+        k_mmvq_accum_ptrs<type, COLS>(cx_g, y_cols, row, blocks_per_row_x, kbx, kby, kqs, tmp_g, s_grid, s_grid2);
+    }
+
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) {
+        const float u0 = warp_reduce_sum(tmp_u[j]);
+        const float g0 = warp_reduce_sum(tmp_g[j]);
+        if (threadIdx.x == 0 && row < nrows_dst) {
+            float u = u0;
+            float g = g0;
+            float r;
+            if (unary_op == GGML_UNARY_OP_SWIGLU_OAI && !has_bias_u) {
+                constexpr float alpha = 1.702f;
+                constexpr float oai_limit = 7.0f;
+                g = fminf(g, oai_limit);
+                u = fmaxf(fminf(u, oai_limit), -oai_limit);
+                r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+            } else {
+                switch (unary_op) {
+                    case GGML_UNARY_OP_SILU:
+                        g = g / (1.0f + expf(-g));
+                        g = min(g, limit);
+                        r = max(-limit, min(limit, u)) * g;
+                        break;
+                    case GGML_UNARY_OP_RELU:
+                        r = fmaxf(g, 0.0f) * u;
+                        break;
+                    case GGML_UNARY_OP_GELU: {
+                        constexpr float GELU_COEF_A    = 0.044715f;
+                        constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+                        r = 0.5f * g * u * (1.0f + tanhf(SQRT_2_OVER_PI * g * (1.0f + GELU_COEF_A * g * g)));
+                    } break;
+                    default: {
+                        constexpr float alpha = 1.702f;
+                        constexpr float oai_limit = 7.0f;
+                        g += local_bias_g;
+                        u += local_bias_u;
+                        g = fminf(g, oai_limit);
+                        u = fmaxf(fminf(u, oai_limit), -oai_limit);
+                        r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
+                    } break;
+                }
+            }
+            const uint32_t sp = (slots_word >> (j * 8)) & 0xFFu;
+            float * cdst = (float *)((char *)dst + (sp >> 4) * nb2_tok + (sp & 0x0Fu) * nb2);
+            cdst[row] = r;
+        }
+    }
+}
+
+template <ggml_type type>
+#if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+__launch_bounds__(4 * WARP_SIZE, 1)
+#endif
+static __global__ void fused_mul_mat_vec_q_moe_grouped(
+    const void * __restrict__ vup, const void * __restrict__ vgate,
+    const void * __restrict__ vy, float * __restrict__ dst,
+    const mmvq_moe_group * __restrict__ moe_groups, const int moe_n_groups_max,
+    const void * __restrict__ bias_u, const void * __restrict__ bias_g, const uint64_t bias_nb1,
+    const int ncols_x, const int nrows_x, const int nrows_dst,
+    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2,
+    const uint64_t nb1_tok, const uint64_t nb2_tok,
+    ggml_unary_op unary_op, float limit) {
+
+    const int n_groups = *reinterpret_cast<const int32_t *>(moe_groups + moe_n_groups_max);
+    if ((int)blockIdx.y >= n_groups) {
+        return;
+    }
+
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+
+    constexpr bool use_smem_u32 = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
+    constexpr bool use_smem_u64 = (type == GGML_TYPE_IQ2_XXS);
+    constexpr int smem_u32_n = type == GGML_TYPE_IQ3_XXS ? 256 : (type == GGML_TYPE_IQ3_S ? 512 : 1);
+    constexpr int smem_u64_n = type == GGML_TYPE_IQ2_XXS ? 256 : 1;
+    __shared__ uint32_t s_grid[smem_u32_n];
+    __shared__ uint2    s_grid2[smem_u64_n];
+    if constexpr (use_smem_u32 || use_smem_u64) {
+        const int flat_tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        const int flat_nth = blockDim.y * WARP_SIZE;
+        if constexpr (use_smem_u32) {
+            const uint32_t * g_src = type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+            for (int idx = flat_tid; idx < smem_u32_n; idx += flat_nth) {
+                s_grid[idx] = g_src[idx];
+            }
+        } else if constexpr (use_smem_u64) {
+            const uint2 * g_src = (const uint2 *) iq2xxs_grid;
+            for (int idx = flat_tid; idx < smem_u64_n; idx += flat_nth) {
+                s_grid2[idx] = g_src[idx];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row >= nrows_x) {
+        return;
+    }
+
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    for (int g_idx = blockIdx.y; g_idx < n_groups; g_idx += gridDim.y) {
+        const uint4 g4 = *(const uint4 *)(moe_groups + g_idx);
+        const int i02       = (int)g4.x;
+        const int grp_count = (int)g4.y;
+        if (i02 == -3) {
+            if (threadIdx.x == 0 && row < nrows_dst) {
+                const uint32_t sp = g4.z & 0xFFu;
+                float * cdst = (float *)((char *)dst + (sp >> 4) * nb2_tok + (sp & 0x0Fu) * nb2);
+                cdst[row] = 0.0f;
+            }
+            continue;
+        }
+        const char * cx_u = (const char *)vup   + i02 * nb02;
+        const char * cx_g = (const char *)vgate + i02 * nb02;
+        const float * cx_u_b = bias_u ? (const float *)((const char *)bias_u + i02 * bias_nb1) : nullptr;
+        const float * cx_g_b = bias_g ? (const float *)((const char *)bias_g + i02 * bias_nb1) : nullptr;
+        const float local_bias_u = (cx_u_b && threadIdx.x == 0 && row < nrows_dst) ? cx_u_b[row] : 0.0f;
+        const float local_bias_g = (cx_g_b && threadIdx.x == 0 && row < nrows_dst) ? cx_g_b[row] : 0.0f;
+
+        // Process up to 4 columns per register-packed pass (g4.z = slots[0..3], g4.w = slots[4..7]):
+        // zero stack spills + single weight dequantization across up to 4 tokens sharing this expert!
+        for (int c0 = 0; c0 < grp_count; c0 += 4) {
+            const uint32_t sw = (c0 == 0) ? g4.z : g4.w;
+            const int rem = grp_count - c0;
+            if (rem >= 4) {
+                k_fused_moe_grouped_cols4<type, 4>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
+            } else if (rem == 3) {
+                k_fused_moe_grouped_cols4<type, 3>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
+            } else if (rem == 2) {
+                k_fused_moe_grouped_cols4<type, 2>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
+            } else {
+                k_fused_moe_grouped_cols4<type, 1>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
+            }
+        }
+    }
+}
+
+template <ggml_type type, int SUBWARP_SIZE, int ROWS_PER_LANE_GROUP, int COLS>
+static __device__ __forceinline__ void k_moe_grouped_cols2(
+    const char * __restrict__ cx,
+    const void * __restrict__ vy, float * __restrict__ dst,
+    const float (&local_bias)[ROWS_PER_LANE_GROUP],
+    const uint32_t s0, const uint32_t s1,
+    const int row0, const int nrows_x, const int nrows_dst, const int blocks_per_row_x,
+    const int sub_lane,
+    const uint64_t nb12, const uint64_t nb2, const uint64_t nb1_tok, const uint64_t nb2_tok,
+    const uint32_t * __restrict__ s_grid, const uint2 * __restrict__ s_grid2) {
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int threads_per_block_x = qi / vdr;
+    constexpr int blocks_per_subwarp  = SUBWARP_SIZE / threads_per_block_x;
+
+    const block_q8_1 * y_cols[COLS];
+    y_cols[0] = (const block_q8_1 *)((const char *)vy + (s0 >> 4) * nb1_tok + (s0 & 0x0Fu) * nb12);
+    if constexpr (COLS == 2) {
+        y_cols[1] = (const block_q8_1 *)((const char *)vy + (s1 >> 4) * nb1_tok + (s1 & 0x0Fu) * nb12);
+    }
+
+    float tmp[ROWS_PER_LANE_GROUP][COLS];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) {
+            tmp[r][j] = 0.0f;
+        }
+    }
+
+    for (int kbx = sub_lane / threads_per_block_x; kbx < blocks_per_row_x; kbx += blocks_per_subwarp) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (sub_lane % threads_per_block_x);
+        if constexpr (type == GGML_TYPE_Q4_K && ROWS_PER_LANE_GROUP > 1) {
+            // Hoist Q8_1 loads and dot2(0x01010101, u) ONCE across all ROWS_PER_LANE_GROUP rows,
+            // and reuse Q4_K weights across COLS tokens -> 4x fewer y reads & 1.5-1.9x fewer x reads!
+            const int bq8_offset = QR4_K * ((kqs/2) / (QI8_1/2));
+            const int q_sub = (kqs/2) % 4;
+            const int sc_j  = bq8_offset / 2;
+            int   u00[COLS], u10[COLS], u01[COLS], u11[COLS];
+            float d8_0[COLS], d8_1[COLS];
+            int   dot2_0[COLS], dot2_1[COLS];
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                const block_q8_1 * yj0 = y_cols[j] + kby + bq8_offset + 0;
+                const block_q8_1 * yj1 = yj0 + 1;
+                const int * q8_0 = (const int *) yj0->qs + q_sub;
+                const int * q8_1 = (const int *) yj1->qs + q_sub;
+                u00[j] = q8_0[0]; u10[j] = q8_0[4];
+                u01[j] = q8_1[0]; u11[j] = q8_1[4];
+                d8_0[j] = __low2float(yj0->ds);
+                d8_1[j] = __low2float(yj1->ds);
+                dot2_0[j] = ggml_cuda_dp4a(0x01010101, u10[j], ggml_cuda_dp4a(0x01010101, u00[j], 0));
+                dot2_1[j] = ggml_cuda_dp4a(0x01010101, u11[j], ggml_cuda_dp4a(0x01010101, u01[j], 0));
+            }
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
+                const int rr = min(row0 + r, nrows_x - 1);
+                const block_q4_K * bq4_K = (const block_q4_K *) cx + rr * blocks_per_row_x + kbx;
+                const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * q_sub);
+                const int vl0 = q4[0], vl1 = q4[4];
+                const int v00 = vl0 & 0x0F0F0F0F;
+                const int v10 = vl1 & 0x0F0F0F0F;
+                const int v01 = (vl0 >> 4) & 0x0F0F0F0F;
+                const int v11 = (vl1 >> 4) & 0x0F0F0F0F;
+                const uint16_t * scales = (const uint16_t *) bq4_K->scales;
+                uint16_t aux[2];
+                if (sc_j < 2) {
+                    aux[0] = scales[sc_j + 0] & 0x3f3f;
+                    aux[1] = scales[sc_j + 2] & 0x3f3f;
+                } else {
+                    aux[0] = ((scales[sc_j + 2] >> 0) & 0x0f0f) | ((scales[sc_j - 2] & 0xc0c0) >> 2);
+                    aux[1] = ((scales[sc_j + 2] >> 4) & 0x0f0f) | ((scales[sc_j - 0] & 0xc0c0) >> 2);
+                }
+                const uint8_t * sc = (const uint8_t *) aux;
+                const uint8_t * m  = sc + 2;
+                const float2 dm4f = __half22float2(bq4_K->dm);
+#pragma unroll
+                for (int j = 0; j < COLS; ++j) {
+                    const int dot1_0 = ggml_cuda_dp4a(v10, u10[j], ggml_cuda_dp4a(v00, u00[j], 0));
+                    const int dot1_1 = ggml_cuda_dp4a(v11, u11[j], ggml_cuda_dp4a(v01, u01[j], 0));
+                    const float sumf_d = d8_0[j] * (dot1_0 * sc[0]) + d8_1[j] * (dot1_1 * sc[1]);
+                    const float sumf_m = d8_0[j] * (dot2_0[j] * m[0]) + d8_1[j] * (dot2_1[j] * m[1]);
+                    tmp[r][j] += dm4f.x * sumf_d - dm4f.y * sumf_m;
+                }
+            }
+        } else if constexpr (type == GGML_TYPE_Q8_0 && ROWS_PER_LANE_GROUP > 1) {
+            int u0[COLS], u1[COLS];
+            float d8[COLS];
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                const block_q8_1 * yj = y_cols[j] + kby;
+                u0[j] = get_int_b4(yj->qs, kqs + 0);
+                u1[j] = get_int_b4(yj->qs, kqs + 1);
+                d8[j] = __low2float(yj->ds);
+            }
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
+                const int rr = min(row0 + r, nrows_x - 1);
+                const block_q8_0 * bq8 = (const block_q8_0 *) cx + rr * blocks_per_row_x + kbx;
+                const int v0 = get_int_b2(bq8->qs, kqs + 0);
+                const int v1 = get_int_b2(bq8->qs, kqs + 1);
+                const float dx = __half2float(bq8->d);
+#pragma unroll
+                for (int j = 0; j < COLS; ++j) {
+                    const int sumi = ggml_cuda_dp4a(v1, u1[j], ggml_cuda_dp4a(v0, u0[j], 0));
+                    tmp[r][j] += (dx * d8[j]) * float(sumi);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
+                const int rr = min(row0 + r, nrows_x - 1);
+                k_mmvq_accum_ptrs<type, COLS>(cx, y_cols, rr, blocks_per_row_x, kbx, kby, kqs, tmp[r], s_grid, s_grid2);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < COLS; ++j) {
+        const uint32_t sp = (j == 0) ? s0 : s1;
+        float * cdst = (sub_lane == 0)
+            ? (float *)((char *)dst + (sp >> 4) * nb2_tok + (sp & 0x0Fu) * nb2)
+            : nullptr;
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
+            float val = tmp[r][j];
+#pragma unroll
+            for (int mask = SUBWARP_SIZE / 2; mask >= 1; mask >>= 1) {
+                val += __shfl_xor_sync(0xffffffff, val, mask, SUBWARP_SIZE);
+            }
+            if (sub_lane == 0 && row0 + r < nrows_dst) {
+                cdst[row0 + r] = val + local_bias[r];
+            }
+        }
+    }
+}
+
+template <ggml_type type, int SUBWARP_SIZE, int ROWS_PER_LANE_GROUP>
+#if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+__launch_bounds__(8 * WARP_SIZE, 1)
+#endif
+static __global__ void mul_mat_vec_q_moe_grouped(
+    const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
+    const mmvq_moe_group * __restrict__ moe_groups, const int moe_n_groups_max, const void * __restrict__ bias,
+    const int ncols_x, const int nrows_x, const int nrows_dst,
+    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const uint64_t bias_nb1,
+    const uint64_t nb1_tok, const uint64_t nb2_tok) {
+
+    const int n_groups = *reinterpret_cast<const int32_t *>(moe_groups + moe_n_groups_max);
+    if ((int)blockIdx.y >= n_groups) {
+        return;
+    }
+
+    constexpr int subwarps_per_warp = WARP_SIZE / SUBWARP_SIZE;
+    const int subwarp_id = threadIdx.x / SUBWARP_SIZE;
+    const int sub_lane   = threadIdx.x % SUBWARP_SIZE;
+    const int row0       = ((blockIdx.x * blockDim.y + threadIdx.y) * subwarps_per_warp + subwarp_id) * ROWS_PER_LANE_GROUP;
+
+    constexpr bool use_smem_u32 = (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S);
+    constexpr bool use_smem_u64 = (type == GGML_TYPE_IQ2_XXS && SUBWARP_SIZE == WARP_SIZE);
+    constexpr int smem_u32_n = type == GGML_TYPE_IQ3_XXS ? 256 : (type == GGML_TYPE_IQ3_S ? 512 : 1);
+    constexpr int smem_u64_n = use_smem_u64 ? 256 : 1;
+    __shared__ uint32_t s_grid[smem_u32_n];
+    __shared__ uint2    s_grid2[smem_u64_n];
+    if constexpr (use_smem_u32 || use_smem_u64) {
+        const int flat_tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+        const int flat_nth = blockDim.y * WARP_SIZE;
+        if constexpr (use_smem_u32) {
+            const uint32_t * g_src = type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+            for (int idx = flat_tid; idx < smem_u32_n; idx += flat_nth) {
+                s_grid[idx] = g_src[idx];
+            }
+        } else if constexpr (use_smem_u64) {
+            const uint2 * g_src = (const uint2 *) iq2xxs_grid;
+            for (int idx = flat_tid; idx < smem_u64_n; idx += flat_nth) {
+                s_grid2[idx] = g_src[idx];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row0 >= nrows_x) {
+        return;
+    }
+
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    const int blocks_per_row_x = ncols_x / qk;
+    const uint2 * grid2_ptr = use_smem_u64 ? s_grid2 : nullptr;
+
+    for (int g_idx = blockIdx.y; g_idx < n_groups; g_idx += gridDim.y) {
+        const uint4 g4 = *(const uint4 *)(moe_groups + g_idx);
+        const int i02       = (int)g4.x;
+        const int grp_count = (int)g4.y;
+        if (i02 == -3) {
+            if (sub_lane == 0) {
+                const uint32_t sp = g4.z & 0xFFu;
+                float * cdst = (float *)((char *)dst + (sp >> 4) * nb2_tok + (sp & 0x0Fu) * nb2);
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
+                    if (row0 + r < nrows_dst) {
+                        cdst[row0 + r] = 0.0f;
+                    }
+                }
+            }
+            continue;
+        }
+        const char * cx = (const char *)vx + i02 * nb02;
+        const float * b = bias ? (const float *)((const char *)bias + i02 * bias_nb1) : nullptr;
+        float local_bias[ROWS_PER_LANE_GROUP];
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
+            local_bias[r] = (b && sub_lane == 0 && row0 + r < nrows_dst) ? b[row0 + r] : 0.0f;
+        }
+
+        // Process 2 columns at a time with ROWS_PER_LANE_GROUP rows sharing loaded Q8_1 activations:
+        // keeps registers <= 64 (full occupancy) while 4 rows (~1 KiB) stay 100% L1-hot across c0 += 2.
+        for (int c0 = 0; c0 < grp_count; c0 += 2) {
+            const uint32_t sw = (c0 < 4) ? g4.z : g4.w;
+            const int sh = (c0 & 3) * 8;
+            const uint32_t s0 = (sw >> sh) & 0xFFu;
+            if (c0 + 1 < grp_count) {
+                const uint32_t s1 = (sw >> (sh + 8)) & 0xFFu;
+                k_moe_grouped_cols2<type, SUBWARP_SIZE, ROWS_PER_LANE_GROUP, 2>(cx, vy, dst, local_bias,
+                    s0, s1, row0, nrows_x, nrows_dst, blocks_per_row_x, sub_lane, nb12, nb2, nb1_tok, nb2_tok, s_grid, grid2_ptr);
+            } else {
+                k_moe_grouped_cols2<type, SUBWARP_SIZE, ROWS_PER_LANE_GROUP, 1>(cx, vy, dst, local_bias,
+                    s0, 0u, row0, nrows_x, nrows_dst, blocks_per_row_x, sub_lane, nb12, nb2, nb1_tok, nb2_tok, s_grid, grid2_ptr);
+            }
+        }
+    }
+}
+
 template <ggml_type type, int nwarps>
 static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
 
@@ -1712,7 +2528,67 @@ template <ggml_type type>
 static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
     if (args.n_tokens_moe > 0 && args.ids_data != nullptr) {
         GGML_ASSERT(args.ncols_x % ggml_blck_size(type) == 0);
-        GGML_ASSERT(args.n_tokens_moe <= MMVQ_MAX_BATCH_SIZE);
+        GGML_ASSERT(args.n_tokens_moe <= (args.moe_groups ? 16 : MMVQ_MAX_BATCH_SIZE));
+
+        // Wave-3 Expert-Grouped Multi-Col MoE MMVQ for T = 2..8:
+        // Reads each unique active expert ONCE across up to 4 tokens in registers (1.5x-2.0x+ fewer DRAM reads).
+        if (args.n_tokens_moe >= 2 && args.moe_groups != nullptr && args.moe_n_groups_max > 0) {
+            // Grid y matches typical unique-expert count (~5/8 of S) to avoid empty CTAs while
+            // looping strided over n_groups when unique experts exceed grid_y (100% CUDA-Graph safe).
+            const int gy = std::min(args.moe_n_groups_max, std::max(16, (args.moe_n_groups_max * 5 + 7) / 8));
+            if (args.vx_u && args.vx_g && args.unary_op != GGML_UNARY_OP_COUNT) {
+                constexpr int nwarps_cta = 4;
+                const dim3 block_dims(WARP_SIZE, nwarps_cta, 1);
+                const int64_t gx = (args.nrows_x + nwarps_cta - 1) / nwarps_cta;
+                const dim3 block_nums(gx, gy, 1);
+                fused_mul_mat_vec_q_moe_grouped<type><<<block_nums, block_dims, 0, stream>>>(
+                    args.vx_u, args.vx_g, args.vy, args.dst, args.moe_groups, args.moe_n_groups_max,
+                    args.bias_u, args.bias_g, args.bias_nb1,
+                    args.ncols_x, args.nrows_x, args.nrows_dst,
+                    args.nb02, args.nb12, args.nb2, args.nb1_tok, args.nb2_tok,
+                    args.unary_op, args.limit);
+                return;
+            }
+            constexpr int nwarps_cta = 8;
+            const dim3 block_dims(WARP_SIZE, nwarps_cta, 1);
+            constexpr int qk = ggml_cuda_type_traits<type>::qk;
+            constexpr int qi = ggml_cuda_type_traits<type>::qi;
+            constexpr int vdr = get_vdr_mmvq(type);
+            constexpr int threads_per_block_x = qi / vdr;
+            const int blocks_per_row_x = args.ncols_x / qk;
+            if constexpr (threads_per_block_x > 0 && threads_per_block_x <= 8 && (8 % threads_per_block_x) == 0) {
+                if (blocks_per_row_x * threads_per_block_x <= 8) {
+                    constexpr int rows_per_cta = (WARP_SIZE / 8) * nwarps_cta;
+                    const int64_t gx = (args.nrows_x + rows_per_cta - 1) / rows_per_cta;
+                    const dim3 block_nums(gx, gy, 1);
+                    mul_mat_vec_q_moe_grouped<type, 8, 1><<<block_nums, block_dims, 0, stream>>>(
+                        args.vx_u, args.vy, args.dst, args.moe_groups, args.moe_n_groups_max, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_dst,
+                        args.nb02, args.nb12, args.nb2, args.bias_nb1, args.nb1_tok, args.nb2_tok);
+                    return;
+                }
+            }
+            if constexpr (threads_per_block_x > 0 && threads_per_block_x <= 16 && (16 % threads_per_block_x) == 0) {
+                if (blocks_per_row_x * threads_per_block_x <= 16) {
+                    constexpr int rows_per_cta = (WARP_SIZE / 16) * nwarps_cta;
+                    const int64_t gx = (args.nrows_x + rows_per_cta - 1) / rows_per_cta;
+                    const dim3 block_nums(gx, gy, 1);
+                    mul_mat_vec_q_moe_grouped<type, 16, 1><<<block_nums, block_dims, 0, stream>>>(
+                        args.vx_u, args.vy, args.dst, args.moe_groups, args.moe_n_groups_max, args.bias_u,
+                        args.ncols_x, args.nrows_x, args.nrows_dst,
+                        args.nb02, args.nb12, args.nb2, args.bias_nb1, args.nb1_tok, args.nb2_tok);
+                    return;
+                }
+            }
+            constexpr int rows_per_cta = 4 * nwarps_cta;
+            const int64_t gx = (args.nrows_x + rows_per_cta - 1) / rows_per_cta;
+            const dim3 block_nums(gx, gy, 1);
+            mul_mat_vec_q_moe_grouped<type, WARP_SIZE, 4><<<block_nums, block_dims, 0, stream>>>(
+                args.vx_u, args.vy, args.dst, args.moe_groups, args.moe_n_groups_max, args.bias_u,
+                args.ncols_x, args.nrows_x, args.nrows_dst,
+                args.nb02, args.nb12, args.nb2, args.bias_nb1, args.nb1_tok, args.nb2_tok);
+            return;
+        }
         // Pack 4 warps/block when n_tokens_moe == 1 (or 2 row-groups x 2 tokens when n_tokens_moe == 2)
         // so Turing/Ampere (max 16 blocks/SM) reach 100% warp occupancy instead of 33-50%.
         // Use a dedicated packed_rows template so n_tokens_moe >= 3 keeps zero division/register overhead.

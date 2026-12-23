@@ -634,6 +634,223 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
     store_state(state_dst);
 }
 
+// Wave-3 Optimized Tiled FP32 DeltaNet prefill kernel (HEAD_DIM=128):
+// Keeps the zero-SHFL per-token layout of delta_net_tiled_f32 while:
+//  (1) dropping kr[32] to cut registers from ~158-166 -> <=128 (unlocks 4 CTAs/SM = +33% occupancy),
+//  (2) replacing scalar strided load_tile/permute with coalesced 128-bit float4 loads/stores,
+//  (3) computing s_attn[0..tile-1] via 1-pass warp-parallel float4 dot products (saving 2 __syncthreads()/tile).
+template <int HEAD_DIM, int block_size, int tile>
+__global__ void __launch_bounds__(block_size, 4) delta_net_tiled_f32_v2(
+    const float * __restrict__ q,
+    const float * __restrict__ k,
+    const float * __restrict__ v,
+    const float * __restrict__ g,
+    const float * __restrict__ beta_in,
+    const float * state_in,
+    float * __restrict__ dst,
+    float * state_out,
+    float * __restrict__ saved_states,
+    const int64_t n_heads,
+    const int64_t gqa_ratio,
+    const int repeat_type,
+    const int64_t n_tokens,
+    const int64_t n_seqs,
+    size_t vnb1, size_t vnb2, size_t vnb3) {
+
+    constexpr int warps_per_head = HEAD_DIM / WARP_SIZE;
+    constexpr int num_warps      = block_size / WARP_SIZE;
+    constexpr int ncol           = HEAD_DIM / num_warps;
+    static_assert(HEAD_DIM == 128 && num_warps == 4 && ncol == 32, "v2 expects HEAD_DIM=128, block_size=128");
+
+    const int batch_idx    = blockIdx.x / (warps_per_head * n_heads);
+    const int sub_head_idx = blockIdx.x % (warps_per_head * n_heads);
+    const int head_idx     = sub_head_idx / warps_per_head;
+    const int sub_idx      = sub_head_idx % warps_per_head;
+    const int head_idx_kq  = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads / gqa_ratio);
+    const int tid          = threadIdx.x;
+    const int row          = tid % WARP_SIZE;
+    const int col_idx_0    = tid / WARP_SIZE;
+    const int row_out      = row + sub_idx * WARP_SIZE;
+
+    const int64_t qkv_stride_head     = HEAD_DIM * n_tokens;
+    const int64_t qkv_stride_batch    = HEAD_DIM * n_tokens * n_heads;
+    const int64_t qkv_stride_batch_kq = qkv_stride_batch / gqa_ratio;
+    const int64_t g_stride_batch      = n_tokens * n_heads;
+    const int64_t state_head_offset   = head_idx * HEAD_DIM * HEAD_DIM;
+    const int64_t state_batch_stride  = HEAD_DIM * HEAD_DIM * n_heads;
+    const int64_t state_step_stride   = HEAD_DIM * HEAD_DIM * n_heads * n_seqs;
+
+    const float * q_ptr     = q + batch_idx * qkv_stride_batch_kq + head_idx_kq * qkv_stride_head;
+    const float * k_ptr     = k + batch_idx * qkv_stride_batch_kq + head_idx_kq * qkv_stride_head;
+    const float * v_ptr     = v + batch_idx * vnb3 + head_idx * vnb2;
+    const float * g_ptr     = g + batch_idx * g_stride_batch + head_idx;
+    const float * beta_ptr  = beta_in + batch_idx * g_stride_batch + head_idx;
+    const float * state_src = state_in + batch_idx * state_batch_stride + state_head_offset;
+
+    float * out_base = dst + batch_idx * (HEAD_DIM * n_heads * n_tokens) + head_idx * HEAD_DIM;
+    const int64_t out_token_stride = HEAD_DIM * n_heads;
+    float * state_dst = state_out + batch_idx * state_batch_stride + state_head_offset;
+
+    const float scale = rsqrtf((float)HEAD_DIM);
+
+    __shared__ float4 sQ4[tile][HEAD_DIM / 4];
+    __shared__ float4 sK4[tile][HEAD_DIM / 4];
+    __shared__ float  sV[tile][WARP_SIZE + 1];
+    __shared__ float  s_attn[tile], s_beta[tile], s_decay[tile];
+
+    constexpr int WARP_SIZE_S = WARP_SIZE + 1;
+    __shared__ float s_trans[WARP_SIZE][WARP_SIZE_S];
+    __shared__ float2 all_sum[2][WARP_SIZE_S * num_warps];
+
+    // Load canonical ESE [key, value] state (key + value*HEAD_DIM) coalesced via 32x32 smem transpose.
+    // Thread (col_idx_0, row) holds contiguous key chunk [col_idx_0*32 .. col_idx_0*32 + 31] for value row_out!
+    float state_local[ncol];
+    {
+        const int key_chunk_base = col_idx_0 * 32;
+        for (int blk = 0; blk < 4; ++blk) {
+            const int src_col_base = blk * 32;
+#pragma unroll
+            for (int r0 = 0; r0 < 32; r0 += num_warps) {
+                const int r = r0 + col_idx_0;
+                s_trans[r][row] = state_src[(sub_idx * WARP_SIZE + r) * HEAD_DIM + src_col_base + row];
+            }
+            __syncthreads();
+            if (blk == col_idx_0) {
+#pragma unroll
+                for (int c = 0; c < 32; ++c) {
+                    state_local[c] = s_trans[row][c];
+                }
+            }
+            __syncthreads();
+        }
+        (void)key_chunk_base;
+    }
+
+    auto store_state = [&](float * dst_ptr) {
+        for (int blk = 0; blk < 4; ++blk) {
+            const int dst_col_base = blk * 32;
+            if (blk == col_idx_0) {
+#pragma unroll
+                for (int c = 0; c < 32; ++c) {
+                    s_trans[row][c] = state_local[c];
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int r0 = 0; r0 < 32; r0 += num_warps) {
+                const int r = r0 + col_idx_0;
+                dst_ptr[(sub_idx * WARP_SIZE + r) * HEAD_DIM + dst_col_base + row] = s_trans[r][row];
+            }
+            __syncthreads();
+        }
+    };
+
+    constexpr int n_tok_per_warp = tile / num_warps; // 8 / 4 = 2 tokens per warp
+    static_assert(tile % num_warps == 0, "tile must be divisible by num_warps");
+    float4 rq[n_tok_per_warp], rk[n_tok_per_warp];
+    float  rv[n_tok_per_warp], rg[n_tok_per_warp], rb[n_tok_per_warp];
+
+    auto prefetch_tile = [&](int64_t tt0) {
+#pragma unroll
+        for (int u = 0; u < n_tok_per_warp; ++u) {
+            const int j = col_idx_0 + u * num_warps;
+            const int64_t t = tt0 + j;
+            if (t < n_tokens) {
+                rq[u] = reinterpret_cast<const float4 *>(q_ptr + t * HEAD_DIM)[row];
+                rk[u] = reinterpret_cast<const float4 *>(k_ptr + t * HEAD_DIM)[row];
+                rv[u] = v_ptr[t * vnb1 + sub_idx * WARP_SIZE + row];
+                if (row == 0) {
+                    rg[u] = g_ptr[t * n_heads];
+                    rb[u] = beta_ptr[t * n_heads];
+                }
+            }
+        }
+    };
+    prefetch_tile(0);
+
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += tile) {
+        const int nt = (int)min((int64_t)tile, n_tokens - t0);
+        if (t0 > 0) {
+            __syncthreads();
+        }
+        // Commit prefetched float4 tile into smem and compute warp-reduced s_attn in 1 pass!
+#pragma unroll
+        for (int u = 0; u < n_tok_per_warp; ++u) {
+            const int j = col_idx_0 + u * num_warps;
+            if (j < nt) {
+                const float4 qvs = make_float4(rq[u].x * scale, rq[u].y * scale, rq[u].z * scale, rq[u].w * scale);
+                const float4 kv  = rk[u];
+                sQ4[j][row] = qvs;
+                sK4[j][row] = kv;
+                sV[j][row]  = rv[u];
+                float dot = fmaf(qvs.x, kv.x, fmaf(qvs.y, kv.y, fmaf(qvs.z, kv.z, qvs.w * kv.w)));
+                dot = warp_reduce_sum(dot);
+                if (row == 0) {
+                    s_attn[j]  = dot;
+                    s_beta[j]  = sigmoid_f(rb[u]);
+                    s_decay[j] = expf(fminf(rg[u], 50.0f));
+                }
+            }
+        }
+        __syncthreads();
+        // Overlap next tile's coalesced float4 HBM loads with all 8 tokens of FP32 recurrence!
+        if (t0 + tile < n_tokens) {
+            prefetch_tile(t0 + tile);
+        }
+
+        for (int j = 0; j < nt; ++j) {
+            const int64_t t = t0 + j;
+            float2 * sums = all_sum[j & 1];
+
+            const float4 * k4 = sK4[j] + col_idx_0 * (ncol / 4);
+            const float4 * q4 = sQ4[j] + col_idx_0 * (ncol / 4);
+            float sum1 = 0.0f, sum2 = 0.0f;
+#pragma unroll
+            for (int m = 0; m < ncol / 4; ++m) {
+                const float4 kk = k4[m];
+                const float4 qq = q4[m];
+                sum1 = fmaf(state_local[4 * m + 0], kk.x, sum1); sum2 = fmaf(state_local[4 * m + 0], qq.x, sum2);
+                sum1 = fmaf(state_local[4 * m + 1], kk.y, sum1); sum2 = fmaf(state_local[4 * m + 1], qq.y, sum2);
+                sum1 = fmaf(state_local[4 * m + 2], kk.z, sum1); sum2 = fmaf(state_local[4 * m + 2], qq.z, sum2);
+                sum1 = fmaf(state_local[4 * m + 3], kk.w, sum1); sum2 = fmaf(state_local[4 * m + 3], qq.w, sum2);
+            }
+            sums[col_idx_0 * WARP_SIZE_S + row] = make_float2(sum1, sum2);
+
+            __syncthreads();
+
+            sum1 = 0.0f; sum2 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < num_warps; ++i) {
+                const float2 s2 = sums[i * WARP_SIZE_S + row];
+                sum1 += s2.x;
+                sum2 += s2.y;
+            }
+
+            const float decay = s_decay[j];
+            const float sv_new = s_beta[j] * (sV[j][row] - sum1 * decay);
+            if (col_idx_0 == 0) {
+                out_base[t * out_token_stride + row_out] = sum2 * decay + sv_new * s_attn[j];
+            }
+
+#pragma unroll
+            for (int m = 0; m < ncol / 4; ++m) {
+                // Uniform broadcast LDS.128 from smem (0 bank conflicts, saves 32 live registers!)
+                const float4 kk = k4[m];
+                state_local[4 * m + 0] = fminf(fmaxf(fmaf(decay, state_local[4 * m + 0], sv_new * kk.x), -1e6f), 1e6f);
+                state_local[4 * m + 1] = fminf(fmaxf(fmaf(decay, state_local[4 * m + 1], sv_new * kk.y), -1e6f), 1e6f);
+                state_local[4 * m + 2] = fminf(fmaxf(fmaf(decay, state_local[4 * m + 2], sv_new * kk.z), -1e6f), 1e6f);
+                state_local[4 * m + 3] = fminf(fmaxf(fmaf(decay, state_local[4 * m + 3], sv_new * kk.w), -1e6f), 1e6f);
+            }
+
+            if (saved_states && t < n_tokens - 1) {
+                float * state_step_dst = saved_states + batch_idx * state_batch_stride + state_head_offset + t * state_step_stride;
+                store_state(state_step_dst);
+            }
+        }
+    }
+    store_state(state_dst);
+}
+
 static void delta_net_f32_cuda(
     const float * q,
     const float * k,
@@ -686,8 +903,18 @@ static void delta_net_f32_cuda(
             delta_net_tiled_f32<64, threads_per_block, tile><<<num_blocks, threads_per_block, 0, stream>>>(
                     q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
         } else {
-            delta_net_tiled_f32<128, threads_per_block, tile><<<num_blocks, threads_per_block, 0, stream>>>(
-                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+            static const int tiled_v2_mode = []() -> int {
+                const char * e = std::getenv("ESE_CUDA_GDN_TILED_V2");
+                if (!e || !*e) return 1; // default on: float4 prefetch + no kr[32] -> <=128 regs, 4 CTAs/SM
+                return std::atoi(e);     // 0 = legacy delta_net_tiled_f32, 1 = v2
+            }();
+            if (tiled_v2_mode != 0) {
+                delta_net_tiled_f32_v2<128, threads_per_block, 8><<<num_blocks, threads_per_block, 0, stream>>>(
+                        q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+            } else {
+                delta_net_tiled_f32<128, threads_per_block, tile><<<num_blocks, threads_per_block, 0, stream>>>(
+                        q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+            }
         }
     }
 
@@ -1117,7 +1344,7 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         return 1;
     }();
     const int gdn_cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (_gdn_chunk_mode != 0 && gdn_cc >= 800 && !kda && n_tokens >= 64 && head_dim == 128 && src6 == nullptr &&
+    if (_gdn_chunk_mode != 0 && gdn_cc >= 750 && !kda && n_tokens >= 64 && head_dim == 128 && src6 == nullptr &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous_rows(src2) &&
         ggml_is_contiguous(src5)) {
         ggml_tensor * src_q_mut    = dst->src[0];

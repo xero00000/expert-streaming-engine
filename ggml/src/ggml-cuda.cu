@@ -6199,10 +6199,16 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     }
 
-    if (src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && src1->ne[3] == 1 &&
+    const bool mmvq_sparse_ext_id = ggml_cuda_mmvq_moe_grouped_enabled() &&
+        src1->ne[2] > MMVQ_MAX_BATCH_SIZE && src1->ne[2] <= 16 &&
+        ids->ne[0] >= 1 && ids->ne[0] <= 16 &&
+        src1->ne[2] * ids->ne[0] <= 256 &&
+        src1->ne[2] * ids->ne[0] <= 2 * src0->ne[2] &&
+        ggml_cuda_mmvq_moe_grouped_supported(src0->type);
+    if (((src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_moe_batched_supported(src0->type)) ||
+         mmvq_sparse_ext_id) && src1->ne[3] == 1 &&
         (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
         ggml_is_contiguous(src1) &&
-        ggml_cuda_mmvq_moe_batched_supported(src0->type) &&
         ggml_backend_buffer_is_cuda(src0->buffer) &&
         ggml_backend_buffer_is_cuda(src1->buffer) &&
         ggml_backend_buffer_is_cuda(dst->buffer) &&
@@ -6227,9 +6233,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
             const int64_t nb12    = src1->ne[1] > 1 ? src_1_ddq_size : 0;
             const int64_t nb1_tok = src1->ne[1] * src_1_ddq_size;
+            ggml_cuda_pool_alloc<mmvq_moe_group> moe_groups(ctx.pool());
+            int moe_n_groups_max = 0;
+            if (Ny >= 2) {
+                ggml_cuda_mmvq_build_moe_groups(ctx, ids, Ny, moe_groups, moe_n_groups_max, stream);
+            }
             ggml_cuda_op_mul_mat_vec_q_id_batched(ctx, src0, src1, ids, dst, nullptr,
                     (const char *)src0->data, src1_quantized_ptr, (float *)dst->data,
-                    Ny, nb12, nb1_tok, dst->nb[1], dst->nb[2], src1_padded_col_size, stream);
+                    Ny, nb12, nb1_tok, dst->nb[1], dst->nb[2], src1_padded_col_size, stream,
+                    moe_n_groups_max > 0 ? moe_groups.get() : nullptr, moe_n_groups_max);
             CUDA_CHECK(cudaGetLastError());
 
             if (next && next->op == GGML_OP_MUL_MAT_ID && next->src[0]->type == src0->type && src1 == next->src[1] &&
@@ -6242,7 +6254,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     next_dst_ctx->device  == device_id) {
                     ggml_cuda_op_mul_mat_vec_q_id_batched(ctx, next->src[0], src1, ids, next, nullptr,
                             (const char *)next->src[0]->data, src1_quantized_ptr, (float *)next->data,
-                            Ny, nb12, nb1_tok, next->nb[1], next->nb[2], src1_padded_col_size, stream);
+                            Ny, nb12, nb1_tok, next->nb[1], next->nb[2], src1_padded_col_size, stream,
+                            moe_n_groups_max > 0 ? moe_groups.get() : nullptr, moe_n_groups_max);
                     CUDA_CHECK(cudaGetLastError());
                     return true;
                 }
@@ -6588,7 +6601,14 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         }
     }
 
-    if (src1->ne[1] == 1 && src1->ne[2] <= 8 && src1->ne[3] == 1 &&
+    const bool mmvq_sparse_ext_ug = ggml_cuda_mmvq_moe_grouped_enabled() &&
+        src1->ne[2] > 8 && src1->ne[2] <= 16 &&
+        ids->ne[0] >= 1 && ids->ne[0] <= 16 &&
+        src1->ne[2] * ids->ne[0] <= 256 &&
+        src1->ne[2] * ids->ne[0] <= 2 * src0_1->ne[2] &&
+        ggml_cuda_mmvq_moe_grouped_supported(src0_1->type) &&
+        (!src0_2 || src0_1->type == src0_2->type);
+    if (src1->ne[1] == 1 && (src1->ne[2] <= 8 || mmvq_sparse_ext_ug) && src1->ne[3] == 1 &&
         ggml_is_quantized(src0_1->type) &&
         (!src0_2 || ggml_is_quantized(src0_2->type)) &&
         ggml_backend_buffer_is_cuda(src0_1->buffer) &&
@@ -6634,6 +6654,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             local_src1.nb[1] = src_1_ddq_size;
 
             bool fuse_next = next && next->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(next->src[0]->type) &&
+                (Ny <= 8 || ggml_cuda_mmvq_moe_grouped_supported(next->src[0]->type)) &&
                 ggml_backend_buffer_is_cuda(next->src[0]->buffer) &&
                 ((ggml_backend_cuda_buffer_context *)next->src[0]->buffer->context)->device == device_id &&
                 ggml_backend_buffer_is_cuda(next->buffer) &&
@@ -6650,6 +6671,14 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             auto unary_op = (ggml_unary_op)dst->op_params[0];
             float limit = *(const float *)(dst->op_params + 1);
 
+            // Wave-3: build unique-expert groups ONCE on GPU for T = 2..8 and reuse across up_gate AND down_proj!
+            ggml_cuda_pool_alloc<mmvq_moe_group> moe_groups(ctx.pool());
+            int moe_n_groups_max = 0;
+            if (Ny >= 2 && (batched_up_gate || batched_next)) {
+                ggml_cuda_mmvq_build_moe_groups(ctx, ids, Ny, moe_groups, moe_n_groups_max, stream);
+            }
+            const mmvq_moe_group * moe_groups_ptr = moe_n_groups_max > 0 ? moe_groups.get() : nullptr;
+
             if (batched_up_gate) {
                 if (src0_2) {
                     ggml_cuda_op_fused_mul_mat_vec_q_id_batched(ctx, src0_1, src1, ids, dst,
@@ -6657,13 +6686,15 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                             (const char *)src0_1->data, (const char *)src0_2->data,
                             src1_quantized_ptr, (float *)dst->data,
                             Ny, src_1_ddq_size, dst->nb[1], dst->nb[2],
-                            src1_padded_col_size, unary_op, limit, stream);
+                            src1_padded_col_size, unary_op, limit, stream,
+                            moe_groups_ptr, moe_n_groups_max);
                 } else if (unary_op == GGML_UNARY_OP_RELU) {
                     ggml_cuda_op_mul_mat_vec_q_id_batched(ctx, src0_1, src1, ids, dst,
                             dst->src[4],
                             (const char *)src0_1->data, src1_quantized_ptr, (float *)dst->data,
                             Ny, 0, src_1_ddq_size, dst->nb[1], dst->nb[2],
-                            src1_padded_col_size, stream);
+                            src1_padded_col_size, stream,
+                            moe_groups_ptr, moe_n_groups_max);
                     const int64_t n_el = ggml_nelements(dst);
                     const int64_t n_blk = (n_el + 255) / 256;
                     ggml_cuda_relu_sqr_softcap_f32_kernel<<<(uint32_t) n_blk, 256, 0, stream>>>(
@@ -6680,7 +6711,8 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                                 (const char *)local_src0_2.data, (const char *)local_src0_1.data,
                                 src1_quantized_ptr, (float *)dst->data,
                                 Ny, src_1_ddq_size, dst->nb[1], dst->nb[2],
-                                src1_padded_col_size, unary_op, limit, stream);
+                                src1_padded_col_size, unary_op, limit, stream,
+                                moe_groups_ptr, moe_n_groups_max);
                     } else {
                         GGML_ASSERT(!dst->src[5]);
                         auto local_bias_1 = *dst->src[4];
@@ -6692,7 +6724,8 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                                 (const char *)local_src0_2.data, (const char *)local_src0_1.data,
                                 src1_quantized_ptr, (float *)dst->data,
                                 Ny, src_1_ddq_size, dst->nb[1], dst->nb[2],
-                                src1_padded_col_size, unary_op, limit, stream);
+                                src1_padded_col_size, unary_op, limit, stream,
+                                moe_groups_ptr, moe_n_groups_max);
                     }
                 }
                 CUDA_CHECK(cudaGetLastError());
@@ -6784,7 +6817,8 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                         (const char *)next->src[0]->data, dst_quantized.get(), (float *)out_tensor->data,
                         Ny, dst_row_size, dst_ddq_size,
                         next->ne[0] * sizeof(float), next->ne[0] * n_ids * sizeof(float),
-                        dst_padded_col_size, stream);
+                        dst_padded_col_size, stream,
+                        moe_groups_ptr, moe_n_groups_max);
                 CUDA_CHECK(cudaGetLastError());
                 if (fuse_add_id) {
                     ++result;
@@ -9739,10 +9773,13 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             const bool is_f16_bf16 = src0 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16);
             const bool device_side_mmvq_batched = same_cuda_device && !is_f8 &&
                 src1->type == GGML_TYPE_F32 && (src1->ne[0] % QK8_1 == 0) &&
-                src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && src1->ne[3] == 1 &&
+                src1->ne[3] == 1 &&
                 (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
                 ggml_is_contiguous(src1) &&
-                ggml_cuda_mmvq_moe_batched_supported(src0->type);
+                ((src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_moe_batched_supported(src0->type)) ||
+                 (ggml_cuda_mmvq_moe_grouped_enabled() && src1->ne[2] > MMVQ_MAX_BATCH_SIZE && src1->ne[2] <= 16 &&
+                  ids->ne[0] >= 1 && ids->ne[0] <= 16 && src1->ne[2] * ids->ne[0] <= 256 &&
+                  src1->ne[2] * ids->ne[0] <= 2 * src0->ne[2] && ggml_cuda_mmvq_moe_grouped_supported(src0->type)));
             const bool device_side_mmvq_single = same_cuda_device && !is_f8 &&
                 src1->type == GGML_TYPE_F32 && (src1->ne[0] % QK8_1 == 0) &&
                 src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1 &&
@@ -9769,19 +9806,28 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             auto type_graph_ok = [](ggml_type t) -> bool {
                 return ggml_is_quantized(t) || t == GGML_TYPE_BF16 || t == GGML_TYPE_F16;
             };
-            if (src1->ne[1] != 1 || src1->ne[2] < 1 || src1->ne[2] > 8 || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32 ||
+            auto ids_ug = node->src[3];
+            const bool ug_sparse_ext_ok = ggml_cuda_mmvq_moe_grouped_enabled() && ids_ug &&
+                src1->ne[2] > 8 && src1->ne[2] <= 16 &&
+                ids_ug->ne[0] >= 1 && ids_ug->ne[0] <= 16 &&
+                src1->ne[2] * ids_ug->ne[0] <= 256 &&
+                src1->ne[2] * ids_ug->ne[0] <= 2 * src0_1->ne[2] &&
+                ggml_cuda_mmvq_moe_grouped_supported(src0_1->type) &&
+                (!src0_2 || src0_1->type == src0_2->type);
+            if (src1->ne[1] != 1 || src1->ne[2] < 1 || (src1->ne[2] > 8 && !ug_sparse_ext_ok) || src1->ne[3] != 1 || src1->type != GGML_TYPE_F32 ||
                 !type_graph_ok(src0_1->type) || (src0_2 && !type_graph_ok(src0_2->type))) {
                 use_cuda_graph = false;
             } else {
                 if (i < cgraph->n_nodes-1) {
                     auto next = cgraph->nodes[i+1];
                     if (next->op == GGML_OP_MUL_MAT_ID && !ggml_expert_f32_enabled(next) &&
-                        type_graph_ok(next->src[0]->type)) {
+                        (src1->ne[2] <= 8 ? type_graph_ok(next->src[0]->type) : ggml_cuda_mmvq_moe_grouped_supported(next->src[0]->type))) {
                         ++i;
                     }
                     else if (next->op == GGML_OP_HADAMARD && i < cgraph->n_nodes-2) {
                         next = cgraph->nodes[i+2];
-                        if (next->op == GGML_OP_MUL_MAT_ID && type_graph_ok(next->src[0]->type)) {
+                        if (next->op == GGML_OP_MUL_MAT_ID &&
+                            (src1->ne[2] <= 8 ? type_graph_ok(next->src[0]->type) : ggml_cuda_mmvq_moe_grouped_supported(next->src[0]->type))) {
                             i += 2;
                         }
                     }
