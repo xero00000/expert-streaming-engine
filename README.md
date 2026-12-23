@@ -16,12 +16,14 @@ Expert Streaming Engine (ESE) is a local inference engine and desktop app built 
 [NemoChonk 95B GGUF (HF)](https://huggingface.co/xero0000/NemoChonk-Nano-95B-A7B-Preview-ESE-GGUF) ·
 [Mobile GGUFs (HF)](https://huggingface.co/xero0000/Gemma-4-26B-A4B-It-ESE-Mobile-GGUF) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
+[Local MoE Trainer (`ese-moe-trainer`)](https://github.com/xero00000/ese-moe-trainer) ·
 [Meet ESE Studio](#meet-ese-studio-20) ·
 [Downloads](https://github.com/xero00000/expert-streaming-engine/releases)
 
 [![Latest published release](https://img.shields.io/github/v/release/xero00000/expert-streaming-engine)](https://github.com/xero00000/expert-streaming-engine/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/xero00000/expert-streaming-engine/ese-ci.yml?branch=main&label=CI)](https://github.com/xero00000/expert-streaming-engine/actions/workflows/ese-ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Companion Trainer: ese-moe-trainer](https://img.shields.io/badge/companion%20trainer-ese--moe--trainer-059669.svg)](https://github.com/xero00000/ese-moe-trainer)
 
 ---
 
@@ -231,6 +233,12 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ---
 
+## Companion Local MoE Trainer: [`ese-moe-trainer`](https://github.com/xero00000/ese-moe-trainer)
+
+Want to **post-train** sparse MoE models locally on the exact same consumer rig and GGUFs? Pair ESE with **[`ese-moe-trainer`](https://github.com/xero00000/ese-moe-trainer)** — our Apache-2.0 asymmetric multi-GPU double-buffered frozen-expert streaming trainer (SFT, RPO-DPO, and Async `REINFORCE-K` with native F16 GGUF LoRA hot-export back into ESE). Used to train **[`xero0000/Qwen4-35B-Alembic-v3`](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3)** (56.4B total / 3B active) 100% locally on 26 GB consumer VRAM (`+8.0 pp` 1-shot / `+7.5 pp` 2-turn on official KernelBench L1+L2 `n=200`).
+
+---
+
 ## A Few Things to Know
 
 - **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.7.0 release notes](docs/releases/v2.7.0.md).
@@ -239,6 +247,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## Go Deeper
 
+[Local MoE Trainer (`ese-moe-trainer`)](https://github.com/xero00000/ese-moe-trainer) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
 [v2.8.1 Release Notes](docs/releases/v2.8.1.md) ·
 [v2.8.0 Release Notes](docs/releases/v2.8.0.md) ·
