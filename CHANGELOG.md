@@ -6,6 +6,20 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-23
+
+### Added
+
+- **Wave-2 Universal `DoSA++` Folded-Query Sparse Attention Indexer (`--dosa-pp`)** (`ggml/src/ggml-cuda/indexer_topk.cu`, `common/common.cpp`, `tests/test-dosa-pp-indexer.cpp`, `tests/CMakeLists.txt`):
+  - Training-free 3-stage `DoSA++` acceleration inside `ggml_indexer_topk` across `DeepSeek-V3.2`, `DeepSeek-V4.1`, `GLM-5`, and `Qwen4` QSA (`--dosa-pp` / `--no-dosa-pp` or `ESE_INDEXER_DOSA_PP=1`), auto-scoped to long-context prefill while keeping single-token decode (`Q=1`) `100%` exact.
+  - Measured live CUDA Graph speedups (`-ub 512`, `Q8_0` keys): **`6.19×`–`6.45×`** on `DeepSeek-V3.2/V4.1` `128K` `H=64` (**`99.99%` recall**), **`4.55×`–`4.78×`** on `GLM-5` `128K` `H=32` (**`99.99%` recall**), and **`1.80×`–`2.00×`** on `Qwen4` QSA `512K` `H=4` (**`99.90%` recall**).
+- **Wave-1 CUDA Compute Multipliers & Graph Safety** (`src/llama-qwen4exp-ops.cpp`, `src/graphs/build_qwen4exp.cpp`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/{indexer_topk.cu,fattn-mma-f16.cu,fattn-mma-f16.cuh,fattn.cu,argmax.cu,common.cuh,graph.cuh,mmq_id.cu,quantize_id.cu,quantize_id.cuh}`):
+  - Enables fused FP16 MMA Tensor Cores for `Q8_0` QSA indexer keys + single-token decode radix-select Top-K.
+  - Enables Turing `sm_75` native `Q4_0`/`Q8_0` FlashAttention MMA loads (eliminating full-KV FP16 dequantization on prefill/MTP verify).
+  - Makes `ggml_argmax` pool-free and tracks CUDA pool epochs in graph update validation.
+  - Restores LoRA-compatible 64K MTP draft vocabulary shortlists and adds resident MoE 1× `Q8_1` activation sharing + fused SwiGLU/GEGLU→`Q8_1`.
+- **Companion Trainer Link** (`README.md`): Links [`ese-moe-trainer`](https://github.com/xero00000/ese-moe-trainer) from the main documentation.
+
 ## [2.8.1] - 2026-12-22
 
 ### Fixed
