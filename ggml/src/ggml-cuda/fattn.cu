@@ -389,7 +389,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool mma_f16_native_qkv = (K->ne[0] == 128 || K->ne[0] == 256) &&
         ggml_nrows(K) >= 512 && K->type == V->type &&
         (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
-        cp_async_available(cc);
+        new_mma_available(cc);
     const bool mma_faster_for_bs1 = new_mma_available(cc) && gqa_opt_applies &&
         !(Q->ne[1] == 1 && n_swa > 0 && K->ne[0] == V->ne[0]) &&
         (!has_quant_kv || mma_f16_native_qkv);

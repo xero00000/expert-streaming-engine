@@ -612,7 +612,8 @@ ggml_tensor * qwen4exp_build_qsa_top_blocks_compact(
         return e != nullptr && e[0] != '\0' && e[0] != '0';
     }();
     if (!disable_fused_qsa_topk &&
-        block_keys->type == GGML_TYPE_F16 &&
+        (block_keys->type == GGML_TYPE_F16 || block_keys->type == GGML_TYPE_Q8_0) &&
+        ggml_is_contiguous(block_keys) &&
         query->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(query) &&
         n_blocks > selected_blocks &&

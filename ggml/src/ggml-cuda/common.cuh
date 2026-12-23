@@ -918,6 +918,8 @@ int ggml_cuda_get_device();
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
+    uint64_t epoch = 0;
+
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
     virtual size_t trim() { return 0; }
@@ -1021,6 +1023,25 @@ struct ggml_backend_cuda_context {
     void * copy_buffer = nullptr;
     size_t copy_size   = 0;
 
+    // Persistent 4 KiB workspace for pool-free multi-SM argmax (safe inside CUDA Graph capture).
+    static constexpr size_t k_argmax_workspace_max_rows = 8;
+    static constexpr size_t k_argmax_workspace_parts    = 64;
+    static constexpr size_t k_argmax_workspace_bytes    =
+        k_argmax_workspace_max_rows * k_argmax_workspace_parts * (sizeof(float) + sizeof(int32_t));
+    void * argmax_workspace = nullptr;
+
+    void * get_argmax_workspace() {
+        if (argmax_workspace == nullptr) {
+            ggml_cuda_set_device(device);
+            cudaError_t err = cudaMalloc(&argmax_workspace, k_argmax_workspace_bytes);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                argmax_workspace = nullptr;
+            }
+        }
+        return argmax_workspace;
+    }
+
     // ESE FlashKV live layer-pipelined KV streaming state (Phase 4/5, opaque in ggml-cuda.cu)
     struct ggml_cuda_flash_kv_state * flash_kv_state = nullptr;
 
@@ -1089,6 +1110,16 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_pool & pool() {
         return pool(device);
+    }
+
+    uint64_t pool_epoch() const {
+        uint64_t sum = 0;
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            if (pools[d] != nullptr) {
+                sum += pools[d]->epoch;
+            }
+        }
+        return sum;
     }
 };
 

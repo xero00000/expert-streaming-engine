@@ -7,6 +7,8 @@
 #include <vector>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 // Virtual experts have no payload or routed rows. Padding their bounds to a
 // multiple of the SM count makes every stream-K partition end on a complete
@@ -581,16 +583,37 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
     if (src1_quantized_data) {
         src1_q8_1 = src1_quantized_data;
     } else {
-
         src1_q8_1_local.alloc(nbytes_src1_q8_1);
         src1_q8_1 = src1_q8_1_local.get();
 
-        const int64_t s11 = src1->nb[1] / ts_src1;
+        static const bool disable_moe_1x_gather = []() {
+            const char * env_no_dedup = std::getenv("GGML_CUDA_NO_MOE_QUANT_DEDUP");
+            if (env_no_dedup && env_no_dedup[0] && std::strcmp(env_no_dedup, "0") != 0) return true;
+            const char * env_mode = std::getenv("ESE_PREFILL_Q8_MODE");
+            if (env_mode && env_mode[0]) return (std::atoi(env_mode) & 1) == 0;
+            return false;
+        }();
         const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_mmq_q8_1_cuda_id(src1_d, ids_src1, src1_q8_1, src0->type,
-            ne10, s11, s12, s13, ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
-        CUDA_CHECK(cudaGetLastError());
+        const bool use_1x_gather =
+            !disable_moe_1x_gather &&
+            src1->ne[1] == 1 &&
+            src1->ne[3] == 1 &&
+            n_expert_used > 1 &&
+            (ne10 % 4) == 0 &&
+            (s12 % 4) == 0 &&
+            (ne10_padded % (4 * QK8_1)) == 0 &&
+            ((reinterpret_cast<uintptr_t>(src1_d) & 15u) == 0);
+        if (use_1x_gather) {
+            quantize_mmq_q8_1_cuda_id_1x_gather(
+                    ctx.pool(), src1_d, ids_dst, expert_bounds, src1_q8_1, src0->type,
+                    ne10, s12, ne10_padded, ne02, ne12, n_expert_used, stream);
+        } else {
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+            quantize_mmq_q8_1_cuda_id(src1_d, ids_src1, src1_q8_1, src0->type,
+                ne10, s11, s12, s13, ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     const int64_t s12 = ne11*ne10_padded * sizeof(block_q8_1)/(QK8_1*sizeof(int));

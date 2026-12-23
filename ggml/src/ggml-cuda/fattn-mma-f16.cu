@@ -166,7 +166,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
                                ggml_nrows(K) >= min_rows_unpack &&
                                K->type == V->type &&
                                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
-                               cp_async_available(ggml_cuda_info().devices[ctx.device].cc);
+                               new_mma_available(ggml_cuda_info().devices[ctx.device].cc);
 
     // Keep short verification batches on the scalar decode tile. The launch
     // gives each query tile an independent scalar-equivalent Stream-K partition.

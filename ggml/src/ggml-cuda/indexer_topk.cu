@@ -261,7 +261,7 @@ static void indexer_score_cuda(const half2 * q, const ggml_tensor * k, const flo
         float * dst, size_t nbm, int ncols, int nrows, int nhead, int ratio, cudaStream_t stream) {
     constexpr int nwarps = 8;
     const int nkcol = k->ne[1];
-    const int ntok = (16 % nhead == 0 && nhead < 16) ? 16 / nhead : 1;
+    const int ntok = (nrows > 1 && 16 % nhead == 0 && nhead < 16) ? 16 / nhead : 1;
     const int rows_per_block = (ratio == 1 && ntok > 1) ? 64 : indexer_score_rows_per_block;
     const dim3 grid((nkcol + nwarps*WARP_SIZE - 1)/(nwarps*WARP_SIZE), (nrows + rows_per_block - 1)/rows_per_block, 1);
     const dim3 block(WARP_SIZE, nwarps, 1);
@@ -432,7 +432,7 @@ static __global__ void k_topk_select(const float * __restrict__ x, int * __restr
 bool ggml_cuda_select_top_k(const float * score, int * dst, int ncols, int nrows, int dst_stride, int n_top_k, cudaStream_t stream) {
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
     constexpr int max_sorted = 4096; // P*8 bytes of shared memory (<= 32 KiB)
-    if (nrows <= 1 || n_top_k <= 0 || n_top_k > ncols || n_top_k > max_sorted) {
+    if (nrows <= 0 || n_top_k <= 0 || n_top_k > ncols || n_top_k > max_sorted) {
         return false;
     }
     int P = 1;
@@ -483,7 +483,7 @@ static void cub_topk_select(ggml_backend_cuda_context & ctx, int ncols, int k, c
 
 static void indexer_select_top_k(ggml_backend_cuda_context & ctx, const float * score, [[maybe_unused]] int * sorted, int * dst,
         int ncols, int nrows, int n_top_k) {
-    // a single row is faster on CUB DeviceTopK::MaxPairs or CUB radix sort
+    // Use pool-free radix select for nrows >= 1 when n_top_k <= 4096.
     if (ggml_cuda_select_top_k(score, dst, ncols, nrows, n_top_k, n_top_k, ctx.stream())) {
         return;
     }
@@ -627,7 +627,11 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if ((k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) && q->type == GGML_TYPE_F32) {
         const bool use_mma = new_mma_available(ggml_cuda_info().devices[ctx.device].cc) && q->ne[0] == 128 && q->ne[1] <= 64 &&
             (!c || (ratio > 1 && q->ne[2] >= indexer_score_rows_per_block));
-        const bool radix_select = !select_groups && dst->ne[0] > 0 && dst->ne[0] <= 4096 && q->ne[2] > 1;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
+        const bool radix_select = !select_groups && dst->ne[0] > 0 && dst->ne[0] <= 4096 && q->ne[2] >= 1;
+#else
+        const bool radix_select = false;
+#endif
         const size_t k_max_buf_size = radix_select ? (1ULL << 27) : (1ULL << 28);
         size_t per_row = size_t(n_kv)*((use_mma ? 0 : q->ne[1]*sizeof(float)) + (radix_select ? 0 : sizeof(int)) + sizeof(float)) + q->ne[0]*q->ne[1]*sizeof(half);
         int max_rows = (int) std::max<size_t>(1, k_max_buf_size / std::max<size_t>(1, per_row));
@@ -643,10 +647,8 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         }
         ggml_cuda_pool_alloc<float> score(ctx.pool(), int64_t(n_kv)*max_rows);
         ggml_cuda_pool_alloc<int>   sorted(ctx.pool());
-        if (!radix_select || max_rows <= 1) {
+        if (!radix_select) {
             sorted.alloc(int64_t(n_kv)*max_rows);
-        } else if ((q->ne[2] % max_rows) == 1) {
-            sorted.alloc(int64_t(n_kv));
         }
         ggml_cuda_pool_alloc<half>  q_f16(ctx.pool(), q->ne[0]*q->ne[1]*max_rows);
         ggml_cuda_pool_alloc<half>  k_f16(ctx.pool());
@@ -667,7 +669,9 @@ static void indexer_topk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         const float alpha = 1.0f;
         const float beta = 0.0f;
 
-        ctx.cublas_handle(ctx.device, ctx.stream());
+        if (!use_mma) {
+            ctx.cublas_handle(ctx.device, ctx.stream());
+        }
 
         for (int istep = 0; istep < nstep; ++istep) {
             int first_row = max_rows*istep;
@@ -1139,8 +1143,6 @@ static __global__ void k_visible_topk_to_index(int ne0, int ntopk, int ntok, int
 static __global__ void k_visible_topk_to_index_unsorted(int ne0, int ntopk, int ntok,
         size_t nb01, size_t nb11, size_t nb1,
         const char * __restrict__ n_visible, const char * __restrict__ topk, int * __restrict__ idx) {
-    __shared__ int n_on;
-
     const int row = blockIdx.x;
     int * idx_r = (int *)((char *)idx + row*nb1);
 
@@ -1149,11 +1151,62 @@ static __global__ void k_visible_topk_to_index_unsorted(int ne0, int ntopk, int 
         return;
     }
 
+    const int n = *(const int *)(n_visible + row*nb01);
+    const int * t = (const int *)(topk + row*nb11);
+
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
+    constexpr int max_warps = 1024 / WARP_SIZE;
+    __shared__ int warp_counts[max_warps];
+
+    const int lane   = threadIdx.x & (WARP_SIZE - 1);
+    const int warp   = threadIdx.x / WARP_SIZE;
+    const int nwarps = blockDim.x / WARP_SIZE;
+
+    int total_on = 0;
+    for (int j0 = 0; j0 < ntopk; j0 += blockDim.x) {
+        const int j = j0 + threadIdx.x;
+        const int c = (j < ntopk) ? t[j] : -1;
+        const bool valid = (c >= 0 && c < n);
+        const unsigned int mask = __ballot_sync(0xffffffffu, valid);
+        if (lane == 0) {
+            warp_counts[warp] = __popc(mask);
+        }
+        __syncthreads();
+
+        int before = 0;
+        int iter_total = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w >= nwarps) break;
+            const int wc = warp_counts[w];
+            if (w < warp) before += wc;
+            iter_total += wc;
+        }
+        if (nwarps > 8) {
+            for (int w = 8; w < nwarps; ++w) {
+                const int wc = warp_counts[w];
+                if (w < warp) before += wc;
+                iter_total += wc;
+            }
+        }
+        if (valid) {
+            const int local_off = __popc(mask & ((1u << lane) - 1u));
+            const int s = total_on + before + local_off;
+            if (s < ne0) idx_r[s] = c;
+        }
+        total_on += iter_total;
+        __syncthreads();
+    }
+
+    const int cnt = total_on < ne0 ? total_on : ne0;
+    for (int j = cnt + threadIdx.x; j < ne0; j += blockDim.x) {
+        idx_r[j] = -1;
+    }
+#else
+    __shared__ int n_on;
     if (threadIdx.x == 0) n_on = 0;
     __syncthreads();
 
-    const int n = *(const int *)(n_visible + row*nb01);
-    const int * t = (const int *)(topk + row*nb11);
     for (int j = threadIdx.x; j < ntopk; j += blockDim.x) {
         const int c = t[j];
         if (c >= 0 && c < n) {
@@ -1167,6 +1220,7 @@ static __global__ void k_visible_topk_to_index_unsorted(int ne0, int ntopk, int 
     for (int j = cnt + threadIdx.x; j < ne0; j += blockDim.x) {
         idx_r[j] = -1;
     }
+#endif
 }
 
 void ggml_cuda_op_mask_to_index(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

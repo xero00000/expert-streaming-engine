@@ -101,7 +101,6 @@ constexpr int fattn_mma_raw_row_bytes = type_KV == GGML_TYPE_Q8_0 ? D/QK8_0 * si
 template<int D, ggml_type type_KV>
 constexpr int fattn_mma_slot_bytes = type_KV == GGML_TYPE_F16 ? 0 : GGML_PAD((fattn_mma_raw_row_bytes<D, type_KV> + 8), 16);
 
-#ifdef CP_ASYNC_AVAILABLE
 static __device__ __forceinline__ const char * fattn_mma_kv_row(const void * KV, const int row, const int stride) {
     return (const char *) KV + int64_t(row)*stride;
 }
@@ -111,6 +110,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_tile(
         const void * KV, const int row0, const int stride, char * raw_KV) {
     constexpr int row_bytes = fattn_mma_raw_row_bytes<D, type_KV>;
     constexpr int units = fattn_mma_slot_bytes<D, type_KV>/16;
+#ifdef CP_ASYNC_AVAILABLE
     const unsigned int dst = __cvta_generic_to_shared(raw_KV);
 #pragma unroll
     for (int j = threadIdx.y*WARP_SIZE + threadIdx.x; j < KQ_per_iter*units; j += nwarps*WARP_SIZE) {
@@ -124,6 +124,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_tile(
             cp_async_ca_8(dst + 16*j, src + offset);
         }
     }
+#else
+    // Coalesced synchronous global->shared staging for architectures without cp.async (e.g., Turing sm_75).
+#pragma unroll
+    for (int j = threadIdx.y*WARP_SIZE + threadIdx.x; j < KQ_per_iter*units; j += nwarps*WARP_SIZE) {
+        const char * src = fattn_mma_kv_row(KV, row0 + j/units, stride);
+        const int offset = 16*(j % units) - int(uintptr_t(src) % 16);
+        if (offset < 0) {
+            *(uint2 *) (raw_KV + 16*j + 8) = *(const uint2 *) src;
+        } else if (offset + 16 <= row_bytes) {
+            *(uint4 *) (raw_KV + 16*j) = *(const uint4 *) (src + offset);
+        } else if (offset < row_bytes) {
+            *(uint2 *) (raw_KV + 16*j) = *(const uint2 *) (src + offset);
+        }
+    }
+#endif // CP_ASYNC_AVAILABLE
 }
 
 template<int D, ggml_type type_KV, int KQ_per_iter, int nwarps>
@@ -172,7 +187,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_tile(
     // expanded into tile_KV by other warps.
     __syncthreads();
 }
-#endif // CP_ASYNC_AVAILABLE
 
 template<int ncols1, int nwarps, int KQ_per_iter>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
@@ -315,8 +329,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     if (!implicit_causal && (ncols2 > 1 || mask_h2)) {
         flash_attn_ext_f16_load_mask<ncols1, nwarps, KQ_per_iter>(mask_h2 + k_VKQ_0/2, tile_mask, stride_mask);
     }
-    flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(K_h2 + k_VKQ_0*stride_KV, tile_K, stride_KV);
-    __syncthreads();
+    if constexpr (type_KV == GGML_TYPE_F16) {
+        flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(K_h2 + k_VKQ_0*stride_KV, tile_K, stride_KV);
+        __syncthreads();
+    } else {
+        char * raw_KV = (char *) tile_K_end;
+        flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(K_h2, k_VKQ_0, stride_KV, raw_KV);
+        __syncthreads();
+        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps>(K_h2, stride_KV, raw_KV, tile_K);
+    }
 #endif // CP_ASYNC_AVAILABLE
 
     // Calculate tile of KQ:
@@ -579,8 +600,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
 #else
     GGML_UNUSED(kb0_next);
-    flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
-    __syncthreads();
+    if constexpr (type_KV == GGML_TYPE_F16) {
+        flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
+        __syncthreads();
+    } else {
+        char * raw_KV = (char *) tile_K_end;
+        flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, k_VKQ_0, stride_V, raw_KV);
+        __syncthreads();
+        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, stride_V, raw_KV, tile_V);
+    }
 #endif // CP_ASYNC_AVAILABLE
 
     // Calculate VKQ tile:
@@ -665,12 +693,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // Temporary shared buffer for loading K/V data with KQ_per_iter*D logical elements:
     extern __shared__ __align__(16) half2 tile_K[];
     half2 * tile_K_end = tile_K + KQ_per_iter*D2_padded;
-#ifdef CP_ASYNC_AVAILABLE
     constexpr int raw_bytes = KQ_per_iter*fattn_mma_slot_bytes<D, type_KV>;
+#ifdef CP_ASYNC_AVAILABLE
     half2 * tile_mask = tile_K_end +
         (type_KV == GGML_TYPE_F16 ? KQ_per_iter*D2_padded : 2*raw_bytes/sizeof(half2));
 #else
-    half2 * tile_mask = tile_K_end;
+    half2 * tile_mask = tile_K_end +
+        (type_KV == GGML_TYPE_F16 ? 0 : raw_bytes/sizeof(half2));
 #endif // CP_ASYNC_AVAILABLE
 
     tile_B       Q_B[D/(2*tile_B::J) * ntiles];
@@ -1143,12 +1172,6 @@ static __global__ void flash_attn_mma_ext_f16(
 #if defined(INT8_MMA_AVAILABLE)
 
     // Skip unused kernel variants for faster compilation:
-#ifndef CP_ASYNC_AVAILABLE
-    if constexpr (type_KV != GGML_TYPE_F16) {
-        NO_DEVICE_CODE;
-        return;
-    }
-#endif // CP_ASYNC_AVAILABLE
     if (use_logit_softcap && !(D == 128 || D == 256)) {
         NO_DEVICE_CODE;
         return;
@@ -1802,7 +1825,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     constexpr bool f16_KV = type_KV == GGML_TYPE_F16;
     const int KQ_shared_rows = f16_KV && cp_async_available(cc) ? 2*KQ_per_iter : KQ_per_iter;
 
-    const size_t nbytes_shared_KV      = KQ_shared_rows       * (D           + 8) * sizeof(half) + 2*KQ_per_iter*fattn_mma_slot_bytes<D, type_KV>;
+    const size_t nbytes_shared_KV      = KQ_shared_rows       * (D           + 8) * sizeof(half) +
+        (cp_async_available(cc) ? 2 : 1) * KQ_per_iter * fattn_mma_slot_bytes<D, type_KV>;
     const size_t nbytes_shared_mask    = ncols1               * (KQ_per_iter + 8) * sizeof(half);
     const size_t nbytes_shared_combine = nwarps*cols_per_warp * (D           + 8) * sizeof(half);
 

@@ -28,6 +28,7 @@ struct ggml_cuda_graph {
         }
     }
     uint64_t uid = 0;
+    uint64_t pool_epoch = 0;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
     size_t num_nodes = 0;

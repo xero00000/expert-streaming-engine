@@ -241,18 +241,22 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
 
-    // For large vocab rows (e.g. 248K logits) with small batch size, parallelize across SMs.
-    if (ne00 >= 16384 && nrows <= 8) {
+    // For large vocab rows (e.g. 248K logits) with small batch size, parallelize across SMs
+    // using a persistent per-context workspace so CUDA Graph capture never touches ctx.pool().
+    if (ne00 >= 16384 && nrows <= (int64_t) ggml_backend_cuda_context::k_argmax_workspace_max_rows) {
         constexpr int kBlockSize = 256;
-        constexpr int kParts     = 64;
-        ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * kParts);
-        ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * kParts);
-        const dim3 grid_part(kParts, (unsigned int) nrows, 1);
-        argmax_f32_part<kBlockSize><<<grid_part, kBlockSize, 0, stream>>>(
-                src0_d, part_val.get(), part_idx.get(), ne00, kParts);
-        argmax_f32_final<<<(unsigned int) nrows, 64, 0, stream>>>(
-                part_val.get(), part_idx.get(), dst_d, kParts);
-        return;
+        constexpr int kParts     = (int) ggml_backend_cuda_context::k_argmax_workspace_parts;
+        if (void * ws = ctx.get_argmax_workspace()) {
+            float   * part_val = static_cast<float *>(ws);
+            int32_t * part_idx = reinterpret_cast<int32_t *>(
+                    part_val + ggml_backend_cuda_context::k_argmax_workspace_max_rows * kParts);
+            const dim3 grid_part(kParts, (unsigned int) nrows, 1);
+            argmax_f32_part<kBlockSize><<<grid_part, kBlockSize, 0, stream>>>(
+                    src0_d, part_val, part_idx, ne00, kParts);
+            argmax_f32_final<<<(unsigned int) nrows, 64, 0, stream>>>(
+                    part_val, part_idx, dst_d, kParts);
+            return;
+        }
     }
 
     const int64_t num_blocks = nrows;

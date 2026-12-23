@@ -838,7 +838,16 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
     }
     ggml_tensor * out_w = model.output;
     const bool use_mtp_argmax = is_mtp && lctx.mtp_argmax_only && n_outputs == 1;
-    if (use_mtp_argmax && out_w != nullptr && lctx.lora_adapters.empty() && out_w->ne[1] > 65536) {
+    bool out_w_has_lora = false;
+    if (out_w != nullptr) {
+        for (auto & it : lctx.lora_adapters) {
+            if (it.first != nullptr && it.first->get_weight(out_w) != nullptr) {
+                out_w_has_lora = true;
+                break;
+            }
+        }
+    }
+    if (use_mtp_argmax && out_w != nullptr && out_w->extra == nullptr && !out_w_has_lora && out_w->ne[1] > 65536) {
         static const int64_t draft_vocab = []() -> int64_t {
             const char * e = std::getenv("ESE_MTP_DRAFT_VOCAB");
             if (e && e[0]) {
