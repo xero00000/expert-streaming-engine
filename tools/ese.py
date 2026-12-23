@@ -205,7 +205,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '--expert-ram-staging-mib', '--expert-storage-backend', '--expert-store-dir', '--expert-vram-cache-mib', '--expert-vram-reserve-mib', '--expiring-logit-bias-file',
     '--file', '--fit-margin', '--flash-attn', '--flash-kv-dir', '--flash-kv-disk-mib', '--flash-kv-host-mib',
     '--flash-kv-page-tokens', '--flash-kv-queue-depth', '--flash-kv-ram-mib', '--flash-kv-top-k-pages', '--flash-kv-vram-mib', '--frequency-penalty', '--from-chunk',
-    '--fused-delta-net', '--gpu-fit-margin', '--gpu-layers', '--gpu-layers-draft', '--grammar',
+    '--fused-delta-net', '--fusespec-adapter', '--fusespec-max-branches', '--gpu-fit-margin', '--gpu-layers', '--gpu-layers-draft', '--grammar',
     '--grammar-file', '--graph-attn-precision', '--graph-reduce-type', '--grp-attn-n', '--grp-attn-w',
     '--hellaswag-tasks', '--hf-file', '--hf-repo', '--host', '--image',
     '--image-max-tokens', '--image-min-tokens', '--in-file', '--in-prefix', '--in-suffix',
@@ -3064,7 +3064,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 2.9.0")
+    parser.add_argument("--version", action="version", version="ese 2.10.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

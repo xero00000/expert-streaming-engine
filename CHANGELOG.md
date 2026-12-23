@@ -6,6 +6,30 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-23
+
+### Added
+
+- **Wave-3 CUDA Compute Multipliers: Expert-Grouped MoE `MMVQ` (`T=3..16`) & Gated DeltaNet `v2` / `BF16`–`FP16` WMMA** (`ggml/src/ggml-cuda/{mmvq-templates.cuh,mmvq.cu,mmq_id.cu,delta-net.cu,delta-net-chunk.cu,ggml-cuda.cu}`):
+  - Zero-atomic warp-scan expert group builders + fused `up+gate` (`COLS=1..4`, `+36.6%–+39.6%`) and hoisted-`Q8_1` 4-row `down_proj` (`+12.6%–+14.8%`) with full CUDA Graph capture up to `T=16`, lifting 3-GPU `Qwen4-35B` `-ub 8..16` **`+8.8%` to `+23.0%`** at exact PPL parity.
+  - `delta_net_tiled_f32_v2<128, 128, 8>` default (`0` stack spill, **`+23.8%`** GDN prefill kernel speedup across Ampere & Turing) + `BF16`/`FP16` chunked WMMA (`GDN_CHUNK=1`, halving smem/scratch and unlocking Turing `sm_75`).
+- **Wave-4 Native `FuseSpec` Single-Pass Row-Gated Self-Speculative Decoding** (`src/llama-fusespec.{h,cpp}`, `common/speculative-fusespec-impl.h`, `src/llama-build-context.cpp`, `src/graphs/build_qwen4exp.cpp`, `src/llama-delta-net.cpp`, `tests/test-fusespec.cpp`):
+  - Full single-pass Row-Gated LoRA (`verify_leak = 0.0`), 4-layer causal Micro-Verifier with early-layer tap fusion, top-256 Bigram Correction Head, ephemeral multi-branch Hybrid GDN & PLE execution, single-file `.gguf` bundle (`--spec-type fusespec --fusespec-adapter`), host-RAM shadow, transposed Bigram (`128×` fewer FLOPs), top-K softmax (`970×` fewer `exp()`), and `LLAMA_FUSESPEC_PROFILE=1` telemetry (`2.26×` runtime speedup).
+- **Wave-5 Single-Pass GPU `ggml_argmax_prob`, MoE Cumulative-Survival MTP & $U(T)$-Aware FuseSpec DP** (`ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/{argmax.cu,common.cuh,ggml-cuda.cu}`, `include/llama.h`, `src/llama.cpp`, `src/llama-fusespec.{h,cpp}`, `common/speculative.cpp`):
+  - Single-pass GPU online-softmax `ggml_argmax_prob` relaying `{argmax_id, p_max}` in 8 bytes over `FutureRelay` + MoE cumulative-survival stopping: lifts `Qwen4-35B` `mtp:n_max=4,p_min=0.45` **`+16.0%`** (`155.42 → 180.24 tok/s`, draft time `2.43×` faster) and `n_max=5,p_min=0.45` **`+17.6%`** (`149.10 → 175.37 tok/s`), while preserving `188.12–197.31 tok/s` at `n_max=2,p_min=0`.
+  - MoE $U(T)$-aware throughput objective in `llama_fusespec_select_prefixes_dp` (**`+18.3%`** live `Qwen4-35B` FuseSpec `21.55 → 25.50 tok/s`) + zero-overhead `ESE_MOE_UNION_DIAG=1`.
+
+### Changed
+
+- **Multi-GPU `Q8_0` Hidden-Stream Wire at `n_tokens >= 8`** (`src/graphs/build_qwen4exp.cpp`):
+  - Lowers the default inter-GPU `Q8_0` wire threshold (`ESE_QWEN4EXP_WIRE`) from `n_tokens >= 128` to `n_tokens >= 8` (`pp8 +2.1%`, `pp16 +6.9%` / `+4.6%` steady-state, `pp32 +4.6%`, `pp64 +7.4%`, `pp512 +10.9%` on slow-PCIe multi-GPU rigs), keeping `T=1..7` single-token decode & MTP bit-exact `F32`.
+
+### Fixed
+
+- **Multi-Slot Radix CoW + `Qwen4Exp` KV Extent Crash & Checkpoint Recurrent State Overwrite** (`src/llama.cpp`):
+  - Replaces the stride-`pad` fallback in `llama_kv_cache_cell_max` with an exact reverse scan and floors `max_cell` at `kv_self.head + n_tokens`, fixing `GGML_ASSERT(kv_head + current_raw_keys->ne[1] <= n_kv)` under fragmented `-np >= 2` Radix CoW serving and preventing silent `kv_self.n` truncation across `pad`-boundary holes.
+  - Resets `kv_self.cells[seq_id].src = seq_id` (and refreshes `do_copy`) in `read_kv_cache_data` after restoring explicit recurrent/hybrid state bytes (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`), preventing `llama_kv_cache_update` from overwriting restored FlashStates checkpoints with donor live state (`1,065/1,065` exact greedy parity verified live on `-np 2` Radix CoW).
+
 ## [2.9.0] - 2026-12-23
 
 ### Added
