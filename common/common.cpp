@@ -2283,6 +2283,22 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.fused_idx_topk = false;
         return true;
     }
+    if (arg == "--dosa-pp") {
+#ifdef _WIN32
+        _putenv_s("ESE_INDEXER_DOSA_PP", "1");
+#else
+        setenv("ESE_INDEXER_DOSA_PP", "1", 1);
+#endif
+        return true;
+    }
+    if (arg == "--no-dosa-pp") {
+#ifdef _WIN32
+        _putenv_s("ESE_INDEXER_DOSA_PP", "0");
+#else
+        setenv("ESE_INDEXER_DOSA_PP", "0", 1);
+#endif
+        return true;
+    }
     if (arg == "--swa-compress") {
         params.swa_compress = true;
         return true;
@@ -3819,6 +3835,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-dsa,  --dsa",                  "enable sparse attention (GLM-DSA; MiniMax-M3 on the CPU backend; default: %s)", params.dsa ? "enabled" : "disabled" });
     options.push_back({ "*",           "-fidx,  --fused-indexer-topk",  "enable the fused indexer topk op (DSA only; default: %s)", params.fused_idx_topk ? "enabled" : "disabled" });
     options.push_back({ "*",           "-no-fidx, --no-fused-indexer-topk", "disable the fused indexer topk op (DSA only; default: %s)", params.fused_idx_topk ? "enabled" : "disabled" });
+    options.push_back({ "*",           "        --dosa-pp",              "enable DoSA++ folded-query sparse indexer acceleration on CUDA for n_kv >= 16384 (env: ESE_INDEXER_DOSA_PP=1)" });
+    options.push_back({ "*",           "        --no-dosa-pp",           "disable DoSA++ sparse indexer acceleration (use exact full scan)" });
     options.push_back({ "*",           "        --swa-compress",         "allocate sliding-window layers at window size instead of n_ctx (default: %s)", params.swa_compress ? "enabled" : "disabled" });
     options.push_back({ "*",           "-feod, --force-expert-offload-device", "force offload of experts left in RAM to the default layer device (default: %s)", params.feod ? "enabled" : "disabled" });
     options.push_back({ "*",           "        --dsv41-replay-keep N", "DeepSeek-V4.1 prefill: run the decoder layers on the last N prompt tokens only; requires --swa-compress (default: %d, 0 = off)", params.dsv41_replay_keep });
