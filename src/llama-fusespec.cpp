@@ -139,6 +139,38 @@ int32_t gguf_get_u32_or(gguf_context * ctx, const char * key, int32_t fallback) 
     return fallback;
 }
 
+bool dequant_raw_host_row_f32(
+        const std::vector<uint8_t> & buf,
+        ggml_type type,
+        size_t row_bytes,
+        int64_t n_rows,
+        int32_t n_cols,
+        llama_token token,
+        float * out_f32) {
+    if (buf.empty() || token < 0 || (int64_t) token >= n_rows) {
+        return false;
+    }
+    const uint8_t * src = buf.data() + (size_t) token * row_bytes;
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(out_f32, src, (size_t) n_cols * sizeof(float));
+        return true;
+    }
+    if (type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src), out_f32, n_cols);
+        return true;
+    }
+    if (type == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src), out_f32, n_cols);
+        return true;
+    }
+    const auto traits = ggml_internal_get_type_traits(type);
+    if (!traits.to_float) {
+        return false;
+    }
+    traits.to_float(src, out_f32, n_cols);
+    return true;
+}
+
 const float * get_cached_token_embd(
         const llama_fusespec_adapter & adapter,
         llama_token token,
@@ -152,38 +184,25 @@ const float * get_cached_token_embd(
     }
     const int32_t H = adapter.hparams.hidden_size;
     scratch.resize((size_t) H);
-    if (!llama_fusespec_get_token_embd(adapter.base_model, token, scratch.data())) {
+    const ggml_tensor * out_t = adapter.base_model->output ? adapter.base_model->output : adapter.base_model->tok_embd;
+    bool ok = false;
+    if (!adapter.tok_raw_host.empty()) {
+        ok = dequant_raw_host_row_f32(adapter.tok_raw_host, adapter.tok_raw_type,
+                adapter.tok_row_bytes, adapter.tok_n_rows, H, token, scratch.data());
+    } else if (adapter.base_model->tok_embd == out_t && !adapter.output_raw_host.empty()) {
+        ok = dequant_raw_host_row_f32(adapter.output_raw_host, adapter.output_raw_type,
+                adapter.output_row_bytes, adapter.output_n_rows, H, token, scratch.data());
+    } else {
+        ok = llama_fusespec_get_token_embd(adapter.base_model, token, scratch.data());
+    }
+    if (!ok) {
         return nullptr;
     }
-    if (adapter.tok_embd_cache.size() < 8192) {
+    if (adapter.tok_embd_cache.size() < 16384) {
         auto [ins_it, _] = adapter.tok_embd_cache.emplace(token, scratch);
         return ins_it->second.data();
     }
     return scratch.data();
-}
-
-const float * get_cached_proj_out_embd(
-        const llama_fusespec_adapter & adapter,
-        llama_token token,
-        std::vector<float> & tmp_o,
-        std::vector<float> & tmp_p) {
-    auto it = adapter.proj_out_cache.find(token);
-    if (it != adapter.proj_out_cache.end()) {
-        return it->second.data();
-    }
-    const int32_t H = adapter.hparams.hidden_size;
-    const int32_t P = adapter.hparams.bigram_proj_dim;
-    tmp_o.resize((size_t) H);
-    if (!adapter.base_model || !llama_fusespec_get_output_embd(adapter.base_model, token, tmp_o.data())) {
-        return nullptr;
-    }
-    tmp_p.resize((size_t) P);
-    linear_f32(tmp_o.data(), adapter.bigram.w_o.data(), nullptr, H, P, tmp_p.data());
-    if (adapter.proj_out_cache.size() < 16384) {
-        auto [ins_it, _] = adapter.proj_out_cache.emplace(token, tmp_p);
-        return ins_it->second.data();
-    }
-    return tmp_p.data();
 }
 
 } // namespace
@@ -313,11 +332,48 @@ struct llama_fusespec_adapter * llama_fusespec_adapter_init(
 
     gguf_free(ctx_gguf);
     ggml_free(ctx_meta);
-    LLAMA_LOG_INFO("%s: loaded FuseSpec bundle '%s' (B=%d, M_max=%d, bigram=%s, micro_verifier=%s [%dL x %dD])\n",
+
+    // Shadow GPU-resident output / tok_embd raw quantized rows once into host RAM (<= 512 MiB)
+    // so Bigram and soft-embedding lookups avoid per-token synchronous cudaMemcpy roundtrips.
+    auto shadow_gpu_table = [](const ggml_tensor * t,
+                               std::vector<uint8_t> & dst,
+                               ggml_type & out_type,
+                               size_t & out_row_bytes,
+                               int64_t & out_n_rows) {
+        constexpr size_t kMaxShadowBytes = 512ULL * 1024ULL * 1024ULL;
+        if (!t || !t->buffer || ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t)) {
+            return;
+        }
+        const size_t nbytes = ggml_nbytes(t);
+        if (nbytes == 0 || nbytes > kMaxShadowBytes) {
+            return;
+        }
+        const size_t rbytes = ggml_row_size(t->type, t->ne[0]);
+        if (rbytes != t->nb[1]) {
+            return;
+        }
+        dst.resize(nbytes);
+        ggml_backend_tensor_get(const_cast<ggml_tensor *>(t), dst.data(), 0, nbytes);
+        out_type      = t->type;
+        out_row_bytes = rbytes;
+        out_n_rows    = t->ne[1];
+    };
+    const ggml_tensor * out_t = model->output ? model->output : model->tok_embd;
+    if (adapter->bigram.present) {
+        shadow_gpu_table(out_t, adapter->output_raw_host, adapter->output_raw_type,
+                adapter->output_row_bytes, adapter->output_n_rows);
+    }
+    if (model->tok_embd != out_t || adapter->output_raw_host.empty()) {
+        shadow_gpu_table(model->tok_embd, adapter->tok_raw_host, adapter->tok_raw_type,
+                adapter->tok_row_bytes, adapter->tok_n_rows);
+    }
+
+    LLAMA_LOG_INFO("%s: loaded FuseSpec bundle '%s' (B=%d, M_max=%d, bigram=%s, micro_verifier=%s [%dL x %dD], host_out_shadow=%.1f MiB)\n",
             __func__, path_fusespec, hp.block_size, hp.max_branches,
             adapter->bigram.present ? "yes" : "no",
             adapter->mv.present ? "yes" : "no",
-            hp.mv_n_layers, hp.mv_d_model);
+            hp.mv_n_layers, hp.mv_d_model,
+            (double) adapter->output_raw_host.size() / (1024.0 * 1024.0));
     return adapter;
 }
 
@@ -327,6 +383,22 @@ void llama_fusespec_adapter_free(struct llama_fusespec_adapter * adapter) {
 
 struct llama_lora_adapter * llama_fusespec_adapter_get_lora(struct llama_fusespec_adapter * adapter) {
     return adapter ? adapter->lora : nullptr;
+}
+
+bool llama_fusespec_get_cached_token_embd(
+        const llama_fusespec_adapter & adapter,
+        llama_token token,
+        float * out_embd) {
+    if (!out_embd) {
+        return false;
+    }
+    std::vector<float> scratch;
+    const float * ptr = get_cached_token_embd(adapter, token, scratch);
+    if (!ptr) {
+        return false;
+    }
+    std::memcpy(out_embd, ptr, (size_t) adapter.hparams.hidden_size * sizeof(float));
+    return true;
 }
 
 llama_fusespec_top_k_row llama_fusespec_extract_top_k(
@@ -369,24 +441,23 @@ llama_fusespec_top_k_row llama_fusespec_extract_top_k(
         return a.val > b.val;
     });
 
-    // Exact full-vocab log-sum-exp skipping exp(-20) < 2e-9 tail entries (~100x faster on 248K vocab).
-    const float cutoff = max_l - 20.0f;
-    double sum_exp = 0.0;
-    for (int32_t v = 0; v < n_vocab; ++v) {
-        const float lv = logits[v];
-        if (lv > cutoff) {
-            sum_exp += std::exp((double) (lv - max_l));
-        }
-    }
-    const double inv_sum = sum_exp > 0.0 ? (1.0 / sum_exp) : 0.0;
-
+    // Exact top-K softmax over the retained eff_k candidates (O(K) exp calls; invariant for
+    // both Bigram scoring, which uses raw cand.logits, and top-M soft embedding renormalization).
     out.ids.resize((size_t) eff_k);
     out.logits.resize((size_t) eff_k);
     out.probs.resize((size_t) eff_k);
+    const float top_max = heap.empty() ? 0.0f : heap[0].val;
+    double sum_exp = 0.0;
     for (int32_t i = 0; i < eff_k; ++i) {
         out.ids[(size_t) i]    = heap[(size_t) i].id;
         out.logits[(size_t) i] = heap[(size_t) i].val;
-        out.probs[(size_t) i]  = (float) (std::exp((double) (heap[(size_t) i].val - max_l)) * inv_sum);
+        const double e = std::exp((double) (heap[(size_t) i].val - top_max));
+        out.probs[(size_t) i] = (float) e;
+        sum_exp += e;
+    }
+    const float inv_sum = sum_exp > 0.0 ? (float) (1.0 / sum_exp) : 0.0f;
+    for (int32_t i = 0; i < eff_k; ++i) {
+        out.probs[(size_t) i] *= inv_sum;
     }
     return out;
 }
@@ -433,14 +504,53 @@ void llama_fusespec_bigram_score_row(
     }
     linear_f32(h1.data(), bg.mlp_fc2_w.data(), bg.mlp_fc2_b.data(), M, P, corr.data());
 
-    std::vector<float> tmp_o, tmp_p;
+    // Algebraic transposition: (O_i @ W_o^T) @ corr == O_i @ (W_o^T @ corr).
+    // Computing corr_h = W_o^T @ corr ONCE per slot cuts Bigram FLOPs by ~128x vs projecting all K candidates!
+    const bool use_proj_cache_only = adapter.output_raw_host.empty() && !adapter.base_model && !adapter.proj_out_cache.empty();
+    std::vector<float> corr_h;
+    if (!use_proj_cache_only) {
+        corr_h.assign((size_t) H, 0.0f);
+        for (int32_t p = 0; p < P; ++p) {
+            const float cp = corr[(size_t) p];
+            if (cp == 0.0f) continue;
+            const float * wrow = bg.w_o.data() + (size_t) p * (size_t) H;
+            for (int32_t h = 0; h < H; ++h) {
+                corr_h[(size_t) h] += cp * wrow[h];
+            }
+        }
+    }
+
+    std::vector<float> tmp_o((size_t) H);
     float max_s = -std::numeric_limits<float>::infinity();
     for (int32_t i = 0; i < K; ++i) {
-        const float * po = get_cached_proj_out_embd(adapter, cand.ids[(size_t) i], tmp_o, tmp_p);
+        const llama_token tok = cand.ids[(size_t) i];
         float dot = 0.0f;
-        if (po) {
-            for (int32_t p = 0; p < P; ++p) {
-                dot += po[p] * corr[(size_t) p];
+        if (use_proj_cache_only) {
+            auto it = adapter.proj_out_cache.find(tok);
+            if (it != adapter.proj_out_cache.end() && (int32_t) it->second.size() >= P) {
+                const float * po = it->second.data();
+                for (int32_t p = 0; p < P; ++p) {
+                    dot += po[p] * corr[(size_t) p];
+                }
+            }
+        } else {
+            const bool ok = !adapter.output_raw_host.empty()
+                ? dequant_raw_host_row_f32(adapter.output_raw_host, adapter.output_raw_type,
+                        adapter.output_row_bytes, adapter.output_n_rows, H, tok, tmp_o.data())
+                : (adapter.base_model != nullptr && llama_fusespec_get_output_embd(adapter.base_model, tok, tmp_o.data()));
+            if (ok) {
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                int32_t h = 0;
+                for (; h + 3 < H; h += 4) {
+                    d0 += tmp_o[(size_t) h + 0] * corr_h[(size_t) h + 0];
+                    d1 += tmp_o[(size_t) h + 1] * corr_h[(size_t) h + 1];
+                    d2 += tmp_o[(size_t) h + 2] * corr_h[(size_t) h + 2];
+                    d3 += tmp_o[(size_t) h + 3] * corr_h[(size_t) h + 3];
+                }
+                dot = (d0 + d1) + (d2 + d3);
+                for (; h < H; ++h) {
+                    dot += tmp_o[(size_t) h] * corr_h[(size_t) h];
+                }
             }
         }
         const float s = bg.lambda * cand.logits[(size_t) i] + dot;

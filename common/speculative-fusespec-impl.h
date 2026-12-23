@@ -44,6 +44,15 @@ struct common_speculative_state_fusespec : public common_speculative_state {
     uint64_t full_successor_hits = 0;
     uint64_t reused_tail_hits = 0;
     uint64_t fallback_resets = 0;
+    double   prof_soft_ms   = 0.0;
+    double   prof_ckpt_ms   = 0.0;
+    double   prof_decode_ms = 0.0;
+    double   prof_sample_ms = 0.0;
+    double   prof_post_ms   = 0.0;
+    double   prof_commit_ms = 0.0;
+    uint64_t prof_tot_batch = 0;
+    uint64_t prof_tot_ver   = 0;
+    uint64_t prof_tot_acc   = 0;
 
     common_speculative_state_fusespec(
             llama_context * ctx_tgt,
@@ -78,6 +87,24 @@ struct common_speculative_state_fusespec : public common_speculative_state {
     }
 
     ~common_speculative_state_fusespec() override {
+        if (fused_rounds > 0 && std::getenv("LLAMA_FUSESPEC_PROFILE")) {
+            const double inv = 1.0 / (double) fused_rounds;
+            LOG_INF("fusespec_profile: rounds=%llu avg_batch=%.1f avg_verify=%.2f avg_kstar=%.2f hits(full=%llu,reused=%llu,reset=%llu) | "
+                    "ms/round: soft=%.2f ckpt=%.2f decode=%.2f sample=%.2f post=%.2f commit=%.2f\n",
+                    (unsigned long long) fused_rounds,
+                    (double) prof_tot_batch * inv,
+                    (double) prof_tot_ver * inv,
+                    (double) prof_tot_acc * inv,
+                    (unsigned long long) full_successor_hits,
+                    (unsigned long long) reused_tail_hits,
+                    (unsigned long long) fallback_resets,
+                    prof_soft_ms * inv,
+                    prof_ckpt_ms * inv,
+                    prof_decode_ms * inv,
+                    prof_sample_ms * inv,
+                    prof_post_ms * inv,
+                    prof_commit_ms * inv);
+        }
         if (ctx_tgt) {
             llama_set_fusespec_pass(ctx_tgt, nullptr);
             if (lora_attached && adapter) {
@@ -139,7 +166,7 @@ struct common_speculative_state_fusespec : public common_speculative_state {
             const float * hf = h_final + (size_t) i * (size_t) H;
             const float * ht = h_tap0 ? (h_tap0 + (size_t) i * (size_t) H) : nullptr;
             llama_fusespec_fuse_tap(adapter->mv, hf, ht, H, fused.data());
-            if (!llama_fusespec_get_token_embd(adapter->base_model, tokens[i], emb.data())) {
+            if (!llama_fusespec_get_cached_token_embd(*adapter, tokens[i], emb.data())) {
                 std::fill(emb.begin(), emb.end(), 0.0f);
             }
             ctx_fused_hidden.insert(ctx_fused_hidden.end(), fused.begin(), fused.end());
@@ -184,7 +211,7 @@ struct common_speculative_state_fusespec : public common_speculative_state {
 
         // Position 0 is authoritative root_token
         llama_fusespec_fuse_tap(adapter->mv, slice_h_final, slice_h_tap0, H, pending_fused_hidden.data());
-        if (llama_fusespec_get_token_embd(adapter->base_model, root_token, prev_emb.data())) {
+        if (llama_fusespec_get_cached_token_embd(*adapter, root_token, prev_emb.data())) {
             std::memcpy(draft_tok_embds.data(), prev_emb.data(), (size_t) H * sizeof(float));
         }
 
@@ -208,7 +235,7 @@ struct common_speculative_state_fusespec : public common_speculative_state {
             pending_draft_tokens[(size_t) (j - 1)] = chosen;
             pending_draft_probs[(size_t) j] = std::max(1e-6f, best_p);
             prev_tok = chosen;
-            if (!llama_fusespec_get_token_embd(adapter->base_model, prev_tok, prev_emb.data())) {
+            if (!llama_fusespec_get_cached_token_embd(*adapter, prev_tok, prev_emb.data())) {
                 std::fill(prev_emb.begin(), prev_emb.end(), 0.0f);
             }
             std::memcpy(draft_tok_embds.data() + (size_t) j * (size_t) H, prev_emb.data(), (size_t) H * sizeof(float));
@@ -322,6 +349,7 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
         return result;
     }
 
+    const auto tp0 = std::chrono::steady_clock::now();
     // Build draft query embeddings [M * B * H]:
     // Overlapping positions k_hat_b < j <= B_valid reuse soft top-64 draft embeddings (Eq. 16);
     // fresh positions j > B_valid use the learned [MASK] embedding.
@@ -339,6 +367,7 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
             }
         }
     }
+    const auto tp1 = std::chrono::steady_clock::now();
 
     // Snapshot recurrent/hybrid checkpoint before fused pass when needed
     if (common_speculative_needs_checkpoint(model)) {
@@ -349,6 +378,7 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
             return result;
         }
     }
+    const auto tp2 = std::chrono::steady_clock::now();
 
     // Construct packed fused batch: [verify_tokens (0..n_verify-1) | M branches x B draft queries]
     llama_batch fused_batch = llama_batch_init(total_tokens, 0, 1);
@@ -398,6 +428,11 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
     const float round_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
     fs->latency_cal.observe(M, round_ms);
     fs->fused_rounds++;
+    fs->prof_soft_ms   += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    fs->prof_ckpt_ms   += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+    fs->prof_decode_ms += (double) round_ms;
+    fs->prof_tot_batch += (uint64_t) total_tokens;
+    fs->prof_tot_ver   += (uint64_t) n_verify;
 
     // Exact target verification over verify_tokens[1 .. n_verify - 1]
     std::vector<llama_token> draft_to_verify;
@@ -417,6 +452,9 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
     }
 
     const int32_t k_star = (int32_t) ids.size(); // 1 <= k_star <= n_verify
+    const auto tp3 = std::chrono::steady_clock::now();
+    fs->prof_sample_ms += std::chrono::duration<double, std::milli>(tp3 - t1).count();
+    fs->prof_tot_acc   += (uint64_t) k_star;
 
     // Extract captured tap0 h^(0) and final hidden h^(L) BEFORE cleanup/next decode
     int32_t tap0_rows = 0, tap0_d = 0;
@@ -474,6 +512,9 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
         fs->fallback_resets++;
     }
 
+    const auto tp4 = std::chrono::steady_clock::now();
+    fs->prof_post_ms += std::chrono::duration<double, std::milli>(tp4 - tp3).count();
+
     // Remove ALL ephemeral drafting KV cells and any rejected verify cells [k_star..n_verify-1]
     llama_fusespec_kv_cleanup(ctx, seq_id, k_star);
 
@@ -487,6 +528,8 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
         result.error = "FuseSpec speculative commit failed";
         return result;
     }
+    const auto tp5 = std::chrono::steady_clock::now();
+    fs->prof_commit_ms += std::chrono::duration<double, std::milli>(tp5 - tp4).count();
 
     // Record metrics on the FuseSpec stage
     fs->n_call_draft++;

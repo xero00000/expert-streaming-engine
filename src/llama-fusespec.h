@@ -77,10 +77,21 @@ struct llama_fusespec_adapter {
     llama_fusespec_bigram_weights bigram;
     llama_fusespec_mv_weights mv;
 
-    // Projected candidate output-embedding cache: token -> W_o @ O[token] in R^P (P=256)
+    // Optional pre-projected candidate cache (used by standalone head parity tests without base_model)
     mutable std::unordered_map<llama_token, std::vector<float>> proj_out_cache;
     // Cached frozen token embeddings for hot tokens
     mutable std::unordered_map<llama_token, std::vector<float>> tok_embd_cache;
+
+    // Bulk host-RAM shadow of GPU-resident output / tok_embd tensors (<= 512 MiB) so
+    // Bigram / soft-embedding lookups never trigger per-token synchronous cudaMemcpy stalls.
+    std::vector<uint8_t> output_raw_host;
+    ggml_type output_raw_type = GGML_TYPE_COUNT;
+    size_t    output_row_bytes = 0;
+    int64_t   output_n_rows = 0;
+    std::vector<uint8_t> tok_raw_host;
+    ggml_type tok_raw_type = GGML_TYPE_COUNT;
+    size_t    tok_row_bytes = 0;
+    int64_t   tok_n_rows = 0;
 
     ~llama_fusespec_adapter();
 };
@@ -96,6 +107,12 @@ llama_fusespec_top_k_row llama_fusespec_extract_top_k(
         const float * logits,
         int32_t n_vocab,
         int32_t k);
+
+// Read a frozen token embedding using the adapter's host shadow + cache (avoids GPU->CPU sync).
+bool llama_fusespec_get_cached_token_embd(
+        const llama_fusespec_adapter & adapter,
+        llama_token token,
+        float * out_embd);
 
 // Eq. (10): Compute corrected logits s_i = lambda * l_i + (O_i W_o^T) MLP(W_h h_i + W_e e_{prev})
 // over the K candidates for a single draft position.
