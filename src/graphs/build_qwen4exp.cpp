@@ -807,10 +807,11 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             const char * explicit_env = std::getenv("ESE_QWEN4EXP_EXPERT_F32");
             const bool explicit_f32 = explicit_env && std::strcmp(explicit_env, "1") == 0;
             const char * wire_env = std::getenv("ESE_QWEN4EXP_WIRE");
-            // Compress inter-GPU hidden activations with Q8_0 during large prefills
-            // (n_tokens >= 128) to cut PCIe host-bounce traffic ~3.7x while keeping
-            // short prompts and decode (n_tokens < 128) bit-exact F32 by default.
-            ggml_type wire_type = (!explicit_f32 && n_tokens >= 128) ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
+            // Compress inter-GPU hidden activations with Q8_0 for batched multi-token
+            // transfers (n_tokens >= 8) to cut PCIe host-bounce traffic ~3.76x (+2.1%..+10.9%
+            // on slow-PCIe multi-GPU rigs) while keeping small decode/MTP (n_tokens < 8)
+            // bit-exact F32 by default.
+            ggml_type wire_type = (!explicit_f32 && n_tokens >= 8) ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
             if (!explicit_f32 && wire_env) {
                 if (std::strcmp(wire_env, "off") == 0 || std::strcmp(wire_env, "f32") == 0 || std::strcmp(wire_env, "0") == 0) {
                     wire_type = GGML_TYPE_F32;

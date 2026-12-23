@@ -4721,6 +4721,7 @@ static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache) {
 }
 
 static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache, uint32_t pad) {
+    (void) pad;
     if (cache.qwen4exp_identity_len > 0 && cache.qwen4exp_identity_len == cache.used && cache.used <= cache.size) {
         return cache.used;
     }
@@ -4738,21 +4739,9 @@ static uint32_t llama_kv_cache_cell_max(const struct llama_kv_cache & cache, uin
         }
         return last_used;
     }
-    uint32_t last = cache.size;
-    for (uint32_t i = cache.size; i > 0; i -= pad) {
-        const llama_kv_cell & cell = cache.cells[i - 1];
-
-        if (cell.pos >= 0 && !cell.is_empty()) {
-            for (uint32_t j = last; j > i; --j) {
-                auto & cell_j = cache.cells[j - 1];
-                if (cell_j.pos >= 0 && !cell_j.is_empty()) return j;
-            }
-            return i;
-        }
-        last = i;
-    }
-
-    return 0;
+    // Exact reverse scan: stepping by `pad` can skip occupied cells whenever
+    // multi-slot seq_rm or Radix CoW leaves a hole at a `pad` boundary.
+    return llama_kv_cache_cell_max(cache);
 }
 
 bool llama_kv_cache::checkpoint_supported() const {
@@ -12852,7 +12841,9 @@ static int llama_decode_internal(
                 // after enough generations, the benefit from this heuristic disappears
                 // if we start defragmenting the cache, the benefit from this will be more important
                 const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
-                auto max_cell = llama_kv_cache_cell_max(kv_self, pad);
+                auto max_cell = std::max<uint32_t>(
+                        llama_kv_cache_cell_max(kv_self, pad),
+                        kv_self.head + (uint32_t) n_tokens);
                 kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(max_cell, pad)));
             }
 
@@ -23496,6 +23487,31 @@ struct llama_data_read {
                 prepared->restore_history(destination, tokens);
             }
             ctx->qwen4exp_ple_sequences = std::move(prepared);
+        }
+        // Restoring explicit recurrent/hybrid state bytes supersedes any pending
+        // seq_cp deferred copy into `seq_id` (e.g. checkpoint-assisted Radix CoW).
+        if (kv_self.recurrent || llama_kv_has_qnext_state_storage(kv_self)) {
+            if (seq_id == -1) {
+                for (uint32_t i = 0; i < kv_self.size; ++i) {
+                    kv_self.cells[i].src = i;
+                }
+                kv_self.do_copy = false;
+            } else if (seq_id >= 0 && (uint32_t) seq_id < kv_self.size) {
+                kv_self.cells[seq_id].src = seq_id;
+                if (kv_self.do_copy) {
+                    bool any_copy = false;
+                    const uint32_t n_slots = kv_self.recurrent
+                        ? kv_self.size
+                        : std::min<uint32_t>(kv_self.size, ctx->cparams.n_seq_max);
+                    for (uint32_t i = 0; i < n_slots; ++i) {
+                        if (kv_self.cells[i].src != (llama_seq_id) i) {
+                            any_copy = true;
+                            break;
+                        }
+                    }
+                    kv_self.do_copy = any_copy;
+                }
+            }
         }
         return true;
     }
