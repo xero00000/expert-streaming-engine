@@ -37,6 +37,7 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DRAFT,
     COMMON_SPECULATIVE_TYPE_DFLASH,
     COMMON_SPECULATIVE_TYPE_DSPARK,
+    COMMON_SPECULATIVE_TYPE_FUSESPEC,
     COMMON_SPECULATIVE_TYPE_MTP,
     COMMON_SPECULATIVE_TYPE_EAGLE3,
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,
@@ -54,6 +55,7 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DFLASH},
     {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DFLASH},
     {"dspark",        COMMON_SPECULATIVE_TYPE_DSPARK},
+    {"fusespec",      COMMON_SPECULATIVE_TYPE_FUSESPEC},
     {"mtp",           COMMON_SPECULATIVE_TYPE_MTP},
     {"eagle3",        COMMON_SPECULATIVE_TYPE_EAGLE3},
     {"ngram_simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
@@ -1208,6 +1210,18 @@ struct common_speculative {
     uint64_t ema_accept_steps = 0;
 };
 
+#include "speculative-fusespec-impl.h"
+
+static common_speculative_state_fusespec * common_speculative_get_fusespec_state(common_speculative * spec) {
+    if (spec == nullptr) return nullptr;
+    for (auto & impl : spec->impls) {
+        if (impl && impl->type == COMMON_SPECULATIVE_TYPE_FUSESPEC) {
+            return static_cast<common_speculative_state_fusespec *>(impl.get());
+        }
+    }
+    return nullptr;
+}
+
 static bool common_speculative_stage_chain_matches(
         const std::vector<common_speculative_stage_params> & stages,
         const std::vector<common_speculative_config> & configs) {
@@ -1323,6 +1337,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT:         return "draft";
         case COMMON_SPECULATIVE_TYPE_DFLASH:        return "dflash";
         case COMMON_SPECULATIVE_TYPE_DSPARK:        return "dspark";
+        case COMMON_SPECULATIVE_TYPE_FUSESPEC:      return "fusespec";
         case COMMON_SPECULATIVE_TYPE_MTP:           return "mtp";
         case COMMON_SPECULATIVE_TYPE_EAGLE3:        return "eagle3";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram_simple";
@@ -1594,6 +1609,18 @@ common_speculative * common_speculative_init(
                 ctx_dft = nullptr;
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_FUSESPEC: {
+                auto state = std::make_unique<common_speculative_state_fusespec>(
+                    ctx_tgt,
+                    config.params.fusespec_adapter,
+                    config.params.fusespec_max_branches);
+                if (!state->ready) {
+                    LOG_ERR("%s: failed to initialize fusespec speculative state\n", __func__);
+                    return nullptr;
+                }
+                impls.push_back(std::move(state));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_MTP: {
                 llama_context * ctx_mtp = ctx_dft;
                 if (!ctx_mtp) {
@@ -1683,7 +1710,8 @@ common_speculative * common_speculative_init(
         auto actual_type = result->impls[0]->type;
         if (actual_type != COMMON_SPECULATIVE_TYPE_NONE &&
             actual_type != COMMON_SPECULATIVE_TYPE_EAGLE3 &&
-            actual_type != COMMON_SPECULATIVE_TYPE_DSPARK) {
+            actual_type != COMMON_SPECULATIVE_TYPE_DSPARK &&
+            actual_type != COMMON_SPECULATIVE_TYPE_FUSESPEC) {
             result->tuner = std::make_unique<spec_tuner>();
             result->tuner->init(actual_type, result->configs[0].params, llama_get_model(ctx_tgt));
             LOG_DBG("Autotune initialized for %s, tuning %zu parameters\n",
@@ -3288,6 +3316,10 @@ void common_speculative_clear_sequence_hidden(common_speculative * spec, llama_s
     if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
         dflash_clear_target_features(*dflash_state);
     }
+
+    if (auto * fs_state = common_speculative_get_fusespec_state(spec); fs_state != nullptr) {
+        fs_state->reset_sequence();
+    }
 }
 
 void common_speculative_clear_sequence(
@@ -4061,6 +4093,13 @@ common_speculative_round_result common_speculative_run_round(
 
     if (spec == nullptr || n_predict_budget == 1) {
         return result;
+    }
+
+    if (auto * fs_state = common_speculative_get_fusespec_state(spec); fs_state != nullptr && fs_state->ready) {
+        return common_speculative_run_round_fusespec(
+                spec, fs_state, model, ctx, sampler, ctx_guidance,
+                params, sparams, seq_id, n_past, n_predict_budget,
+                have_carry, carry_token);
     }
 
     const int n_ctx = llama_n_ctx(ctx);

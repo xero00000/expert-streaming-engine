@@ -1077,6 +1077,22 @@ struct llama_context {
     bool target_argmax_synced = false;
     std::vector<int32_t> target_argmax_tokens;
     struct ggml_tensor * target_argmax_tensor = nullptr;
+    // FuseSpec (arXiv:2612.37709) per-pass execution state & graph outputs.
+    struct fusespec_state {
+        llama_fusespec_pass pass = {};
+        uint32_t last_kv_head = 0;
+        int32_t  last_n_tokens = 0;
+        int32_t  last_n_verify = 0;
+        struct ggml_tensor * inp_draft_embd = nullptr;      // F32 [n_embd, n_draft]
+        struct ggml_tensor * tap0_tensor = nullptr;         // F32 [n_embd, n_tokens]
+        struct ggml_tensor * final_hidden_tensor = nullptr; // F32 [n_embd, n_outputs]
+        std::vector<float> tap0_host;
+        std::vector<float> final_hidden_host;
+        int32_t tap0_rows = 0;
+        int32_t tap0_embd = 0;
+        int32_t final_hidden_rows = 0;
+        int32_t final_hidden_embd = 0;
+    } fusespec;
     // ESE v2.3.0 R3 FutureRelay: pinned host relay buffer [0]=mtp_argmax, [1..8]=target_argmax[0..7]
     // so ggml_backend_tensor_get_async executes as a true zero-stall async D2H DMA!
     ggml_backend_buffer_t future_relay_buf = nullptr;

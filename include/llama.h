@@ -2230,6 +2230,66 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
 
     LLAMA_API void llama_set_draft_input_hidden_state(struct llama_context * ctx, const float * hidden_state);
 
+    // FuseSpec (arXiv:2612.37709): fused single-pass exact verification + selective
+    // parallel next-round drafting via row-gated LoRA, structured attention masks,
+    // hybrid GDN/PLE state branching, micro-verifier, and bigram correction head.
+#define LLAMA_FUSESPEC_MAX_BRANCHES 16
+
+    struct llama_fusespec_pass {
+        bool active;
+        int32_t n_verify;                                 // causal verification prefix rows [0..n_verify-1] (h_t = 0)
+        int32_t block_size;                               // B: drafting query rows per branch
+        int32_t n_branches;                               // M: parallel next-round draft branches (0..LLAMA_FUSESPEC_MAX_BRANCHES)
+        int32_t branch_k[LLAMA_FUSESPEC_MAX_BRANCHES];    // provisional accepted prefix lengths k_hat_b in [0..n_verify]
+        struct llama_lora_adapter * draft_adapter;        // row-gated LoRA adapter (bypassed on verify rows, enabled on draft rows)
+        const float * draft_embd;                         // optional [n_branches * block_size * n_embd] F32 soft/mask embeddings
+        bool capture_taps;                                // capture layer tap0 h^(0) and final hidden h^(L) via graph outputs
+        int32_t tap_layer;                                // first feature tap layer index (default 0)
+    };
+
+    LLAMA_API void llama_set_fusespec_pass(
+            struct llama_context * ctx,
+            const struct llama_fusespec_pass * pass);
+
+    // Remove all ephemeral drafting KV cells and rejected verification cells [k_star..n_verify-1]
+    // from the most recent FuseSpec decode pass without position-overlap hazards.
+    LLAMA_API bool llama_fusespec_kv_cleanup(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            int32_t k_star);
+
+    LLAMA_API const float * llama_fusespec_get_tap0(
+            const struct llama_context * ctx,
+            int32_t * out_n_rows,
+            int32_t * out_n_embd);
+
+    LLAMA_API const float * llama_fusespec_get_final_hidden(
+            const struct llama_context * ctx,
+            int32_t * out_n_rows,
+            int32_t * out_n_embd);
+
+    LLAMA_API bool llama_fusespec_get_token_embd(
+            const struct llama_model * model,
+            llama_token token,
+            float * out_embd);
+
+    LLAMA_API bool llama_fusespec_get_output_embd(
+            const struct llama_model * model,
+            llama_token token,
+            float * out_embd);
+
+    struct llama_fusespec_adapter;
+
+    LLAMA_API struct llama_fusespec_adapter * llama_fusespec_adapter_init(
+            struct llama_model * model,
+            const char * path_fusespec);
+
+    LLAMA_API void llama_fusespec_adapter_free(
+            struct llama_fusespec_adapter * adapter);
+
+    LLAMA_API struct llama_lora_adapter * llama_fusespec_adapter_get_lora(
+            struct llama_fusespec_adapter * adapter);
+
     LLAMA_API bool llama_reload_changed_tensors(struct llama_context * ctx);
 
     LLAMA_API uint32_t llama_compute_analytical_imatrix(

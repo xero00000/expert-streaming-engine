@@ -561,3 +561,11 @@ target_include_directories(test-moe-cache-shares PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-moe-cache-shares COMMAND $<TARGET_FILE:test-moe-cache-shares>)
+
+add_executable(test-fusespec test-fusespec.cpp)
+target_link_libraries(test-fusespec PRIVATE llama)
+target_include_directories(test-fusespec PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+add_test(NAME test-fusespec COMMAND $<TARGET_FILE:test-fusespec>)

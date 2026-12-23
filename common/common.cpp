@@ -1873,6 +1873,16 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.has_mtp = params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
         return true;
     }
+    if (arg == "--fusespec-adapter") {
+        CHECK_ARG
+        params.speculative.fusespec_adapter = argv[i];
+        return true;
+    }
+    if (arg == "--fusespec-max-branches") {
+        CHECK_ARG
+        params.speculative.fusespec_max_branches = std::stoi(argv[i]);
+        return true;
+    }
     if (arg == "--spec-ngram-size-n") {
         CHECK_ARG
         throw common_speculative_legacy_option_error(arg,
@@ -4180,7 +4190,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                               "  cpu          serialise architecture state via host storage; re-decode on rejection\n"
                                                               "  --recurrent-ckpt-mode remains as a deprecated alias" });
     options.push_back({ "*", "--spec-type SPEC[:k=v,...]",      "canonical speculative stage entry; repeat for a supported two-stage chain.\n"
-                                                              "types: none, draft, dflash, dspark, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix (alias: sam)\n"
+                                                              "types: none, draft, dflash, dspark, fusespec, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix (alias: sam)\n"
                                                               "canonical keys: n_max,n_min,p_min,heads,ngram_size_n,ngram_size_m,ngram_min_hits,suffix_min_match_len,suffix_max_depth,suffix_corpus (alias: workspace)\n"
                                                               "MTP heads: heads=1 is the default; heads>1 and heads=0 (all model heads) are experimental\n"
                                                               "for comma-bearing string values, quote the value inside the stage payload for normal shell use\n"
@@ -4194,6 +4204,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                               "          --spec-type \"suffix:n_max=16,n_min=2,suffix_min_match_len=5,suffix_max_depth=64,suffix_corpus='/tmp/spec,type-corpus.json'\"\n"
                                                               "legacy --spec-stage, --draft-*, --spec-ngram-*, --suffix-* and -mtp flags are rejected" });
     options.push_back({ "*", "--spec-autotune",          "automatically tune speculative params to maximize tokens/sec" });
+    options.push_back({ "*", "--fusespec-adapter FNAME", "FuseSpec GGUF adapter bundle (row-gated LoRA + micro-verifier + bigram head)" });
+    options.push_back({ "*", "--fusespec-max-branches M","maximum parallel FuseSpec next-round draft branches (default: bundle metadata)" });
 
     options.push_back({ "retrieval" });
     options.push_back({ "retrieval",   "       --context-file FNAME",   "file to load context from (repeat to specify multiple files)" });

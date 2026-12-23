@@ -85,8 +85,14 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         cb(lctx.inp_qwen4exp_ple, "inp_qwen4exp_ple", -1);
         ggml_set_input(lctx.inp_qwen4exp_ple);
     }
+    const bool fs_branched_q4 =
+        lctx.fusespec.pass.active &&
+        lctx.fusespec.pass.n_branches > 0 &&
+        lctx.fusespec.pass.block_size > 0 &&
+        (int64_t) lctx.fusespec.pass.n_verify + (int64_t) lctx.fusespec.pass.n_branches * lctx.fusespec.pass.block_size == n_tokens;
+
     bool qwen4exp_gpu_sparse_decode = false;
-    if (qsa_ratio > 0 && !is_mtp && n_tokens >= 1 && n_tokens <= 8 && lctx.cparams.cb_eval == nullptr &&
+    if (qsa_ratio > 0 && !is_mtp && !fs_branched_q4 && n_tokens >= 1 && n_tokens <= 8 && lctx.cparams.cb_eval == nullptr &&
         kv_self.has_streamed_layers() && kv_self.stream.sparse != nullptr &&
         kv_head >= 0 && (size_t) kv_head < kv_self.cells.size()) {
         const uint32_t ptoks  = kv_self.stream.sparse->page_tokens();
@@ -239,7 +245,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 qsa_dims_ok = false;
             }
         }
-        const bool allow_compact_qsa = !disable_compact_qsa && has_cuda_backend && flash_attn &&
+        const bool allow_compact_qsa = !disable_compact_qsa && !fs_branched_q4 && has_cuda_backend && flash_attn &&
                 lctx.cparams.cb_eval == nullptr && !explicit_f32 && qsa_dims_ok;
         for (auto & input : lctx.qwen4exp_attention_inputs) {
             const int64_t keys = input.key_count;
@@ -301,10 +307,11 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             break;
         }
     }
-    const bool save_prefixes = ple_all_same_seq && kv_self.ckpt.qwen4exp_prefix_offset(prefix_seq) >= 0;
+    const int64_t ple_save_n_tokens = fs_branched_q4 ? (int64_t) lctx.fusespec.pass.n_verify : n_tokens;
+    const bool save_prefixes = ple_all_same_seq && ple_save_n_tokens > 0 && kv_self.ckpt.qwen4exp_prefix_offset(prefix_seq) >= 0;
     if (save_prefixes && has_ple) {
         const int64_t length = (hparams.qwen4exp_ple_conv_kernel - 1) * hparams.qwen4exp_ple_ngram_size;
-        lctx.inp_qwen4exp_prefix_columns = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, length * n_tokens);
+        lctx.inp_qwen4exp_prefix_columns = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, length * ple_save_n_tokens);
         ggml_set_input(lctx.inp_qwen4exp_prefix_columns);
         cb(lctx.inp_qwen4exp_prefix_columns, "inp_qwen4exp_prefix_columns", -1);
     }
@@ -343,7 +350,47 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             cb(gate.gated_value_normed, "qwen4exp_ple_gated_value_normed", il);
 
             ggml_tensor * conv_output = nullptr;
-            if (ple_all_same_seq) {
+            if (ple_all_same_seq && fs_branched_q4) {
+                const llama_seq_id seq_id = has_sequence_metadata ? batch.seq_id[0][0] : 0;
+                GGML_ASSERT(seq_id >= 0 && (uint64_t) seq_id < kv_self.s_l[il]->ne[1]);
+                const bool reset_state = has_sequence_metadata && batch.pos && batch.pos[0] == 0;
+                const auto state = qwen4exp_build_ple_state(ctx0, kv_self.s_l[il],
+                        base_state, seq_id, stream_width, state_length, reset_state);
+                const int32_t fs_nv = lctx.fusespec.pass.n_verify;
+                const int32_t fs_bs = lctx.fusespec.pass.block_size;
+                const int32_t fs_nb = lctx.fusespec.pass.n_branches;
+
+                ggml_tensor * verify_history = state.prior_state;
+                if (fs_nv > 0) {
+                    ggml_tensor * norm_v = ggml_view_2d(ctx0, gate.gated_value_normed,
+                            stream_width, fs_nv, gate.gated_value_normed->nb[1], 0);
+                    const auto conv_v = qwen4exp_build_ple_dilated_conv(ctx0,
+                            norm_v, layer.qwen4exp_ple_conv,
+                            state.prior_state, hparams.qwen4exp_ple_conv_kernel,
+                            hparams.qwen4exp_ple_ngram_size,
+                            save_prefixes ? &ple_prefix_states : nullptr,
+                            save_prefixes ? lctx.inp_qwen4exp_prefix_columns : nullptr);
+                    conv_output = conv_v.output;
+                    ggml_build_forward_expand(gf,
+                            qwen4exp_build_ple_state_write(ctx0, conv_v.next_state, state.destination));
+                    verify_history = ggml_concat(ctx0, state.prior_state, norm_v, 1);
+                }
+                for (int32_t b = 0; b < fs_nb; ++b) {
+                    const int32_t k = std::clamp(lctx.fusespec.pass.branch_k[b], 0, fs_nv);
+                    ggml_tensor * branch_prior = ggml_view_2d(ctx0, verify_history,
+                            stream_width, state_length, verify_history->nb[1],
+                            (size_t) k * verify_history->nb[1]);
+                    const int64_t off = (int64_t) fs_nv + (int64_t) b * fs_bs;
+                    ggml_tensor * norm_b = ggml_view_2d(ctx0, gate.gated_value_normed,
+                            stream_width, fs_bs, gate.gated_value_normed->nb[1],
+                            (size_t) off * gate.gated_value_normed->nb[1]);
+                    const auto conv_b = qwen4exp_build_ple_dilated_conv(ctx0,
+                            norm_b, layer.qwen4exp_ple_conv,
+                            branch_prior, hparams.qwen4exp_ple_conv_kernel,
+                            hparams.qwen4exp_ple_ngram_size, nullptr, nullptr);
+                    conv_output = conv_output ? ggml_concat(ctx0, conv_output, conv_b.output, 1) : conv_b.output;
+                }
+            } else if (ple_all_same_seq) {
                 const llama_seq_id seq_id = has_sequence_metadata ? batch.seq_id[0][0] : 0;
                 GGML_ASSERT(seq_id >= 0 && (uint64_t) seq_id < kv_self.s_l[il]->ne[1]);
                 const bool reset_state = has_sequence_metadata && batch.pos && batch.pos[0] == 0;

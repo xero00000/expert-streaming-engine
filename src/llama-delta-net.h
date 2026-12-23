@@ -104,7 +104,8 @@ private:
             ggml_tensor * per_step_ssm = nullptr, ggml_tensor * per_step_conv = nullptr,
             bool qwen4exp_l2 = false, ggml_tensor * prefix_destination = nullptr,
             ggml_tensor * ple_prefix_states = nullptr, ggml_tensor * rda_delta = nullptr,
-            ggml_tensor * deferred_ssm_dst = nullptr);
+            ggml_tensor * deferred_ssm_dst = nullptr,
+            const llama_fusespec_pass * fs_pass = nullptr);
 
     // gate_op selects the output gate: SiLU for the Qwen3-Next family, SIGMOID for qwen4exp
     static ggml_tensor * build_gated_output(llama_context & lctx, ggml_context * ctx0, ggml_tensor * ssm_norm, ggml_tensor * ssm_out,

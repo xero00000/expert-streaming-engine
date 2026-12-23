@@ -167,6 +167,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT,         // draft model
     COMMON_SPECULATIVE_TYPE_DFLASH,        // DFlash draft model
     COMMON_SPECULATIVE_TYPE_DSPARK,
+    COMMON_SPECULATIVE_TYPE_FUSESPEC,      // FuseSpec single-pass self-speculative row-gated LoRA
     COMMON_SPECULATIVE_TYPE_MTP,           // MTP model
     COMMON_SPECULATIVE_TYPE_EAGLE3,        // eagle draft model
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding
@@ -261,6 +262,10 @@ struct common_params_speculative {
 
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding           // NOLINT
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding          // NOLINT
+
+    // FuseSpec (arXiv:2612.37709) single-pass self-speculative adapter
+    std::string fusespec_adapter;
+    int32_t     fusespec_max_branches = 0; // 0 = use bundle metadata default (5 or 2)
 
     // draft-model speculative decoding
     struct common_params_model mparams_dft;

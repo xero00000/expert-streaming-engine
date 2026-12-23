@@ -57,6 +57,8 @@ add_library(llama
             llama-spec-features.cpp
             llama-spec-features-dflash.cpp
             llama-dflash.cpp
+            llama-fusespec.h
+            llama-fusespec.cpp
             llama-dsv4.cpp
             llama-deepseek-v41-engram.h
             llama-deepseek-v41-engram.cpp

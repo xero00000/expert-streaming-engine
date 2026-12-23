@@ -992,7 +992,47 @@ int main(int argc, char ** argv) {
             }
             bool sampled_before_ready = sampled_before_from_carry;
 
-            if (spec != nullptr && n_predict_budget != 1) {
+            if (spec != nullptr && n_predict_budget != 1 &&
+                params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_FUSESPEC)) {
+                auto round = common_speculative_run_round(
+                    spec,
+                    model,
+                    ctx,
+                    ctx_sampling,
+                    ctx_guidance,
+                    params.speculative,
+                    sparams,
+                    0,
+                    n_past,
+                    n_predict_budget,
+                    sampled_before_from_carry,
+                    speculative_tokens,
+                    sampled_before);
+                sampled_before = round.sampled_before;
+                sampled_before_ready = round.sampled_before_ready;
+                if (round.failed) {
+                    LOG_TEE("%s: FuseSpec speculative round failed: %s\n", __func__, round.error.c_str());
+                    return 1;
+                }
+                if (round.used_speculative && !round.ids.empty()) {
+                    have_speculative_sampled = true;
+                    speculative_sampled = round.ids.back();
+                    if (!sampled_before_from_carry) {
+                        emitted.push_back(sampled_before);
+                    }
+                    emitted.insert(emitted.end(), round.ids.begin(), round.ids.end());
+                    embd_is_prompt = false;
+                    emitted_generated = true;
+                    used_speculative = true;
+                    speculative_tokens.push_back(sampled_before);
+                    if (round.ids.size() > 1) {
+                        speculative_tokens.insert(speculative_tokens.end(), round.ids.begin(), round.ids.end() - 1);
+                    }
+                    n_past += (int) round.ids.size();
+                    n_remain -= (int) emitted.size();
+                    LOG("n_remain: %d\n", n_remain);
+                }
+            } else if (spec != nullptr && n_predict_budget != 1) {
                 if (!sampled_before_ready) {
                     sampled_before = common_sampler_sample_legacy(ctx_sampling, ctx, ctx_guidance);
                     common_sampler_accept(ctx_sampling, ctx, sampled_before, /* apply_grammar= */ true);

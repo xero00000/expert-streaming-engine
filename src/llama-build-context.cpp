@@ -166,6 +166,9 @@ void llm_build_context::init() {
         lctx.dflash.inputs.target_features = nullptr;
         lctx.dflash.inputs.pos_ctx = nullptr;
         lctx.dflash.inputs.kq_mask = nullptr;
+        lctx.fusespec.inp_draft_embd = nullptr;
+        lctx.fusespec.tap0_tensor = nullptr;
+        lctx.fusespec.final_hidden_tensor = nullptr;
         lctx.dsv4.inputs.raw_k_write_src_idxs = nullptr;
         lctx.dsv4.inputs.raw_k_write_idxs = nullptr;
         lctx.dsv4.inputs.raw_k_read_idxs = nullptr;
@@ -1008,16 +1011,49 @@ ggml_tensor * llm_build_context::llm_build_inp_embd(
     lctx.inp_engram_rows.clear();
     lctx.inp_engram_gate_ids.clear();
     if (batch.token) {
-        lctx.inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, batch.n_tokens);
-        cb(lctx.inp_tokens, "inp_tokens", -1);
-        ggml_set_input(lctx.inp_tokens);
+        const bool fs_mixed_embd = lctx.fusespec.pass.active && lctx.fusespec.pass.draft_embd != nullptr;
+        if (fs_mixed_embd) {
+            const int32_t n_verify = std::clamp(lctx.fusespec.pass.n_verify, 0, (int32_t) batch.n_tokens);
+            const int32_t n_draft  = (int32_t) batch.n_tokens - n_verify;
+            if (n_draft > 0) {
+                lctx.fusespec.inp_draft_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_draft);
+                cb(lctx.fusespec.inp_draft_embd, "inp_fusespec_draft_embd", -1);
+                ggml_set_input(lctx.fusespec.inp_draft_embd);
+                if (n_verify > 0) {
+                    lctx.inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_verify);
+                    cb(lctx.inp_tokens, "inp_tokens", -1);
+                    ggml_set_input(lctx.inp_tokens);
+                    ggml_tensor * verify_embd = ggml_get_rows(ctx, tok_embd, lctx.inp_tokens);
+                    if (auto rot = lctx.model.hadamard_rotation(tok_embd); rot != nullptr) {
+                        verify_embd = llm_build_hadamard_rotate(ctx, verify_embd, *rot, true, false);
+                    }
+                    inpL = ggml_concat(ctx, verify_embd, lctx.fusespec.inp_draft_embd, 1);
+                } else {
+                    inpL = lctx.fusespec.inp_draft_embd;
+                }
+                cb(inpL, "inp_embd", -1);
+            } else {
+                lctx.inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, batch.n_tokens);
+                cb(lctx.inp_tokens, "inp_tokens", -1);
+                ggml_set_input(lctx.inp_tokens);
+                inpL = ggml_get_rows(ctx, tok_embd, lctx.inp_tokens);
+                cb(inpL, "inp_embd", -1);
+                if (auto rot = lctx.model.hadamard_rotation(tok_embd); rot != nullptr) {
+                    inpL = llm_build_hadamard_rotate(ctx, inpL, *rot, true, false);
+                }
+            }
+        } else {
+            lctx.inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, batch.n_tokens);
+            cb(lctx.inp_tokens, "inp_tokens", -1);
+            ggml_set_input(lctx.inp_tokens);
 
-        inpL = ggml_get_rows(ctx, tok_embd, lctx.inp_tokens);
-        cb(inpL, "inp_embd", -1);
+            inpL = ggml_get_rows(ctx, tok_embd, lctx.inp_tokens);
+            cb(inpL, "inp_embd", -1);
 
-        // undo the Hadamard rotation of the embedding table
-        if (auto rot = lctx.model.hadamard_rotation(tok_embd); rot != nullptr) {
-            inpL = llm_build_hadamard_rotate(ctx, inpL, *rot, true, false);
+            // undo the Hadamard rotation of the embedding table
+            if (auto rot = lctx.model.hadamard_rotation(tok_embd); rot != nullptr) {
+                inpL = llm_build_hadamard_rotate(ctx, inpL, *rot, true, false);
+            }
         }
     } else {
        lctx.inp_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, batch.n_tokens);
@@ -1162,6 +1198,46 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         const float alpha = it.first->alpha;
         const float rank  = (float) lora->b->ne[0];
         const float scale = alpha ? it.second * alpha / rank : it.second;
+
+        // FuseSpec row-gated LoRA (Eq. 3-4):
+        //  - Outside a FuseSpec pass (e.g., prompt prefill / fallback decode), a FuseSpec
+        //    draft adapter is strictly bypassed (0 FLOPs, bit-exact base model).
+        //  - Inside a FuseSpec pass, verification prefix rows [0..n_verify-1] have h_t = 0
+        //    (strictly bypassed), while drafting suffix rows [n_verify..n_tok-1] have h_t = 1.
+        const bool is_fusespec_draft =
+            it.first->is_fusespec_draft ||
+            (lctx.fusespec.pass.active &&
+             lctx.fusespec.pass.draft_adapter != nullptr &&
+             it.first == lctx.fusespec.pass.draft_adapter);
+        if (is_fusespec_draft) {
+            if (!lctx.fusespec.pass.active) {
+                continue;
+            }
+            if (cur->ne[2] == 1 && cur->ne[3] == 1) {
+                const int32_t n_tok    = (int32_t) cur->ne[1];
+                const int32_t n_verify = std::clamp(lctx.fusespec.pass.n_verify, 0, n_tok);
+                const int32_t n_draft  = n_tok - n_verify;
+                if (n_draft <= 0) {
+                    continue;
+                }
+                if (n_verify > 0) {
+                    struct ggml_tensor * cur_draft = ggml_view_2d(
+                            ctx0, cur, cur->ne[0], n_draft, cur->nb[1], (size_t) n_verify * cur->nb[1]);
+                    struct ggml_tensor * a_cur = ggml_mul_mat(ctx0, lora->a, cur_draft);
+                    ggml_mul_mat_set_prec(a_cur, precision);
+                    struct ggml_tensor * ab_cur = ggml_mul_mat(ctx0, lora->b, a_cur);
+                    ggml_mul_mat_set_prec(ab_cur, precision);
+                    ab_cur = ggml_scale(ctx0, ab_cur, scale);
+                    struct ggml_tensor * res_verify = ggml_view_2d(ctx0, res, res->ne[0], n_verify, res->nb[1], 0);
+                    struct ggml_tensor * res_draft  = ggml_view_2d(
+                            ctx0, res, res->ne[0], n_draft, res->nb[1], (size_t) n_verify * res->nb[1]);
+                    struct ggml_tensor * res_draft_add = ggml_add(ctx0, res_draft, ab_cur);
+                    res = ggml_concat(ctx0, res_verify, res_draft_add, 1);
+                    continue;
+                }
+            }
+        }
+
         struct ggml_tensor * a_cur = ggml_mul_mat(ctx0, lora->a, cur);
         ggml_mul_mat_set_prec(a_cur, precision);
         struct ggml_tensor * ab_cur = ggml_mul_mat(ctx0, lora->b, a_cur);
@@ -4959,6 +5035,54 @@ ggml_cgraph * llm_build_context::llama_build_graph(
                     lctx.target_argmax_tensor = argmax;
                 }
             }
+        }
+    }
+
+    if (!worst_case && lctx.fusespec.pass.active && lctx.fusespec.pass.capture_taps && result->n_nodes > 0) {
+        const int32_t tap_layer = std::max(0, lctx.fusespec.pass.tap_layer);
+        char tap_std_name[64];
+        char tap_q4_name[64];
+        std::snprintf(tap_std_name, sizeof(tap_std_name), "l_out-%d", tap_layer);
+        std::snprintf(tap_q4_name,  sizeof(tap_q4_name),  "qwen4exp_layer_output-%d", tap_layer);
+
+        ggml_tensor * tap0 = nullptr;
+        ggml_tensor * final_h = nullptr;
+        for (int i = result->n_nodes - 1; i >= 0; --i) {
+            ggml_tensor * node = result->nodes[i];
+            if (!final_h && (std::strcmp(node->name, "result_norm") == 0 ||
+                             std::strcmp(node->name, "result_embd_pooled") == 0 ||
+                             std::strcmp(node->name, "result_embd") == 0)) {
+                final_h = node;
+            }
+            if (!tap0 && (std::strcmp(node->name, tap_std_name) == 0 || std::strcmp(node->name, tap_q4_name) == 0)) {
+                tap0 = node;
+            }
+            if (tap0 && final_h) {
+                break;
+            }
+        }
+        if (tap0 != nullptr) {
+            const int64_t n_embd_tap = model.hparams.n_embd;
+            if (tap0->ne[0] > n_embd_tap && n_embd_tap > 0 && (tap0->ne[0] % n_embd_tap) == 0) {
+                const int32_t hc_streams = (int32_t) (tap0->ne[0] / n_embd_tap);
+                ggml_tensor * tap0_3d = ggml_reshape_3d(llm.ctx0, tap0, n_embd_tap, hc_streams, tap0->ne[1]);
+                tap0 = llama_dflash_hc_mean_for_capture(llm.ctx0, tap0_3d, hc_streams);
+            }
+            if (!ggml_is_contiguous(tap0) || tap0->type != GGML_TYPE_F32) {
+                tap0 = ggml_cast(llm.ctx0, tap0, GGML_TYPE_F32);
+            }
+            ggml_set_name(tap0, "result_fusespec_tap0");
+            ggml_set_output(tap0);
+            ggml_build_forward_expand(result, tap0);
+            lctx.fusespec.tap0_tensor = tap0;
+        }
+        if (final_h != nullptr) {
+            if (!ggml_is_contiguous(final_h) || final_h->type != GGML_TYPE_F32) {
+                final_h = ggml_cast(llm.ctx0, final_h, GGML_TYPE_F32);
+            }
+            ggml_set_output(final_h);
+            ggml_build_forward_expand(result, final_h);
+            lctx.fusespec.final_hidden_tensor = final_h;
         }
     }
 
