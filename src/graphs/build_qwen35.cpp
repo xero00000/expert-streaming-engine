@@ -331,7 +331,7 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
     cur = build_output(lctx, ctx0, cur, out_w, cb);
     cb(cur, "result_output", -1);
     if (use_mtp_argmax && cur->type == GGML_TYPE_F32) {
-        ggml_tensor * argmax = ggml_argmax(ctx0, cur);
+        ggml_tensor * argmax = ggml_argmax_prob(ctx0, cur);
         cb(argmax, "result_mtp_argmax", -1);
         ggml_set_output(argmax);
         ggml_build_forward_expand(gf, argmax);
@@ -423,7 +423,7 @@ struct ggml_tensor * llm_build_context::build_qwen35_mtp(
     cur = build_output(lctx, ctx0, cur, out_w, cb);
     cb(cur, "result_output", -1);
     if (use_mtp_argmax && cur->type == GGML_TYPE_F32) {
-        ggml_tensor * argmax = ggml_argmax(ctx0, cur);
+        ggml_tensor * argmax = ggml_argmax_prob(ctx0, cur);
         cb(argmax, "result_mtp_argmax", -1);
         ggml_set_output(argmax);
         ggml_build_forward_expand(gf, argmax);

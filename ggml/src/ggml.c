@@ -7865,6 +7865,28 @@ struct ggml_tensor * ggml_argmax(
     result->op   = GGML_OP_ARGMAX;
     result->grad = is_node ? ggml_dup_tensor(ctx, result) : NULL;
     result->src[0] = a;
+    ggml_set_op_params_i32(result, 0, 0);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_argmax_prob(
+        struct ggml_context * ctx,
+        struct ggml_tensor * a) {
+    GGML_ASSERT(ggml_is_matrix(a));
+    bool is_node = false;
+
+    if (a->grad) {
+        GGML_ABORT("fatal error");
+        is_node = true;
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, a->ne[1]);
+
+    result->op   = GGML_OP_ARGMAX;
+    result->grad = is_node ? ggml_dup_tensor(ctx, result) : NULL;
+    result->src[0] = a;
+    ggml_set_op_params_i32(result, 0, 1);
 
     return result;
 }
@@ -16596,6 +16618,26 @@ static void ggml_compute_forward_argmax_f32(
 
     const size_t nb01 = src0->nb[1];
     const size_t nb0 = dst->nb[0];
+    const int32_t with_prob = ggml_get_op_params_i32(dst, 0);
+
+    if (with_prob != 0) {
+        const size_t nb1 = dst->nb[1];
+        for (int64_t i1 = 0; i1 < ne01; i1++) {
+            float * src = (float *) ((char *) src0->data + i1*nb01);
+            int32_t * dst_ = (int32_t *) ((char *) dst->data + i1*nb1);
+            int v = 0;
+            ggml_vec_argmax_f32(ne00, &v, src);
+            const float maxv = ne00 > 0 ? src[v] : 0.0f;
+            double sum_exp = 0.0;
+            for (int64_t i0 = 0; i0 < ne00; i0++) {
+                sum_exp += exp((double) (src[i0] - maxv));
+            }
+            const float p = (sum_exp > 0.0) ? (float) (1.0 / sum_exp) : 0.0f;
+            dst_[0] = v;
+            memcpy(&dst_[1], &p, sizeof(float));
+        }
+        return;
+    }
 
     for (int64_t i1 = 0; i1 < ne01; i1++) {
         float * src = (float *) ((char *) src0->data + i1*nb01);

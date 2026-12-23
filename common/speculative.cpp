@@ -3654,8 +3654,7 @@ static int32_t mtp_accept_batch(
     if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, hidden_rows, hidden_rows_floats)) {
         return -1;
     }
-    const bool use_gpu_argmax = !state.need_draft_prob &&
-            !llama_model_is_openpangu(llama_get_model(state.ctx_mtp));
+    const bool use_gpu_argmax = !llama_model_is_openpangu(llama_get_model(state.ctx_mtp));
     llama_set_mtp_argmax_only(state.ctx_mtp, use_gpu_argmax);
     if (mtp_update_kv_cache(state.ctx_mtp, accepted_batch, false, state.mtp_heads_active) != 0) {
         return -1;
@@ -3679,7 +3678,9 @@ static int32_t mtp_accept_batch(
             return -1;
         }
         last.prob = 1.0f;
-        if (!state.need_draft_prob && llama_get_mtp_argmax_token(state.ctx_mtp, &last.last_id)) {
+        if (state.need_draft_prob && llama_get_mtp_argmax_token_prob(state.ctx_mtp, &last.last_id, &last.prob)) {
+            // GPU single-pass online-softmax argmax_prob returned {id, p_max} in 8 bytes (no 1 MB logits copy!).
+        } else if (!state.need_draft_prob && llama_get_mtp_argmax_token(state.ctx_mtp, &last.last_id)) {
             // GPU argmax already returned the exact top-1 token without 1 MB logits D2H copy.
         } else {
             last.last_id = common_sampler_sample_speculative(
@@ -3941,9 +3942,13 @@ std::vector<llama_token> mtp_speculative_gen_draft(
     llama_set_mtp_n_heads(ctx, n_mtp_heads);
     llama_set_mtp_op_type(ctx, MTP_OP_DRAFT_GEN);
 
-    float prob;
-    auto prob_ptr = p_min > 0 ? &prob : nullptr;
-    llama_set_mtp_argmax_only(ctx, prob_ptr == nullptr);
+    float prob = 1.0f;
+    float cum_prob = 1.0f;
+    const bool use_p_min = (p_min > 0.0f);
+    const bool is_sparse_moe = llama_n_expert(llama_get_model(ctx)) >= 32;
+    auto prob_ptr = use_p_min ? &prob : nullptr;
+    // Always keep GPU argmax_prob + 64K draft shortlist active (returns {id, p_max} in 8 bytes!).
+    llama_set_mtp_argmax_only(ctx, true);
 
     llama_token current_input_id = id_last;
     llama_pos current_n_past = n_past;
@@ -3951,7 +3956,8 @@ std::vector<llama_token> mtp_speculative_gen_draft(
     auto & last = mtp_get_last_embd(state, seq_id);
     int i0 = 0;
     if (last.last_id >= 0) {
-        if (last.prob < p_min) {
+        cum_prob = last.prob;
+        if (use_p_min && last.prob < p_min) {
             n_draft = 1;
         }
         current_input_id = last.last_id;
@@ -3981,14 +3987,21 @@ std::vector<llama_token> mtp_speculative_gen_draft(
         }
 
         llama_token id_next = -1;
-        if (!prob_ptr && llama_get_mtp_argmax_token(ctx, &id_next)) {
+        if (use_p_min && llama_get_mtp_argmax_token_prob(ctx, &id_next, &prob)) {
+            // GPU single-pass online-softmax argmax_prob returned {id, p_max} in 8 bytes!
+        } else if (!use_p_min && llama_get_mtp_argmax_token(ctx, &id_next)) {
             // GPU argmax already returned the exact top-1 token without 1 MB logits D2H copy.
         } else {
             id_next = common_sampler_sample_speculative(smpl, ctx, 0, prob_ptr);
         }
 
-        if (i > 0 && prob_ptr && prob < p_min) {
-            break;
+        if (use_p_min) {
+            cum_prob *= prob;
+            // On sparse MoEs (E >= 32), each extra draft token adds ~3-4 unique active experts
+            // per layer, so prune based on cumulative survival probability P_k = prod_{j<=k} p_j.
+            if (i > 0 && (prob < p_min || (is_sparse_moe && cum_prob < p_min))) {
+                break;
+            }
         }
 
         drafts.push_back(id_next);
@@ -4011,7 +4024,7 @@ std::vector<llama_token> mtp_speculative_gen_draft(
         current_input_id = id_next;
         current_n_past++;
 
-        if (prob_ptr && prob < p_min) {
+        if (use_p_min && (prob < p_min || (is_sparse_moe && cum_prob < p_min))) {
             break;
         }
     }

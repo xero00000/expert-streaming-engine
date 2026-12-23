@@ -5018,7 +5018,7 @@ ggml_cgraph * llm_build_context::llama_build_graph(
                     lctx.mtp_argmax_tensor == nullptr &&
                     llm.n_outputs == 1 &&
                     out->ne[1] == 1) {
-                    ggml_tensor * argmax = ggml_argmax(llm.ctx0, out);
+                    ggml_tensor * argmax = ggml_argmax_prob(llm.ctx0, out);
                     cb(argmax, "result_mtp_argmax", -1);
                     ggml_set_output(argmax);
                     ggml_build_forward_expand(result, argmax);

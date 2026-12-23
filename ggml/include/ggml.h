@@ -1371,6 +1371,11 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // argmax along rows returning [2, nrows] int32: {argmax_id, float_bits(max_softmax_prob)}
+    GGML_API struct ggml_tensor * ggml_argmax_prob(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
 
     // if a is the same shape as b, and a is not parameter, return a
     // otherwise, return a new tensor: repeat(a) to fit in b

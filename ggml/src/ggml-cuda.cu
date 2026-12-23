@@ -6491,6 +6491,129 @@ static __global__ void ggml_cuda_relu_sqr_softcap_f32_kernel(
     dst[i] = x > 0.0f ? (x * x) : 0.0f;
 }
 
+static void ese_moe_union_diag_record(
+        const ggml_tensor * ids,
+        int64_t n_expert,
+        int64_t n_tokens,
+        cudaStream_t stream) {
+    static const bool enabled = []() {
+        const char * e = std::getenv("ESE_MOE_UNION_DIAG");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (!enabled || !ids || !ids->data || n_expert < 16 || n_tokens < 1 || n_tokens > 32) {
+        return;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    const int64_t k_exp = ids->ne[0];
+    if (k_exp < 1 || k_exp > 16 || ids->type != GGML_TYPE_I32) {
+        return;
+    }
+    struct DiagBucket {
+        uint64_t calls = 0;
+        double sum_u = 0.0;
+        int min_u = 1000000;
+        int max_u = 0;
+        double sum_prefix_u[32] = {};
+        double sum_adj_ov = 0.0;
+        uint64_t adj_pairs = 0;
+        int k_exp = 0;
+        int n_expert = 0;
+    };
+    struct DiagState {
+        std::mutex mu;
+        DiagBucket by_T[33];
+        ~DiagState() {
+            bool any = false;
+            for (int t = 1; t <= 32; ++t) if (by_T[t].calls > 0) any = true;
+            if (!any) return;
+            fprintf(stderr, "\n[ESE_MOE_UNION_DIAG] Active Unique Expert Union U(T) Summary:\n");
+            for (int t = 1; t <= 32; ++t) {
+                const auto & b = by_T[t];
+                if (b.calls == 0) continue;
+                const double mean_u = b.sum_u / (double) b.calls;
+                const double eff_k = (double) (t * b.k_exp);
+                const double reuse = 100.0 * (1.0 - mean_u / std::max(1.0, eff_k));
+                const double adj_ov = b.adj_pairs > 0 ? (100.0 * b.sum_adj_ov / (double) b.adj_pairs) : 0.0;
+                fprintf(stderr, "  T=%2d (E=%d, K=%d, calls=%llu): mean_U=%.2f (min=%d max=%d, %.1f%% reuse, adj_ov=%.1f%%)",
+                        t, b.n_expert, b.k_exp, (unsigned long long) b.calls,
+                        mean_u, b.min_u, b.max_u, reuse, adj_ov);
+                if (t >= 2) {
+                    fprintf(stderr, " | prefix_U:");
+                    for (int p = 0; p < t && p < 16; ++p) {
+                        fprintf(stderr, " %.1f", b.sum_prefix_u[p] / (double) b.calls);
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+            fflush(stderr);
+        }
+    };
+    static DiagState state;
+
+    const size_t stride_bytes = ids->nb[1];
+    std::vector<uint8_t> host_buf((size_t) n_tokens * stride_bytes);
+    if (cudaMemcpyAsync(host_buf.data(), ids->data, host_buf.size(), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        return;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        return;
+    }
+
+    std::vector<uint8_t> seen((size_t) n_expert, 0);
+    int prefix_u[32] = {};
+    int cur_u = 0;
+    double adj_sum = 0.0;
+    uint64_t adj_cnt = 0;
+    int prev_ids[16] = {};
+    int prev_n = 0;
+
+    for (int t = 0; t < (int) n_tokens; ++t) {
+        const int32_t * row = reinterpret_cast<const int32_t *>(host_buf.data() + (size_t) t * stride_bytes);
+        int cur_ids[16] = {};
+        int cur_n = 0;
+        for (int j = 0; j < (int) k_exp; ++j) {
+            const int32_t e = row[j];
+            if (e >= 0 && e < (int32_t) n_expert) {
+                cur_ids[cur_n++] = e;
+                if (!seen[(size_t) e]) {
+                    seen[(size_t) e] = 1;
+                    cur_u++;
+                }
+            }
+        }
+        prefix_u[t] = cur_u;
+        if (t > 0 && cur_n > 0 && prev_n > 0) {
+            int ov = 0;
+            for (int a = 0; a < cur_n; ++a) {
+                for (int b = 0; b < prev_n; ++b) {
+                    if (cur_ids[a] == prev_ids[b]) { ov++; break; }
+                }
+            }
+            adj_sum += (double) ov / (double) cur_n;
+            adj_cnt++;
+        }
+        prev_n = cur_n;
+        for (int a = 0; a < cur_n; ++a) prev_ids[a] = cur_ids[a];
+    }
+
+    std::lock_guard<std::mutex> lk(state.mu);
+    auto & b = state.by_T[n_tokens];
+    b.calls++;
+    b.sum_u += (double) cur_u;
+    if (cur_u < b.min_u) b.min_u = cur_u;
+    if (cur_u > b.max_u) b.max_u = cur_u;
+    for (int t = 0; t < (int) n_tokens && t < 32; ++t) {
+        b.sum_prefix_u[t] += (double) prefix_u[t];
+    }
+    b.sum_adj_ov += adj_sum;
+    b.adj_pairs += adj_cnt;
+    b.k_exp = (int) k_exp;
+    b.n_expert = (int) n_expert;
+}
+
 static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_cgraph * graph, int i, bool force_no_fuse_next = false) {
     ggml_tensor * next = (!force_no_fuse_next && i + 1 < graph->n_nodes) ? graph->nodes[i+1] : nullptr;
@@ -6510,6 +6633,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
     const ggml_tensor * src0 = src0_1;
     const ggml_tensor * src1 = dst->src[2];
     const ggml_tensor * ids  = dst->src[3];
+    ese_moe_union_diag_record(ids, src0_1->ne[2], src1->ne[2], ctx.stream());
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const bool f8 = src0_1->type == GGML_TYPE_F8_E4M3_KS || src0_1->type == GGML_TYPE_F8_E4M3_B128;
     if (f8) {

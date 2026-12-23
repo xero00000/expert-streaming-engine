@@ -167,7 +167,9 @@ llama_fusespec_policy_result llama_fusespec_select_prefixes_dp(
         const std::vector<float> & draft_probs, // length B
         int32_t m_max,
         float gamma_lat,
-        bool is_reused_tail);
+        bool is_reused_tail,
+        float moe_token_lat_ratio = 0.0f,       // sparse-MoE per-token latency slope (0 = dense Eq. 24)
+        int32_t block_size = 0);                // draft block size B for total-batch MoE cost model
 
 // Online marginal latency calibrator (Appendix D.1).
 struct llama_fusespec_latency_calibrator {

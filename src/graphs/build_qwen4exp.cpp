@@ -910,7 +910,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
     output = build_output(lctx, ctx0, output, out_w, nullptr, cb);
     cb(output, "result_output", -1);
     if (use_mtp_argmax && output->type == GGML_TYPE_F32) {
-        ggml_tensor * argmax = ggml_argmax(ctx0, output);
+        ggml_tensor * argmax = ggml_argmax_prob(ctx0, output);
         cb(argmax, "result_mtp_argmax", -1);
         ggml_set_output(argmax);
         ggml_build_forward_expand(gf, argmax);

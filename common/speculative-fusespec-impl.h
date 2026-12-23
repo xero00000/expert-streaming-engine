@@ -325,8 +325,10 @@ static common_speculative_round_result common_speculative_run_round_fusespec(
         std::vector<float> mv_slice(fs->pending_mv_probs.begin(), fs->pending_mv_probs.begin() + B_valid);
         std::vector<float> dp_slice(fs->pending_draft_probs.begin(), fs->pending_draft_probs.begin() + B_valid);
         const float gamma_t = fs->latency_cal.gamma(B_valid);
+        const float moe_lat_ratio = (llama_n_expert(model) >= 32) ? 0.22f : 0.0f;
         const auto policy = llama_fusespec_select_prefixes_dp(
-                mv_slice, dp_slice, m_cap, gamma_t, fs->pending_is_reused_tail);
+                mv_slice, dp_slice, m_cap, gamma_t, fs->pending_is_reused_tail,
+                moe_lat_ratio, B);
 
         selected_k = policy.selected_k;
         if (selected_k.empty()) {

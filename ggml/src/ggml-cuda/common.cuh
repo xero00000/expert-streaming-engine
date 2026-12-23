@@ -1027,7 +1027,7 @@ struct ggml_backend_cuda_context {
     static constexpr size_t k_argmax_workspace_max_rows = 8;
     static constexpr size_t k_argmax_workspace_parts    = 64;
     static constexpr size_t k_argmax_workspace_bytes    =
-        k_argmax_workspace_max_rows * k_argmax_workspace_parts * (sizeof(float) + sizeof(int32_t));
+        k_argmax_workspace_max_rows * k_argmax_workspace_parts * (2 * sizeof(float) + sizeof(int32_t));
     void * argmax_workspace = nullptr;
 
     void * get_argmax_workspace() {

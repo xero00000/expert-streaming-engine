@@ -1070,7 +1070,10 @@ struct llama_context {
     int32_t mtp_n_heads = 0;
     bool mtp_argmax_only = false;
     bool mtp_argmax_valid = false;
+    bool mtp_argmax_has_prob = false;
     int32_t mtp_argmax_token = 0;
+    int32_t mtp_argmax_pair[2] = {0, 0};
+    float mtp_argmax_prob = 1.0f;
     struct ggml_tensor * mtp_argmax_tensor = nullptr;
     bool target_argmax_only = false;
     bool target_argmax_valid = false;

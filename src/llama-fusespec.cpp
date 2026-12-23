@@ -773,7 +773,9 @@ llama_fusespec_policy_result llama_fusespec_select_prefixes_dp(
         const std::vector<float> & draft_probs,
         int32_t m_max,
         float gamma_lat,
-        bool is_reused_tail) {
+        bool is_reused_tail,
+        float moe_token_lat_ratio,
+        int32_t block_size) {
     llama_fusespec_policy_result res;
     const int32_t B = (int32_t) mv_probs.size();
     if (B <= 0 || m_max <= 0) {
@@ -875,7 +877,14 @@ llama_fusespec_policy_result llama_fusespec_select_prefixes_dp(
             if (sub_cov < -1e20f) continue;
             const float prog = cumS[(size_t) kM];
             const float cov  = S[(size_t) kM] + sub_cov;
-            const float obj  = prog + cov - gamma_lat * (float) M;
+            float obj = prog + cov - gamma_lat * (float) M;
+            if (moe_token_lat_ratio > 0.0f && block_size > 0) {
+                // Sparse-MoE U(T)-aware throughput objective: verified tokens add full marginal
+                // expert traffic while [MASK]/soft draft tokens share ~72-84% expert overlap.
+                const float eff_tokens = (float) kM + 0.35f * (float) (M * block_size);
+                const float rel_lat = 1.0f + moe_token_lat_ratio * std::max(0.0f, eff_tokens - 1.0f);
+                obj = (prog + 0.5f * cov) / rel_lat;
+            }
             if (obj > best_obj) {
                 best_obj  = obj;
                 best_M    = M;

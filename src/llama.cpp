@@ -13269,6 +13269,7 @@ static int llama_decode_internal(
         }
 
         lctx.mtp_argmax_valid = false;
+        lctx.mtp_argmax_has_prob = false;
         lctx.target_argmax_valid = false;
         lctx.target_argmax_synced = false;
 #ifdef GGML_USE_CUDA
@@ -13287,10 +13288,14 @@ static int llama_decode_internal(
             ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
                 lctx.sched, lctx.mtp_argmax_tensor);
             if (backend_argmax != nullptr) {
-                int32_t * dst_mtp = lctx.future_relay_ptr ? &lctx.future_relay_ptr[0] : &lctx.mtp_argmax_token;
+                const bool has_prob = (lctx.mtp_argmax_tensor->ne[0] == 2);
+                int32_t * dst_mtp = lctx.future_relay_ptr
+                    ? &lctx.future_relay_ptr[0]
+                    : (has_prob ? lctx.mtp_argmax_pair : &lctx.mtp_argmax_token);
                 ggml_backend_tensor_get_async(backend_argmax, lctx.mtp_argmax_tensor,
-                        dst_mtp, 0, sizeof(int32_t));
+                        dst_mtp, 0, has_prob ? (2u * sizeof(int32_t)) : sizeof(int32_t));
                 lctx.mtp_argmax_valid = true;
+                lctx.mtp_argmax_has_prob = has_prob;
                 res = nullptr;
             }
         }
@@ -13302,7 +13307,7 @@ static int llama_decode_internal(
                 lctx.sched, lctx.target_argmax_tensor);
             if (backend_argmax != nullptr) {
                 lctx.target_argmax_tokens.resize((size_t) lctx.n_outputs);
-                int32_t * dst_tgt = lctx.future_relay_ptr ? &lctx.future_relay_ptr[1] : lctx.target_argmax_tokens.data();
+                int32_t * dst_tgt = lctx.future_relay_ptr ? &lctx.future_relay_ptr[2] : lctx.target_argmax_tokens.data();
                 ggml_backend_tensor_get_async(backend_argmax, lctx.target_argmax_tensor,
                         dst_tgt, 0, (size_t) lctx.n_outputs * sizeof(int32_t));
                 lctx.target_argmax_valid = true;
@@ -17797,6 +17802,10 @@ int32_t llama_model_n_embd_inp(const llama_model* model) {
 
 int32_t llama_n_layer(const struct llama_model * model) {
     return model->hparams.n_layer;
+}
+
+int32_t llama_n_expert(const struct llama_model * model) {
+    return model ? (int32_t) model->hparams.n_expert : 0;
 }
 
 float llama_rope_freq_scale_train(const struct llama_model * model) {
@@ -24369,8 +24378,25 @@ bool llama_get_mtp_argmax_token(llama_context * ctx, llama_token * out_token) {
     ggml_backend_sched_synchronize(ctx->sched);
     if (ctx->future_relay_ptr != nullptr) {
         ctx->mtp_argmax_token = ctx->future_relay_ptr[0];
+        if (ctx->mtp_argmax_has_prob) {
+            std::memcpy(&ctx->mtp_argmax_prob, &ctx->future_relay_ptr[1], sizeof(float));
+        }
+    } else if (ctx->mtp_argmax_has_prob) {
+        ctx->mtp_argmax_token = ctx->mtp_argmax_pair[0];
+        std::memcpy(&ctx->mtp_argmax_prob, &ctx->mtp_argmax_pair[1], sizeof(float));
     }
     *out_token = (llama_token) ctx->mtp_argmax_token;
+    return true;
+}
+
+bool llama_get_mtp_argmax_token_prob(llama_context * ctx, llama_token * out_token, float * out_prob) {
+    if (!ctx || !ctx->mtp_argmax_valid || !ctx->mtp_argmax_has_prob || !out_token || !out_prob) {
+        return false;
+    }
+    if (!llama_get_mtp_argmax_token(ctx, out_token)) {
+        return false;
+    }
+    *out_prob = ctx->mtp_argmax_prob;
     return true;
 }
 
@@ -24402,7 +24428,7 @@ bool llama_get_target_argmax_token(llama_context * ctx, int32_t i, llama_token *
         llama_synchronize(ctx);
         if (ctx->future_relay_ptr != nullptr) {
             const size_t n_cpy = std::min<size_t>(ctx->target_argmax_tokens.size(), 8u);
-            std::memcpy(ctx->target_argmax_tokens.data(), &ctx->future_relay_ptr[1], n_cpy * sizeof(int32_t));
+            std::memcpy(ctx->target_argmax_tokens.data(), &ctx->future_relay_ptr[2], n_cpy * sizeof(int32_t));
         }
         ctx->target_argmax_synced = true;
     }

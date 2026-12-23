@@ -10937,6 +10937,7 @@ static bool ggml_backend_vk_supports_op(ggml_backend_t backend, const ggml_tenso
         case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_ARGMAX:
+            return op->op_params[0] == 0 && ggml_vk_dim01_contiguous(op->src[0]);
         //case GGML_OP_COUNT_EQUAL:
         case GGML_OP_TIMESTEP_EMBEDDING:
         //case GGML_OP_CONV_2D_DW:
