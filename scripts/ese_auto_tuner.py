@@ -44,10 +44,16 @@ from typing import Any, Sequence
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
-DEFAULT_PROMPT = (
-    "Write a concise, clean Python function `merge_intervals(intervals)` that "
-    "merges overlapping `[start, end]` intervals and includes 3 edge-case unit tests."
+DEFAULT_CODE_PROMPT = (
+    "You are an expert Python & systems engineer. Given the following requirements, write a "
+    "clean, production-ready Python module `ttl_lru.py` implementing a thread-safe O(1) LRU cache "
+    "with per-entry TTL expiration, lazy + bounded background eviction, hit/miss/eviction telemetry "
+    "counters, max-bytes memory capping, and context-manager transaction support. Include clear "
+    "docstrings, type annotations, and 4 concise pytest unit tests covering expiration, capacity "
+    "eviction, byte-cap eviction, and concurrent readers/writers. Keep explanations minimal and "
+    "output the complete code cleanly."
 )
+DEFAULT_PROMPT = DEFAULT_CODE_PROMPT
 
 
 @dataclasses.dataclass(frozen=True)
@@ -82,6 +88,8 @@ class ModelProbe:
     architecture: str
     is_moe: bool
     is_qwen4: bool
+    has_mtp: bool
+    est_gpu_bytes: int
     trained_context: int | None
     name: str
 
@@ -101,10 +109,17 @@ class TunerCandidate:
     native_args: tuple[str, ...]
     notes: str = ""
 
-    def full_ese_args(self, model_path: Path, host: str = "127.0.0.1", port: int = 8080) -> list[str]:
+    def full_ese_args(
+        self,
+        model_path: Path,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        server_binary: Path | None = None,
+    ) -> list[str]:
         args = [
             "serve",
             str(model_path),
+            *(["--binary", str(server_binary)] if server_binary is not None else []),
             "--policy",
             self.policy,
             "-c",
@@ -299,7 +314,37 @@ def locate_ese_binary(explicit: str | None = None) -> Path:
     )
 
 
-def probe_model(model_path: Path, ese_binary: Path) -> ModelProbe:
+def locate_server_binary(explicit: str | None = None, ese_binary: Path | None = None) -> Path | None:
+    exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    if explicit:
+        path = Path(explicit).expanduser()
+        if path.is_file():
+            return path.resolve()
+        raise FileNotFoundError(f"llama-server binary not found: {path}")
+    env_bin = os.environ.get("ESE_SERVER")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin).resolve()
+    roots: list[Path] = [Path(__file__).resolve().parent.parent]
+    if ese_binary is not None:
+        roots.append(ese_binary.resolve().parent)
+    roots.append(Path.home() / ".local/share/ese-studio/ese")
+    # Prefer CUDA release builds before generic build/bin
+    rel_paths = (
+        Path("build_cuda_release/bin") / exe_name,
+        Path("build_cuda/bin") / exe_name,
+        Path("build/bin") / exe_name,
+        Path("bin") / exe_name,
+    )
+    for root in roots:
+        for rel in rel_paths:
+            cand = root / rel
+            if cand.is_file():
+                return cand.resolve()
+    in_path = shutil.which(exe_name)
+    return Path(in_path).resolve() if in_path else None
+
+
+def probe_model(model_path: Path, ese_binary: Path, server_binary: Path | None = None) -> ModelProbe:
     path = model_path.expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Model file does not exist: {path}")
@@ -310,8 +355,11 @@ def probe_model(model_path: Path, ese_binary: Path) -> ModelProbe:
     name = path.stem
 
     # Use `ese plan --json` to reuse exact GGUF shard + metadata inspection.
+    plan_cmd = [str(ese_binary), "plan", str(path), "--json"]
+    if server_binary is not None:
+        plan_cmd.extend(["--binary", str(server_binary)])
     proc = subprocess.run(
-        [str(ese_binary), "plan", str(path), "--json"],
+        plan_cmd,
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -337,6 +385,10 @@ def probe_model(model_path: Path, ese_binary: Path) -> ModelProbe:
     )
     if not is_moe and any(tok in lower_hint for tok in ("moe", "a3b", "a2b", "mixtral", "deepseek", "qwen4")):
         is_moe = True
+    # Qwen4 GGUFs include per-layer token embeddings (~10-11 GiB on 35B) that live in host mmap
+    # when --ese-ple-mode mmap is enabled, PLUS token_embd (~0.6 GiB) can stay on CPU.
+    est_gpu_bytes = int(size_bytes * 0.64) if (is_qwen4 and size_bytes > 18 * GIB) else size_bytes
+    has_mtp = is_qwen4 or "mtp" in lower_hint
 
     return ModelProbe(
         path=path,
@@ -344,28 +396,37 @@ def probe_model(model_path: Path, ese_binary: Path) -> ModelProbe:
         architecture=arch or "unknown",
         is_moe=is_moe,
         is_qwen4=is_qwen4,
+        has_mtp=has_mtp,
+        est_gpu_bytes=est_gpu_bytes,
         trained_context=trained_ctx,
         name=name,
     )
 
 
-def _compute_tensor_split_variants(gpus: Sequence[GPUDevice]) -> list[tuple[str, str]]:
-    """Return (tag, split_str) variants for heterogeneous multi-GPU rigs."""
+def _compute_tensor_split_variants(
+    gpus: Sequence[GPUDevice], *, last_gpu_reserve_mib: int = 0
+) -> list[tuple[str, str]]:
+    """Return (tag, split_str) variants for heterogeneous multi-GPU rigs.
+
+    In layer-split mode, the last GPU carries the output/lm_head layer, larger
+    logits compute buffer (~1 GiB), and optional MTP head/KV. Subtracting
+    `last_gpu_reserve_mib` from the final GPU prevents CUDA-graph OOMs on the
+    last card while keeping earlier cards well-utilized.
+    """
     if len(gpus) < 2:
         return []
-    free_sum = max(1, sum(max(256, g.free_mib) for g in gpus))
-    prop = ",".join(str(max(1, round(100 * max(256, g.free_mib) / free_sum))) for g in gpus)
-    variants: list[tuple[str, str]] = [("prop", prop)]
-    # Check if GPUs are heterogeneous (e.g., 8G + 8G + 10G): add a reserve-adjusted split
-    # that gives slightly more share to the highest-VRAM GPU.
-    max_free = max(g.free_mib for g in gpus)
-    min_free = min(g.free_mib for g in gpus)
-    if max_free - min_free >= 1024:
-        adjusted = [max(256, g.free_mib - 1024) for g in gpus]
-        adj_sum = max(1, sum(adjusted))
-        adj_str = ",".join(str(max(1, round(100 * v / adj_sum))) for v in adjusted)
-        if adj_str != prop:
-            variants.append(("headroom", adj_str))
+    eff = [max(256, g.free_mib) for g in gpus]
+    if last_gpu_reserve_mib > 0:
+        eff[-1] = max(256, eff[-1] - last_gpu_reserve_mib)
+    eff_sum = max(1, sum(eff))
+    balanced = ",".join(str(max(1, round(100 * v / eff_sum))) for v in eff)
+    variants: list[tuple[str, str]] = [("balanced", balanced)]
+
+    # Also emit raw free-VRAM proportional split if meaningfully different
+    raw_sum = max(1, sum(max(256, g.free_mib) for g in gpus))
+    prop = ",".join(str(max(1, round(100 * max(256, g.free_mib) / raw_sum))) for g in gpus)
+    if prop != balanced:
+        variants.append(("raw-prop", prop))
     return variants
 
 
@@ -412,11 +473,17 @@ def build_candidate_matrix(
     else:
         kvs = ["f16", "q8_0", "q4_0"]
 
-    split_variants = _compute_tensor_split_variants(system.gpus)
+    split_variants = _compute_tensor_split_variants(
+        system.gpus, last_gpu_reserve_mib=1280 if model.has_mtp else 900
+    )
     qwen4_ple_native: tuple[str, ...] = (
         ("--ese-ple-mode", "mmap", "--ese-ple-cache-mib", "256") if model.is_qwen4 else ()
     )
     extra_tail = tuple(extra_native_args)
+    fits_all_gpu = bool(system.gpus) and (model.est_gpu_bytes <= int(system.free_vram_mib * MIB * 0.94))
+    primary_split = split_variants[0][1] if split_variants else None
+    mtp_split_variants = _compute_tensor_split_variants(system.gpus, last_gpu_reserve_mib=1536)
+    mtp_split = mtp_split_variants[0][1] if mtp_split_variants else primary_split
 
     candidates: list[TunerCandidate] = []
     seen_keys: set[tuple[Any, ...]] = set()
@@ -440,6 +507,113 @@ def build_candidate_matrix(
     idx = 0
     for ctx in contexts:
         for slots in slots_list:
+            # 0. All-GPU Resident Champion Path (when active GPU weights fit in total free VRAM,
+            #    e.g., Qwen4-35B with --ese-ple-mode mmap + -ot token_embd.weight=CPU across 24-26 GB VRAM).
+            if fits_all_gpu:
+                res_kvs = ["q4_0"] if mode == "quick" else [kv for kv in ("q4_0", "q8_0", "f16") if kv in kvs] or ["q4_0"]
+                for kv in res_kvs:
+                    split_args: tuple[str, ...] = ("--tensor-split", primary_split) if primary_split else ()
+                    use_sparse_fkv = ctx >= 131072
+                    fkv_ese: tuple[str, ...] = (
+                        ("--flash-kv-stream", "--flash-kv-sparse") if use_sparse_fkv else ("--no-auto-flash-kv",)
+                    )
+                    idx_native: tuple[str, ...] = ("--indexer-cache-type-k", "q8_0") if (use_sparse_fkv and model.is_qwen4) else ()
+                    base_res_native = (
+                        "-ot", "token_embd.weight=CPU",
+                        "--no-warmup",
+                        *qwen4_ple_native,
+                        *idx_native,
+                        *extra_tail,
+                    )
+                    # Standard All-GPU Resident (ub=1024, b=4096)
+                    idx += 1
+                    add_candidate(
+                        TunerCandidate(
+                            id=f"allgpu-{idx}",
+                            label=f"All-GPU Resident · c={ctx} np={slots} kv={kv} ub=1024",
+                            policy="resident",
+                            context=ctx,
+                            slots=slots,
+                            kv_type=kv,
+                            batch_size=4096,
+                            ubatch_size=1024,
+                            threads=t_base,
+                            ese_args=("--gpu-layers", "99", *split_args, *fkv_ese, "--jinja"),
+                            native_args=base_res_native,
+                            notes="All layers on GPU (token_embd CPU + PLE mmap), high-throughput ub=1024",
+                        )
+                    )
+                    # All-GPU Resident + Wave-5 GPU MTP4 speculative decode (massive 1.7-2.2x boost on Qwen4!)
+                    if model.has_mtp and slots == 1:
+                        mtp_split_args: tuple[str, ...] = ("--tensor-split", mtp_split) if mtp_split else ()
+                        idx += 1
+                        add_candidate(
+                            TunerCandidate(
+                                id=f"allgpu-mtp4-{idx}",
+                                label=f"All-GPU Resident+MTP4 · c={ctx} kv={kv} ub=1024",
+                                policy="resident",
+                                context=ctx,
+                                slots=1,
+                                kv_type=kv,
+                                batch_size=4096,
+                                ubatch_size=1024,
+                                threads=t_base,
+                                ese_args=("--gpu-layers", "99", *mtp_split_args, *fkv_ese, "--jinja"),
+                                native_args=(
+                                    "--spec-type", "mtp:n_max=4,p_min=0.45",
+                                    "--spec-ckpt-mode", "per-step",
+                                    *base_res_native,
+                                ),
+                                notes="All-GPU resident + Wave-5 GPU MTP4 speculative drafting (1-slot champion)",
+                            )
+                        )
+                        if include_sam:
+                            idx += 1
+                            add_candidate(
+                                TunerCandidate(
+                                    id=f"allgpu-sam-mtp4-{idx}",
+                                    label=f"All-GPU SAM->MTP4 · c={ctx} kv={kv} ub=1024",
+                                    policy="resident",
+                                    context=ctx,
+                                    slots=1,
+                                    kv_type=kv,
+                                    batch_size=4096,
+                                    ubatch_size=1024,
+                                    threads=t_base,
+                                    ese_args=("--gpu-layers", "99", *mtp_split_args, *fkv_ese, "--jinja"),
+                                    native_args=(
+                                        "--spec-type", "sam:n_max=6,n_min=2",
+                                        "--spec-type", "mtp:n_max=4,p_min=0.45",
+                                        "--spec-ckpt-mode", "per-step",
+                                        *base_res_native,
+                                    ),
+                                    notes="Two-stage SAM -> MTP4 speculative drafting on All-GPU resident",
+                                )
+                            )
+                    # If heterogeneous 3-GPU, also test GPU0-headroom split (e.g., 29,35,36) in standard/thorough
+                    if len(system.gpus) == 3 and mode in ("standard", "thorough") and model.has_mtp and slots == 1 and kv == res_kvs[0]:
+                        idx += 1
+                        add_candidate(
+                            TunerCandidate(
+                                id=f"allgpu-mtp4-split29-{idx}",
+                                label=f"All-GPU+MTP4 (split 29,35,36) · c={ctx} kv={kv}",
+                                policy="resident",
+                                context=ctx,
+                                slots=1,
+                                kv_type=kv,
+                                batch_size=4096,
+                                ubatch_size=1024,
+                                threads=t_base,
+                                ese_args=("--gpu-layers", "99", "--tensor-split", "29,35,36", *fkv_ese, "--jinja"),
+                                native_args=(
+                                    "--spec-type", "mtp:n_max=4,p_min=0.45",
+                                    "--spec-ckpt-mode", "per-step",
+                                    *base_res_native,
+                                ),
+                                notes="Heterogeneous 3-GPU headroom-balanced split + MTP4",
+                            )
+                        )
+
             # 1. ESE Auto Planner baseline across KV types
             for kv in kvs:
                 idx += 1
@@ -455,15 +629,18 @@ def build_candidate_matrix(
                         ubatch_size=512,
                         threads=t_base,
                         ese_args=("--jinja",),
-                        native_args=(*qwen4_ple_native, *extra_tail),
+                        native_args=("--no-warmup", *qwen4_ple_native, *extra_tail),
                         notes="Baseline ESE planner auto-fit",
                     )
                 )
 
-            # 2. MoE Fast Path: Resident dense on GPU + -ot exps=CPU + manual expert VRAM cache
-            # Directly captures the proven 40+ tok/s recipe (with optional --swa-compress for 1-slot)!
+            # 2. MoE Fast Offload Path: Resident dense on GPU + CPU experts + manual expert VRAM cache
+            # Directly captures the proven 40+ tok/s single-GPU recipe (with optional --swa-compress for 1-slot)!
+            # Note: on Qwen4 hybrid DeltaNet+QSA models, use `--cpu-moe` (not raw `-ot exps=CPU`) to avoid
+            # overriding non-FFN expert tensors.
             if model.is_moe and system.gpus:
                 fast_kvs = ["f16"] if mode == "quick" else [kv for kv in ("f16", "q8_0") if kv in kvs] or [kvs[0]]
+                cpu_exps_flags = ("--cpu-moe",) if model.is_qwen4 else ("-ot", "exps=CPU")
                 for kv in fast_kvs:
                     est_cache = _estimate_resident_expert_cache_mib(system, model, ctx, kv)
                     cache_grid = [est_cache] if est_cache >= 1024 else [2048]
@@ -471,8 +648,9 @@ def build_candidate_matrix(
                         cache_grid = sorted({max(1024, est_cache - 1024), est_cache, est_cache + 1024})
                     for cache_mib in cache_grid:
                         native = [
-                            "-ot", "exps=CPU",
+                            *cpu_exps_flags,
                             "--expert-vram-cache-mib", str(cache_mib),
+                            "--no-warmup",
                             *qwen4_ple_native,
                             *extra_tail,
                         ]
@@ -662,6 +840,7 @@ def run_candidate_trial(
     model_path: Path,
     candidate: TunerCandidate,
     *,
+    server_binary: Path | None = None,
     prompt: str = DEFAULT_PROMPT,
     n_predict: int = 96,
     repetitions: int = 2,
@@ -671,7 +850,10 @@ def run_candidate_trial(
 ) -> TrialMeasurement:
     started = time.perf_counter()
     port = _free_port()
-    cmd = [str(ese_binary), *candidate.full_ese_args(model_path, host="127.0.0.1", port=port)]
+    cmd = [
+        str(ese_binary),
+        *candidate.full_ese_args(model_path, host="127.0.0.1", port=port, server_binary=server_binary),
+    ]
     log_file_path = (log_dir / f"{candidate.id}.log") if log_dir else None
 
     result = TrialMeasurement(
@@ -851,6 +1033,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("model", type=Path, help="Path to GGUF model (or first shard)")
     p.add_argument("--ese", help="Path to ese launcher binary (auto-detected if omitted)")
+    p.add_argument("--binary", help="Path to llama-server binary (auto-detected from build_cuda_release/build if omitted)")
     p.add_argument("--mode", choices=("quick", "standard", "thorough"), default="standard")
     p.add_argument(
         "--objective",
@@ -893,8 +1076,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     ese_binary = locate_ese_binary(args.ese)
+    server_binary = locate_server_binary(args.binary, ese_binary=ese_binary)
     system = probe_system(override_threads=args.threads)
-    model = probe_model(args.model, ese_binary)
+    model = probe_model(args.model, ese_binary, server_binary=server_binary)
     contexts = _parse_int_list(args.contexts)
     slots_list = _parse_int_list(args.slots)
     kv_types = [k.strip() for k in args.kv_types.split(",") if k.strip()] if args.kv_types else None
@@ -976,6 +1160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ese_binary,
             model.path,
             cand,
+            server_binary=server_binary,
             n_predict=args.n_predict,
             repetitions=args.reps,
             startup_timeout=args.startup_timeout,

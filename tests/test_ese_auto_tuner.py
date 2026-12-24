@@ -35,6 +35,8 @@ def _sample_model() -> tuner.ModelProbe:
         architecture="qwen4exp",
         is_moe=True,
         is_qwen4=True,
+        has_mtp=True,
+        est_gpu_bytes=19 * tuner.GIB,
         trained_context=262144,
         name="Qwen4-35B-A3B",
     )
