@@ -6,6 +6,19 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-24
+
+### Added
+
+- **ESE Studio Full-Flag Configurator & Editable `.launch.txt` Per-Model Profiles (GitHub Issue #29)** (`studio/src/components/ModelConfigDrawer.tsx`, `studio/src/launch-config.ts`, `studio/src-tauri/src/lib.rs`, `studio/src/{App.tsx,types.ts}`, `studio/tests/launch-config.test.mjs`):
+  - Exposes all ESE and `llama-server` flags in an organized multi-tab Model Config Drawer with live CLI preview, direct `-c` context display/editing, and editable per-model `.launch.txt` profile persistence (`Custom .txt` badge).
+- **Repeatable Hardware Auto-Tuner (`scripts/ese_auto_tuner.py`)** (`scripts/ese_auto_tuner.py`, `tests/test_ese_auto_tuner.py`):
+  - Adds a repeatable multi-GPU configuration sweeper with CUDA server auto-detection, last-GPU output/logits/MTP reserve in `--tensor-split`, safe `--cpu-moe` fallback for `qwen4exp`, and All-GPU Resident + MTP4 + PLE `mmap` fast paths — verified live on 3-GPU `Qwen4-35B-Alembic-v3-UD-IQ4_XS` at **`190.46 tok/s` (`64K`, `3.06×` over `ESE Auto`)** and **`170.22 tok/s` (`128K`, `4.84×` over `ESE Auto`)**.
+- **Sparse PLE Domain Cartridges, O(1) IDF-EMA Auto-Router & Live Mission Control Telemetry HUD** (`include/llama.h`, `src/llama.cpp`, `src/llama-qwen4exp-ple-cartridge.{h,cpp}`, `src/graphs/build_qwen4exp.cpp`, `examples/server/server-context.cpp`, `tools/ese.py`, `studio/src/components/MissionControlPane.tsx`):
+  - Adds host-RAM Sparse PLE Domain Cartridges (`--ple-cartridge`, `--ple-cartridge-router`, `--ple-cartridge-temp`, `--ple-cartridge-topk`) with an O(1) IDF-EMA domain auto-router (`~37 MiB` host RAM, `0 MiB` VRAM), live `/v1/ese/telemetry` reporting (`llama_get_ple_cartridge_telemetry`), and a real-time Mission Control HUD panel.
+- **Opt-In `--dosa-pp-fast` MMA Indexer & Offline PTX/SASS Auditor** (`ggml/src/ggml-cuda/indexer_topk.cu`, `common/common.cpp`, `scripts/audit_ptx_sass.py`):
+  - Adds opt-in `--dosa-pp-fast` (`ESE_INDEXER_DOSA_PP_FAST=1`) targeting `99.9%` recall for higher long-context prefill throughput alongside default `--dosa-pp` (`99.99%`), plus a zero-dependency offline PTX/SASS concurrency & register-spill auditor.
+
 ## [2.10.0] - 2026-12-23
 
 ### Added

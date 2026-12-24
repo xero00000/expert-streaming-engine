@@ -3,7 +3,7 @@
   <img src="docs/brand/ese-hero.svg" alt="ESE — Bigger AI. The PC you already own. Put your SSD, RAM and GPU to work together." width="1280">
 </picture>
 
-# ESE v2.10.0 · Bigger AI. Million-Token Context. Desktop & Android.
+# ESE v2.11.0 · Bigger AI. Million-Token Context. Desktop & Android.
 
 **Run 26B–56 GiB MoE models up to 1M-token contexts on consumer PCs — and run `Gemma-4-26B-A4B-It` (`49.46 tok/s` prefill, `14.46 tok/s` burst / `11.83 tok/s` sustained, `4.94×` faster TTFT via `FlashKV` UFS 4.0 prefix cache) & `Qwen4-35B-A3B` (`17.48 tok/s` warm in-RAM, `12.91 tok/s` UFS-streamed with SER) directly on Android flagships with ESE Studio Mobile, Saved Per-Model Profiles, and 1-Tap Hermes Mobile Quick-Connect.**
 
@@ -173,16 +173,16 @@ These are actual interface captures.
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.10.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.10.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.11.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.11.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.10.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.10.0). Always verify checksums for the exact version you download.
+**Release:** the v2.11.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.11.0). Always verify checksums for the exact version you download.
 
-| Your system | v2.10.0 package |
+| Your system | v2.11.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.10.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_2.10.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_2.11.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_2.11.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -198,7 +198,7 @@ From a source checkout:
 ./ese serve /models/model.gguf # start the local OpenAI-compatible server
 ```
 
-Use ESE `v2.10.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
+Use ESE `v2.11.0`'s flagship capabilities directly with `llama-cli` / `llama-server`:
 
 ```bash
 # 0) Muse Glimmer 1.5 30B: 128K Hybrid Q4_1/F16 SWA KV + DFlash-2 + GPU Vision (71.4 tok/s)
@@ -251,6 +251,7 @@ Want to **post-train** sparse MoE models locally on the exact same consumer rig 
 
 [Local MoE Trainer (`ese-moe-trainer`)](https://github.com/xero00000/ese-moe-trainer) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.11.0 Release Notes](docs/releases/v2.11.0.md) ·
 [v2.10.0 Release Notes](docs/releases/v2.10.0.md) ·
 [v2.9.0 Release Notes](docs/releases/v2.9.0.md) ·
 [v2.8.1 Release Notes](docs/releases/v2.8.1.md) ·
