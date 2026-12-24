@@ -932,7 +932,9 @@ fn save_model_profile(
     if profile.source == "discovered" {
         profile.source = "custom".into();
     }
-    config.models.retain(|existing| existing.path != profile.path);
+    config
+        .models
+        .retain(|existing| existing.path != profile.path);
     config.models.push(profile.clone());
     write_config(&config)?;
     Ok(profile)
@@ -960,7 +962,12 @@ fn locate_tuner_script(app: Option<&AppHandle>) -> Option<PathBuf> {
     }
     if let Some(resource_dir) = app.and_then(|handle| handle.path().resource_dir().ok()) {
         candidates.push(resource_dir.join("scripts").join("ese_auto_tuner.py"));
-        candidates.push(resource_dir.join("ese").join("scripts").join("ese_auto_tuner.py"));
+        candidates.push(
+            resource_dir
+                .join("ese")
+                .join("scripts")
+                .join("ese_auto_tuner.py"),
+        );
     }
     candidates.into_iter().find(|path| path.is_file())
 }
@@ -1014,14 +1021,14 @@ fn apply_tuner_flags_file(
         runtime_support: None,
         source: "tuner".into(),
     });
-    if let Some(ctx) = flag_value(&tokens, &["-c", "--context", "--ctx-size"])
-        .and_then(|v| v.parse::<u64>().ok())
+    if let Some(ctx) =
+        flag_value(&tokens, &["-c", "--context", "--ctx-size"]).and_then(|v| v.parse::<u64>().ok())
     {
         profile.context = Some(ctx);
         profile.context_configured = true;
     }
-    if let Some(slots) = flag_value(&tokens, &["--slots", "-np", "--parallel"])
-        .and_then(|v| v.parse::<u32>().ok())
+    if let Some(slots) =
+        flag_value(&tokens, &["--slots", "-np", "--parallel"]).and_then(|v| v.parse::<u32>().ok())
     {
         profile.slots = Some(slots);
     }
@@ -1031,21 +1038,21 @@ fn apply_tuner_flags_file(
     if let Some(policy) = flag_value(&tokens, &["--policy"]) {
         profile.memory_policy = Some(policy);
     }
-    if let Some(batch) = flag_value(&tokens, &["--batch-size", "-b"])
-        .and_then(|v| v.parse::<u32>().ok())
+    if let Some(batch) =
+        flag_value(&tokens, &["--batch-size", "-b"]).and_then(|v| v.parse::<u32>().ok())
     {
         profile.batch_size = Some(batch);
     }
-    if let Some(ubatch) = flag_value(&tokens, &["--ubatch-size", "-ub"])
-        .and_then(|v| v.parse::<u32>().ok())
+    if let Some(ubatch) =
+        flag_value(&tokens, &["--ubatch-size", "-ub"]).and_then(|v| v.parse::<u32>().ok())
     {
         profile.ubatch_size = Some(ubatch);
     }
     if let Some(ts) = flag_value(&tokens, &["--tensor-split", "-ts"]) {
         profile.tensor_split = Some(ts);
     }
-    if let Some(ngl) = flag_value(&tokens, &["--gpu-layers", "-ngl"])
-        .and_then(|v| v.parse::<u32>().ok())
+    if let Some(ngl) =
+        flag_value(&tokens, &["--gpu-layers", "-ngl"]).and_then(|v| v.parse::<u32>().ok())
     {
         profile.gpu_layers = Some(ngl);
     }
@@ -2676,7 +2683,10 @@ mod tests {
             flag_value(&tokens, &["-c", "--context"]).as_deref(),
             Some("131072")
         );
-        assert_eq!(flag_value(&tokens, &["--policy"]).as_deref(), Some("resident"));
+        assert_eq!(
+            flag_value(&tokens, &["--policy"]).as_deref(),
+            Some("resident")
+        );
         assert_eq!(
             flag_value(&tokens, &["--flash-kv-dir"]).as_deref(),
             Some("/path/with spaces/kv")
