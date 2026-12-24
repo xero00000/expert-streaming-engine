@@ -462,3 +462,50 @@ nav button > svg { width: 16px; min-width: 16px; flex: 0 0 16px; }
   border-radius: 50%;
   background: rgba(34, 197, 94, 0.55);
 }
+
+/* Full Model Launch Flags Configurator & Editable .launch.txt Drawer */
+.context-control { display: grid; gap: 3px; color: var(--faint); font-size: 8px; }
+.context-control input { width: 112px; height: 28px; padding: 0 7px; border: 1px solid var(--border); border-radius: 6px; color: #ddd; background: #242528; font: 9px "JetBrains Mono", monospace; outline: 0; }
+.context-control input:focus { border-color: #696a6f; }
+.model-config-drawer { margin-top: 10px; max-height: 54vh; overflow-y: auto; display: grid; gap: 10px; border-color: #46484e; background: #1d1e21; }
+.config-drawer-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.config-drawer-header h2 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
+.config-drawer-header p { margin: 4px 0 0; color: var(--muted); font-size: 10px; }
+.config-drawer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.config-presets-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid #2e3035; border-radius: 6px; background: #191a1d; }
+.presets-label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 9px; font-weight: 600; margin-right: 4px; }
+.preset-pill { min-height: 24px; padding: 0 9px; border-radius: 99px; font-size: 9px; background: #25272b; border-color: #3a3c42; }
+.preset-pill:hover:not(:disabled) { background: #303238; border-color: #5b5e66; }
+.config-tabs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid #2e3035; padding-bottom: 6px; }
+.config-tabs button { min-height: 27px; padding: 0 10px; border-color: transparent; background: transparent; color: var(--muted); font-size: 10px; }
+.config-tabs button:hover { color: #e5e6e8; background: #25262a; }
+.config-tabs button.active { color: #f4f4f5; background: #2c2e33; border-color: #484a52; }
+.config-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 10px; }
+.config-grid-3 .field { margin: 0; }
+.config-grid-3 textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; color: #ddd; background: #242528; font: 10px/1.4 "JetBrains Mono", monospace; resize: vertical; outline: 0; }
+.span-3-half { grid-column: span 3; }
+@media (min-width: 1120px) { .span-3-half { grid-column: span 3; } }
+.host-port-pair { display: grid; grid-template-columns: 1fr 82px; gap: 6px; }
+.raw-override-banner { padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border: 1px solid #594b34; border-radius: 6px; background: #29241c; color: #e0c79e; font-size: 9px; }
+.raw-override-banner > div { display: flex; gap: 6px; }
+.raw-flags-editor { display: grid; gap: 8px; }
+.raw-flags-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.raw-flags-buttons { display: flex; gap: 6px; }
+.raw-flags-textarea { width: 100%; min-height: 112px; padding: 10px; border: 1px solid #3f4148; border-radius: 6px; color: #e9eaec; background: #141517; font: 11px/1.55 "JetBrains Mono", monospace; resize: vertical; outline: 0; }
+.raw-flags-textarea:focus { border-color: #70727a; }
+.config-path.compact { margin: 0; padding: 7px 9px; }
+.config-cli-preview { padding: 8px 10px; border: 1px solid #2e3035; border-radius: 6px; background: #151618; display: flex; flex-direction: column; gap: 4px; }
+.config-cli-preview small { color: var(--faint); font-size: 8px; }
+.config-cli-preview code { color: #b7d2bf; font: 9px/1.45 "JetBrains Mono", monospace; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+/* Repeatable Auto-Tuner panel in Config Sweeper */
+.auto-tuner-panel { grid-column: 1 / -1; display: grid; gap: 10px; }
+.tuner-toggles { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 4px 0; }
+.tuner-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+@media (max-width: 1020px) {
+  .config-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .config-grid-3 { grid-template-columns: 1fr; }
+}

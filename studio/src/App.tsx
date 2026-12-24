@@ -9,10 +9,12 @@ import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronU
 import { TerminalPane } from "./components/TerminalPane";
 import { MissionControlPane } from "./components/MissionControlPane";
 import { HotspotPane } from "./components/HotspotPane";
+import { ModelConfigDrawer } from "./components/ModelConfigDrawer";
 import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type JinjaTemplateMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
+import { buildEseLaunchArgs, buildLaunchProfileTxt, DEFAULT_MODEL_LAUNCH_CONFIG, deriveModelLaunchConfig, extractConfiguredContext, type ModelLaunchConfig } from "./launch-config";
 import { privacySafeError } from "./privacy";
 import { checkPackageUpdate, manualUpdateInstructions } from "./update-policy";
-import type { AppProfile, ChatStatus, DownloadStatus, HotspotStatus, HubModel, HubModelDetails, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
+import type { AppProfile, ChatStatus, DownloadStatus, HotspotStatus, HubModel, HubModelDetails, LaunchFlagsFile, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
 import "./App.css";
 
 const demoSnapshot: StudioSnapshot = {
@@ -233,6 +235,21 @@ function App() {
     return [1, 2, 4].includes(stored) ? stored : 1;
   });
   const [flashKv, setFlashKv] = useState<FlashKvSettings>(() => parseFlashKvSettings(globalThis.localStorage?.getItem(FLASH_KV_STORAGE_KEY)));
+  const [showConfigDrawer, setShowConfigDrawer] = useState(false);
+  const [modelConfig, setModelConfig] = useState<ModelLaunchConfig>({ ...DEFAULT_MODEL_LAUNCH_CONFIG });
+  const [customFlagsEnabled, setCustomFlagsEnabled] = useState(false);
+  const [customFlagsText, setCustomFlagsText] = useState("");
+  const [flagsFilePath, setFlagsFilePath] = useState<string>();
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [tunerScriptPath, setTunerScriptPath] = useState<string>();
+  const [tunerMode, setTunerMode] = useState<"quick" | "standard" | "thorough">("standard");
+  const [tunerContexts, setTunerContexts] = useState("65536,131072");
+  const [tunerSlots, setTunerSlots] = useState("1,2");
+  const [tunerSwaCompress, setTunerSwaCompress] = useState(true);
+  const [tunerDosaFast, setTunerDosaFast] = useState(false);
+  const [tunerSam, setTunerSam] = useState(false);
+  const [tunerDryRun, setTunerDryRun] = useState(false);
+  const [tunerLastFlagsPath, setTunerLastFlagsPath] = useState("");
   const [notice, setNotice] = useState<string>();
   const [modelRoot, setModelRoot] = useState("");
   const [showAppEditor, setShowAppEditor] = useState(false);
@@ -355,6 +372,7 @@ function App() {
     }));
     void invoke<SweepStatus | null>("get_sweep_status").then((status) => { if (status) setSweepStatus(status); }).catch(() => undefined);
     void invoke<DownloadStatus | null>("get_hf_download_status").then((status) => { if (status) setDownloadStatus(status); }).catch(() => undefined);
+    void invoke<string | null>("locate_auto_tuner_script").then((script) => { if (script) setTunerScriptPath(script); }).catch(() => undefined);
     return () => { disposed = true; cleanups.forEach((cleanup) => cleanup()); };
   }, []);
 
@@ -446,9 +464,26 @@ function App() {
   const currentTab = tabs.find((tab) => tab.id === activeTab);
   const visibleDownloadStatus = downloadStatus && (downloadStatus.state === "downloading" || downloadStatus.repoId === hubDetails?.model.id) ? downloadStatus : undefined;
   useEffect(() => {
-    if (selected?.context) setMaxContext(Math.max(512, selected.context));
-    if (selected?.slots) setConcurrentSessions(selected.slots);
-  }, [selectedId, selected?.context, selected?.slots]);
+    if (!selected) return;
+    const derived = deriveModelLaunchConfig(selected, flashKv, selected.slots ?? concurrentSessions);
+    setModelConfig(derived);
+    setCustomFlagsEnabled(Boolean(selected.customFlagsEnabled));
+    setCustomFlagsText(selected.customFlagsText ?? "");
+    setFlagsFilePath(selected.launchProfilePath);
+    if (selected.context) setMaxContext(Math.max(512, selected.context));
+    if (selected.slots) setConcurrentSessions(selected.slots);
+    setTunerLastFlagsPath(selected.path.replace(/\.gguf$/i, ".launch.txt"));
+    if (native) {
+      void invoke<LaunchFlagsFile>("read_launch_flags_file", { modelId: selected.id })
+        .then((file) => {
+          setFlagsFilePath(file.path);
+          if (file.exists && !selected.customFlagsText) {
+            setCustomFlagsText(file.content);
+          }
+        })
+        .catch(() => undefined);
+    }
+  }, [selectedId, selected?.source, selected?.context, selected?.slots, selected?.customFlagsEnabled, selected?.customFlagsText, selected?.launchProfilePath, native]);
 
   useEffect(() => {
     setSweepPlan(undefined);
@@ -462,18 +497,20 @@ function App() {
     setTabs((items) => [...items, tab]); setActiveTab(id); setTerminalOpen(true);
     if (!native) { setTabs((items) => items.filter((item) => item.id !== id)); setActiveTab(previousActive); setTerminalOpen(tabs.length > 0); setNotice("Terminal launch requires the installed ESE Studio desktop app."); return; }
     try {
+      const effectiveCtx = extractConfiguredContext(modelConfig, customFlagsEnabled, customFlagsText) ?? selected?.context ?? maxContext;
+      const effectiveSlots = modelConfig.slots || concurrentSessions;
       const modelEndpoint = role === "model" && selected ? {
-        baseUrl: "http://127.0.0.1:8080/v1",
+        baseUrl: `http://${modelConfig.host || "127.0.0.1"}:${modelConfig.port || 8080}/v1`,
         apiKey: "sk-local-placeholder",
         modelId: selected.path,
         modelPath: selected.path,
-        context: Math.max(1, Math.floor((selected.context ?? maxContext) / concurrentSessions)),
+        context: Math.max(1, Math.floor(effectiveCtx / effectiveSlots)),
         architecture: selected.architecture,
         quantization: selected.quantization,
-        kvType: selected.kvType,
-        batchSize: selected.batchSize,
-        ubatchSize: selected.ubatchSize,
-        slots: concurrentSessions,
+        kvType: modelConfig.kvType !== "auto" ? modelConfig.kvType : selected.kvType,
+        batchSize: modelConfig.batchSize ?? selected.batchSize,
+        ubatchSize: modelConfig.ubatchSize ?? selected.ubatchSize,
+        slots: effectiveSlots,
         resourcePlan: undefined,
       } : undefined;
       const sessionId = await invoke<string>("launch_terminal", { request: { command: profile.command, args: profile.args, workingDirectory: profile.workingDirectory, columns: 110, rows: 32, role, appId: profile.id, endpointAware: profile.endpointAware, modelEndpoint } });
@@ -597,22 +634,120 @@ function App() {
     }
   };
 
+  const saveSelectedModelProfile = async () => {
+    if (!selected || !native) return;
+    setSavingProfile(true);
+    try {
+      const effectiveCtx = extractConfiguredContext(modelConfig, customFlagsEnabled, customFlagsText);
+      const flagsDoc = customFlagsEnabled && customFlagsText.trim()
+        ? customFlagsText
+        : buildLaunchProfileTxt(selected.name, { ...modelConfig, slots: concurrentSessions });
+      const updatedProfile: ModelProfile = {
+        ...selected,
+        context: effectiveCtx ?? selected.context,
+        contextConfigured: effectiveCtx !== null,
+        kvType: modelConfig.kvType !== "auto" ? modelConfig.kvType : undefined,
+        batchSize: modelConfig.batchSize ?? undefined,
+        ubatchSize: modelConfig.ubatchSize ?? undefined,
+        tensorSplit: modelConfig.tensorSplit || undefined,
+        memoryPolicy: modelConfig.policy !== "auto" ? modelConfig.policy : undefined,
+        gpuLayers: modelConfig.gpuLayers ?? undefined,
+        slots: modelConfig.slots || concurrentSessions,
+        launchConfig: modelConfig as unknown as Record<string, unknown>,
+        customFlagsEnabled,
+        customFlagsText: customFlagsEnabled ? flagsDoc : (customFlagsText || undefined),
+        source: selected.source === "discovered" ? "custom" : selected.source,
+      };
+      const saved = await invoke<ModelProfile>("save_model_profile", {
+        profile: updatedProfile,
+        flagsText: flagsDoc,
+      });
+      setFlagsFilePath(saved.launchProfilePath);
+      await refresh();
+      setNotice(`Saved profile & editable flags file${saved.launchProfilePath ? ` (${saved.launchProfilePath})` : ""} for ${saved.name}.`);
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const reloadSelectedFlagsFile = async () => {
+    if (!selected || !native) return;
+    try {
+      const file = await invoke<LaunchFlagsFile>("read_launch_flags_file", { modelId: selected.id });
+      setFlagsFilePath(file.path);
+      if (!file.exists) {
+        setNotice(`No .launch.txt exists yet at ${file.path}. Click "Save profile & .txt" to create it.`);
+        return;
+      }
+      setCustomFlagsText(file.content);
+      setCustomFlagsEnabled(true);
+      setNotice(`Reloaded editable flags from ${file.path}.`);
+    } catch (error) {
+      setNotice(String(error));
+    }
+  };
+
+  const runRepeatableAutoTuner = async () => {
+    if (!selected || !selectedLaunchable) return;
+    const script = tunerScriptPath ?? "scripts/ese_auto_tuner.py";
+    const outFlags = tunerLastFlagsPath.trim() || selected.path.replace(/\.gguf$/i, ".launch.txt");
+    setTunerLastFlagsPath(outFlags);
+    const args: string[] = [
+      script,
+      selected.path,
+      "--mode", tunerMode,
+      "--objective", objective === "max-safe-context" ? "max-context" : objective === "lowest-latency" || objective === "minimum-vram" ? "balanced" : objective,
+      "--contexts", tunerContexts.trim() || String(maxContext),
+      "--slots", tunerSlots.trim() || "1",
+      "--out-flags", outFlags,
+    ];
+    if (snapshot.eseBinary) {
+      args.push("--ese", snapshot.eseBinary);
+    }
+    if (!tunerSwaCompress) args.push("--no-swa-compress");
+    if (tunerDosaFast) args.push("--include-dosa-pp-fast");
+    if (tunerSam) args.push("--include-sam");
+    if (tunerDryRun) args.push("--dry-run");
+    const pythonCmd = snapshot.platform === "windows" ? "python" : "python3";
+    await launchApp(
+      {
+        id: "ese-auto-tuner",
+        name: `${tunerDryRun ? "Tuner Preview" : "Auto-Tuner"} · ${selected.name}`,
+        command: pythonCmd,
+        args,
+        endpointAware: false,
+      },
+      "tool",
+    );
+  };
+
+  const importTunerFlagsFile = async () => {
+    if (!selected || !native || !tunerLastFlagsPath.trim()) return;
+    try {
+      const profile = await invoke<ModelProfile>("apply_tuner_flags_file", {
+        modelPath: selected.path,
+        flagsPath: tunerLastFlagsPath.trim(),
+      });
+      await refresh();
+      setSelectedId(profile.id);
+      setConcurrentSessions(profile.slots ?? 1);
+      setShowConfigDrawer(true);
+      setNotice(`Imported auto-tuner flags for ${profile.name} (${profile.context ? `-c ${profile.context.toLocaleString()}` : "auto context"}). You can review or edit them in the Flags drawer.`);
+    } catch (error) {
+      setNotice(String(error));
+    }
+  };
+
   const launchEse = (mode: "plan" | "serve") => {
     if (!selected || !selectedLaunchable) return;
     if (snapshot.platform === "android") {
       setView("hotspot");
       return;
     }
-    const args = [mode, selected.path, "--slots", String(concurrentSessions), ...buildFlashKvArgs(flashKv)];
-    if (mode === "serve" && selected.source === "sweep") {
-      if (selected.memoryPolicy) args.push("--policy", selected.memoryPolicy);
-      if (selected.gpuLayers !== undefined) args.push("--gpu-layers", String(selected.gpuLayers));
-      if (selected.context) args.push("-c", String(selected.context));
-      if (selected.kvType) args.push("--kv", selected.kvType);
-      if (selected.batchSize) args.push("--batch-size", String(selected.batchSize));
-      if (selected.ubatchSize) args.push("--ubatch-size", String(selected.ubatchSize));
-      if (selected.tensorSplit) args.push("--tensor-split", selected.tensorSplit);
-    }
+    const effectiveConfig: ModelLaunchConfig = { ...modelConfig, slots: concurrentSessions };
+    const args = buildEseLaunchArgs(mode, selected.path, effectiveConfig, customFlagsEnabled, customFlagsText);
     void launchApp({ id: `ese-${mode}`, name: mode === "serve" ? `Serving · ${selected.name}` : `Plan · ${selected.name}`, command: snapshot.eseBinary ?? "ese", args, endpointAware: false }, mode === "serve" ? "model" : "tool");
   };
 
@@ -765,6 +900,51 @@ function App() {
               <div ref={chatEnd} />
             </div>
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void sendChat(chatDraft); }}><textarea value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendChat(chatDraft); } }} placeholder={chatStatus.ready ? "Message your local model" : chatStatus.active ? "Waiting for the model to become ready" : "Start a model to enable chat"} aria-label="Chat message" rows={2} disabled={!chatStatus.ready || chatRunning} /><div><small>Enter to send · Shift+Enter for a new line</small>{chatRunning ? <button type="button" className="chat-stop" onClick={() => void stopChat()}><StopCircle size={15} />Stop</button> : <button type="submit" className="primary" disabled={!chatStatus.ready || !chatDraft.trim()}><Send size={15} />Send</button>}</div></form>
+            <section className="panel auto-tuner-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
+                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
+                </div>
+                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
+              </div>
+              <div className="config-grid-3">
+                <label className="field">
+                  <span>Sweep depth</span>
+                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
+                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
+                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
+                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Contexts to sweep (comma-separated)</span>
+                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
+                </label>
+                <label className="field">
+                  <span>Slot counts (comma-separated)</span>
+                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
+                </label>
+              </div>
+              <div className="tuner-toggles">
+                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
+                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
+              </div>
+              <label className="field">
+                <span>Output editable .launch.txt file</span>
+                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
+              </label>
+              <div className="tuner-actions">
+                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
+                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
+                </button>
+                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
+                  <Sparkles size={14} /> Import winning .launch.txt to Model
+                </button>
+              </div>
+            </section>
           </div>}
 
           {view === "telemetry" && <MissionControlPane native={native} initialUrl={telemetryOverrideUrl} modelLabel={telemetryModelLabel || chatStatus.modelId} />}
@@ -783,6 +963,51 @@ function App() {
                 {visibleDownloadStatus && <div className={`download-card ${visibleDownloadStatus.state}`}><div><strong>{visibleDownloadStatus.state === "downloading" ? "Downloading model" : visibleDownloadStatus.state === "complete" ? "Download complete" : visibleDownloadStatus.state === "cancelled" ? "Download paused" : "Download failed"}</strong><span>{visibleDownloadStatus.currentFile ?? visibleDownloadStatus.repoId}</span></div><div className="progress-track" role="progressbar" aria-label="Model download" aria-valuemin={0} aria-valuemax={visibleDownloadStatus.totalBytes} aria-valuenow={Math.min(visibleDownloadStatus.completedBytes, visibleDownloadStatus.totalBytes)}><span style={{ width: `${visibleDownloadStatus.totalBytes ? Math.min(100, visibleDownloadStatus.completedBytes / visibleDownloadStatus.totalBytes * 100) : 0}%` }} /></div><div className="progress-meta"><span>{formatBytes(visibleDownloadStatus.completedBytes)} of {formatBytes(visibleDownloadStatus.totalBytes)}</span><span>{visibleDownloadStatus.state === "downloading" && visibleDownloadStatus.bytesPerSecond ? `${formatSpeed(visibleDownloadStatus.bytesPerSecond)} · ${formatEta(visibleDownloadStatus.etaSeconds)}` : visibleDownloadStatus.state}</span></div>{visibleDownloadStatus.error && <><small className="download-error">{visibleDownloadStatus.error}</small><button className="report-error error-card-action" onClick={() => void reportError("model download", visibleDownloadStatus.error!)}><Bug size={13} />Report error</button></>}</div>}
                 <div className="hub-actions"><small>Downloads resume from partial files after cancellation.</small>{visibleDownloadStatus?.state === "downloading" ? <button onClick={() => void invoke("cancel_hf_download")}>Cancel safely</button> : <button className="primary" onClick={() => void startHubDownload()} disabled={!downloadRoot || !hubVariantId}><CloudDownload size={14} />Download selected quant</button>}</div></> : <EmptyState title="Choose a repository" detail="Hardware recommendations appear here after Studio inspects its GGUF files." />}
             </section>
+            <section className="panel auto-tuner-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
+                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
+                </div>
+                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
+              </div>
+              <div className="config-grid-3">
+                <label className="field">
+                  <span>Sweep depth</span>
+                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
+                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
+                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
+                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Contexts to sweep (comma-separated)</span>
+                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
+                </label>
+                <label className="field">
+                  <span>Slot counts (comma-separated)</span>
+                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
+                </label>
+              </div>
+              <div className="tuner-toggles">
+                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
+                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
+              </div>
+              <label className="field">
+                <span>Output editable .launch.txt file</span>
+                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
+              </label>
+              <div className="tuner-actions">
+                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
+                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
+                </button>
+                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
+                  <Sparkles size={14} /> Import winning .launch.txt to Model
+                </button>
+              </div>
+            </section>
           </div>}
 
           {view === "models" && <div className="models-view">
@@ -794,7 +1019,124 @@ function App() {
               })}</div> : <EmptyState title="No models found" detail="Add a model folder in Settings to begin discovery." />}
               {!!unavailable.length && <div className="unavailable"><button onClick={() => setShowUnavailable(!showUnavailable)}>{showUnavailable ? <ChevronDown size={15} /> : <ChevronRight size={15} />}Unavailable profiles <span>{unavailable.length}</span></button>{showUnavailable && <div className="model-list">{unavailable.map((model) => <ModelRow key={model.id} model={model} selected={model.id === selectedId} onSelect={() => setSelectedId(model.id)} />)}</div>}</div>}
             </div>
-            {selected && <div className={`selection-bar ${selected.runtimeSupport?.tier === "experimental" ? "experimental" : ""}`}><div><span className={`availability ${selectedLaunchable ? "ready" : selected.available ? "gated" : "missing"}`}><i />{selectedLaunchable ? "Selected" : selected.available ? "Validation gated" : "Missing"}</span><strong>{selected.name}</strong><small>{selected.runtimeSupport ? `Text ${capabilityLabel(selected.runtimeSupport.text)} · Vision ${capabilityLabel(selected.runtimeSupport.vision)} · MTP ${capabilityLabel(selected.runtimeSupport.mtp)}` : selected.available ? selected.context ? `${Math.floor(selected.context / concurrentSessions).toLocaleString()} context per session · ${selected.context.toLocaleString()} total` : `Context will be planned across ${concurrentSessions} ${concurrentSessions === 1 ? "session" : "sessions"}` : "The configured GGUF file could not be found."}</small>{selected.runtimeSupport && <small className="support-note">{selected.runtimeSupport.note}</small>}<small className="flash-kv-summary"><button type="button" className="flash-kv-link" onClick={() => setView("settings")} title="Configure ESE FlashKV streaming and NVMe prefix cache">{summarizeFlashKv(flashKv)}</button></small></div><label className="session-control"><span>Concurrent sessions</span><select value={concurrentSessions} onChange={(event) => setConcurrentSessions(Number(event.target.value))} aria-label="Concurrent local AI sessions" disabled={!selectedLaunchable}><option value={1}>1 · Maximum context</option><option value={2}>2 · Parallel sessions</option><option value={4}>4 · Parallel sessions</option></select></label><button onClick={() => launchEse("plan")} disabled={!selectedLaunchable}>Inspect plan</button><button className="primary" onClick={() => launchEse("serve")} disabled={!selectedLaunchable}><Play size={14} fill="currentColor" />{!selected.available ? "Model file missing" : !selectedLaunchable ? "Validation gated" : chatStatus.active ? chatStatus.modelPath === selected.path ? "Restart model" : "Switch model" : "Start model"}</button></div>}
+            {selected && showConfigDrawer && (
+              <ModelConfigDrawer
+                model={selected}
+                config={{ ...modelConfig, slots: concurrentSessions }}
+                customFlagsEnabled={customFlagsEnabled}
+                customFlagsText={customFlagsText}
+                flagsFilePath={flagsFilePath}
+                eseBinary={snapshot.eseBinary}
+                native={native}
+                saving={savingProfile}
+                onChangeConfig={(next) => {
+                  setModelConfig(next);
+                  if (next.slots !== concurrentSessions) setConcurrentSessions(next.slots);
+                }}
+                onChangeCustomEnabled={setCustomFlagsEnabled}
+                onChangeCustomText={setCustomFlagsText}
+                onSaveProfile={() => void saveSelectedModelProfile()}
+                onReloadFlagsFile={() => void reloadSelectedFlagsFile()}
+                onClose={() => setShowConfigDrawer(false)}
+              />
+            )}
+            {selected && (() => {
+              const configuredCtx = extractConfiguredContext(modelConfig, customFlagsEnabled, customFlagsText);
+              const trainedMax = selected.trainedContext ?? (!selected.contextConfigured ? selected.context : undefined);
+              const contextSummary = !selected.available
+                ? "The configured GGUF file could not be found."
+                : configuredCtx
+                  ? `Configured -c ${configuredCtx.toLocaleString()} (${Math.floor(configuredCtx / concurrentSessions).toLocaleString()}/slot)${trainedMax && trainedMax !== configuredCtx ? ` · GGUF max ${trainedMax.toLocaleString()}` : ""}`
+                  : trainedMax
+                    ? `Auto -c (GGUF max ${trainedMax.toLocaleString()} · planner sizes across ${concurrentSessions} ${concurrentSessions === 1 ? "slot" : "slots"})`
+                    : `Context planned across ${concurrentSessions} ${concurrentSessions === 1 ? "session" : "sessions"}`;
+              return (
+                <div className={`selection-bar ${selected.runtimeSupport?.tier === "experimental" ? "experimental" : ""}`}>
+                  <div>
+                    <span className={`availability ${selectedLaunchable ? "ready" : selected.available ? "gated" : "missing"}`}><i />{selectedLaunchable ? "Selected" : selected.available ? "Validation gated" : "Missing"}</span>
+                    <strong>{selected.name}{customFlagsEnabled && <span className="support-badge">Custom .txt</span>}</strong>
+                    <small>{contextSummary}</small>
+                    {selected.runtimeSupport && <small className="support-note">{`Text ${capabilityLabel(selected.runtimeSupport.text)} · Vision ${capabilityLabel(selected.runtimeSupport.vision)} · MTP ${capabilityLabel(selected.runtimeSupport.mtp)} — ${selected.runtimeSupport.note}`}</small>}
+                    <small className="flash-kv-summary"><button type="button" className="flash-kv-link" onClick={() => setShowConfigDrawer((open) => !open)} title="Configure all ESE & llama-server launch flags and editable .txt profile">{customFlagsEnabled ? "Raw .launch.txt override active · Edit flags" : `${summarizeFlashKv(flashKv)} · Click to configure all flags`}</button></small>
+                  </div>
+                  <label className="context-control">
+                    <span>Context (-c)</span>
+                    <input
+                      type="number"
+                      min="256"
+                      step="4096"
+                      value={modelConfig.context ?? ""}
+                      onChange={(event) => {
+                        const raw = event.target.value.trim();
+                        const nextCtx = raw === "" ? null : Math.max(256, Math.round(Number(raw) || 256));
+                        setModelConfig((curr) => ({ ...curr, context: nextCtx }));
+                      }}
+                      placeholder={trainedMax ? `Auto (${trainedMax})` : "Auto"}
+                      aria-label="Configured context length (-c)"
+                      disabled={!selectedLaunchable}
+                    />
+                  </label>
+                  <label className="session-control">
+                    <span>Concurrent sessions</span>
+                    <select value={concurrentSessions} onChange={(event) => { const n = Number(event.target.value); setConcurrentSessions(n); setModelConfig((curr) => ({ ...curr, slots: n })); }} aria-label="Concurrent local AI sessions" disabled={!selectedLaunchable}>
+                      <option value={1}>1 · Maximum context</option>
+                      <option value={2}>2 · Parallel sessions</option>
+                      <option value={4}>4 · Parallel sessions</option>
+                    </select>
+                  </label>
+                  <button type="button" className={showConfigDrawer ? "active-filter" : ""} onClick={() => setShowConfigDrawer((open) => !open)} disabled={!selectedLaunchable} title="Configure all ESE & llama-server flags or edit .launch.txt">
+                    <SlidersHorizontal size={14} /> Flags
+                  </button>
+                  <button onClick={() => launchEse("plan")} disabled={!selectedLaunchable}>Inspect plan</button>
+                  <button className="primary" onClick={() => launchEse("serve")} disabled={!selectedLaunchable}><Play size={14} fill="currentColor" />{!selected.available ? "Model file missing" : !selectedLaunchable ? "Validation gated" : chatStatus.active ? chatStatus.modelPath === selected.path ? "Restart model" : "Switch model" : "Start model"}</button>
+                </div>
+              );
+            })()}
+            <section className="panel auto-tuner-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
+                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
+                </div>
+                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
+              </div>
+              <div className="config-grid-3">
+                <label className="field">
+                  <span>Sweep depth</span>
+                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
+                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
+                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
+                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Contexts to sweep (comma-separated)</span>
+                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
+                </label>
+                <label className="field">
+                  <span>Slot counts (comma-separated)</span>
+                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
+                </label>
+              </div>
+              <div className="tuner-toggles">
+                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
+                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
+              </div>
+              <label className="field">
+                <span>Output editable .launch.txt file</span>
+                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
+              </label>
+              <div className="tuner-actions">
+                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
+                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
+                </button>
+                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
+                  <Sparkles size={14} /> Import winning .launch.txt to Model
+                </button>
+              </div>
+            </section>
           </div>}
 
           {view === "apps" && <><div className="apps-grid">{snapshot.apps.map((app) => <article className="app-card" key={app.id}><span className="app-icon"><SquareTerminal size={20} /></span><div><h2>{app.name}</h2><code>{app.command} {app.args.join(" ")}</code><p>{app.endpointAware ? chatStatus.ready ? "Receives the active model endpoint, identity, context, and tuning details in its terminal session." : "Requires a ready local model so Studio can pass its endpoint and tuning details." : "Runs in a persistent terminal tab. The session stays alive when models change."}</p></div><button className="primary" onClick={() => void launchApp(app)} disabled={app.endpointAware && !chatStatus.ready}><Play size={14} fill="currentColor" />{app.endpointAware && !chatStatus.ready ? "Start a model first" : "Launch"}</button></article>)}<button className="add-card" onClick={() => setShowAppEditor(true)}><Plus size={18} />Add a custom app<span>Command, arguments, and optional working directory</span></button></div>{showAppEditor && <section className="panel inline-editor"><div className="panel-heading"><div><h2>Custom terminal app</h2><p>The command runs directly in a native PTY. Arguments are stored in portable TOML.</p></div><button className="icon-button" onClick={() => setShowAppEditor(false)} aria-label="Close"><X size={14} /></button></div><div className="editor-grid"><label className="field"><span>Name</span><input value={appDraft.name} onChange={(event) => setAppDraft({ ...appDraft, name: event.target.value })} placeholder="My coding agent" /></label><label className="field"><span>Command</span><input value={appDraft.command} onChange={(event) => setAppDraft({ ...appDraft, command: event.target.value })} placeholder="agent-command" /></label><label className="field"><span>Arguments</span><input value={appDraft.args} onChange={(event) => setAppDraft({ ...appDraft, args: event.target.value })} placeholder="--optional flags" /></label><label className="field"><span>Working directory</span><input value={appDraft.workingDirectory} onChange={(event) => setAppDraft({ ...appDraft, workingDirectory: event.target.value })} placeholder="/home/me/project" /></label></div><button className="primary" onClick={() => void addApp()} disabled={!native || !appDraft.name.trim() || !appDraft.command.trim()}>Save app</button></section>}</>}
@@ -829,6 +1171,51 @@ function App() {
                 <dl><div><dt>Maximum trials</dt><dd>{sweepPlan.trialCount}</dd></div><div><dt>KV types</dt><dd>{sweepPlan.kvTypes.join(", ")}</dd></div><div><dt>Batch sizes</dt><dd>{sweepPlan.batchSizes.join(", ")}</dd></div><div><dt>Sessions</dt><dd>{sweepPlan.slotCounts.join(", ")}</dd></div><div><dt>Checkpointing</dt><dd>Every trial</dd></div></dl>
                 {!sweepConfirmation ? <button className="primary wide" onClick={() => setSweepConfirmation(true)} disabled={!native}>Run verified sweep</button> : <div className="sweep-confirm"><strong>Give the sweep exclusive GPU access?</strong><span>{chatStatus.active ? "The Studio-managed model stops now and is restored after completion, failure, or cancellation." : "No Studio-managed model is running. The sweep will still check for other GPU workloads before it starts."}</span><div><button onClick={() => setSweepConfirmation(false)}>Not now</button><button className="primary" onClick={() => void runSweep()}>{chatStatus.active ? "Stop model & run" : "Run sweep"}</button></div></div>}
               </> : <EmptyState title="No plan yet" detail="Choose a model and preview the measured search space." />}
+            </section>
+            <section className="panel auto-tuner-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
+                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
+                </div>
+                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
+              </div>
+              <div className="config-grid-3">
+                <label className="field">
+                  <span>Sweep depth</span>
+                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
+                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
+                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
+                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Contexts to sweep (comma-separated)</span>
+                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
+                </label>
+                <label className="field">
+                  <span>Slot counts (comma-separated)</span>
+                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
+                </label>
+              </div>
+              <div className="tuner-toggles">
+                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
+                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
+              </div>
+              <label className="field">
+                <span>Output editable .launch.txt file</span>
+                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
+              </label>
+              <div className="tuner-actions">
+                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
+                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
+                </button>
+                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
+                  <Sparkles size={14} /> Import winning .launch.txt to Model
+                </button>
+              </div>
             </section>
           </div>}
 
@@ -895,6 +1282,51 @@ function App() {
                 <p>Model and app settings use portable TOML. Keep secrets in environment variables or your operating system's credential manager. The visible path makes the configuration easy to inspect, back up, or edit with your preferred tool.</p>
               </section>
             </div>
+            <section className="panel auto-tuner-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
+                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
+                </div>
+                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
+              </div>
+              <div className="config-grid-3">
+                <label className="field">
+                  <span>Sweep depth</span>
+                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
+                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
+                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
+                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Contexts to sweep (comma-separated)</span>
+                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
+                </label>
+                <label className="field">
+                  <span>Slot counts (comma-separated)</span>
+                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
+                </label>
+              </div>
+              <div className="tuner-toggles">
+                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
+                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
+                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
+              </div>
+              <label className="field">
+                <span>Output editable .launch.txt file</span>
+                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
+              </label>
+              <div className="tuner-actions">
+                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
+                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
+                </button>
+                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
+                  <Sparkles size={14} /> Import winning .launch.txt to Model
+                </button>
+              </div>
+            </section>
           </div>}
         </section>
 

@@ -167,6 +167,12 @@ export interface RuntimeSupport {
   note: string;
 }
 
+export interface LaunchFlagsFile {
+  path: string;
+  content: string;
+  exists: boolean;
+}
+
 export interface ModelProfile {
   id: string;
   name: string;
@@ -176,6 +182,8 @@ export interface ModelProfile {
   architecture?: string;
   quantization?: string;
   context?: number;
+  trainedContext?: number;
+  contextConfigured?: boolean;
   kvType?: string;
   batchSize?: number;
   ubatchSize?: number;
@@ -183,6 +191,10 @@ export interface ModelProfile {
   memoryPolicy?: "auto" | "resident" | "hybrid" | "cache" | "stream";
   gpuLayers?: number;
   slots?: number;
+  launchConfig?: Record<string, unknown>;
+  customFlagsEnabled?: boolean;
+  customFlagsText?: string;
+  launchProfilePath?: string;
   runtimeSupport?: RuntimeSupport;
   source: string;
 }

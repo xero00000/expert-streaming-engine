@@ -54,6 +54,10 @@ struct ModelProfile {
     architecture: Option<String>,
     quantization: Option<String>,
     context: Option<u64>,
+    #[serde(default, alias = "trained_context")]
+    trained_context: Option<u64>,
+    #[serde(default, alias = "context_configured")]
+    context_configured: bool,
     #[serde(default, alias = "kv_type")]
     kv_type: Option<String>,
     #[serde(default, alias = "batch_size")]
@@ -68,9 +72,25 @@ struct ModelProfile {
     gpu_layers: Option<u32>,
     #[serde(default)]
     slots: Option<u32>,
+    #[serde(default, alias = "launch_config")]
+    launch_config: Option<serde_json::Value>,
+    #[serde(default, alias = "custom_flags_enabled")]
+    custom_flags_enabled: bool,
+    #[serde(default, alias = "custom_flags_text")]
+    custom_flags_text: Option<String>,
+    #[serde(default, alias = "launch_profile_path")]
+    launch_profile_path: Option<PathBuf>,
     #[serde(default, alias = "runtime_support")]
     runtime_support: Option<RuntimeSupport>,
     source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchFlagsFile {
+    path: PathBuf,
+    content: String,
+    exists: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,11 +603,24 @@ fn discover_models(config: &StudioConfig) -> Vec<ModelProfile> {
             model.size_bytes = fs::metadata(&model.path)
                 .ok()
                 .map(|metadata| metadata.len());
-            if model.available && (model.architecture.is_none() || model.context.is_none()) {
+            if model.available
+                && (model.architecture.is_none()
+                    || model.context.is_none()
+                    || model.trained_context.is_none())
+            {
                 if let Ok(metadata) = gguf::inspect(&model.path) {
                     model.architecture = model.architecture.or(metadata.architecture);
+                    model.trained_context = model.trained_context.or(metadata.context_length);
                     model.context = model.context.or(metadata.context_length);
                 }
+            }
+            if model.source == "sweep" || model.source == "custom" || model.source == "tuner" {
+                model.context_configured = model.context.is_some();
+            }
+            if model.launch_profile_path.is_none() {
+                model.launch_profile_path = launch_profile_file_path(&model.id)
+                    .ok()
+                    .filter(|path| path.is_file());
             }
             (
                 model
@@ -611,24 +644,36 @@ fn discover_models(config: &StudioConfig) -> Vec<ModelProfile> {
                 let path = path.to_path_buf();
                 let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
                 let metadata = gguf::inspect(&path).unwrap_or_default();
-                by_path.entry(canonical).or_insert_with(|| ModelProfile {
-                    id: model_id(&path),
-                    name: model_name(&path),
-                    path: path.clone(),
-                    size_bytes: entry.metadata().ok().map(|metadata| metadata.len()),
-                    available: true,
-                    architecture: metadata.architecture,
-                    quantization: infer_quantization(&path),
-                    context: metadata.context_length,
-                    kv_type: None,
-                    batch_size: None,
-                    ubatch_size: None,
-                    tensor_split: None,
-                    memory_policy: None,
-                    gpu_layers: None,
-                    slots: None,
-                    runtime_support: None,
-                    source: "discovered".into(),
+                by_path.entry(canonical).or_insert_with(|| {
+                    let id = model_id(&path);
+                    let existing_profile_txt = launch_profile_file_path(&id)
+                        .ok()
+                        .filter(|profile_path| profile_path.is_file());
+                    ModelProfile {
+                        id,
+                        name: model_name(&path),
+                        path: path.clone(),
+                        size_bytes: entry.metadata().ok().map(|metadata| metadata.len()),
+                        available: true,
+                        architecture: metadata.architecture,
+                        quantization: infer_quantization(&path),
+                        context: metadata.context_length,
+                        trained_context: metadata.context_length,
+                        context_configured: false,
+                        kv_type: None,
+                        batch_size: None,
+                        ubatch_size: None,
+                        tensor_split: None,
+                        memory_policy: None,
+                        gpu_layers: None,
+                        slots: None,
+                        launch_config: None,
+                        custom_flags_enabled: false,
+                        custom_flags_text: None,
+                        launch_profile_path: existing_profile_txt,
+                        runtime_support: None,
+                        source: "discovered".into(),
+                    }
                 });
             }
         }
@@ -745,6 +790,277 @@ fn cancel_hf_download(state: State<'_, StudioState>) {
 #[tauri::command]
 fn save_config(config: StudioConfig) -> Result<(), String> {
     write_config(&config)
+}
+
+fn sanitize_profile_filename(model_id: &str) -> String {
+    let cleaned: String = model_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    let truncated: String = trimmed.chars().take(96).collect();
+    if truncated.is_empty() {
+        "model-profile".into()
+    } else {
+        truncated
+    }
+}
+
+fn launch_profiles_dir() -> Result<PathBuf, String> {
+    Ok(app_config_dir()?.join("launch-profiles"))
+}
+
+fn launch_profile_file_path(model_id: &str) -> Result<PathBuf, String> {
+    let safe = sanitize_profile_filename(model_id);
+    Ok(launch_profiles_dir()?.join(format!("{safe}.launch.txt")))
+}
+
+fn write_launch_profile_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    }
+    let temporary = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    fs::write(&temporary, content)
+        .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
+    replace_file(&temporary, path)
+}
+
+fn tokenize_flags_text(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        let mut escape = false;
+        for ch in line.chars() {
+            if escape {
+                current.push(ch);
+                escape = false;
+                continue;
+            }
+            match quote {
+                Some(q) => {
+                    if ch == '\\' && q == '"' {
+                        escape = true;
+                    } else if ch == q {
+                        quote = None;
+                    } else {
+                        current.push(ch);
+                    }
+                }
+                None => match ch {
+                    '\\' => escape = true,
+                    '"' | '\'' => quote = Some(ch),
+                    '#' if current.is_empty() => break,
+                    c if c.is_whitespace() => {
+                        if !current.is_empty() {
+                            tokens.push(std::mem::take(&mut current));
+                        }
+                    }
+                    _ => current.push(ch),
+                },
+            }
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+    }
+    tokens
+}
+
+fn flag_value(tokens: &[String], names: &[&str]) -> Option<String> {
+    tokens
+        .windows(2)
+        .find_map(|pair| names.contains(&pair[0].as_str()).then(|| pair[1].clone()))
+}
+
+#[tauri::command]
+fn read_launch_flags_file(model_id: String) -> Result<LaunchFlagsFile, String> {
+    let path = launch_profile_file_path(&model_id)?;
+    if path.is_file() {
+        let content = fs::read_to_string(&path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        Ok(LaunchFlagsFile {
+            path,
+            content,
+            exists: true,
+        })
+    } else {
+        Ok(LaunchFlagsFile {
+            path,
+            content: String::new(),
+            exists: false,
+        })
+    }
+}
+
+#[tauri::command]
+fn write_launch_flags_file(model_id: String, content: String) -> Result<LaunchFlagsFile, String> {
+    let path = launch_profile_file_path(&model_id)?;
+    write_launch_profile_atomic(&path, &content)?;
+    Ok(LaunchFlagsFile {
+        path,
+        content,
+        exists: true,
+    })
+}
+
+#[tauri::command]
+fn save_model_profile(
+    mut profile: ModelProfile,
+    flags_text: Option<String>,
+) -> Result<ModelProfile, String> {
+    let mut config = load_config()?;
+    let txt_path = launch_profile_file_path(&profile.id)?;
+    if let Some(content) = flags_text.or_else(|| profile.custom_flags_text.clone()) {
+        write_launch_profile_atomic(&txt_path, &content)?;
+        profile.launch_profile_path = Some(txt_path);
+    }
+    if profile.context.is_some() {
+        profile.context_configured = true;
+    }
+    if profile.source == "discovered" {
+        profile.source = "custom".into();
+    }
+    config.models.retain(|existing| existing.path != profile.path);
+    config.models.push(profile.clone());
+    write_config(&config)?;
+    Ok(profile)
+}
+
+fn locate_tuner_script(app: Option<&AppHandle>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(explicit) = std::env::var_os("ESE_AUTO_TUNER") {
+        candidates.push(PathBuf::from(explicit));
+    }
+    if let Some(ese_bin) = locate_ese(app) {
+        if let Ok(canonical) = ese_bin.canonicalize() {
+            for ancestor in canonical.ancestors() {
+                candidates.push(ancestor.join("scripts").join("ese_auto_tuner.py"));
+            }
+        }
+        for ancestor in ese_bin.ancestors() {
+            candidates.push(ancestor.join("scripts").join("ese_auto_tuner.py"));
+        }
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        for ancestor in executable.ancestors() {
+            candidates.push(ancestor.join("scripts").join("ese_auto_tuner.py"));
+        }
+    }
+    if let Some(resource_dir) = app.and_then(|handle| handle.path().resource_dir().ok()) {
+        candidates.push(resource_dir.join("scripts").join("ese_auto_tuner.py"));
+        candidates.push(resource_dir.join("ese").join("scripts").join("ese_auto_tuner.py"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+#[tauri::command]
+fn locate_auto_tuner_script(app: AppHandle) -> Result<Option<PathBuf>, String> {
+    Ok(locate_tuner_script(Some(&app)))
+}
+
+#[tauri::command]
+fn apply_tuner_flags_file(
+    model_path: PathBuf,
+    flags_path: PathBuf,
+) -> Result<ModelProfile, String> {
+    if !flags_path.is_file() {
+        return Err(format!(
+            "launch flags file not found: {}",
+            flags_path.display()
+        ));
+    }
+    let content = fs::read_to_string(&flags_path)
+        .map_err(|error| format!("failed to read {}: {error}", flags_path.display()))?;
+    let tokens = tokenize_flags_text(&content);
+    let mut config = load_config()?;
+    let discovered = discover_models(&config)
+        .into_iter()
+        .find(|model| model.path == model_path);
+    let metadata = gguf::inspect(&model_path).unwrap_or_default();
+    let mut profile = discovered.unwrap_or_else(|| ModelProfile {
+        id: model_id(&model_path),
+        name: model_name(&model_path),
+        path: model_path.clone(),
+        size_bytes: fs::metadata(&model_path).ok().map(|meta| meta.len()),
+        available: model_path.is_file(),
+        architecture: metadata.architecture,
+        quantization: infer_quantization(&model_path),
+        context: metadata.context_length,
+        trained_context: metadata.context_length,
+        context_configured: false,
+        kv_type: None,
+        batch_size: None,
+        ubatch_size: None,
+        tensor_split: None,
+        memory_policy: None,
+        gpu_layers: None,
+        slots: None,
+        launch_config: None,
+        custom_flags_enabled: false,
+        custom_flags_text: None,
+        launch_profile_path: None,
+        runtime_support: None,
+        source: "tuner".into(),
+    });
+    if let Some(ctx) = flag_value(&tokens, &["-c", "--context", "--ctx-size"])
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        profile.context = Some(ctx);
+        profile.context_configured = true;
+    }
+    if let Some(slots) = flag_value(&tokens, &["--slots", "-np", "--parallel"])
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        profile.slots = Some(slots);
+    }
+    if let Some(kv) = flag_value(&tokens, &["--kv", "-ctk", "--cache-type-k"]) {
+        profile.kv_type = Some(kv);
+    }
+    if let Some(policy) = flag_value(&tokens, &["--policy"]) {
+        profile.memory_policy = Some(policy);
+    }
+    if let Some(batch) = flag_value(&tokens, &["--batch-size", "-b"])
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        profile.batch_size = Some(batch);
+    }
+    if let Some(ubatch) = flag_value(&tokens, &["--ubatch-size", "-ub"])
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        profile.ubatch_size = Some(ubatch);
+    }
+    if let Some(ts) = flag_value(&tokens, &["--tensor-split", "-ts"]) {
+        profile.tensor_split = Some(ts);
+    }
+    if let Some(ngl) = flag_value(&tokens, &["--gpu-layers", "-ngl"])
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        profile.gpu_layers = Some(ngl);
+    }
+
+    let stored_path = launch_profile_file_path(&profile.id)?;
+    write_launch_profile_atomic(&stored_path, &content)?;
+    profile.custom_flags_enabled = true;
+    profile.custom_flags_text = Some(content);
+    profile.launch_profile_path = Some(stored_path);
+    profile.source = "tuner".into();
+
+    config.models.retain(|model| model.path != model_path);
+    config.models.push(profile.clone());
+    write_config(&config)?;
+    Ok(profile)
 }
 
 #[tauri::command]
@@ -1651,6 +1967,8 @@ fn promote_sweep(state: State<'_, StudioState>) -> Result<ModelProfile, String> 
         architecture: None,
         quantization: infer_quantization(&path),
         context: None,
+        trained_context: None,
+        context_configured: false,
         kv_type: None,
         batch_size: None,
         ubatch_size: None,
@@ -1658,16 +1976,42 @@ fn promote_sweep(state: State<'_, StudioState>) -> Result<ModelProfile, String> 
         memory_policy: None,
         gpu_layers: None,
         slots: None,
+        launch_config: None,
+        custom_flags_enabled: false,
+        custom_flags_text: None,
+        launch_profile_path: None,
         runtime_support: None,
         source: "discovered".into(),
     });
     profile.context = Some(context);
-    profile.kv_type = Some(kv_type);
+    profile.context_configured = true;
+    profile.kv_type = Some(kv_type.clone());
     profile.batch_size = Some(batch_size);
     profile.ubatch_size = Some(batch_size.min(512));
-    profile.tensor_split = tensor_split;
+    profile.tensor_split = tensor_split.clone();
     profile.slots = Some(slots);
     profile.source = "sweep".into();
+
+    let mut flags_parts = vec![
+        format!("-c {context}"),
+        format!("--slots {slots}"),
+        format!("--kv {kv_type}"),
+        format!("--batch-size {batch_size}"),
+        format!("--ubatch-size {}", batch_size.min(512)),
+    ];
+    if let Some(split) = &tensor_split {
+        flags_parts.push(format!("--tensor-split {split}"));
+    }
+    let flags_doc = format!(
+        "# ESE Launch Profile — {}\n# Promoted by ESE Studio Config Sweeper\n{}\n",
+        profile.name,
+        flags_parts.join(" ")
+    );
+    if let Ok(stored_path) = launch_profile_file_path(&profile.id) {
+        if write_launch_profile_atomic(&stored_path, &flags_doc).is_ok() {
+            profile.launch_profile_path = Some(stored_path);
+        }
+    }
 
     config.models.retain(|model| model.path != path);
     config.models.push(profile.clone());
@@ -2010,6 +2354,11 @@ pub fn run() {
             get_hf_download_status,
             cancel_hf_download,
             save_config,
+            save_model_profile,
+            read_launch_flags_file,
+            write_launch_flags_file,
+            locate_auto_tuner_script,
+            apply_tuner_flags_file,
             set_help_improve_ese,
             get_chat_status,
             get_ese_telemetry,
@@ -2313,5 +2662,26 @@ mod tests {
             "/tmp/.mount_ESE-StmPbbcD-other/usr",
             appdir
         ));
+    }
+
+    #[test]
+    fn tokenize_flags_text_ignores_comments_and_preserves_quotes() {
+        let doc = "\
+# ESE Launch Profile
+--policy resident --gpu-layers 99 --kv f16 --no-auto-flash-kv --threads 8 -c 131072
+-- -ot exps=CPU --expert-vram-cache-mib 9000 --swa-compress --flash-kv-dir \"/path/with spaces/kv\"
+";
+        let tokens = tokenize_flags_text(doc);
+        assert_eq!(
+            flag_value(&tokens, &["-c", "--context"]).as_deref(),
+            Some("131072")
+        );
+        assert_eq!(flag_value(&tokens, &["--policy"]).as_deref(), Some("resident"));
+        assert_eq!(
+            flag_value(&tokens, &["--flash-kv-dir"]).as_deref(),
+            Some("/path/with spaces/kv")
+        );
+        assert!(tokens.contains(&"--".to_string()));
+        assert!(tokens.contains(&"--swa-compress".to_string()));
     }
 }
