@@ -78,6 +78,33 @@ export interface EseTelemetrySlot {
   spec_accept_ratio: number;
 }
 
+export interface EsePleCartridgeEntry {
+  name: string;
+  domain: string;
+  num_rows: number;
+  memory_bytes: number;
+  total_hits: number;
+  active_tokens: number;
+  scale: number;
+  last_gate: number;
+  last_ema: number;
+  is_primary: boolean;
+}
+
+export interface EsePleCartridgeTelemetry {
+  active: boolean;
+  router_mode: string;
+  top_k: number;
+  temperature: number;
+  primary_index: number;
+  num_cartridges: number;
+  total_tokens: number;
+  total_hits: number;
+  route_switches: number;
+  memory_bytes: number;
+  cartridges: EsePleCartridgeEntry[];
+}
+
 export interface EseTelemetrySnapshot {
   process: {
     rss_bytes: number;
@@ -147,6 +174,7 @@ export interface EseTelemetrySnapshot {
     deferred: number;
   };
   slots: EseTelemetrySlot[];
+  ple_cartridges?: EsePleCartridgeTelemetry;
 }
 
 export interface ChatStatus {

@@ -4185,6 +4185,42 @@ void server_context::process_single_task(server_task&& task) {
                     {"chunked_prefill_interleaves", metrics.chunked_prefill_interleaves},
                 }},
             };
+
+            llama_ple_cartridge_telemetry ple_tel = {};
+            llama_ple_cartridge_entry_telemetry ple_entries[32] = {};
+            llama_get_ple_cartridge_telemetry(ctx, &ple_tel, ple_entries, 32);
+            json ple_list = json::array();
+            const uint32_t n_carts = std::min<uint32_t>(ple_tel.num_cartridges, 32);
+            for (uint32_t i = 0; i < n_carts; ++i) {
+                const auto & c = ple_entries[i];
+                ple_list.push_back({
+                    {"name",          std::string(c.name)},
+                    {"domain",        std::string(c.domain)},
+                    {"num_rows",      c.num_rows},
+                    {"memory_bytes",  c.memory_bytes},
+                    {"total_hits",    c.total_hits},
+                    {"active_tokens", c.active_tokens},
+                    {"scale",         c.scale},
+                    {"last_gate",     c.last_gate},
+                    {"last_ema",      c.last_ema},
+                    {"is_primary",    c.is_primary},
+                });
+            }
+            const char * ple_mode_str = ple_tel.router_mode == LLAMA_PLE_CARTRIDGE_ROUTER_AUTO ? "auto"
+                : (ple_tel.router_mode == LLAMA_PLE_CARTRIDGE_ROUTER_ALWAYS ? "always" : "off");
+            res.data["ese"]["ple_cartridges"] = {
+                {"active",         ple_tel.active},
+                {"router_mode",    ple_mode_str},
+                {"top_k",          ple_tel.top_k},
+                {"temperature",    ple_tel.temperature},
+                {"primary_index",  ple_tel.primary_index},
+                {"num_cartridges", ple_tel.num_cartridges},
+                {"total_tokens",   ple_tel.total_tokens},
+                {"total_hits",     ple_tel.total_hits},
+                {"route_switches", ple_tel.route_switches},
+                {"memory_bytes",   ple_tel.memory_bytes},
+                {"cartridges",     std::move(ple_list)},
+            };
         }
 
         llama_resource_snapshot resource = {};

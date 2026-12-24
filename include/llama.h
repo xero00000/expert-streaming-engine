@@ -2312,6 +2312,38 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
             int32_t top_k,
             float temperature);
 
+    struct llama_ple_cartridge_entry_telemetry {
+        char     name[128];
+        char     domain[64];
+        uint64_t num_rows;
+        uint64_t memory_bytes;
+        uint64_t total_hits;
+        uint64_t active_tokens;
+        float    scale;
+        float    last_gate;
+        float    last_ema;
+        bool     is_primary;
+    };
+
+    struct llama_ple_cartridge_telemetry {
+        bool     active;
+        int32_t  router_mode;
+        int32_t  top_k;
+        float    temperature;
+        int32_t  primary_index;
+        uint32_t num_cartridges;
+        uint64_t total_tokens;
+        uint64_t total_hits;
+        uint64_t route_switches;
+        uint64_t memory_bytes;
+    };
+
+    LLAMA_API void llama_get_ple_cartridge_telemetry(
+            const struct llama_context * ctx,
+            struct llama_ple_cartridge_telemetry * out,
+            struct llama_ple_cartridge_entry_telemetry * entries,
+            uint32_t max_entries);
+
     LLAMA_API bool llama_reload_changed_tensors(struct llama_context * ctx);
 
     LLAMA_API uint32_t llama_compute_analytical_imatrix(

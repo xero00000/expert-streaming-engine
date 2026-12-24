@@ -26164,6 +26164,53 @@ void llama_ple_cartridge_set_router(
         ctx->qwen4exp_ple_cartridges->size());
 }
 
+void llama_get_ple_cartridge_telemetry(
+        const struct llama_context * ctx,
+        struct llama_ple_cartridge_telemetry * out,
+        struct llama_ple_cartridge_entry_telemetry * entries,
+        uint32_t max_entries) {
+    if (out) {
+        std::memset(out, 0, sizeof(*out));
+        out->primary_index = -1;
+    }
+    if (!ctx || !ctx->qwen4exp_ple_cartridges || ctx->qwen4exp_ple_cartridges->empty()) {
+        return;
+    }
+    const auto & bank = *ctx->qwen4exp_ple_cartridges;
+    const auto st = bank.stats();
+    const int32_t primary_idx = bank.last_primary();
+    if (out) {
+        out->active         = bank.router_mode() != qwen4exp_ple_router_mode::OFF;
+        out->router_mode    = int32_t(bank.router_mode());
+        out->top_k          = bank.top_k();
+        out->temperature    = bank.temperature();
+        out->primary_index  = primary_idx;
+        out->num_cartridges = uint32_t(bank.size());
+        out->total_tokens   = st.total_tokens;
+        out->total_hits     = st.total_hits;
+        out->route_switches = st.route_switches;
+        out->memory_bytes   = st.memory_bytes;
+    }
+    if (entries && max_entries > 0) {
+        const uint32_t count = std::min<uint32_t>(max_entries, uint32_t(bank.size()));
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto & c = bank.at(i);
+            auto & e = entries[i];
+            std::memset(&e, 0, sizeof(e));
+            std::snprintf(e.name, sizeof(e.name), "%s", c.name.c_str());
+            std::snprintf(e.domain, sizeof(e.domain), "%s", c.domain.c_str());
+            e.num_rows      = c.num_rows;
+            e.memory_bytes  = c.memory_bytes();
+            e.total_hits    = c.total_hits;
+            e.active_tokens = c.active_tokens;
+            e.scale         = c.scale;
+            e.last_gate     = c.last_gate;
+            e.last_ema      = c.last_ema;
+            e.is_primary    = (int32_t(i) == primary_idx);
+        }
+    }
+}
+
 std::vector<llama_model *> & llama_all_loaded_models() {
     static std::vector<llama_model *> models;
     return models;

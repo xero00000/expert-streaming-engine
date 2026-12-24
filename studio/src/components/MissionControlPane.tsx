@@ -177,7 +177,46 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
       </section>
 
       <div className="mc-two-col">
+        {telemetry?.ple_cartridges && telemetry.ple_cartridges.num_cartridges > 0 && (
         <section className="panel mc-panel">
+          <div className="panel-heading">
+            <div>
+              <h2><Layers size={14} /> Sparse PLE Domain Cartridges &amp; O(1) Auto-Router</h2>
+              <p>
+                Router: <strong>{telemetry.ple_cartridges.router_mode}</strong> (top-{telemetry.ple_cartridges.top_k}, T={telemetry.ple_cartridges.temperature.toFixed(2)}) ·{" "}
+                {fmtMib(telemetry.ple_cartridges.memory_bytes)} host RAM (0 MiB VRAM) ·{" "}
+                {telemetry.ple_cartridges.route_switches.toLocaleString()} route switches ·{" "}
+                {telemetry.ple_cartridges.total_hits.toLocaleString()} hits / {telemetry.ple_cartridges.total_tokens.toLocaleString()} tokens
+              </p>
+            </div>
+            <span className="version-badge">
+              {telemetry.ple_cartridges.active ? `${telemetry.ple_cartridges.num_cartridges} loaded` : "Router off"}
+            </span>
+          </div>
+          <div className="mc-tier-list">
+            {telemetry.ple_cartridges.cartridges.map((c, idx) => (
+              <div className="mc-tier-row" key={`${c.name}-${idx}`}>
+                <div className="mc-tier-head">
+                  <strong>
+                    {c.name} <small>({c.domain})</small>
+                    {c.is_primary && <span className="mc-vmm-badge" style={{ marginLeft: 8 }}>PRIMARY</span>}
+                  </strong>
+                  <span>gate {c.last_gate.toFixed(3)} · EMA {c.last_ema.toFixed(3)}</span>
+                </div>
+                <div className="mc-bar">
+                  <span className={c.is_primary ? "bar-emerald" : "bar-sky"} style={{ width: `${Math.min(100, Math.max(0, c.last_gate / Math.max(c.scale, 1e-4)) * 100)}%` }} />
+                </div>
+                <small>
+                  {c.num_rows.toLocaleString()} rows ({fmtMib(c.memory_bytes)}) · scale {c.scale.toFixed(2)} ·{" "}
+                  {c.active_tokens.toLocaleString()} active tok · {c.total_hits.toLocaleString()} row hits
+                </small>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="panel mc-panel">
           <div className="panel-heading">
             <div>
               <h2>3-Tier Expert Hierarchy</h2>
@@ -222,7 +261,46 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
           </div>
         </section>
 
+        {telemetry?.ple_cartridges && telemetry.ple_cartridges.num_cartridges > 0 && (
         <section className="panel mc-panel">
+          <div className="panel-heading">
+            <div>
+              <h2><Layers size={14} /> Sparse PLE Domain Cartridges &amp; O(1) Auto-Router</h2>
+              <p>
+                Router: <strong>{telemetry.ple_cartridges.router_mode}</strong> (top-{telemetry.ple_cartridges.top_k}, T={telemetry.ple_cartridges.temperature.toFixed(2)}) ·{" "}
+                {fmtMib(telemetry.ple_cartridges.memory_bytes)} host RAM (0 MiB VRAM) ·{" "}
+                {telemetry.ple_cartridges.route_switches.toLocaleString()} route switches ·{" "}
+                {telemetry.ple_cartridges.total_hits.toLocaleString()} hits / {telemetry.ple_cartridges.total_tokens.toLocaleString()} tokens
+              </p>
+            </div>
+            <span className="version-badge">
+              {telemetry.ple_cartridges.active ? `${telemetry.ple_cartridges.num_cartridges} loaded` : "Router off"}
+            </span>
+          </div>
+          <div className="mc-tier-list">
+            {telemetry.ple_cartridges.cartridges.map((c, idx) => (
+              <div className="mc-tier-row" key={`${c.name}-${idx}`}>
+                <div className="mc-tier-head">
+                  <strong>
+                    {c.name} <small>({c.domain})</small>
+                    {c.is_primary && <span className="mc-vmm-badge" style={{ marginLeft: 8 }}>PRIMARY</span>}
+                  </strong>
+                  <span>gate {c.last_gate.toFixed(3)} · EMA {c.last_ema.toFixed(3)}</span>
+                </div>
+                <div className="mc-bar">
+                  <span className={c.is_primary ? "bar-emerald" : "bar-sky"} style={{ width: `${Math.min(100, Math.max(0, c.last_gate / Math.max(c.scale, 1e-4)) * 100)}%` }} />
+                </div>
+                <small>
+                  {c.num_rows.toLocaleString()} rows ({fmtMib(c.memory_bytes)}) · scale {c.scale.toFixed(2)} ·{" "}
+                  {c.active_tokens.toLocaleString()} active tok · {c.total_hits.toLocaleString()} row hits
+                </small>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="panel mc-panel">
           <div className="panel-heading">
             <div>
               <h2>FlashKV Sparse &amp; Radix Prefix Fabric</h2>
@@ -252,6 +330,45 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
           </div>
         </section>
       </div>
+
+      {telemetry?.ple_cartridges && telemetry.ple_cartridges.num_cartridges > 0 && (
+        <section className="panel mc-panel">
+          <div className="panel-heading">
+            <div>
+              <h2><Layers size={14} /> Sparse PLE Domain Cartridges &amp; O(1) Auto-Router</h2>
+              <p>
+                Router: <strong>{telemetry.ple_cartridges.router_mode}</strong> (top-{telemetry.ple_cartridges.top_k}, T={telemetry.ple_cartridges.temperature.toFixed(2)}) ·{" "}
+                {fmtMib(telemetry.ple_cartridges.memory_bytes)} host RAM (0 MiB VRAM) ·{" "}
+                {telemetry.ple_cartridges.route_switches.toLocaleString()} route switches ·{" "}
+                {telemetry.ple_cartridges.total_hits.toLocaleString()} hits / {telemetry.ple_cartridges.total_tokens.toLocaleString()} tokens
+              </p>
+            </div>
+            <span className="version-badge">
+              {telemetry.ple_cartridges.active ? `${telemetry.ple_cartridges.num_cartridges} loaded` : "Router off"}
+            </span>
+          </div>
+          <div className="mc-tier-list">
+            {telemetry.ple_cartridges.cartridges.map((c, idx) => (
+              <div className="mc-tier-row" key={`${c.name}-${idx}`}>
+                <div className="mc-tier-head">
+                  <strong>
+                    {c.name} <small>({c.domain})</small>
+                    {c.is_primary && <span className="mc-vmm-badge" style={{ marginLeft: 8 }}>PRIMARY</span>}
+                  </strong>
+                  <span>gate {c.last_gate.toFixed(3)} · EMA {c.last_ema.toFixed(3)}</span>
+                </div>
+                <div className="mc-bar">
+                  <span className={c.is_primary ? "bar-emerald" : "bar-sky"} style={{ width: `${Math.min(100, Math.max(0, c.last_gate / Math.max(c.scale, 1e-4)) * 100)}%` }} />
+                </div>
+                <small>
+                  {c.num_rows.toLocaleString()} rows ({fmtMib(c.memory_bytes)}) · scale {c.scale.toFixed(2)} ·{" "}
+                  {c.active_tokens.toLocaleString()} active tok · {c.total_hits.toLocaleString()} row hits
+                </small>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="panel mc-panel">
         <div className="panel-heading">

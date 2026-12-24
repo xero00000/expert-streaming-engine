@@ -43,6 +43,8 @@ struct qwen4exp_ple_cartridge {
     // Per-cartridge telemetry
     uint64_t total_hits     = 0;
     uint64_t active_tokens  = 0;
+    float    last_gate      = 0.0f;
+    float    last_ema       = 0.0f;
 
     static qwen4exp_ple_cartridge load_from_gguf(const std::string & path, float scale_override = 0.0f);
 
@@ -131,6 +133,7 @@ public:
             size_t head_dim);
 
     qwen4exp_ple_cartridge_stats stats() const noexcept;
+    int32_t last_primary() const noexcept { return last_primary_; }
 
 private:
     struct seq_router_state {
@@ -153,4 +156,5 @@ private:
     bool     staging_        = false;
     uint64_t total_tokens_   = 0;
     uint64_t route_switches_ = 0;
+    int32_t  last_primary_   = -1;
 };

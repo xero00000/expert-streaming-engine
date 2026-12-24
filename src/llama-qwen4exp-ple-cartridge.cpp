@@ -375,11 +375,14 @@ void qwen4exp_ple_cartridge_bank::apply_token(
         st.last_primary = primary_c;
         ++route_switches_;
     }
+    last_primary_ = primary_c;
 
     for (size_t c = 0; c < n_c; ++c) {
         const float g = gates[c];
-        if (g == 0.0f) continue;
         auto & cart = cartridges_[c];
+        cart.last_gate = g;
+        cart.last_ema  = c < st.ema.size() ? st.ema[c] : 0.0f;
+        if (g == 0.0f) continue;
         ++cart.active_tokens;
         for (const auto & hp : hits_per_c[c]) {
             cart.add_row_scaled(hp.slot, g, ple_token_dst + size_t(hp.head) * head_dim, head_dim);
