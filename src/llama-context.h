@@ -16,6 +16,7 @@ struct llama_model;
 class llama_moe_cache;
 struct llama_expert_prefetch_worker;
 class qwen4exp_ple_sequence_state;
+class qwen4exp_ple_cartridge_bank;
 namespace qwen4exp_ple_storage { class row_store; class two_tier_store; }
 namespace llama_flash_kv { class kv_page_store; }
 
@@ -1124,6 +1125,7 @@ struct llama_context {
     // trigram hashes across rollback, copy, reset, and state restoration.
     std::unique_ptr<qwen4exp_ple_sequence_state> qwen4exp_ple_sequences;
     std::unique_ptr<qwen4exp_ple_sequence_state> qwen4exp_ple_sequences_pending;
+    std::unique_ptr<qwen4exp_ple_cartridge_bank> qwen4exp_ple_cartridges;
     std::unique_ptr<qwen4exp_ple_storage::two_tier_store> qwen4exp_ple_store;
     std::unique_ptr<qwen4exp_ple_storage::row_store> qwen4exp_ple_row_store;
     uint64_t qwen4exp_ple_read_owner = 0;

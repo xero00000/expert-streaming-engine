@@ -508,6 +508,14 @@ struct gpt_params {
     std::string qwen4exp_ple_mode = "auto";
     int64_t qwen4exp_ple_cache_mib = 256;
     int32_t qwen4exp_ple_queue_depth = 32;
+    struct ple_cartridge_param {
+        std::string path;
+        float scale = 0.0f; // <= 0 uses cartridge GGUF default
+    };
+    std::vector<ple_cartridge_param> ple_cartridges;
+    std::string ple_cartridge_router = "auto"; // auto | always | off
+    int32_t     ple_cartridge_topk   = 1;
+    float       ple_cartridge_temp   = 0.15f;
     int64_t expert_vram_cache_mib = 0; // explicit per-device capacity; 0 disables
     int64_t expert_vram_reserve_mib = 0;
     int64_t expert_l2_ram_mib = -1; // -1 = auto, 0 = disable L2 RAM tier, >0 = strict bounded pinned L2 MiB

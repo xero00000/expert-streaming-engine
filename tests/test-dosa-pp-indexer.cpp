@@ -116,8 +116,10 @@ static void run_case(int dev, const CaseSpec & cs) {
         }
     }
 
-    auto bench_mode = [&](bool enable_dosa, std::vector<int32_t> & out_ids, int iters) -> double {
-        set_env_str("ESE_INDEXER_DOSA_PP", enable_dosa ? "1" : "0");
+    auto bench_mode = [&](int mode, std::vector<int32_t> & out_ids, int iters) -> double {
+        // mode: 0 = exact, 1 = --dosa-pp (2-cluster float32), 2 = --dosa-pp-fast (1-vector 1-bit bitmap)
+        set_env_str("ESE_INDEXER_DOSA_PP",      mode > 0  ? "1" : "0");
+        set_env_str("ESE_INDEXER_DOSA_PP_FAST", mode == 2 ? "1" : "0");
         ggml_backend_t cuda = ggml_backend_cuda_init(dev, nullptr, nullptr);
         require(cuda != nullptr, "ggml_backend_cuda_init failed");
 
@@ -184,45 +186,61 @@ static void run_case(int dev, const CaseSpec & cs) {
     };
 
     const int iters = (cs.n_rows == 1) ? 40 : 12;
-    std::vector<int32_t> exact_ids, dosa_ids;
-    const double ms_exact = bench_mode(false, exact_ids, iters);
-    const double ms_dosa  = bench_mode(true,  dosa_ids,  iters);
+    std::vector<int32_t> exact_ids, dosa_ids, fast_ids;
+    const double ms_exact = bench_mode(0, exact_ids, iters);
+    const double ms_dosa  = bench_mode(1, dosa_ids,  iters);
+    const double ms_fast  = bench_mode(2, fast_ids,  iters);
 
-    // Measure exact Top-K recall, zero duplicates, and strict causal visibility!
-    double recall_sum = 0.0;
-    double min_row_recall = 1.0;
-    for (int r = 0; r < cs.n_rows; ++r) {
-        const int vis = vis_vec[r];
-        std::unordered_set<int32_t> exact_set, dosa_set;
-        exact_set.reserve(cs.n_top_k * 2);
-        dosa_set.reserve(cs.n_top_k * 2);
-        for (int j = 0; j < cs.n_top_k; ++j) {
-            const int32_t e = exact_ids[(size_t)r * cs.n_top_k + j];
-            const int32_t d = dosa_ids[(size_t)r * cs.n_top_k + j];
-            require(d >= 0 && d < cs.n_kv, "DoSA++ emitted out-of-range index");
-            if (vis >= cs.n_top_k) {
-                require(d < vis, "DoSA++ violated causal visibility mask!");
+    auto eval_recall = [&](const std::vector<int32_t> & cand_ids, const char * tag, double & out_min) -> double {
+        double recall_sum = 0.0;
+        double min_row_recall = 1.0;
+        for (int r = 0; r < cs.n_rows; ++r) {
+            const int vis = vis_vec[r];
+            std::unordered_set<int32_t> exact_set, cand_set;
+            exact_set.reserve(cs.n_top_k * 2);
+            cand_set.reserve(cs.n_top_k * 2);
+            for (int j = 0; j < cs.n_top_k; ++j) {
+                const int32_t e = exact_ids[(size_t)r * cs.n_top_k + j];
+                const int32_t d = cand_ids[(size_t)r * cs.n_top_k + j];
+                require(d >= 0 && d < cs.n_kv, "DoSA++ emitted out-of-range index");
+                if (vis >= cs.n_top_k) {
+                    require(d < vis, "DoSA++ violated causal visibility mask!");
+                }
+                if (!cand_set.insert(d).second) {
+                    std::fprintf(stderr, "FAIL (%s): duplicate top-K index %d on row %d\n", tag, d, r);
+                    require(false, "DoSA++ emitted duplicate top-K index!");
+                }
+                exact_set.insert(e);
             }
-            require(dosa_set.insert(d).second, "DoSA++ emitted duplicate top-K index!");
-            exact_set.insert(e);
+            int hits = 0;
+            for (int32_t d : cand_set) {
+                if (exact_set.count(d)) ++hits;
+            }
+            const double rec = double(hits) / double(cs.n_top_k);
+            recall_sum += rec;
+            min_row_recall = std::min(min_row_recall, rec);
         }
-        int hits = 0;
-        for (int32_t d : dosa_set) {
-            if (exact_set.count(d)) ++hits;
-        }
-        const double rec = double(hits) / double(cs.n_top_k);
-        recall_sum += rec;
-        min_row_recall = std::min(min_row_recall, rec);
-    }
-    const double mean_recall = recall_sum / double(cs.n_rows);
-    const double speedup = ms_exact / std::max(1e-6, ms_dosa);
+        out_min = min_row_recall;
+        return recall_sum / double(cs.n_rows);
+    };
+
+    double min_rec_dosa = 1.0, min_rec_fast = 1.0;
+    const double mean_rec_dosa = eval_recall(dosa_ids, "dosa-pp",      min_rec_dosa);
+    const double mean_rec_fast = eval_recall(fast_ids, "dosa-pp-fast", min_rec_fast);
+    const double spd_dosa = ms_exact / std::max(1e-6, ms_dosa);
+    const double spd_fast = ms_exact / std::max(1e-6, ms_fast);
     std::printf(
-        "  [%-28s] K=%-4s n_kv=%-6d H=%-2d Q=%-3d topK=%-4d | exact=%6.3f ms | DoSA++=%6.3f ms | speedup=%5.2fx | recall=%.4f (min=%.4f)\n",
+        "  [%-28s] K=%-4s n_kv=%-6d H=%-2d Q=%-3d topK=%-4d | exact=%6.3f ms | v1=%6.3f ms (%5.2fx, rec=%.4f) | fast=%6.3f ms (%5.2fx, rec=%.4f)\n",
         cs.name, ggml_type_name(cs.k_type), cs.n_kv, cs.n_head, cs.n_rows, cs.n_top_k,
-        ms_exact, ms_dosa, speedup, mean_recall, min_row_recall);
-    if (mean_recall < cs.min_recall) {
-        std::fprintf(stderr, "FAIL: %s mean_recall %.4f < %.4f\n", cs.name, mean_recall, cs.min_recall);
+        ms_exact, ms_dosa, spd_dosa, mean_rec_dosa, ms_fast, spd_fast, mean_rec_fast);
+    if (mean_rec_dosa < cs.min_recall) {
+        std::fprintf(stderr, "FAIL (dosa-pp): %s mean_recall %.4f < %.4f\n", cs.name, mean_rec_dosa, cs.min_recall);
         require(false, "DoSA++ Top-K recall below threshold");
+    }
+    const double min_fast = (cs.min_recall >= 1.0) ? 1.0 : std::max(0.985, cs.min_recall - 0.005);
+    if (mean_rec_fast < min_fast) {
+        std::fprintf(stderr, "FAIL (dosa-pp-fast): %s mean_recall %.4f < %.4f\n", cs.name, mean_rec_fast, min_fast);
+        require(false, "DoSA++ Fast Top-K recall below threshold");
     }
 }
 #endif
@@ -262,8 +280,9 @@ int main() {
             // GLM-5 (H=32, topK=2048)
             {"GLM-5 64K Q=512 Q8",         GGML_TYPE_Q8_0, true,  65536, 32, 512, 2048, 65024, 0.990},
             {"GLM-5 128K Q=512 Q8",        GGML_TYPE_Q8_0, true, 131072, 32, 512, 2048, 130560, 0.990},
-            // Qwen4 QSA (H=4, block keys, 512K context -> 32768 blocks, topK=512)
+            // Qwen4 QSA (H=4, block keys, 512K->32768 blocks, 1M->65536 blocks, topK=512)
             {"Qwen4 QSA 512K Q=512 Q8",    GGML_TYPE_Q8_0, true,  32768,  4, 512,  512, 32256, 0.990},
+            {"Qwen4 QSA 1M Q=512 Q8",      GGML_TYPE_Q8_0, true,  65536,  4, 512,  512, 65024, 0.990},
             {"Qwen4 QSA 512K decode Q1",   GGML_TYPE_F16,  true,  32768,  4,   1,  512, 32768, 1.000},
         };
 
@@ -271,6 +290,7 @@ int main() {
             run_case(dev, cs);
         }
         set_env_str("ESE_INDEXER_DOSA_PP", "0");
+        set_env_str("ESE_INDEXER_DOSA_PP_FAST", "0");
         std::puts("ALL DoSA++ SPARSE INDEXER TESTS PASSED!");
         return 0;
     } catch (const std::exception & ex) {

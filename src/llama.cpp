@@ -38,6 +38,7 @@
 #include "llama-flash-kv.h"
 #include "llama-mapped-draft.h"
 #include "llama-qwen4exp-ple.h"
+#include "llama-qwen4exp-ple-cartridge.h"
 #include "llama-qwen4exp-ple-storage.h"
 
 #include "unicode.h"
@@ -9653,6 +9654,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         const int32_t ple_stage_tokens = fs_ple_split ? lctx.fusespec.pass.n_verify : batch.n_tokens;
         const size_t staged_values = size_t(ple_stage_tokens) * ple_heads * ple_values_per_head;
         lctx.qwen4exp_ple_sequences->stage_begin(size_t(ple_stage_tokens));
+        if (lctx.qwen4exp_ple_cartridges && !lctx.qwen4exp_ple_cartridges->empty()) {
+            lctx.qwen4exp_ple_cartridges->stage_begin();
+        }
         std::vector<uint64_t> rows;
         rows.reserve(size_t(ple_stage_tokens) * ple_heads);
         try {
@@ -9687,6 +9691,15 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     auto staged = lctx.qwen4exp_ple_store->submit(owner, rows).get();
                     staged.dequantize(ple_dst, staged_values, ple_row_type);
                 }
+                if (lctx.qwen4exp_ple_cartridges && !lctx.qwen4exp_ple_cartridges->empty()) {
+                    lctx.qwen4exp_ple_cartridges->apply_batch(
+                        rows.data(),
+                        ple_stage_tokens,
+                        batch.seq_id,
+                        ple_dst,
+                        ple_heads,
+                        ple_values_per_head);
+                }
             }
             if (expected_values > staged_values) {
                 std::fill(ple_dst + staged_values, ple_dst + expected_values, 0.0f);
@@ -9698,6 +9711,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             lctx.qwen4exp_ple_input_wait_max_ns = std::max(lctx.qwen4exp_ple_input_wait_max_ns, wait_ns);
         } catch (...) {
             lctx.qwen4exp_ple_sequences->stage_abort();
+            if (lctx.qwen4exp_ple_cartridges) {
+                lctx.qwen4exp_ple_cartridges->stage_abort();
+            }
             throw;
         }
     }
@@ -13109,13 +13125,15 @@ static int llama_decode_internal(
         }
         struct qwen4exp_ple_stage_guard {
             qwen4exp_ple_sequence_state * state = nullptr;
+            qwen4exp_ple_cartridge_bank * carts = nullptr;
             bool committed = false;
             ~qwen4exp_ple_stage_guard() {
-                if (state && !committed) {
-                    state->stage_abort();
+                if (!committed) {
+                    if (state) state->stage_abort();
+                    if (carts) carts->stage_abort();
                 }
             }
-        } ple_stage_guard{lctx.qwen4exp_ple_sequences.get(), false};
+        } ple_stage_guard{lctx.qwen4exp_ple_sequences.get(), lctx.qwen4exp_ple_cartridges.get(), false};
         //fprintf(stderr, "%s: setting inputs\n", __func__);
         llama_set_inputs(lctx, u_batch);
 #if IK_PRINT_TIMING == 1
@@ -13135,6 +13153,9 @@ static int llama_decode_internal(
             if (lctx.qwen4exp_ple_sequences) {
                 lctx.qwen4exp_ple_sequences->stage_abort();
             }
+            if (lctx.qwen4exp_ple_cartridges) {
+                lctx.qwen4exp_ple_cartridges->stage_abort();
+            }
             // GGML_STATUS_ABORTED is positive 1, which the public decode API
             // reserves for KV-slot exhaustion. Do not invite a batch-size
             // retry after a partially executed graph.
@@ -13150,6 +13171,9 @@ static int llama_decode_internal(
         if (lctx.qwen4exp_ple_sequences) {
             lctx.qwen4exp_ple_sequences->stage_commit();
             ple_stage_guard.committed = true;
+        }
+        if (lctx.qwen4exp_ple_cartridges) {
+            lctx.qwen4exp_ple_cartridges->stage_commit();
         }
         if (lctx.qwen4exp_kp_pending_commit) {
             lctx.kv_self.qwen4exp_kp_tail_base = lctx.qwen4exp_kp_pending_tail_base;
@@ -18330,6 +18354,9 @@ void llama_kv_cache_clear(struct llama_context * ctx) {
     if (ctx->qwen4exp_ple_sequences) {
         ctx->qwen4exp_ple_sequences->clear();
     }
+    if (ctx->qwen4exp_ple_cartridges) {
+        ctx->qwen4exp_ple_cartridges->seq_clear();
+    }
     llama_reset_dsv4_state(ctx);
 }
 
@@ -19383,6 +19410,9 @@ bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llam
     if (result && ctx->qwen4exp_ple_sequences) {
         ctx->qwen4exp_ple_sequences->remove(seq_id, p0, p1);
     }
+    if (result && ctx->qwen4exp_ple_cartridges) {
+        ctx->qwen4exp_ple_cartridges->seq_remove(seq_id, p0, p1);
+    }
     if (result && llm_arch_is_dsv4(ctx->model.arch) && p0 <= 0 && p1 < 0) {
         llama_reset_dsv4_state(ctx, seq_id);
     }
@@ -19454,6 +19484,9 @@ void llama_kv_cache_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, 
     }
     llama_kv_cache_seq_cp(ctx->kv_self, seq_id_src, seq_id_dst, p0, p1);
     if (prepared_ple) ctx->qwen4exp_ple_sequences = std::move(prepared_ple);
+    if (ctx->qwen4exp_ple_cartridges) {
+        ctx->qwen4exp_ple_cartridges->seq_copy(seq_id_src, seq_id_dst);
+    }
 }
 
 void llama_kv_cache_seq_keep(struct llama_context * ctx, llama_seq_id seq_id) {
@@ -19473,6 +19506,9 @@ void llama_kv_cache_seq_keep(struct llama_context * ctx, llama_seq_id seq_id) {
     llama_kv_cache_seq_keep(ctx->kv_self, seq_id);
     if (ctx->qwen4exp_ple_sequences) {
         ctx->qwen4exp_ple_sequences->keep(seq_id);
+    }
+    if (ctx->qwen4exp_ple_cartridges) {
+        ctx->qwen4exp_ple_cartridges->seq_keep(seq_id);
     }
 }
 
@@ -26072,6 +26108,60 @@ bool llama_reload_changed_tensors(struct llama_context * ctx) {
         ctx->prev_mtp.reset();
     }
     return result;
+}
+
+int32_t llama_ple_cartridge_add(
+        struct llama_context * ctx,
+        const char * path,
+        float scale_override) {
+    if (!ctx || !path || !path[0]) {
+        return -1;
+    }
+    try {
+        if (!ctx->qwen4exp_ple_cartridges) {
+            ctx->qwen4exp_ple_cartridges = std::make_unique<qwen4exp_ple_cartridge_bank>();
+        }
+        const int32_t idx = ctx->qwen4exp_ple_cartridges->add_from_gguf(path, scale_override);
+        const auto & c = ctx->qwen4exp_ple_cartridges->at(size_t(idx));
+        LLAMA_LOG_INFO(
+            "%s: loaded PLE cartridge #%d '%s' (domain=%s, rows=%llu, dim=%u, %s, scale=%.3f, tau=[%.4f..%.4f], %.2f MiB RAM)\n",
+            __func__, idx, c.name.c_str(), c.domain.c_str(), (unsigned long long) c.num_rows,
+            c.head_dim, c.weights_is_f16 ? "F16" : "F32", c.scale,
+            c.router_tau_lo, c.router_tau_hi, double(c.memory_bytes()) / (1024.0 * 1024.0));
+        return idx;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed to load PLE cartridge '%s': %s\n", __func__, path, e.what());
+        return -1;
+    }
+}
+
+void llama_ple_cartridge_clear(struct llama_context * ctx) {
+    if (ctx && ctx->qwen4exp_ple_cartridges) {
+        ctx->qwen4exp_ple_cartridges->clear_cartridges();
+    }
+}
+
+void llama_ple_cartridge_set_router(
+        struct llama_context * ctx,
+        enum llama_ple_cartridge_router_mode mode,
+        int32_t top_k,
+        float temperature) {
+    if (!ctx) return;
+    if (!ctx->qwen4exp_ple_cartridges) {
+        ctx->qwen4exp_ple_cartridges = std::make_unique<qwen4exp_ple_cartridge_bank>();
+    }
+    auto cpp_mode = qwen4exp_ple_router_mode::AUTO;
+    if (mode == LLAMA_PLE_CARTRIDGE_ROUTER_ALWAYS) cpp_mode = qwen4exp_ple_router_mode::ALWAYS;
+    else if (mode == LLAMA_PLE_CARTRIDGE_ROUTER_OFF) cpp_mode = qwen4exp_ple_router_mode::OFF;
+    ctx->qwen4exp_ple_cartridges->set_router(cpp_mode, top_k, temperature);
+    LLAMA_LOG_INFO(
+        "%s: PLE cartridge router configured (mode=%s, top_k=%d, temp=%.3f, loaded=%zu)\n",
+        __func__,
+        cpp_mode == qwen4exp_ple_router_mode::AUTO ? "auto"
+            : (cpp_mode == qwen4exp_ple_router_mode::ALWAYS ? "always" : "off"),
+        ctx->qwen4exp_ple_cartridges->top_k(),
+        ctx->qwen4exp_ple_cartridges->temperature(),
+        ctx->qwen4exp_ple_cartridges->size());
 }
 
 std::vector<llama_model *> & llama_all_loaded_models() {

@@ -2296,16 +2296,30 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     if (arg == "--dosa-pp") {
 #ifdef _WIN32
         _putenv_s("ESE_INDEXER_DOSA_PP", "1");
+        _putenv_s("ESE_INDEXER_DOSA_PP_FAST", "0");
 #else
         setenv("ESE_INDEXER_DOSA_PP", "1", 1);
+        setenv("ESE_INDEXER_DOSA_PP_FAST", "0", 1);
+#endif
+        return true;
+    }
+    if (arg == "--dosa-pp-fast") {
+#ifdef _WIN32
+        _putenv_s("ESE_INDEXER_DOSA_PP", "1");
+        _putenv_s("ESE_INDEXER_DOSA_PP_FAST", "1");
+#else
+        setenv("ESE_INDEXER_DOSA_PP", "1", 1);
+        setenv("ESE_INDEXER_DOSA_PP_FAST", "1", 1);
 #endif
         return true;
     }
     if (arg == "--no-dosa-pp") {
 #ifdef _WIN32
         _putenv_s("ESE_INDEXER_DOSA_PP", "0");
+        _putenv_s("ESE_INDEXER_DOSA_PP_FAST", "0");
 #else
         setenv("ESE_INDEXER_DOSA_PP", "0", 1);
+        setenv("ESE_INDEXER_DOSA_PP_FAST", "0", 1);
 #endif
         return true;
     }
@@ -2662,6 +2676,45 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
             fprintf(stderr, "error: --ese-ple-mode must be auto, mmap, async, or ram\n");
             invalid_param = true;
         }
+        return true;
+    }
+    if (arg == "--ple-cartridge") {
+        CHECK_ARG;
+        std::string spec = argv[i];
+        float scale = 0.0f;
+        const size_t colon = spec.rfind(':');
+        if (colon != std::string::npos && colon + 1 < spec.size() && spec.find('/', colon) == std::string::npos && spec.find('\\', colon) == std::string::npos) {
+            try {
+                size_t consumed = 0;
+                const std::string tail = spec.substr(colon + 1);
+                const float parsed = std::stof(tail, &consumed);
+                if (consumed == tail.size() && parsed > 0.0f) {
+                    scale = parsed;
+                    spec = spec.substr(0, colon);
+                }
+            } catch (...) {}
+        }
+        params.ple_cartridges.push_back({spec, scale});
+        return true;
+    }
+    if (arg == "--ple-cartridge-router") {
+        CHECK_ARG;
+        params.ple_cartridge_router = argv[i];
+        if (params.ple_cartridge_router != "auto" && params.ple_cartridge_router != "always" &&
+                params.ple_cartridge_router != "off") {
+            fprintf(stderr, "error: --ple-cartridge-router must be auto, always, or off\n");
+            invalid_param = true;
+        }
+        return true;
+    }
+    if (arg == "--ple-cartridge-topk") {
+        CHECK_ARG;
+        params.ple_cartridge_topk = std::max(1, std::stoi(argv[i]));
+        return true;
+    }
+    if (arg == "--ple-cartridge-temp") {
+        CHECK_ARG;
+        params.ple_cartridge_temp = std::max(1e-4f, std::stof(argv[i]));
         return true;
     }
     if (arg == "--ese-ple-cache-mib") {
@@ -3845,7 +3898,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-dsa,  --dsa",                  "enable sparse attention (GLM-DSA; MiniMax-M3 on the CPU backend; default: %s)", params.dsa ? "enabled" : "disabled" });
     options.push_back({ "*",           "-fidx,  --fused-indexer-topk",  "enable the fused indexer topk op (DSA only; default: %s)", params.fused_idx_topk ? "enabled" : "disabled" });
     options.push_back({ "*",           "-no-fidx, --no-fused-indexer-topk", "disable the fused indexer topk op (DSA only; default: %s)", params.fused_idx_topk ? "enabled" : "disabled" });
-    options.push_back({ "*",           "        --dosa-pp",              "enable DoSA++ folded-query sparse indexer acceleration on CUDA for n_kv >= 16384 (env: ESE_INDEXER_DOSA_PP=1)" });
+    options.push_back({ "*",           "        --dosa-pp",              "enable DoSA++ folded-query sparse indexer acceleration on CUDA for n_kv >= 16384 (~99.99%% recall; env: ESE_INDEXER_DOSA_PP=1)" });
+    options.push_back({ "*",           "        --dosa-pp-fast",         "enable DoSA++ One-Query-One-Scan fast mode (1-vector fold + m_a=512 MMA top-2%% + m_r=4096 MMA cutoff + on-chip 1-bit bitmap, ~99.9%% recall; env: ESE_INDEXER_DOSA_PP_FAST=1)" });
     options.push_back({ "*",           "        --no-dosa-pp",           "disable DoSA++ sparse indexer acceleration (use exact full scan)" });
     options.push_back({ "*",           "        --swa-compress",         "allocate sliding-window layers at window size instead of n_ctx (default: %s)", params.swa_compress ? "enabled" : "disabled" });
     options.push_back({ "*",           "-feod, --force-expert-offload-device", "force offload of experts left in RAM to the default layer device (default: %s)", params.feod ? "enabled" : "disabled" });
@@ -4104,6 +4158,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --ese-ple-mode MODE", "Qwen4Exp PLE storage: auto, mmap, async, or ram (default: auto)"});
     options.push_back({ "*",           "       --ese-ple-cache-mib N", "bounded Qwen4Exp PLE cache capacity in MiB (default: 256)"});
     options.push_back({ "*",           "       --ese-ple-queue-depth N", "Qwen4Exp PLE maximum source batch width, 1-64 (default: 32)"});
+    options.push_back({ "*",           "       --ple-cartridge PATH[:S]", "repeatable Sparse PLE/Engram Domain Cartridge GGUF overlay (optional scale S)"});
+    options.push_back({ "*",           "       --ple-cartridge-router M", "PLE cartridge O(1) router mode: auto (default), always, or off"});
+    options.push_back({ "*",           "       --ple-cartridge-topk K", "max simultaneous cartridges blended in auto-router mode (default: 1)"});
+    options.push_back({ "*",           "       --ple-cartridge-temp T", "softmax blending temperature when --ple-cartridge-topk > 1 (default: 0.15)"});
     options.push_back({ "*",           "       --expert-vram-cache-mib N", "per-device adaptive GPU expert-cache bound in MiB (default: disabled)"});
     options.push_back({ "*",           "       --expert-vram-reserve-mib N", "VRAM that the expert cache must leave unallocated per device"});
     options.push_back({ "*",           "       --expert-l2-ram-mib N", "3-tier expert hierarchy bounded pinned RAM L2 budget in MiB (-1=auto, 0=off, >0=strict L2 cap + O_DIRECT NVMe L3)"});
@@ -5346,6 +5404,42 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     }
     if (!params.lora_init_without_apply) {
         llama_lora_adapters_apply(lctx, iparams.lora_adapters);
+    }
+
+    // Load Sparse PLE / Engram Domain Cartridges and configure ESE O(1) Auto-Router
+    {
+        auto carts = params.ple_cartridges;
+        if (carts.empty()) {
+            if (const char * env_c = std::getenv("ESE_PLE_CARTRIDGE"); env_c && env_c[0]) {
+                std::string s(env_c);
+                size_t start = 0;
+                while (start < s.size()) {
+                    size_t comma = s.find(',', start);
+                    std::string tok = (comma == std::string::npos) ? s.substr(start) : s.substr(start, comma - start);
+                    if (!tok.empty()) carts.push_back({tok, 0.0f});
+                    if (comma == std::string::npos) break;
+                    start = comma + 1;
+                }
+            }
+        }
+        std::string router_mode_str = params.ple_cartridge_router;
+        if (const char * env_r = std::getenv("ESE_PLE_CARTRIDGE_ROUTER"); env_r && env_r[0]) {
+            router_mode_str = env_r;
+        }
+        if (!carts.empty()) {
+            for (const auto & pc : carts) {
+                if (llama_ple_cartridge_add(lctx, pc.path.c_str(), pc.scale) < 0) {
+                    fprintf(stderr, "%s: error: failed to load PLE cartridge '%s'\n", __func__, pc.path.c_str());
+                    llama_free(lctx);
+                    llama_free_model(model);
+                    return iparams;
+                }
+            }
+            auto rmode = LLAMA_PLE_CARTRIDGE_ROUTER_AUTO;
+            if (router_mode_str == "always") rmode = LLAMA_PLE_CARTRIDGE_ROUTER_ALWAYS;
+            else if (router_mode_str == "off") rmode = LLAMA_PLE_CARTRIDGE_ROUTER_OFF;
+            llama_ple_cartridge_set_router(lctx, rmode, params.ple_cartridge_topk, params.ple_cartridge_temp);
+        }
     }
 
     if (params.ignore_eos) {

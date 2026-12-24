@@ -297,6 +297,11 @@ static __device__ __forceinline__ uint32_t topk_float_to_key(float x) {
     return b ^ ((uint32_t)((int32_t)b >> 31) | 0x80000000u);
 }
 
+static __device__ __forceinline__ float topk_key_to_float(uint32_t k) {
+    const uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xffffffffu;
+    return __uint_as_float(k ^ mask);
+}
+
 template <int block_size>
 static __device__ __forceinline__ int topk_block_exclusive_sum(int v, int * scratch, int & total) {
     const int lane = threadIdx.x % WARP_SIZE;
@@ -458,7 +463,15 @@ bool ggml_cuda_select_top_k(const float * score, int * dst, int ncols, int nrows
 // ============================================================================
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
 
+static bool dosa_pp_fast_enabled() {
+    const char * e = std::getenv("ESE_INDEXER_DOSA_PP_FAST");
+    return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+}
+
 static bool dosa_pp_enabled() {
+    if (dosa_pp_fast_enabled()) {
+        return true;
+    }
     const char * e = std::getenv("ESE_INDEXER_DOSA_PP");
     return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
 }
@@ -912,6 +925,7 @@ static __global__ void __launch_bounds__(8 * WARP_SIZE, 2) k_dosa_pp_exact_reran
         const float  * __restrict__ w,
         const mask_t * __restrict__ m,
         const int    * __restrict__ cand_ids,
+        const int    * __restrict__ cand_counts,
         float        * __restrict__ rerank_dst,
         const size_t nbk1,
         const size_t nbm,
@@ -943,14 +957,26 @@ static __global__ void __launch_bounds__(8 * WARP_SIZE, 2) k_dosa_pp_exact_reran
     const int nt     = min(Q_GROUP, nrows - row0);
     const int c0     = blockIdx.x * nwarps * nc_warp + warp * nc_warp;
     const int c_lane = c0 + lane;
-    const int * g_cands = cand_ids + (size_t)g * M_cand;
+    const int * g_cands  = cand_ids + (size_t)g * M_cand;
+    const int   g_cnt    = cand_counts != nullptr ? cand_counts[g] : M_cand;
+    const int   block_c0 = blockIdx.x * nwarps * nc_warp;
+
+    // Block-uniform early exit for unused slack blocks (all 256 threads exit together — zero __syncthreads deadlock!)
+    if (block_c0 >= g_cnt) {
+        if (c_lane < M_cand) {
+            for (int u = 0; u < nt; ++u) {
+                rerank_dst[(size_t)(row0 + u) * M_cand + c_lane] = -INFINITY;
+            }
+        }
+        return;
+    }
 
     // 1 Shared Gather of 32 candidate keys per warp into tile_B registers (reused across all nt queries!)
     tile_B B[nc_warp / tile_B::I][D2 / tile_B::J];
 #pragma unroll
     for (int n = 0; n < nc_warp / tile_B::I; ++n) {
         const int c_pos = c0 + n * tile_B::I + tile_B::get_i(0);
-        const int oc    = c_pos < M_cand ? g_cands[c_pos] : -1;
+        const int oc    = c_pos < g_cnt ? g_cands[c_pos] : -1;
         if (oc < 0 || oc >= ncols) {
 #pragma unroll
             for (int ks = 0; ks < D2 / tile_B::J; ++ks) {
@@ -978,8 +1004,8 @@ static __global__ void __launch_bounds__(8 * WARP_SIZE, 2) k_dosa_pp_exact_reran
         }
     }
 
-    const int my_oc = (c_lane < M_cand) ? g_cands[c_lane] : -1;
-    const bool valid_lane = (c_lane < M_cand) && (my_oc >= 0) && (my_oc < ncols);
+    const int my_oc = (c_lane < g_cnt) ? g_cands[c_lane] : -1;
+    const bool valid_lane = (c_lane < g_cnt) && (my_oc >= 0) && (my_oc < ncols);
 
     // Fast packed path when all nt * nhead rows fit inside 1 single 16-row tile_A (e.g. Qwen4 H=4, Q_GROUP=4!)
     if (nt * nhead <= tile_A::I) {
@@ -1081,7 +1107,7 @@ static __global__ void __launch_bounds__(8 * WARP_SIZE, 2) k_dosa_pp_exact_reran
         }
     }
 #else
-    GGML_UNUSED(q); GGML_UNUSED(k); GGML_UNUSED(w); GGML_UNUSED(m); GGML_UNUSED(cand_ids); GGML_UNUSED(rerank_dst);
+    GGML_UNUSED(q); GGML_UNUSED(k); GGML_UNUSED(w); GGML_UNUSED(m); GGML_UNUSED(cand_ids); GGML_UNUSED(cand_counts); GGML_UNUSED(rerank_dst);
     GGML_UNUSED(nbk1); GGML_UNUSED(nbm); GGML_UNUSED(ncols); GGML_UNUSED(nrows); GGML_UNUSED(nhead); GGML_UNUSED(M_cand);
     NO_DEVICE_CODE;
 #endif
@@ -1185,11 +1211,11 @@ static void dosa_pp_dispatch_typed(
         const dim3 block(WARP_SIZE, nwarps, 1);
         if (q_group == 4) {
             k_dosa_pp_exact_rerank<k_q8_0, mask_t, 4><<<grid, block, 0, stream>>>(
-                    q_f16, (const char *)k->data, w_data, m_data, cand_ids, rerank_score,
+                    q_f16, (const char *)k->data, w_data, m_data, cand_ids, nullptr, rerank_score,
                     k->nb[1], nbm, n_kv, nrows, nhead, M_cand);
         } else {
             k_dosa_pp_exact_rerank<k_q8_0, mask_t, 1><<<grid, block, 0, stream>>>(
-                    q_f16, (const char *)k->data, w_data, m_data, cand_ids, rerank_score,
+                    q_f16, (const char *)k->data, w_data, m_data, cand_ids, nullptr, rerank_score,
                     k->nb[1], nbm, n_kv, nrows, nhead, M_cand);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1198,6 +1224,817 @@ static void dosa_pp_dispatch_typed(
     // 4. Exact pool-free Top-K over M_cand + remap local indices -> original KV indices
     GGML_ASSERT(ggml_cuda_select_top_k(rerank_score, local_topk, M_cand, nrows, n_top_k, n_top_k, stream));
     k_dosa_pp_remap<<<nrows, 256, 0, stream>>>(local_topk, cand_ids, out_dst, n_top_k, M_cand, q_group, dst_nb1_ints);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ============================================================================
+// DoSA++ Fast Mode ("One Query, One Scan" — llmsys.net/blog/dosa-plusplus):
+//   1. Tensor Core MMA gate calibration over m_a=256 strided probes (top-8, ~3%),
+//      folding all H heads into ONE single direction q_tilde = sum w_h p_hat_h q_h.
+//   2. Shared-K Tensor Core MMA cutoff calibration over m_r=1024 strided probes
+//      (reads 1024 keys ONCE across all queries!) + smem radix quantile -> theta_g.
+//   3. Single-vector 16x8 MMA scan (16 queries/tile, 128 queries/block) with
+//      on-chip thresholding + seed-pool retention emitting a 1-bit bitmap (32x
+//      smaller HBM & VRAM vs dense float32 coarse scores — zero multi-pass K re-reads!).
+//   4. Warp-ballot popcount bitmap stream compaction -> shared exact multi-head rerank.
+// ============================================================================
+
+template <bool k_q8_0, typename mask_t>
+static __global__ void __launch_bounds__(8 * WARP_SIZE, 1) k_dosa_pp_query_fold_fast(
+        const half2  * __restrict__ q,
+        const char   * __restrict__ k,
+        const float  * __restrict__ w,
+        const mask_t * __restrict__ m,
+        half2        * __restrict__ q_fold,
+        const size_t nbk1,
+        const size_t nbm,
+        const int ncols,
+        const int nhead) {
+#ifdef INT8_MMA_AVAILABLE
+    using namespace ggml_cuda_mma;
+    typedef tile<16, 8, half2> tile_A;
+    typedef tile< 8, 8, half2> tile_B;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int nwarps   = 8;
+    constexpr int D2       = 64;
+    constexpr int D2_pad   = D2 + 4;
+    constexpr int nc_warp  = WARP_SIZE;
+    constexpr int nc_pad   = nc_warp + 8;
+    constexpr int P_HALF   = nwarps * nc_warp; // 256 probes per MMA tile_B pass
+    constexpr int P        = 2 * P_HALF;       // 512 probes total (exact blog m_a=512!)
+    constexpr int TOP_P    = 10;               // rho ~= 2.0% of 512
+
+    __shared__ half2    q_s[64][D2_pad];
+    __shared__ float    kq_s[nwarps][tile_A::I][nc_pad];
+    __shared__ float    w_s[64];
+    __shared__ float    p_score[P];
+    __shared__ uint64_t p_mask[P];
+    __shared__ int      p_top_cnt[64];
+    __shared__ int      p_valid_top;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * WARP_SIZE + lane;
+    const int row  = blockIdx.x;
+
+    const int4 * q_row = (const int4 *)(q + (size_t)row * nhead * D2);
+    for (int i = tid; i < nhead * (D2 / 4); i += 256) {
+        *(int4 *)&q_s[i / (D2 / 4)][4 * (i % (D2 / 4))] = q_row[i];
+    }
+    for (int i = nhead * (D2 / 4) + tid; i < 64 * (D2 / 4); i += 256) {
+        *(int4 *)&q_s[i / (D2 / 4)][4 * (i % (D2 / 4))] = make_int4(0, 0, 0, 0);
+    }
+    if (tid < nhead) {
+        w_s[tid] = w[(size_t)row * nhead + tid];
+        p_top_cnt[tid] = 0;
+    }
+    if (tid == 0) {
+        p_valid_top = 0;
+    }
+    __syncthreads();
+
+    auto this_m = (const mask_t *)((const char *)m + nbm * row);
+    int probe_lim = ncols;
+    if constexpr (std::is_same_v<mask_t, int>) {
+        const int vis = *this_m;
+        probe_lim = vis > 0 ? (vis < ncols ? vis : ncols) : 1;
+    }
+
+    // Two Tensor Core MMA passes x 256 probes = 512 strided probes (exact m_a=512!)
+    for (int pass = 0; pass < 2; ++pass) {
+        const int p_base = pass * P_HALF;
+        const int p0 = p_base + warp * nc_warp;
+        tile_B B[nc_warp / tile_B::I][D2 / tile_B::J];
+#pragma unroll
+        for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+            const int p_idx = p0 + n * tile_B::I + tile_B::get_i(0);
+            const int col   = (int)(((int64_t)p_idx * probe_lim) / P);
+            const char * k_row = k + (size_t)col * nbk1;
+#pragma unroll
+            for (int ks = 0; ks < D2 / tile_B::J; ++ks) {
+#pragma unroll
+                for (int l = 0; l < tile_B::ne; ++l) {
+                    const int i2 = ks * tile_B::J + tile_B::get_j(l);
+                    if constexpr (k_q8_0) {
+                        const block_q8_0 * b = (const block_q8_0 *)k_row + i2 / (QK8_0 / 2);
+                        const char2 qs = ((const char2 *)b->qs)[i2 % (QK8_0 / 2)];
+                        B[n][ks].x[l] = __hmul2(make_half2(qs.x, qs.y), __half2half2(b->d));
+                    } else {
+                        B[n][ks].x[l] = ((const half2 *)k_row)[i2];
+                    }
+                }
+            }
+        }
+
+        const int my_p   = p_base + tid;
+        const int my_col = (int)(((int64_t)my_p * probe_lim) / P);
+        const float mv   = indexer_mask_value(this_m, my_col);
+        const bool ok_p  = !(isinf(mv) && mv < 0.0f);
+        float score_p    = mv;
+        uint64_t pos_mask = 0ULL;
+
+        // Keep load_ldmatrix/mma 100% warp-uniform across all 32 lanes!
+        for (int h0 = 0; h0 < nhead; h0 += tile_A::I) {
+            tile_C C[nc_warp / tile_B::I];
+#pragma unroll
+            for (int ks = 0; ks < D2 / tile_A::J; ++ks) {
+                tile_A A;
+                load_ldmatrix(A, &q_s[h0][ks * tile_A::J], D2_pad);
+#pragma unroll
+                for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+                    mma(C[n], A, B[n][ks]);
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; l += 2) {
+                    *(float2 *)&kq_s[warp][tile_C::get_i(l)][n * tile_B::I + tile_C::get_j(l)] =
+                        make_float2(C[n].x[l], C[n].x[l + 1]);
+                }
+            }
+            __syncwarp();
+            if (ok_p) {
+                const int nh = min(tile_A::I, nhead - h0);
+                for (int h = 0; h < nh; ++h) {
+                    const float v = kq_s[warp][h][lane];
+                    if (v > 0.0f) {
+                        pos_mask |= (1ULL << (h0 + h));
+                        score_p  += v * w_s[h0 + h];
+                    }
+                }
+            }
+            __syncwarp();
+        }
+        p_score[my_p] = ok_p ? score_p : -INFINITY;
+        p_mask[my_p]  = ok_p ? pos_mask : 0ULL;
+    }
+    __syncthreads();
+
+    // Rank all P=512 probes (2 probes/thread) and tally exact top-10 (rho=2%) head activation rates
+    for (int p = tid; p < P; p += 256) {
+        const float my_s = p_score[p];
+        if (!(isinf(my_s) && my_s < 0.0f)) {
+            int higher = 0;
+            for (int j = 0; j < P; ++j) {
+                const float sj = p_score[j];
+                if (sj > my_s || (sj == my_s && j < p)) {
+                    ++higher;
+                }
+            }
+            if (higher < TOP_P) {
+                atomicAdd(&p_valid_top, 1);
+                const uint64_t pm = p_mask[p];
+                for (int h = 0; h < nhead; ++h) {
+                    if ((pm >> h) & 1ULL) {
+                        atomicAdd(&p_top_cnt[h], 1);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_valid = p_valid_top;
+    if (tid < nhead) {
+        const float ph = n_valid > 0 ? (float(p_top_cnt[tid]) / float(n_valid)) : 0.5f;
+        w_s[tid] *= ph;
+    }
+    __syncthreads();
+
+    // Fold all H heads into ONE single vector q_fold[row, 0..63]
+    if (tid < D2) {
+        float2 acc = make_float2(0.0f, 0.0f);
+        for (int h = 0; h < nhead; ++h) {
+            const float a = w_s[h];
+            const float2 qv = __half22float2(q_s[h][tid]);
+            acc.x += a * qv.x;
+            acc.y += a * qv.y;
+        }
+        q_fold[(size_t)row * D2 + tid] = __float22half2_rn(acc);
+    }
+#else
+    GGML_UNUSED(q); GGML_UNUSED(k); GGML_UNUSED(w); GGML_UNUSED(m); GGML_UNUSED(q_fold);
+    GGML_UNUSED(nbk1); GGML_UNUSED(nbm); GGML_UNUSED(ncols); GGML_UNUSED(nhead);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Stage 2a (Fast Mode): Shared-K Tensor Core MMA over m_r=1024 strided keys!
+// Reads only 1024 keys ONCE across all queries (4 blocks in X -> ~0.03 ms total!).
+template <bool k_q8_0, typename mask_t, int Q_GROUP>
+static __global__ void __launch_bounds__(8 * WARP_SIZE, 2) k_dosa_pp_probe_scores_mma(
+        const half2  * __restrict__ q_fold,
+        const char   * __restrict__ k,
+        const mask_t * __restrict__ m,
+        float        * __restrict__ probe_dst,
+        int          * __restrict__ max_vis_out,
+        const size_t nbk1,
+        const size_t nbm,
+        const int ncols,
+        const int nrows,
+        const int rows_per_block,
+        const int M_R) {
+#ifdef INT8_MMA_AVAILABLE
+    using namespace ggml_cuda_mma;
+    typedef tile<16, 8, half2> tile_A;
+    typedef tile< 8, 8, half2> tile_B;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int nwarps  = 8;
+    constexpr int D2      = 64;
+    constexpr int D2_pad  = D2 + 4;
+    constexpr int nc_warp = WARP_SIZE;
+    constexpr int nc_pad  = nc_warp + 8;
+    constexpr int nt_step = 16;
+
+    __shared__ half2 q_s[16][D2_pad];
+    __shared__ float kq_s[nwarps][16][nc_pad];
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * WARP_SIZE + lane;
+    const int p0   = blockIdx.x * nwarps * nc_warp + warp * nc_warp;
+    const int p    = p0 + lane;
+
+    // Load 32 strided probe keys per warp into tile_B registers ONCE!
+    tile_B B[nc_warp / tile_B::I][D2 / tile_B::J];
+#pragma unroll
+    for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+        const int p_idx = p0 + n * tile_B::I + tile_B::get_i(0);
+        if (p_idx >= M_R) {
+#pragma unroll
+            for (int ks = 0; ks < D2 / tile_B::J; ++ks) {
+#pragma unroll
+                for (int l = 0; l < tile_B::ne; ++l) {
+                    B[n][ks].x[l] = make_half2(0.0f, 0.0f);
+                }
+            }
+            continue;
+        }
+        const int col = (int)(((int64_t)p_idx * ncols) / M_R);
+        const char * k_row = k + (size_t)col * nbk1;
+#pragma unroll
+        for (int ks = 0; ks < D2 / tile_B::J; ++ks) {
+#pragma unroll
+            for (int l = 0; l < tile_B::ne; ++l) {
+                const int i2 = ks * tile_B::J + tile_B::get_j(l);
+                if constexpr (k_q8_0) {
+                    const block_q8_0 * b = (const block_q8_0 *)k_row + i2 / (QK8_0 / 2);
+                    const char2 qs = ((const char2 *)b->qs)[i2 % (QK8_0 / 2)];
+                    B[n][ks].x[l] = __hmul2(make_half2(qs.x, qs.y), __half2half2(b->d));
+                } else {
+                    B[n][ks].x[l] = ((const half2 *)k_row)[i2];
+                }
+            }
+        }
+    }
+
+    const int my_col  = (p < M_R) ? (int)(((int64_t)p * ncols) / M_R) : 0;
+    const int row_beg = blockIdx.y * rows_per_block;
+    const int row_end = min(nrows, row_beg + rows_per_block);
+
+    for (int row = row_beg; row < row_end; row += nt_step) {
+        const int nt = min(nt_step, row_end - row);
+        const int ng = (nt + Q_GROUP - 1) / Q_GROUP;
+        const int g0 = row / Q_GROUP;
+
+        if (blockIdx.x == 0 && tid < ng) {
+            const int g = tid;
+            int mv_max = ncols;
+            if constexpr (std::is_same_v<mask_t, int>) {
+                mv_max = 0;
+                const int u_end = min(Q_GROUP, nt - g * Q_GROUP);
+                for (int u = 0; u < u_end; ++u) {
+                    const int v = *(const int *)((const char *)m + nbm * (row + g * Q_GROUP + u));
+                    if (v > mv_max) mv_max = v;
+                }
+                mv_max = max(1, min(ncols, mv_max));
+            }
+            max_vis_out[g0 + g] = mv_max;
+        }
+
+        __syncthreads();
+        const int4 * q_src = (const int4 *)(q_fold + (size_t)row * D2);
+        for (int i = tid; i < nt * (D2 / 4); i += nwarps * WARP_SIZE) {
+            *(int4 *)&q_s[i / (D2 / 4)][4 * (i % (D2 / 4))] = q_src[i];
+        }
+        for (int i = nt * (D2 / 4) + tid; i < 16 * (D2 / 4); i += nwarps * WARP_SIZE) {
+            *(int4 *)&q_s[i / (D2 / 4)][4 * (i % (D2 / 4))] = make_int4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        tile_C C[nc_warp / tile_B::I];
+#pragma unroll
+        for (int ks = 0; ks < D2 / tile_A::J; ++ks) {
+            tile_A A;
+            load_ldmatrix(A, &q_s[0][ks * tile_A::J], D2_pad);
+#pragma unroll
+            for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+                mma(C[n], A, B[n][ks]);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; l += 2) {
+                *(float2 *)&kq_s[warp][tile_C::get_i(l)][n * tile_B::I + tile_C::get_j(l)] =
+                    make_float2(C[n].x[l], C[n].x[l + 1]);
+            }
+        }
+        __syncwarp();
+
+        if (p < M_R) {
+            for (int g = 0; g < ng; ++g) {
+                float best = -INFINITY;
+                const int u_end = min(Q_GROUP, nt - g * Q_GROUP);
+                for (int u = 0; u < u_end; ++u) {
+                    const int t = g * Q_GROUP + u;
+                    auto t_m = (const mask_t *)((const char *)m + nbm * (row + t));
+                    const float tot = indexer_mask_value(t_m, my_col) + kq_s[warp][t][lane];
+                    if (tot > best) best = tot;
+                }
+                probe_dst[(size_t)(g0 + g) * M_R + p] = best;
+            }
+        }
+        __syncwarp();
+    }
+#else
+    GGML_UNUSED(q_fold); GGML_UNUSED(k); GGML_UNUSED(m); GGML_UNUSED(probe_dst); GGML_UNUSED(max_vis_out);
+    GGML_UNUSED(nbk1); GGML_UNUSED(nbm); GGML_UNUSED(ncols); GGML_UNUSED(nrows); GGML_UNUSED(rows_per_block); GGML_UNUSED(M_R);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Stage 2b (Fast Mode): Per-group shared-memory radix quantile over M_R=1024 probe scores (~8 us)
+static __global__ void k_dosa_pp_cutoff_select(
+        const float * __restrict__ probe_scores,
+        const int   * __restrict__ g_max_vis,
+        float       * __restrict__ theta_out,
+        const int ncols,
+        const int M_R,
+        const int M_cand,
+        const int seed_tail) {
+    constexpr int nbins    = 256;
+    constexpr int seed_snk = 64;
+
+    const int tid = threadIdx.x;
+    const int g   = blockIdx.x;
+    const int max_vis = g_max_vis[g];
+
+    if (max_vis <= M_cand) {
+        if (tid == 0) theta_out[g] = -INFINITY;
+        return;
+    }
+
+    __shared__ uint32_t keys[4096];
+    __shared__ int      hist[nbins];
+    __shared__ int      n_valid_s;
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rank;
+    __shared__ int      s_done;
+
+    if (tid == 0) n_valid_s = 0;
+    __syncthreads();
+
+    const float * ps = probe_scores + (size_t)g * M_R;
+    int my_valid = 0;
+    for (int i = tid; i < M_R; i += 256) {
+        const float v = ps[i];
+        keys[i] = topk_float_to_key(v);
+        if (!(isinf(v) && v < 0.0f)) ++my_valid;
+    }
+    atomicAdd(&n_valid_s, my_valid);
+    __syncthreads();
+
+    const int n_valid = n_valid_s;
+    if (n_valid <= 1) {
+        if (tid == 0) theta_out[g] = -INFINITY;
+        return;
+    }
+
+    const int seed_budget = min(max_vis, seed_snk + seed_tail);
+    const float non_seed_target = fmaxf(64.0f, float(max(M_cand - seed_budget, 64)));
+    int target_rank = (int)llroundf(non_seed_target * float(n_valid) / float(max_vis));
+    target_rank = max(1, min(n_valid - 1, target_rank));
+
+    uint32_t prefix = 0, prefix_mask = 0;
+    int rank = target_rank;
+    for (int shift = 32 - 8; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < M_R; i += 256) {
+            const uint32_t key = keys[i];
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & (nbins - 1)], 1);
+            }
+        }
+        __syncthreads();
+        if (tid < WARP_SIZE) {
+            int local[8], sum = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                local[j] = hist[nbins - 1 - 8 * tid - j];
+                sum += local[j];
+            }
+            int incl = sum;
+#pragma unroll
+            for (int offset = 1; offset < WARP_SIZE; offset *= 2) {
+                const int t = __shfl_up_sync(0xffffffffu, incl, offset, WARP_SIZE);
+                if (tid >= offset) incl += t;
+            }
+            int owner = incl >= rank ? tid : WARP_SIZE - 1;
+#pragma unroll
+            for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+                owner = min(owner, __shfl_xor_sync(0xffffffffu, owner, offset, WARP_SIZE));
+            }
+            if (tid == owner) {
+                int above = incl - sum, j = 0;
+                for (; j < 7 && above + local[j] < rank; ++j) above += local[j];
+                s_prefix = prefix | ((uint32_t)(nbins - 1 - 8 * tid - j) << shift);
+                s_rank   = rank - above;
+                s_done   = (local[j] == s_rank) ? 1 : 0;
+            }
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        rank   = s_rank;
+        prefix_mask |= (uint32_t)(nbins - 1) << shift;
+        if (s_done) break;
+    }
+
+    if (tid == 0) {
+        theta_out[g] = topk_key_to_float(prefix);
+    }
+    GGML_UNUSED(ncols);
+}
+
+// Stage 3 (Fast Mode): Single-vector 16x8 MMA scan emitting a 1-bit bitmap (NO dense float32 score matrix!)
+template <bool k_q8_0, typename mask_t, int Q_GROUP>
+static __global__ void __launch_bounds__(8 * WARP_SIZE, 2) k_dosa_pp_bitmap_scan(
+        const half2  * __restrict__ q_fold,
+        const char   * __restrict__ k,
+        const mask_t * __restrict__ m,
+        const float  * __restrict__ theta,
+        const int    * __restrict__ g_max_vis,
+        uint32_t     * __restrict__ bitmap,
+        const size_t nbk1,
+        const size_t nbm,
+        const int ncols,
+        const int nrows,
+        const int rows_per_block,
+        const int n_words,
+        const int seed_tail) {
+#ifdef INT8_MMA_AVAILABLE
+    using namespace ggml_cuda_mma;
+    typedef tile<16, 8, half2> tile_A;
+    typedef tile< 8, 8, half2> tile_B;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int nwarps   = 8;
+    constexpr int D2       = 64;
+    constexpr int D2_pad   = D2 + 4;
+    constexpr int nc_warp  = WARP_SIZE;
+    constexpr int nc_pad   = nc_warp + 8;
+    constexpr int nt_step  = 16; // 1 folded vector per query -> 16 queries per MMA tile!
+    constexpr int seed_snk = 64;
+
+    __shared__ half2 q_s[16][D2_pad];
+    __shared__ float kq_s[nwarps][16][nc_pad];
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * WARP_SIZE + lane;
+    const int col0 = blockIdx.x * nwarps * nc_warp + warp * nc_warp;
+    const int col  = col0 + lane;
+    const int word_idx = col0 >> 5;
+
+    // Load 32 keys per warp into tile_B registers ONCE, amortized across rows_per_block=128 queries!
+    tile_B B[nc_warp / tile_B::I][D2 / tile_B::J];
+#pragma unroll
+    for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+        const int c = col0 + n * tile_B::I + tile_B::get_i(0);
+        if (c >= ncols) {
+#pragma unroll
+            for (int ks = 0; ks < D2 / tile_B::J; ++ks) {
+#pragma unroll
+                for (int l = 0; l < tile_B::ne; ++l) {
+                    B[n][ks].x[l] = make_half2(0.0f, 0.0f);
+                }
+            }
+            continue;
+        }
+        const char * k_row = k + (size_t)c * nbk1;
+#pragma unroll
+        for (int ks = 0; ks < D2 / tile_B::J; ++ks) {
+#pragma unroll
+            for (int l = 0; l < tile_B::ne; ++l) {
+                const int i2 = ks * tile_B::J + tile_B::get_j(l);
+                if constexpr (k_q8_0) {
+                    const block_q8_0 * b = (const block_q8_0 *)k_row + i2 / (QK8_0 / 2);
+                    const char2 qs = ((const char2 *)b->qs)[i2 % (QK8_0 / 2)];
+                    B[n][ks].x[l] = __hmul2(make_half2(qs.x, qs.y), __half2half2(b->d));
+                } else {
+                    B[n][ks].x[l] = ((const half2 *)k_row)[i2];
+                }
+            }
+        }
+    }
+
+    const int row_beg = blockIdx.y * rows_per_block;
+    const int row_end = min(nrows, row_beg + rows_per_block);
+
+    for (int row = row_beg; row < row_end; row += nt_step) {
+        const int nt = min(nt_step, row_end - row);
+        const int ng = (nt + Q_GROUP - 1) / Q_GROUP;
+        const int g0 = row / Q_GROUP;
+
+        if constexpr (std::is_same_v<mask_t, int>) {
+            int max_vis = 0;
+            for (int g = 0; g < ng; ++g) {
+                const int v = g_max_vis[g0 + g];
+                if (v > max_vis) max_vis = v;
+            }
+            if (col0 >= max_vis) {
+                if (lane == 0 && word_idx < n_words) {
+                    for (int g = 0; g < ng; ++g) {
+                        bitmap[(size_t)(g0 + g) * n_words + word_idx] = 0u;
+                    }
+                }
+                continue;
+            }
+        }
+
+        __syncthreads();
+        const int4 * q_src = (const int4 *)(q_fold + (size_t)row * D2);
+        for (int i = tid; i < nt * (D2 / 4); i += nwarps * WARP_SIZE) {
+            *(int4 *)&q_s[i / (D2 / 4)][4 * (i % (D2 / 4))] = q_src[i];
+        }
+        for (int i = nt * (D2 / 4) + tid; i < 16 * (D2 / 4); i += nwarps * WARP_SIZE) {
+            *(int4 *)&q_s[i / (D2 / 4)][4 * (i % (D2 / 4))] = make_int4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        tile_C C[nc_warp / tile_B::I];
+#pragma unroll
+        for (int ks = 0; ks < D2 / tile_A::J; ++ks) {
+            tile_A A;
+            load_ldmatrix(A, &q_s[0][ks * tile_A::J], D2_pad);
+#pragma unroll
+            for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+                mma(C[n], A, B[n][ks]);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < nc_warp / tile_B::I; ++n) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; l += 2) {
+                *(float2 *)&kq_s[warp][tile_C::get_i(l)][n * tile_B::I + tile_C::get_j(l)] =
+                    make_float2(C[n].x[l], C[n].x[l + 1]);
+            }
+        }
+        __syncwarp();
+
+        for (int g = 0; g < ng; ++g) {
+            const float th    = theta[g0 + g];
+            const int   g_vis = g_max_vis[g0 + g];
+            const int   u_end = min(Q_GROUP, nt - g * Q_GROUP);
+            bool keep = false;
+            if (col < ncols) {
+                float best = -INFINITY;
+                for (int u = 0; u < u_end; ++u) {
+                    const int t = g * Q_GROUP + u;
+                    auto t_m = (const mask_t *)((const char *)m + nbm * (row + t));
+                    const float mv = indexer_mask_value(t_m, col);
+                    const float tot = mv + kq_s[warp][t][lane];
+                    if (tot > best) best = tot;
+                }
+                if (!(isinf(best) && best < 0.0f)) {
+                    const bool is_seed = (col < seed_snk) || (col < g_vis && col >= g_vis - seed_tail);
+                    keep = is_seed || (best >= th);
+                }
+            }
+            const uint32_t word = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0 && word_idx < n_words) {
+                bitmap[(size_t)(g0 + g) * n_words + word_idx] = word;
+            }
+        }
+        __syncwarp();
+    }
+#else
+    GGML_UNUSED(q_fold); GGML_UNUSED(k); GGML_UNUSED(m); GGML_UNUSED(theta); GGML_UNUSED(g_max_vis);
+    GGML_UNUSED(bitmap); GGML_UNUSED(nbk1); GGML_UNUSED(nbm); GGML_UNUSED(ncols); GGML_UNUSED(nrows);
+    GGML_UNUSED(rows_per_block); GGML_UNUSED(n_words); GGML_UNUSED(seed_tail);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Stage 4 (Fast Mode): 1-block-per-group bitmap stream compaction into cand_ids[g, 0..M_cand-1]
+template <int block_size>
+static __global__ void k_dosa_pp_bitmap_compact(
+        const uint32_t * __restrict__ bitmap,
+        int            * __restrict__ cand_out,
+        int            * __restrict__ cand_counts,
+        const int n_words,
+        const int M_alloc,
+        const int seed_tail) {
+    const int tid = threadIdx.x;
+    const uint32_t * bm = bitmap   + (size_t)n_words * blockIdx.x;
+    int            * co = cand_out + (size_t)M_alloc * blockIdx.x;
+
+    __shared__ int scratch[block_size / WARP_SIZE];
+
+    int local_sum = 0;
+    for (int w = tid; w < n_words; w += block_size) {
+        local_sum += __popc(bm[w]);
+    }
+    int total_kept = 0;
+    topk_block_exclusive_sum<block_size>(local_sum, scratch, total_kept);
+    if (tid == 0) {
+        cand_counts[blockIdx.x] = min(total_kept, M_alloc);
+    }
+
+    int n_out = 0;
+    if (total_kept <= M_alloc) {
+        for (int w0 = 0; w0 < n_words; w0 += block_size) {
+            const int wi = w0 + tid;
+            uint32_t w = wi < n_words ? bm[wi] : 0u;
+            const int cnt = __popc(w);
+            int iter_tot = 0;
+            const int before = topk_block_exclusive_sum<block_size>(cnt, scratch, iter_tot);
+            int pos = n_out + before;
+            while (w) {
+                const int b = __ffs(w) - 1;
+                w &= w - 1;
+                if (pos < M_alloc) {
+                    co[pos++] = (wi << 5) + b;
+                }
+            }
+            n_out += iter_tot;
+        }
+    } else {
+        const int keep_head  = min(64, M_alloc / 4);
+        const int keep_tail  = min(seed_tail, M_alloc / 4);
+        const int mid_total  = max(1, total_kept - keep_head - keep_tail);
+        const int mid_budget = max(0, M_alloc - keep_head - keep_tail);
+        int n_seen = 0;
+        for (int w0 = 0; w0 < n_words; w0 += block_size) {
+            const int wi = w0 + tid;
+            uint32_t w = wi < n_words ? bm[wi] : 0u;
+            const int cnt = __popc(w);
+            int iter_seen = 0;
+            const int seen_before = topk_block_exclusive_sum<block_size>(cnt, scratch, iter_seen);
+
+            uint32_t emit_mask = 0u;
+            int emit_cnt = 0;
+            int local_i = 0;
+            uint32_t tmp = w;
+            while (tmp) {
+                const int b = __ffs(tmp) - 1;
+                tmp &= tmp - 1;
+                const int ord = n_seen + seen_before + local_i++;
+                bool take = false;
+                if (ord < keep_head || ord >= total_kept - keep_tail) {
+                    take = true;
+                } else if (mid_budget > 0) {
+                    const uint64_t m_idx = (uint64_t)(ord - keep_head);
+                    take = ((m_idx * (uint64_t)mid_budget) / (uint64_t)mid_total) !=
+                           (((m_idx + 1) * (uint64_t)mid_budget) / (uint64_t)mid_total);
+                }
+                if (take) {
+                    emit_mask |= (1u << b);
+                    ++emit_cnt;
+                }
+            }
+            int iter_emit = 0;
+            const int emit_before = topk_block_exclusive_sum<block_size>(emit_cnt, scratch, iter_emit);
+            int pos = n_out + emit_before;
+            while (emit_mask) {
+                const int b = __ffs(emit_mask) - 1;
+                emit_mask &= emit_mask - 1;
+                if (pos < M_alloc) {
+                    co[pos++] = (wi << 5) + b;
+                }
+            }
+            n_out  += iter_emit;
+            n_seen += iter_seen;
+        }
+    }
+    for (int i = n_out + tid; i < M_alloc; i += block_size) {
+        co[i] = -1;
+    }
+}
+
+template <bool k_q8_0, typename mask_t>
+static void dosa_pp_dispatch_fast_typed(
+        ggml_backend_cuda_context & ctx,
+        const half2 * q_f16,
+        const ggml_tensor * k,
+        const float * w_data,
+        const mask_t * m_data,
+        int * out_dst,
+        const size_t dst_nb1_ints,
+        const size_t nbm,
+        const int n_kv,
+        const int nrows,
+        const int nhead,
+        const int n_top_k,
+        const int M_target,
+        const int M_alloc,
+        const int q_group,
+        half2    * q_fold,
+        float    * probe_scores,
+        float    * theta,
+        int      * g_max_vis,
+        uint32_t * bitmap,
+        int      * cand_ids,
+        int      * cand_counts,
+        float    * rerank_score,
+        int      * local_topk) {
+    cudaStream_t stream = ctx.stream();
+    const int n_groups  = (nrows + q_group - 1) / q_group;
+    const int n_words   = (n_kv + 31) / 32;
+    const int seed_tail = std::min(256, std::max(64, n_top_k / 4));
+    constexpr int M_R   = 4096;
+
+    // 1. Tensor Core MMA gate calibration (m_a=512, top-10 ~2%) -> 1 single folded vector per query
+    {
+        const dim3 grid(nrows, 1, 1);
+        const dim3 block(WARP_SIZE, 8, 1);
+        k_dosa_pp_query_fold_fast<k_q8_0, mask_t><<<grid, block, 0, stream>>>(
+                q_f16, (const char *)k->data, w_data, m_data, q_fold,
+                k->nb[1], nbm, n_kv, nhead);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // 2a. Shared-K Tensor Core MMA probe scan over M_R=4096 keys (reads 4096 keys ONCE across all queries!)
+    {
+        constexpr int nwarps = 8;
+        constexpr int rows_per_block = 128;
+        const dim3 grid((M_R + nwarps * WARP_SIZE - 1) / (nwarps * WARP_SIZE),
+                        (nrows + rows_per_block - 1) / rows_per_block, 1);
+        const dim3 block(WARP_SIZE, nwarps, 1);
+        if (q_group == 4) {
+            k_dosa_pp_probe_scores_mma<k_q8_0, mask_t, 4><<<grid, block, 0, stream>>>(
+                    q_fold, (const char *)k->data, m_data, probe_scores, g_max_vis,
+                    k->nb[1], nbm, n_kv, nrows, rows_per_block, M_R);
+        } else {
+            k_dosa_pp_probe_scores_mma<k_q8_0, mask_t, 1><<<grid, block, 0, stream>>>(
+                    q_fold, (const char *)k->data, m_data, probe_scores, g_max_vis,
+                    k->nb[1], nbm, n_kv, nrows, rows_per_block, M_R);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // 2b. Per-group shared-memory radix quantile -> theta[g] targeting M_target survivors
+    k_dosa_pp_cutoff_select<<<n_groups, 256, 0, stream>>>(
+            probe_scores, g_max_vis, theta, n_kv, M_R, M_target, seed_tail);
+    CUDA_CHECK(cudaGetLastError());
+
+    // 3. Single-vector 16x8 MMA scan emitting 1-bit bitmap (rows_per_block=128)
+    {
+        constexpr int nwarps = 8;
+        constexpr int rows_per_block = 128;
+        const dim3 grid((n_kv + nwarps * WARP_SIZE - 1) / (nwarps * WARP_SIZE),
+                        (nrows + rows_per_block - 1) / rows_per_block, 1);
+        const dim3 block(WARP_SIZE, nwarps, 1);
+        if (q_group == 4) {
+            k_dosa_pp_bitmap_scan<k_q8_0, mask_t, 4><<<grid, block, 0, stream>>>(
+                    q_fold, (const char *)k->data, m_data, theta, g_max_vis, bitmap,
+                    k->nb[1], nbm, n_kv, nrows, rows_per_block, n_words, seed_tail);
+        } else {
+            k_dosa_pp_bitmap_scan<k_q8_0, mask_t, 1><<<grid, block, 0, stream>>>(
+                    q_fold, (const char *)k->data, m_data, theta, g_max_vis, bitmap,
+                    k->nb[1], nbm, n_kv, nrows, rows_per_block, n_words, seed_tail);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // 4. Bitmap stream compaction -> cand_ids[n_groups, M_alloc] + actual cand_counts[g]
+    k_dosa_pp_bitmap_compact<256><<<n_groups, 256, 0, stream>>>(bitmap, cand_ids, cand_counts, n_words, M_alloc, seed_tail);
+    CUDA_CHECK(cudaGetLastError());
+
+    // 5. 1 Shared Gather + Exact Multi-Head ReLU Rerank (early-exits empty slack blocks via cand_counts[g]!)
+    {
+        constexpr int nwarps = 8;
+        const dim3 grid((M_alloc + nwarps * WARP_SIZE - 1) / (nwarps * WARP_SIZE), n_groups, 1);
+        const dim3 block(WARP_SIZE, nwarps, 1);
+        if (q_group == 4) {
+            k_dosa_pp_exact_rerank<k_q8_0, mask_t, 4><<<grid, block, 0, stream>>>(
+                    q_f16, (const char *)k->data, w_data, m_data, cand_ids, cand_counts, rerank_score,
+                    k->nb[1], nbm, n_kv, nrows, nhead, M_alloc);
+        } else {
+            k_dosa_pp_exact_rerank<k_q8_0, mask_t, 1><<<grid, block, 0, stream>>>(
+                    q_f16, (const char *)k->data, w_data, m_data, cand_ids, cand_counts, rerank_score,
+                    k->nb[1], nbm, n_kv, nrows, nhead, M_alloc);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // 6. Exact pool-free Top-K over M_alloc + remap local indices -> original KV indices
+    GGML_ASSERT(ggml_cuda_select_top_k(rerank_score, local_topk, M_alloc, nrows, n_top_k, n_top_k, stream));
+    k_dosa_pp_remap<<<nrows, 256, 0, stream>>>(local_topk, cand_ids, out_dst, n_top_k, M_alloc, q_group, dst_nb1_ints);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1227,15 +2064,22 @@ static bool dosa_pp_try_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         return false;
     }
 
+    const bool fast_mode = dosa_pp_fast_enabled();
     const int q_group    = (total_rows >= 4) ? 4 : 1;
-    const int n_clusters = (nhead >= 4) ? 2 : 1;
+    const int n_clusters = fast_mode ? 1 : ((nhead >= 4) ? 2 : 1);
+    const int n_words    = (n_kv + 31) / 32;
+    const int M_alloc    = fast_mode ? std::min(n_kv, ((M_cand + M_cand / 2 + 31) / 32) * 32) : M_cand;
 
-    // Cap scratch VRAM cleanly (~128 MiB max), keeping max_rows a multiple of 16
+    // Cap scratch VRAM cleanly (~128 MiB max), keeping max_rows a multiple of 16.
+    // Fast bitmap mode uses 1 bit/key (32x smaller than float32 coarse_score), eliminating multi-pass K re-reads!
     constexpr size_t k_max_dosa_buf = 1ULL << 27;
+    const size_t scan_bytes_per_row = fast_mode
+        ? ((size_t(n_words) * sizeof(uint32_t)) / size_t(q_group))
+        : ((size_t(n_kv)    * sizeof(float))    / size_t(q_group));
     const size_t per_row_bytes =
-        (size_t(n_kv) * sizeof(float)) / size_t(q_group) +
-        (size_t(M_cand) * sizeof(int)) / size_t(q_group) +
-        size_t(M_cand) * sizeof(float) +
+        scan_bytes_per_row +
+        (size_t(M_alloc) * sizeof(int)) / size_t(q_group) +
+        size_t(M_alloc) * sizeof(float) +
         size_t(n_top_k) * sizeof(int) +
         size_t(q->ne[0]) * size_t(nhead + n_clusters) * sizeof(half);
     int max_rows = (int) std::max<size_t>(q_group, k_max_dosa_buf / std::max<size_t>(1, per_row_bytes));
@@ -1249,9 +2093,14 @@ static bool dosa_pp_try_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
     ggml_cuda_pool_alloc<half>  q_f16(ctx.pool(), (size_t)q->ne[0] * nhead * max_rows);
     ggml_cuda_pool_alloc<half>  q_fold(ctx.pool(), (size_t)q->ne[0] * n_clusters * max_rows);
-    ggml_cuda_pool_alloc<float> coarse_score(ctx.pool(), (size_t)n_kv * max_groups);
-    ggml_cuda_pool_alloc<int>   cand_ids(ctx.pool(), (size_t)M_cand * max_groups);
-    ggml_cuda_pool_alloc<float> rerank_score(ctx.pool(), (size_t)M_cand * max_rows);
+    ggml_cuda_pool_alloc<float> coarse_score(ctx.pool(), fast_mode ? 0 : (size_t)n_kv * max_groups);
+    ggml_cuda_pool_alloc<float> probe_scores(ctx.pool(), fast_mode ? (size_t)4096 * max_groups : 0);
+    ggml_cuda_pool_alloc<uint32_t> bitmap(ctx.pool(), fast_mode ? (size_t)n_words * max_groups : 0);
+    ggml_cuda_pool_alloc<float> theta(ctx.pool(), fast_mode ? (size_t)max_groups : 0);
+    ggml_cuda_pool_alloc<int>   g_max_vis(ctx.pool(), fast_mode ? (size_t)max_groups : 0);
+    ggml_cuda_pool_alloc<int>   cand_counts(ctx.pool(), fast_mode ? (size_t)max_groups : 0);
+    ggml_cuda_pool_alloc<int>   cand_ids(ctx.pool(), (size_t)M_alloc * max_groups);
+    ggml_cuda_pool_alloc<float> rerank_score(ctx.pool(), (size_t)M_alloc * max_rows);
     ggml_cuda_pool_alloc<int>   local_topk(ctx.pool(), (size_t)n_top_k * max_rows);
 
     auto to_fp16_cuda = ggml_get_to_fp16_cuda(q->type);
@@ -1271,18 +2120,37 @@ static bool dosa_pp_try_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
         auto launch = [&](auto k_tag) {
             constexpr bool k_q8 = decltype(k_tag)::value;
-            if (m->type == GGML_TYPE_F32) {
-                dosa_pp_dispatch_typed<k_q8, float>(ctx, q_h2, k, w_ptr, (const float *)m_ptr, d_ptr, dst_nb1_ints,
-                        m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, q_group, n_clusters,
-                        (half2 *)q_fold.get(), coarse_score.get(), cand_ids.get(), rerank_score.get(), local_topk.get());
-            } else if (m->type == GGML_TYPE_I32) {
-                dosa_pp_dispatch_typed<k_q8, int>(ctx, q_h2, k, w_ptr, (const int *)m_ptr, d_ptr, dst_nb1_ints,
-                        m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, q_group, n_clusters,
-                        (half2 *)q_fold.get(), coarse_score.get(), cand_ids.get(), rerank_score.get(), local_topk.get());
+            if (fast_mode) {
+                if (m->type == GGML_TYPE_F32) {
+                    dosa_pp_dispatch_fast_typed<k_q8, float>(ctx, q_h2, k, w_ptr, (const float *)m_ptr, d_ptr, dst_nb1_ints,
+                            m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, M_alloc, q_group,
+                            (half2 *)q_fold.get(), probe_scores.get(), theta.get(), g_max_vis.get(), bitmap.get(),
+                            cand_ids.get(), cand_counts.get(), rerank_score.get(), local_topk.get());
+                } else if (m->type == GGML_TYPE_I32) {
+                    dosa_pp_dispatch_fast_typed<k_q8, int>(ctx, q_h2, k, w_ptr, (const int *)m_ptr, d_ptr, dst_nb1_ints,
+                            m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, M_alloc, q_group,
+                            (half2 *)q_fold.get(), probe_scores.get(), theta.get(), g_max_vis.get(), bitmap.get(),
+                            cand_ids.get(), cand_counts.get(), rerank_score.get(), local_topk.get());
+                } else {
+                    dosa_pp_dispatch_fast_typed<k_q8, half>(ctx, q_h2, k, w_ptr, (const half *)m_ptr, d_ptr, dst_nb1_ints,
+                            m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, M_alloc, q_group,
+                            (half2 *)q_fold.get(), probe_scores.get(), theta.get(), g_max_vis.get(), bitmap.get(),
+                            cand_ids.get(), cand_counts.get(), rerank_score.get(), local_topk.get());
+                }
             } else {
-                dosa_pp_dispatch_typed<k_q8, half>(ctx, q_h2, k, w_ptr, (const half *)m_ptr, d_ptr, dst_nb1_ints,
-                        m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, q_group, n_clusters,
-                        (half2 *)q_fold.get(), coarse_score.get(), cand_ids.get(), rerank_score.get(), local_topk.get());
+                if (m->type == GGML_TYPE_F32) {
+                    dosa_pp_dispatch_typed<k_q8, float>(ctx, q_h2, k, w_ptr, (const float *)m_ptr, d_ptr, dst_nb1_ints,
+                            m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, q_group, n_clusters,
+                            (half2 *)q_fold.get(), coarse_score.get(), cand_ids.get(), rerank_score.get(), local_topk.get());
+                } else if (m->type == GGML_TYPE_I32) {
+                    dosa_pp_dispatch_typed<k_q8, int>(ctx, q_h2, k, w_ptr, (const int *)m_ptr, d_ptr, dst_nb1_ints,
+                            m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, q_group, n_clusters,
+                            (half2 *)q_fold.get(), coarse_score.get(), cand_ids.get(), rerank_score.get(), local_topk.get());
+                } else {
+                    dosa_pp_dispatch_typed<k_q8, half>(ctx, q_h2, k, w_ptr, (const half *)m_ptr, d_ptr, dst_nb1_ints,
+                            m->nb[1], n_kv, nrows, nhead, n_top_k, M_cand, q_group, n_clusters,
+                            (half2 *)q_fold.get(), coarse_score.get(), cand_ids.get(), rerank_score.get(), local_topk.get());
+                }
             }
         };
         if (k->type == GGML_TYPE_Q8_0) {

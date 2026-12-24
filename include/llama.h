@@ -2292,6 +2292,26 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
     LLAMA_API struct llama_lora_adapter * llama_fusespec_adapter_get_lora(
             struct llama_fusespec_adapter * adapter);
 
+    // Sparse PLE / Engram Domain Cartridges + O(1) Auto-Router (Qwen4Exp)
+    enum llama_ple_cartridge_router_mode {
+        LLAMA_PLE_CARTRIDGE_ROUTER_AUTO   = 0,
+        LLAMA_PLE_CARTRIDGE_ROUTER_ALWAYS = 1,
+        LLAMA_PLE_CARTRIDGE_ROUTER_OFF    = 2,
+    };
+
+    LLAMA_API int32_t llama_ple_cartridge_add(
+            struct llama_context * ctx,
+            const char * path,
+            float scale_override);
+
+    LLAMA_API void llama_ple_cartridge_clear(struct llama_context * ctx);
+
+    LLAMA_API void llama_ple_cartridge_set_router(
+            struct llama_context * ctx,
+            enum llama_ple_cartridge_router_mode mode,
+            int32_t top_k,
+            float temperature);
+
     LLAMA_API bool llama_reload_changed_tensors(struct llama_context * ctx);
 
     LLAMA_API uint32_t llama_compute_analytical_imatrix(
