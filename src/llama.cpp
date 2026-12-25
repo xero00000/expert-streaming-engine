@@ -1394,6 +1394,7 @@ struct llama_context::Prev {
     ggml_tensor * target_argmax_tensor;
     ggml_tensor * fusespec_tap0_tensor;
     ggml_tensor * fusespec_final_hidden_tensor;
+    ggml_tensor * mhc_loop_gate_tensor;
     enum ggml_backend_expert_hybrid_guard_status expert_hybrid_guard_status;
     ggml_cgraph * graph;
     std::vector<std::pair<llama_seq_id, bool>> recurrent_state_identity;
@@ -1469,6 +1470,15 @@ static inline uint64_t model_state_hash(const llama_context & lctx) {
         for (int32_t b = 0; b < std::min<int32_t>(fs.n_branches, LLAMA_FUSESPEC_MAX_BRANCHES); ++b) {
             mix((uint64_t) (uint32_t) fs.branch_k[b]);
         }
+    }
+    if (lctx.mhc_loop.config.enabled) {
+        mix(0x4C00C0DEull);
+        mix((uint64_t) (uint32_t) lctx.mhc_loop.config.start_layer);
+        mix((uint64_t) (uint32_t) lctx.mhc_loop.config.end_layer);
+        mix((uint64_t) (uint32_t) lctx.mhc_loop.pass.active_loops);
+        mix(lctx.mhc_loop.pass.read_only_commit ? 1ull : 0ull);
+        mix(lctx.mhc_loop.pass.emit_gate_probe ? 1ull : 0ull);
+        mix(lctx.mhc_loop.adapter != nullptr ? 1ull : 0ull);
     }
     if (!llm_arch_is_dsv4(lctx.model.arch)) {
         return h;
@@ -2488,7 +2498,12 @@ static int64_t llama_graph_max_nodes(const llama_model & model, const llama_cpar
 }
 
 int llama_context::max_nodes(int n_tokens, int n_kv) const {
-    const int64_t nodes = llama_graph_max_nodes(model, cparams, kv_self, n_tokens, n_kv);
+    int64_t nodes = llama_graph_max_nodes(model, cparams, kv_self, n_tokens, n_kv);
+    const int32_t n_trunk = int32_t(model.hparams.n_layer) - int32_t(model.hparams.nextn_predict_layers);
+    if (mhc_loop.config.is_valid(n_trunk)) {
+        const int64_t loop_layers = int64_t(mhc_loop.config.end_layer - mhc_loop.config.start_layer);
+        nodes += int64_t(mhc_loop.config.max_loops) * loop_layers * 160 + 256;
+    }
     if (nodes <= 0 || nodes > INT_MAX) throw std::overflow_error("computation graph node count is unrepresentable");
     return int(nodes);
 }
@@ -12973,6 +12988,34 @@ static int llama_decode_internal(
             }
         }
         ggml_cgraph * gf = nullptr;
+        const int32_t mhc_n_trunk = int32_t(model.hparams.n_layer) - int32_t(model.hparams.nextn_predict_layers);
+        const bool mhc_loop_can_run =
+            model.arch == LLM_ARCH_QWEN4EXP &&
+            cparams.mtp_op_type == MTP_OP_NONE &&
+            !cparams.warmup &&
+            !lctx.fusespec.pass.active &&
+            lctx.mhc_loop.config.is_valid(mhc_n_trunk);
+        const bool mhc_loop_selective =
+            mhc_loop_can_run &&
+            n_tokens == 1 &&
+            lctx.n_outputs == 1 &&
+            (lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::ENTROPY ||
+             lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::AUTO);
+        lctx.mhc_loop.pass.read_only_commit = false;
+        lctx.mhc_loop.pass.gate_out_tensor  = nullptr;
+        if (mhc_loop_can_run && lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::ALWAYS &&
+            (n_tokens == 1 || lctx.mhc_loop.config.loop_prefill)) {
+            lctx.mhc_loop.pass.active_loops    = lctx.mhc_loop.config.max_loops;
+            lctx.mhc_loop.pass.emit_gate_probe = false;
+        } else if (mhc_loop_selective) {
+            lctx.mhc_loop.pass.active_loops    = 0;
+            lctx.mhc_loop.pass.emit_gate_probe =
+                (lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::AUTO &&
+                 lctx.mhc_loop.adapter != nullptr && lctx.mhc_loop.adapter->has_gate_head());
+        } else {
+            lctx.mhc_loop.pass.active_loops    = 0;
+            lctx.mhc_loop.pass.emit_gate_probe = false;
+        }
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         const uint64_t state_hash      = model_state_hash(lctx);
         if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
@@ -13034,6 +13077,7 @@ static int llama_decode_internal(
                         lctx.mtp_argmax_only, lctx.mtp_argmax_tensor,
                         lctx.target_argmax_only, lctx.target_argmax_tensor,
                         lctx.fusespec.tap0_tensor, lctx.fusespec.final_hidden_tensor,
+                        lctx.mhc_loop.pass.gate_out_tensor,
                         ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched), gf,
                         llama_recurrent_state_identity(model, u_batch),
                         0, 0, seq_fingerprint, state_hash});
@@ -13045,6 +13089,7 @@ static int llama_decode_internal(
             lctx.target_argmax_tensor = prev->target_argmax_tensor;
             lctx.fusespec.tap0_tensor = prev->fusespec_tap0_tensor;
             lctx.fusespec.final_hidden_tensor = prev->fusespec_final_hidden_tensor;
+            lctx.mhc_loop.pass.gate_out_tensor = prev->mhc_loop_gate_tensor;
         }
 
         if (cparams.mtp_op_type != MTP_OP_NONE) {
@@ -13065,10 +13110,10 @@ static int llama_decode_internal(
         struct ggml_tensor * res  = gf->nodes[gf->n_nodes - 1];
         struct ggml_tensor * embd = nullptr;
 
-        // DFlash / MTP / Target GPU argmax / FuseSpec tap capture node
+        // DFlash / MTP / Target GPU argmax / FuseSpec tap / mHC-Loop gate capture node
         if ((lctx.dflash.draft_tokens_tensor != nullptr || lctx.mtp_argmax_tensor != nullptr ||
              lctx.target_argmax_tensor != nullptr || lctx.fusespec.tap0_tensor != nullptr ||
-             lctx.fusespec.final_hidden_tensor != nullptr) &&
+             lctx.fusespec.final_hidden_tensor != nullptr || lctx.mhc_loop.pass.gate_out_tensor != nullptr) &&
             strcmp(res->name, "result_output") != 0) {
             for (int i = gf->n_nodes - 2; i >= 0; --i) {
                 if (strcmp(gf->nodes[i]->name, "result_output") == 0) {
@@ -13450,6 +13495,104 @@ static int llama_decode_internal(
                         }
                     } else {
                         ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
+                    }
+                    // ESE mHC-LoopMoE: Telemetry accounting & Two-Stage Selective Pivot Halting
+                    if (mhc_loop_can_run && cparams.mtp_op_type == MTP_OP_NONE && n_outputs_new > 0) {
+                        if (lctx.mhc_loop.pass.active_loops > 0) {
+                            lctx.mhc_loop.total_tokens      += uint64_t(n_tokens);
+                            lctx.mhc_loop.looped_tokens     += uint64_t(n_tokens);
+                            lctx.mhc_loop.total_extra_loops += uint64_t(n_tokens) * uint64_t(lctx.mhc_loop.pass.active_loops);
+                        } else if (mhc_loop_selective && n_outputs_new == 1) {
+                            ggml_backend_synchronize(backend_res);
+                            float gate_prob = 0.0f;
+                            if (lctx.mhc_loop.pass.gate_out_tensor != nullptr) {
+                                ggml_backend_t backend_gate = ggml_backend_sched_get_tensor_backend(
+                                        lctx.sched, lctx.mhc_loop.pass.gate_out_tensor);
+                                if (backend_gate != nullptr) {
+                                    ggml_backend_synchronize(backend_gate);
+                                    ggml_backend_tensor_get(lctx.mhc_loop.pass.gate_out_tensor,
+                                            &gate_prob, 0, sizeof(float));
+                                }
+                            }
+                            const float p_max = llama_mhc_loop_logits_pmax(logits_out, n_vocab);
+                            lctx.mhc_loop.total_tokens++;
+                            lctx.mhc_loop.last_p_max     = p_max;
+                            lctx.mhc_loop.last_gate_prob = gate_prob;
+
+                            const bool trig_entropy = (p_max < lctx.mhc_loop.config.entropy_threshold);
+                            const bool trig_gate =
+                                (lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::AUTO &&
+                                 lctx.mhc_loop.adapter != nullptr &&
+                                 lctx.mhc_loop.adapter->has_gate_head() &&
+                                 gate_prob >= lctx.mhc_loop.config.gate_threshold);
+                            if (trig_entropy || trig_gate) {
+                                if (trig_entropy) lctx.mhc_loop.entropy_triggers++;
+                                if (trig_gate)    lctx.mhc_loop.gate_triggers++;
+                                lctx.mhc_loop.looped_tokens++;
+                                lctx.mhc_loop.total_extra_loops += uint64_t(lctx.mhc_loop.config.max_loops);
+
+                                // Pass 2: Read-Only Loop Refinement (KV/GDN/PLE already committed by Pass 1!)
+                                const uint32_t saved_kv_head = kv_self.head;
+                                kv_self.head = (saved_kv_head >= n_tokens) ? (saved_kv_head - n_tokens) : (kv_self.size - n_tokens);
+                                lctx.mhc_loop.pass.read_only_commit = true;
+                                lctx.mhc_loop.pass.active_loops     = lctx.mhc_loop.config.max_loops;
+                                lctx.mhc_loop.pass.emit_gate_probe  = false;
+                                lctx.mhc_loop.pass.gate_out_tensor  = nullptr;
+
+                                const uint64_t state_hash_p2 = model_state_hash(lctx);
+                                ggml_cgraph * gf_p2 = nullptr;
+                                if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash_p2)) {
+                                    lctx.reset_scheduler();
+                                    ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
+                                    gf_p2 = llm_build_context::llama_build_graph(lctx, u_batch, false);
+                                    if (gf_p2 != nullptr && ggml_backend_sched_alloc_graph(lctx.sched, gf_p2)) {
+                                        if (u_batch.embd == nullptr && lctx.cparams.graph_reuse) {
+                                            prev = std::make_unique<llama_context::Prev>(llama_context::Prev{
+                                                    (int)u_batch.all_seq_id, (int)lctx.n_outputs, (int)kv_self.n,
+                                                    (int)u_batch.n_tokens,
+                                                    kv_self.save_per_step_ssm, kv_self.ckpt.per_step_max_allocated, kv_self.ckpt.qwen4exp_prefix_offset(llama_qwen4exp_batch_seq(u_batch)),
+                                                    cparams.mtp_op_type, lctx.mtp_step_idx, lctx.mtp_n_heads,
+                                                    lctx.mtp_argmax_only, lctx.mtp_argmax_tensor,
+                                                    lctx.target_argmax_only, lctx.target_argmax_tensor,
+                                                    lctx.fusespec.tap0_tensor, lctx.fusespec.final_hidden_tensor,
+                                                    lctx.mhc_loop.pass.gate_out_tensor,
+                                                    ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched), gf_p2,
+                                                    llama_recurrent_state_identity(model, u_batch),
+                                                    0, 0, seq_fingerprint, state_hash_p2});
+                                        }
+                                    } else {
+                                        gf_p2 = nullptr;
+                                    }
+                                } else {
+                                    gf_p2 = prev->graph;
+                                }
+
+                                if (gf_p2 != nullptr) {
+                                    llama_set_inputs(lctx, u_batch);
+                                    if (lctx.qwen4exp_ple_sequences)  lctx.qwen4exp_ple_sequences->stage_abort();
+                                    if (lctx.qwen4exp_ple_cartridges) lctx.qwen4exp_ple_cartridges->stage_abort();
+                                    const auto st_p2 = llama_graph_compute(lctx, gf_p2, n_threads, false, lctx.moe_cache != nullptr);
+                                    if (st_p2 == GGML_STATUS_SUCCESS) {
+                                        ggml_tensor * res_p2 = gf_p2->nodes[gf_p2->n_nodes - 1];
+                                        if (strcmp(res_p2->name, "result_output") != 0) {
+                                            for (int i = gf_p2->n_nodes - 2; i >= 0; --i) {
+                                                if (strcmp(gf_p2->nodes[i]->name, "result_output") == 0) {
+                                                    res_p2 = gf_p2->nodes[i];
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        ggml_backend_t b_p2 = ggml_backend_sched_get_tensor_backend(lctx.sched, res_p2);
+                                        if (b_p2 != nullptr) {
+                                            ggml_backend_tensor_get_async(b_p2, res_p2, logits_out, 0, n_vocab * sizeof(float));
+                                        }
+                                    }
+                                }
+                                kv_self.head = saved_kv_head;
+                                lctx.mhc_loop.pass.read_only_commit = false;
+                                lctx.mhc_loop.pass.active_loops     = 0;
+                            }
+                        }
                     }
                     // MTP draft/update contexts never participate in target prefix rollback
                     // or state serialization, so skip the synchronous 1 MB last-logits copy.
@@ -14597,6 +14740,9 @@ struct llama_context_params llama_context_default_params() {
         /*.dsa_top_k                   =*/ -1,
         /*.min_experts                 =*/ -1,
         /*.thtesh_experts              =*/ 0.0f,
+        /*.moe_n_expert_used           =*/ 0,
+        /*.moe_topk_alpha              =*/ false,
+        /*.moe_weight_scale            =*/ 1.0f,
         /*.only_active_experts         =*/ false,
         /*.prefetch_experts            =*/ false,
         /*.prefetch_experts_threads    =*/ 0,
@@ -15249,6 +15395,9 @@ static struct llama_context * llama_init_from_model(
     cparams.scheduler_async  = params.scheduler_async;
     cparams.min_experts      = params.min_experts;
     cparams.thresh_experts   = params.thresh_experts;
+    cparams.moe_n_expert_used = params.moe_n_expert_used;
+    cparams.moe_topk_alpha    = params.moe_topk_alpha;
+    cparams.moe_weight_scale  = params.moe_weight_scale > 0.0f ? params.moe_weight_scale : 1.0f;
     cparams.cuda_params      = params.cuda_params;
     cparams.mtp              = params.mtp;
     cparams.moe_cache_size   = params.moe_cache_size;
@@ -16283,7 +16432,10 @@ static struct llama_context * llama_init_from_model(
                         uint32_t      n_slots = 0;
                     };
 
-                    const uint32_t k_used = model->hparams.n_expert_used;
+                    const uint32_t k_used =
+                        (cparams.moe_n_expert_used > 0 && cparams.moe_n_expert_used <= (int) model->hparams.n_expert)
+                        ? (uint32_t) cparams.moe_n_expert_used
+                        : model->hparams.n_expert_used;
                     std::vector<std::vector<ge_cand>> cands_by_dev((size_t) std::max(0, n_cuda_dev));
                     size_t total_host_moe_layers = 0;
 
@@ -26209,6 +26361,129 @@ void llama_get_ple_cartridge_telemetry(
             e.is_primary    = (int32_t(i) == primary_idx);
         }
     }
+}
+
+int32_t llama_mhc_loop_configure(
+        struct llama_context * ctx,
+        int32_t start_layer,
+        int32_t end_layer,
+        int32_t max_loops,
+        enum llama_mhc_loop_gate_mode_c gate_mode,
+        float damped_beta,
+        float entropy_threshold,
+        float gate_threshold,
+        bool loop_prefill) {
+    if (!ctx) return -1;
+    const int32_t n_trunk = int32_t(ctx->model.hparams.n_layer) - int32_t(ctx->model.hparams.nextn_predict_layers);
+    if (gate_mode == LLAMA_MHC_LOOP_GATE_OFF || max_loops <= 0) {
+        ctx->mhc_loop.config.enabled   = false;
+        ctx->mhc_loop.config.max_loops = 0;
+        ctx->mhc_loop.config.gate_mode = llama_mhc_loop_gate_mode::OFF;
+        return 0;
+    }
+    if (start_layer < 0 || end_layer <= start_layer || end_layer > n_trunk) {
+        LLAMA_LOG_ERROR("%s: invalid mHC-LoopMoE layer range [%d, %d) for model with %d trunk layers\n",
+                __func__, start_layer, end_layer, n_trunk);
+        return -1;
+    }
+    auto & cfg = ctx->mhc_loop.config;
+    cfg.enabled           = true;
+    cfg.start_layer       = start_layer;
+    cfg.end_layer         = end_layer;
+    cfg.max_loops         = std::clamp(max_loops, 1, 8);
+    cfg.gate_mode         = static_cast<llama_mhc_loop_gate_mode>(gate_mode);
+    cfg.damped_beta       = damped_beta;
+    cfg.entropy_threshold = std::clamp(entropy_threshold, 0.0f, 1.0f);
+    cfg.gate_threshold    = std::clamp(gate_threshold, 0.0f, 1.0f);
+    cfg.loop_prefill      = loop_prefill;
+    ctx->mhc_loop.reset_telemetry();
+    LLAMA_LOG_INFO("%s: mHC-LoopMoE enabled (layers=[%d..%d), max_loops=%d, gate=%d, beta=%.3f, ent_thresh=%.3f, gate_thresh=%.3f, prefill=%d)\n",
+            __func__, cfg.start_layer, cfg.end_layer, cfg.max_loops, int(cfg.gate_mode),
+            cfg.damped_beta, cfg.entropy_threshold, cfg.gate_threshold, cfg.loop_prefill ? 1 : 0);
+    return 0;
+}
+
+int32_t llama_mhc_loop_load_adapter(
+        struct llama_context * ctx,
+        const char * path) {
+    if (!ctx || !path || !path[0]) return -1;
+    try {
+        ggml_backend_buffer_type_t target_buft = nullptr;
+        // Peek start_layer placement on the model's existing backend buffer (GPU or CPU)
+        auto probe = llama_mhc_loop_adapter::load_from_gguf(path, nullptr);
+        const int32_t n_trunk = int32_t(ctx->model.hparams.n_layer) - int32_t(ctx->model.hparams.nextn_predict_layers);
+        if (probe->start_layer >= 0 && probe->start_layer < n_trunk &&
+            (size_t) probe->start_layer < ctx->model.layers.size()) {
+            const auto & lyr = ctx->model.layers[(size_t) probe->start_layer];
+            ggml_tensor * anchor = lyr.qwen4exp_hc_attn_norm ? lyr.qwen4exp_hc_attn_norm : lyr.attn_norm;
+            if (anchor && anchor->buffer) {
+                target_buft = ggml_backend_buffer_get_type(anchor->buffer);
+            }
+        }
+        if (target_buft != nullptr && target_buft != ggml_backend_cpu_buffer_type()) {
+            probe = llama_mhc_loop_adapter::load_from_gguf(path, target_buft);
+        }
+        auto & cfg = ctx->mhc_loop.config;
+        cfg.enabled     = true;
+        cfg.start_layer = probe->start_layer;
+        cfg.end_layer   = probe->end_layer;
+        if (cfg.max_loops <= 0) {
+            cfg.max_loops = probe->max_loops;
+        }
+        if (cfg.gate_mode == llama_mhc_loop_gate_mode::OFF) {
+            cfg.gate_mode = probe->has_gate_head()
+                ? llama_mhc_loop_gate_mode::AUTO
+                : llama_mhc_loop_gate_mode::ALWAYS;
+        }
+        cfg.gate_threshold = probe->gate_threshold;
+        LLAMA_LOG_INFO("%s: loaded mHC-LoopMoE adapter '%s' (layers=[%d..%d), max_loops=%d, rank=%d, gate=%s, %.2f MiB)\n",
+                __func__, probe->name.c_str(), probe->start_layer, probe->end_layer,
+                probe->max_loops, probe->bridge_rank,
+                probe->has_gate_head() ? "yes" : "no",
+                double(probe->memory_bytes) / (1024.0 * 1024.0));
+        ctx->mhc_loop.adapter = std::move(probe);
+        ctx->mhc_loop.reset_telemetry();
+        return 0;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed to load mHC-LoopMoE adapter '%s': %s\n", __func__, path, e.what());
+        return -1;
+    }
+}
+
+void llama_mhc_loop_clear(struct llama_context * ctx) {
+    if (!ctx) return;
+    ctx->mhc_loop.adapter.reset();
+    ctx->mhc_loop.config = {};
+    ctx->mhc_loop.pass   = {};
+    ctx->mhc_loop.reset_telemetry();
+}
+
+void llama_get_mhc_loop_telemetry(
+        const struct llama_context * ctx,
+        struct llama_mhc_loop_telemetry * out) {
+    if (!out) return;
+    std::memset(out, 0, sizeof(*out));
+    out->start_layer = -1;
+    out->end_layer   = -1;
+    if (!ctx) return;
+    const auto & ml = ctx->mhc_loop;
+    out->enabled           = ml.config.enabled;
+    out->has_adapter       = ml.adapter != nullptr;
+    out->start_layer       = ml.config.start_layer;
+    out->end_layer         = ml.config.end_layer;
+    out->max_loops         = ml.config.max_loops;
+    out->gate_mode         = int32_t(ml.config.gate_mode);
+    out->damped_beta       = ml.config.damped_beta;
+    out->entropy_threshold = ml.config.entropy_threshold;
+    out->gate_threshold    = ml.config.gate_threshold;
+    out->total_tokens      = ml.total_tokens;
+    out->looped_tokens     = ml.looped_tokens;
+    out->total_extra_loops = ml.total_extra_loops;
+    out->entropy_triggers  = ml.entropy_triggers;
+    out->gate_triggers     = ml.gate_triggers;
+    out->last_p_max        = ml.last_p_max;
+    out->last_gate_prob    = ml.last_gate_prob;
+    out->memory_bytes      = ml.adapter ? ml.adapter->memory_bytes : 0;
 }
 
 std::vector<llama_model *> & llama_all_loaded_models() {

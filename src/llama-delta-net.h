@@ -61,7 +61,14 @@ struct delta_net {
     // stream injection after it, so this variant intentionally omits the
     // ordinary pre-norm and residual add performed by build_layer_attn_linear.
     ggml_tensor * build_qwen4exp_attn_linear(ggml_context * ctx0, ggml_cgraph * gf,
-            ggml_tensor * mixed_input, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb, ggml_tensor * ple_prefix_states = nullptr) const;
+            ggml_tensor * mixed_input, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb,
+            ggml_tensor * ple_prefix_states = nullptr, bool read_only = false) const;
+
+    // Zero-KV/state-growth associative memory lookup for mHC-LoopMoE refinement passes (r >= 1):
+    // projects refined q_r and z_r, queries Loop-0's committed S_t in kv_self.s_l[il] via a
+    // single ggml_mul_mat without mutating conv_state or ssm_state.
+    ggml_tensor * build_qwen4exp_attn_linear_readonly(ggml_context * ctx0, ggml_cgraph * gf,
+            ggml_tensor * mixed_input, int il, const llm_build_cb & cb) const;
 
     ggml_tensor * build_layer_kda(ggml_context * ctx0, ggml_cgraph * gf,
             ggml_tensor * cur, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb) const;
@@ -105,7 +112,8 @@ private:
             bool qwen4exp_l2 = false, ggml_tensor * prefix_destination = nullptr,
             ggml_tensor * ple_prefix_states = nullptr, ggml_tensor * rda_delta = nullptr,
             ggml_tensor * deferred_ssm_dst = nullptr,
-            const llama_fusespec_pass * fs_pass = nullptr);
+            const llama_fusespec_pass * fs_pass = nullptr,
+            bool read_only = false);
 
     // gate_op selects the output gate: SiLU for the Qwen3-Next family, SIGMOID for qwen4exp
     static ggml_tensor * build_gated_output(llama_context & lctx, ggml_context * ctx0, ggml_tensor * ssm_norm, ggml_tensor * ssm_out,
@@ -117,7 +125,8 @@ private:
 
     ggml_tensor * build_qwen4exp_attn_linear_core(ggml_context * ctx0, ggml_cgraph * gf,
             ggml_tensor * mixed_input, ggml_tensor * inp_s_seq_qnext, ggml_tensor * inp_out_ids,
-            uint32_t state_seq_id, bool reset_state, int il, const llm_build_cb & cb, ggml_tensor * ple_prefix_states = nullptr) const;
+            uint32_t state_seq_id, bool reset_state, int il, const llm_build_cb & cb,
+            ggml_tensor * ple_prefix_states = nullptr, bool read_only = false) const;
 
     ggml_tensor * build_nemochonk_gdp_core(ggml_context * ctx0, ggml_cgraph * gf,
             ggml_tensor * cur, ggml_tensor * inp_s_seq_qnext, ggml_tensor * inp_out_ids,

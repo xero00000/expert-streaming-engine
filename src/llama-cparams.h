@@ -63,6 +63,9 @@ struct llama_cparams {
     bool scheduler_async;
     int  min_experts;
     float thresh_experts;
+    int  moe_n_expert_used = 0;
+    bool moe_topk_alpha    = false;
+    float moe_weight_scale = 1.0f;
     size_t moe_cache_size = 0;
     int  dflash_query_capacity = 0; // internal DFlash query capacity override
     enum llama_moe_cache_policy moe_cache_policy = LLAMA_MOE_CACHE_POLICY_LRU;

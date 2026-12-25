@@ -584,6 +584,9 @@ extern "C" {
         int  dsa_top_k;         // DSA top-k override (<0 => model's configured indexer_top_k) [EXPERIMENTAL]
         int  min_experts;
         float thresh_experts;
+        int  moe_n_expert_used;   // >0 overrides active MoE experts per token (e.g. 16 on k_train=8 models)
+        bool moe_topk_alpha;      // Eq. 4 alpha rescaling: normalize top-k probs by sum(top-k_train) instead of sum(top-k)
+        float moe_weight_scale;   // uniform MoE routing weight multiplier (default 1.0f; for residual-scale ablations)
         bool only_active_experts;
         bool prefetch_experts;  // if true, stream mmap'd MoE expert weights into the page cache (Linux only)
         int  prefetch_experts_threads; // number of expert prefetch workers (<=0 = auto)
@@ -2343,6 +2346,55 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
             struct llama_ple_cartridge_telemetry * out,
             struct llama_ple_cartridge_entry_telemetry * entries,
             uint32_t max_entries);
+
+    // ESE mHC-LoopMoE: Zero-KV-Growth Looped Latent Refinement (Qwen4Exp)
+    enum llama_mhc_loop_gate_mode_c {
+        LLAMA_MHC_LOOP_GATE_OFF     = 0,
+        LLAMA_MHC_LOOP_GATE_ALWAYS  = 1,
+        LLAMA_MHC_LOOP_GATE_ENTROPY = 2,
+        LLAMA_MHC_LOOP_GATE_AUTO    = 3,
+    };
+
+    struct llama_mhc_loop_telemetry {
+        bool     enabled;
+        bool     has_adapter;
+        int32_t  start_layer;
+        int32_t  end_layer;
+        int32_t  max_loops;
+        int32_t  gate_mode;
+        float    damped_beta;
+        float    entropy_threshold;
+        float    gate_threshold;
+        uint64_t total_tokens;
+        uint64_t looped_tokens;
+        uint64_t total_extra_loops;
+        uint64_t entropy_triggers;
+        uint64_t gate_triggers;
+        float    last_p_max;
+        float    last_gate_prob;
+        uint64_t memory_bytes;
+    };
+
+    LLAMA_API int32_t llama_mhc_loop_configure(
+            struct llama_context * ctx,
+            int32_t start_layer,
+            int32_t end_layer,
+            int32_t max_loops,
+            enum llama_mhc_loop_gate_mode_c gate_mode,
+            float damped_beta,
+            float entropy_threshold,
+            float gate_threshold,
+            bool loop_prefill);
+
+    LLAMA_API int32_t llama_mhc_loop_load_adapter(
+            struct llama_context * ctx,
+            const char * path);
+
+    LLAMA_API void llama_mhc_loop_clear(struct llama_context * ctx);
+
+    LLAMA_API void llama_get_mhc_loop_telemetry(
+            const struct llama_context * ctx,
+            struct llama_mhc_loop_telemetry * out);
 
     LLAMA_API bool llama_reload_changed_tensors(struct llama_context * ctx);
 

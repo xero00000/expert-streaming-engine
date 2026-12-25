@@ -104,6 +104,8 @@ add_library(llama
             llama-qwen4exp-ple.cpp
             llama-qwen4exp-ple-cartridge.h
             llama-qwen4exp-ple-cartridge.cpp
+            llama-mhc-loop.h
+            llama-mhc-loop.cpp
             llama-qwen4exp-ops.h
             llama-qwen4exp-ops.cpp
             llama-qwen4exp-ple-storage.h

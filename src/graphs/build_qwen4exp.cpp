@@ -3,6 +3,7 @@
 #include "../llama-delta-net.h"
 #include "../llama-model.h"
 #include "../llama-qwen4exp-ops.h"
+#include "../llama-mhc-loop.h"
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
@@ -90,6 +91,17 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         lctx.fusespec.pass.n_branches > 0 &&
         lctx.fusespec.pass.block_size > 0 &&
         (int64_t) lctx.fusespec.pass.n_verify + (int64_t) lctx.fusespec.pass.n_branches * lctx.fusespec.pass.block_size == n_tokens;
+
+    const auto & loop_cfg = lctx.mhc_loop.config;
+    const auto * loop_adp = lctx.mhc_loop.adapter.get();
+    const bool mhc_loop_cfg_valid = !is_mtp && !fs_branched_q4 && loop_cfg.is_valid(n_trunk);
+    const bool mhc_loop_ro_commit = mhc_loop_cfg_valid && lctx.mhc_loop.pass.read_only_commit;
+    const int32_t mhc_loop_start  = mhc_loop_cfg_valid ? loop_cfg.start_layer : -1;
+    const int32_t mhc_loop_end    = mhc_loop_cfg_valid ? loop_cfg.end_layer   : -1;
+    const int32_t mhc_active_loops = mhc_loop_cfg_valid ? std::clamp(lctx.mhc_loop.pass.active_loops, 0, loop_cfg.max_loops) : 0;
+    lctx.mhc_loop.pass.gate_out_tensor = nullptr;
+    ggml_tensor * mhc_loop_h_in_0 = nullptr;
+    std::vector<ggml_tensor *> mhc_loop_gdn_out_0((size_t) std::max(0, n_trunk), nullptr);
 
     bool qwen4exp_gpu_sparse_decode = false;
     if (qsa_ratio > 0 && !is_mtp && !fs_branched_q4 && n_tokens >= 1 && n_tokens <= 8 && lctx.cparams.cb_eval == nullptr &&
@@ -317,6 +329,9 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
     }
 
     for (int il = il_begin; il < il_end; ++il) {
+        if (mhc_loop_cfg_valid && il == mhc_loop_start) {
+            mhc_loop_h_in_0 = hidden;
+        }
         const auto & layer = model.layers[il];
         ggml_tensor * ple_prefix_states = nullptr;
 
@@ -403,8 +418,10 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                         save_prefixes ? &ple_prefix_states : nullptr,
                         save_prefixes ? lctx.inp_qwen4exp_prefix_columns : nullptr);
                 conv_output = conv.output;
-                ggml_build_forward_expand(gf,
-                        qwen4exp_build_ple_state_write(ctx0, conv.next_state, state.destination));
+                if (!mhc_loop_ro_commit) {
+                    ggml_build_forward_expand(gf,
+                            qwen4exp_build_ple_state_write(ctx0, conv.next_state, state.destination));
+                }
             } else {
                 // Batched multi-sequence decode: each token belongs to a distinct seq_id
                 // (guaranteed by mixed-sequence run splitting in llama_decode_internal).
@@ -423,8 +440,10 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                             norm_t, layer.qwen4exp_ple_conv,
                             state_t.prior_state, hparams.qwen4exp_ple_conv_kernel,
                             hparams.qwen4exp_ple_ngram_size, nullptr, nullptr);
-                    ggml_build_forward_expand(gf,
-                            qwen4exp_build_ple_state_write(ctx0, conv_t.next_state, state_t.destination));
+                    if (!mhc_loop_ro_commit) {
+                        ggml_build_forward_expand(gf,
+                                qwen4exp_build_ple_state_write(ctx0, conv_t.next_state, state_t.destination));
+                    }
                     conv_output = conv_output ? ggml_concat(ctx0, conv_output, conv_t.output, 1) : conv_t.output;
                 }
             }
@@ -510,8 +529,16 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
         ggml_tensor * block_output = nullptr;
         if (hparams.is_recurrent(il)) {
-            block_output = delta->build_qwen4exp_attn_linear(
-                    ctx0, gf, attn_gr.mixed_input, nullptr, il, cb, ple_prefix_states);
+            if (mhc_loop_ro_commit && n_tokens == 1 && delta->batch_shares_one_seq()) {
+                block_output = delta->build_qwen4exp_attn_linear_readonly(
+                        ctx0, gf, attn_gr.mixed_input, il, cb);
+            } else {
+                block_output = delta->build_qwen4exp_attn_linear(
+                        ctx0, gf, attn_gr.mixed_input, nullptr, il, cb, ple_prefix_states, mhc_loop_ro_commit);
+            }
+            if (mhc_active_loops > 0 && il >= mhc_loop_start && il < mhc_loop_end) {
+                mhc_loop_gdn_out_0[(size_t) il] = block_output;
+            }
         } else {
             const int64_t ratio = hparams.qwen4exp_compress_ratios[il];
             GGML_ASSERT(ratio == qsa_ratio && ratio > 0);
@@ -526,88 +553,92 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                     (size_t) il < kv_self.kp_l.size() && kv_self.kp_l[il] != nullptr &&
                     (size_t) il < kv_self.kr_tail_l.size() && kv_self.kr_tail_l[il] != nullptr;
             qwen4exp_qsa_cache_result cached = {};
-            if (layer_kp_only) {
-                ggml_tensor * kp_cache   = kv_self.kp_l[il];
-                ggml_tensor * tail_cache = kv_self.kr_tail_l[il];
-                const int64_t tail_base  = worst_case ? 0 : int64_t(kv_self.qwen4exp_kp_tail_base);
-                const int64_t pending    = worst_case ? 0 : std::max<int64_t>(0, int64_t(kv_head) - tail_base);
-                if (qwen4exp_gpu_sparse_decode) {
-                    // Single-token sparse decode: append raw_key into kr_tail_l at relative offset
-                    // so dsa_cache_copies patches it in-place with zero CUDA Graph rebuilds.
-                    GGML_ASSERT(pending >= 0 && pending + n_tokens <= tail_cache->ne[1]);
-                    ggml_tensor * dst_tail = ggml_view_2d(ctx0, tail_cache,
-                            tail_cache->ne[0], n_tokens, tail_cache->nb[1],
-                            size_t(pending) * tail_cache->nb[1]);
-                    ggml_tensor * write = ggml_cpy(ctx0, raw_key, dst_tail);
-                    lctx.dsa_cache_copies[il].cpy  = write;
-                    lctx.dsa_cache_copies[il].step = tail_cache->nb[1];
-                    ggml_build_forward_expand(gf, write);
-                } else {
-                    GGML_ASSERT(!lctx.qwen4exp_attention_inputs.empty());
-                    const auto & input0 = lctx.qwen4exp_attention_inputs[0];
-                    const int64_t total_raw    = pending + n_tokens;
-                    const int64_t n_new_blocks = total_raw / ratio;
-                    const int64_t n_new_tail   = total_raw % ratio;
-                    const int64_t first_block  = tail_base / ratio;
-
-                    if (n_new_blocks > 0) {
-                        ggml_tensor * src_keys = raw_key;
-                        if (pending > 0) {
-                            GGML_ASSERT(pending <= tail_cache->ne[1]);
-                            ggml_tensor * prev_tail = ggml_view_2d(ctx0, tail_cache,
-                                    tail_cache->ne[0], pending, tail_cache->nb[1], 0);
-                            if (prev_tail->type != raw_key->type) {
-                                prev_tail = ggml_cast(ctx0, prev_tail, raw_key->type);
-                            }
-                            src_keys = ggml_concat(ctx0, prev_tail, raw_key, 1);
-                        }
-                        GGML_ASSERT(input0.block_pos && first_block + n_new_blocks <= input0.block_pos->ne[0]);
-                        GGML_ASSERT(first_block + n_new_blocks <= kp_cache->ne[1]);
-                        ggml_tensor * new_bk = qwen4exp_build_qsa_pooled_keys(ctx0,
-                                src_keys, layer.qwen4exp_indexer_k_norm,
-                                ratio, n_new_blocks, hparams.f_norm_rms_eps);
-                        new_bk = ggml_reshape_3d(ctx0, new_bk, hparams.indexer_head_size, 1, n_new_blocks);
-                        ggml_tensor * new_bp = ggml_view_1d(ctx0, input0.block_pos,
-                                n_new_blocks, size_t(first_block) * input0.block_pos->nb[0]);
-                        new_bk = qwen4exp_build_qsa_rope(ctx0, new_bk, new_bp, n_rot,
-                                n_ctx_orig, freq_base, freq_scale,
-                                ext_factor, attn_factor, beta_fast, beta_slow);
-                        new_bk = ggml_reshape_2d(ctx0, new_bk, hparams.indexer_head_size, n_new_blocks);
-                        ggml_tensor * kp_dst = ggml_view_2d(ctx0, kp_cache,
-                                kp_cache->ne[0], n_new_blocks, kp_cache->nb[1],
-                                size_t(first_block) * kp_cache->nb[1]);
-                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_bk, kp_dst));
-
-                        if (n_new_tail > 0) {
-                            ggml_tensor * tail_src = n_new_tail <= n_tokens
-                                    ? ggml_view_2d(ctx0, raw_key, raw_key->ne[0], n_new_tail, raw_key->nb[1],
-                                            size_t(n_tokens - n_new_tail) * raw_key->nb[1])
-                                    : ggml_view_2d(ctx0, src_keys, src_keys->ne[0], n_new_tail, src_keys->nb[1],
-                                            size_t(n_new_blocks * ratio) * src_keys->nb[1]);
-                            ggml_tensor * tail_dst = ggml_view_2d(ctx0, tail_cache,
-                                    tail_cache->ne[0], n_new_tail, tail_cache->nb[1], 0);
-                            ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_src, tail_dst));
-                        }
-                    } else if (n_tokens > 0) {
-                        GGML_ASSERT(pending + n_tokens <= tail_cache->ne[1]);
-                        ggml_tensor * tail_dst = ggml_view_2d(ctx0, tail_cache,
+            if (!mhc_loop_ro_commit) {
+                if (layer_kp_only) {
+                    ggml_tensor * kp_cache   = kv_self.kp_l[il];
+                    ggml_tensor * tail_cache = kv_self.kr_tail_l[il];
+                    const int64_t tail_base  = worst_case ? 0 : int64_t(kv_self.qwen4exp_kp_tail_base);
+                    const int64_t pending    = worst_case ? 0 : std::max<int64_t>(0, int64_t(kv_head) - tail_base);
+                    if (qwen4exp_gpu_sparse_decode) {
+                        GGML_ASSERT(pending >= 0 && pending + n_tokens <= tail_cache->ne[1]);
+                        ggml_tensor * dst_tail = ggml_view_2d(ctx0, tail_cache,
                                 tail_cache->ne[0], n_tokens, tail_cache->nb[1],
                                 size_t(pending) * tail_cache->nb[1]);
-                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, raw_key, tail_dst));
+                        ggml_tensor * write = ggml_cpy(ctx0, raw_key, dst_tail);
+                        lctx.dsa_cache_copies[il].cpy  = write;
+                        lctx.dsa_cache_copies[il].step = tail_cache->nb[1];
+                        ggml_build_forward_expand(gf, write);
+                    } else {
+                        GGML_ASSERT(!lctx.qwen4exp_attention_inputs.empty());
+                        const auto & input0 = lctx.qwen4exp_attention_inputs[0];
+                        const int64_t total_raw    = pending + n_tokens;
+                        const int64_t n_new_blocks = total_raw / ratio;
+                        const int64_t n_new_tail   = total_raw % ratio;
+                        const int64_t first_block  = tail_base / ratio;
+
+                        if (n_new_blocks > 0) {
+                            ggml_tensor * src_keys = raw_key;
+                            if (pending > 0) {
+                                GGML_ASSERT(pending <= tail_cache->ne[1]);
+                                ggml_tensor * prev_tail = ggml_view_2d(ctx0, tail_cache,
+                                        tail_cache->ne[0], pending, tail_cache->nb[1], 0);
+                                if (prev_tail->type != raw_key->type) {
+                                    prev_tail = ggml_cast(ctx0, prev_tail, raw_key->type);
+                                }
+                                src_keys = ggml_concat(ctx0, prev_tail, raw_key, 1);
+                            }
+                            GGML_ASSERT(input0.block_pos && first_block + n_new_blocks <= input0.block_pos->ne[0]);
+                            GGML_ASSERT(first_block + n_new_blocks <= kp_cache->ne[1]);
+                            ggml_tensor * new_bk = qwen4exp_build_qsa_pooled_keys(ctx0,
+                                    src_keys, layer.qwen4exp_indexer_k_norm,
+                                    ratio, n_new_blocks, hparams.f_norm_rms_eps);
+                            new_bk = ggml_reshape_3d(ctx0, new_bk, hparams.indexer_head_size, 1, n_new_blocks);
+                            ggml_tensor * new_bp = ggml_view_1d(ctx0, input0.block_pos,
+                                    n_new_blocks, size_t(first_block) * input0.block_pos->nb[0]);
+                            new_bk = qwen4exp_build_qsa_rope(ctx0, new_bk, new_bp, n_rot,
+                                    n_ctx_orig, freq_base, freq_scale,
+                                    ext_factor, attn_factor, beta_fast, beta_slow);
+                            new_bk = ggml_reshape_2d(ctx0, new_bk, hparams.indexer_head_size, n_new_blocks);
+                            ggml_tensor * kp_dst = ggml_view_2d(ctx0, kp_cache,
+                                    kp_cache->ne[0], n_new_blocks, kp_cache->nb[1],
+                                    size_t(first_block) * kp_cache->nb[1]);
+                            ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_bk, kp_dst));
+
+                            if (n_new_tail > 0) {
+                                ggml_tensor * tail_src = n_new_tail <= n_tokens
+                                        ? ggml_view_2d(ctx0, raw_key, raw_key->ne[0], n_new_tail, raw_key->nb[1],
+                                                size_t(n_tokens - n_new_tail) * raw_key->nb[1])
+                                        : ggml_view_2d(ctx0, src_keys, src_keys->ne[0], n_new_tail, src_keys->nb[1],
+                                                size_t(n_new_blocks * ratio) * src_keys->nb[1]);
+                                ggml_tensor * tail_dst = ggml_view_2d(ctx0, tail_cache,
+                                        tail_cache->ne[0], n_new_tail, tail_cache->nb[1], 0);
+                                ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_src, tail_dst));
+                            }
+                        } else if (n_tokens > 0) {
+                            GGML_ASSERT(pending + n_tokens <= tail_cache->ne[1]);
+                            ggml_tensor * tail_dst = ggml_view_2d(ctx0, tail_cache,
+                                    tail_cache->ne[0], n_tokens, tail_cache->nb[1],
+                                    size_t(pending) * tail_cache->nb[1]);
+                            ggml_build_forward_expand(gf, ggml_cpy(ctx0, raw_key, tail_dst));
+                        }
+                        lctx.qwen4exp_kp_graph_non_sparse = true;
+                        if (!worst_case) {
+                            lctx.qwen4exp_kp_pending_tail_base = uint32_t(tail_base + n_new_blocks * ratio);
+                            lctx.qwen4exp_kp_pending_commit    = true;
+                        }
                     }
-                    lctx.qwen4exp_kp_graph_non_sparse = true;
-                    if (!worst_case) {
-                        lctx.qwen4exp_kp_pending_tail_base = uint32_t(tail_base + n_new_blocks * ratio);
-                        lctx.qwen4exp_kp_pending_commit    = true;
-                    }
+                } else {
+                    GGML_ASSERT((size_t) il < kv_self.kr_l.size() && kv_self.kr_l[il]);
+                    cached = qwen4exp_build_qsa_cached_keys(
+                            ctx0, raw_key, kv_self.kr_l[il], kv_head, n_kv);
+                    lctx.dsa_cache_copies[il].cpy = cached.write;
+                    lctx.dsa_cache_copies[il].step = kv_self.kr_l[il]->nb[1];
+                    ggml_build_forward_expand(gf, cached.write);
                 }
-            } else {
+            } else if (!layer_kp_only) {
                 GGML_ASSERT((size_t) il < kv_self.kr_l.size() && kv_self.kr_l[il]);
-                cached = qwen4exp_build_qsa_cached_keys(
-                        ctx0, raw_key, kv_self.kr_l[il], kv_head, n_kv);
-                lctx.dsa_cache_copies[il].cpy = cached.write;
-                lctx.dsa_cache_copies[il].step = kv_self.kr_l[il]->nb[1];
-                ggml_build_forward_expand(gf, cached.write);
+                cached.cached_keys = ggml_view_2d(ctx0, kv_self.kr_l[il],
+                        kv_self.kr_l[il]->ne[0], n_kv, kv_self.kr_l[il]->nb[1], 0);
             }
 
             for (auto & input : lctx.qwen4exp_attention_inputs) {
@@ -756,7 +787,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             ggml_tensor * text_pos = ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
             block_output = build_std_attention(gf, nullptr, attn_gr.mixed_input,
                     text_pos, nullptr, nullptr, KQ_mask, nullptr, nullptr,
-                    kq_scale, 0.0f, 0, il, true, false, false, false, false);
+                    kq_scale, 0.0f, 0, il, true, false, false, false, false,
+                    nullptr, -1, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, mhc_loop_ro_commit);
         }
         cb(block_output, "qwen4exp_attn_output", il);
         hidden = qwen4exp_build_stream_injection(ctx0, attn_gr.hyper_input,
@@ -796,6 +828,97 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 block_output, ffn_gr.injection_weights, hidden_size, stream_count);
         cb(hidden, "qwen4exp_layer_output", il);
         ggml_build_forward_expand(gf, hidden);
+
+        // ESE mHC-LoopMoE: Zero-KV-Growth Latent Refinement Core
+        if (mhc_loop_cfg_valid && il == mhc_loop_end - 1) {
+            if (lctx.mhc_loop.pass.emit_gate_probe && loop_adp != nullptr && loop_adp->has_gate_head()) {
+                ggml_tensor * gate_prob = llama_mhc_loop_build_benefit_gate(
+                        ctx0, hidden, *loop_adp, loop_adp->rms_eps);
+                cb(gate_prob, "mhc_loop_gate_out", il);
+                ggml_set_output(gate_prob);
+                ggml_build_forward_expand(gf, gate_prob);
+                lctx.mhc_loop.pass.gate_out_tensor = gate_prob;
+            }
+            if (mhc_active_loops > 0 && mhc_loop_h_in_0 != nullptr) {
+                ggml_tensor * loop_h_prev = hidden;
+                const float bridge_eps = loop_adp ? loop_adp->rms_eps : hparams.f_norm_rms_eps;
+                for (int32_t r = 0; r < mhc_active_loops; ++r) {
+                    const auto * br = loop_adp ? loop_adp->bridge_for_iter(r) : nullptr;
+                    hidden = llama_mhc_loop_build_bridge(ctx0, mhc_loop_h_in_0, loop_h_prev,
+                            br, loop_cfg.damped_beta, hidden_size, stream_count, bridge_eps);
+                    cb(hidden, "mhc_loop_bridge_out", mhc_loop_start);
+                    for (int il_r = mhc_loop_start; il_r < mhc_loop_end; ++il_r) {
+                        const auto & lyr = model.layers[il_r];
+                        const auto * lw  = loop_adp ? loop_adp->layer_weights(il_r) : nullptr;
+                        // Skip PLE on r >= 1 (already injected in Loop-0; preserves PLE conv state).
+                        const auto attn_gr_r = qwen4exp_build_gated_residual(ctx0, hidden,
+                                lyr.qwen4exp_hc_attn_norm, lyr.qwen4exp_hc_attn_down,
+                                lyr.qwen4exp_hc_attn_up, lyr.qwen4exp_hc_attn_inject,
+                                hidden_size, stream_count, hparams.f_norm_rms_eps);
+                        ggml_tensor * attn_in_r = attn_gr_r.mixed_input;
+                        if (lw && (size_t) r < lw->attn_embd.size() && lw->attn_embd[(size_t) r] != nullptr) {
+                            attn_in_r = ggml_add(ctx0, attn_in_r, lw->attn_embd[(size_t) r]);
+                        }
+                        ggml_tensor * attn_out_r = nullptr;
+                        if (hparams.is_recurrent(il_r)) {
+                            if (n_tokens == 1 && delta->batch_shares_one_seq()) {
+                                // Pure associative read against Loop-0's committed S_t (0 state writes!)
+                                attn_out_r = delta->build_qwen4exp_attn_linear_readonly(
+                                        ctx0, gf, attn_in_r, il_r, cb);
+                            } else if (mhc_loop_gdn_out_0[(size_t) il_r] != nullptr) {
+                                // Prefill loop (--loop-prefill): preserve Loop-0 causal GDN output (0 future leakage)
+                                attn_out_r = mhc_loop_gdn_out_0[(size_t) il_r];
+                            } else {
+                                attn_out_r = delta->build_qwen4exp_attn_linear(
+                                        ctx0, gf, attn_in_r, nullptr, il_r, cb, nullptr, true);
+                            }
+                        } else {
+                            // Read-only QSA attention over Loop-0's committed KV + cached QSA sparse indices (0 KV writes!)
+                            const float kq_scale_r = hparams.f_attention_scale == 0.0f
+                                ? 1.0f / sqrtf(float(hparams.n_embd_head_k(il_r)))
+                                : hparams.f_attention_scale;
+                            ggml_tensor * text_pos_r = ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
+                            attn_out_r = build_std_attention(gf, nullptr, attn_in_r,
+                                    text_pos_r, nullptr, nullptr, KQ_mask, nullptr, nullptr,
+                                    kq_scale_r, 0.0f, 0, il_r, true, false, false, false, false,
+                                    nullptr, -1, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+                        }
+                        if (lw && lw->attn_wo_lora_a && lw->attn_wo_lora_b) {
+                            attn_out_r = llama_mhc_loop_apply_lora(ctx0, attn_out_r, attn_in_r,
+                                    lw->attn_wo_lora_a, lw->attn_wo_lora_b, lw->lora_scale);
+                        }
+                        hidden = qwen4exp_build_stream_injection(ctx0, attn_gr_r.hyper_input,
+                                attn_out_r, attn_gr_r.injection_weights, hidden_size, stream_count);
+
+                        const auto ffn_gr_r = qwen4exp_build_gated_residual(ctx0, hidden,
+                                lyr.qwen4exp_hc_ffn_norm, lyr.qwen4exp_hc_ffn_down,
+                                lyr.qwen4exp_hc_ffn_up, lyr.qwen4exp_hc_ffn_inject,
+                                hidden_size, stream_count, hparams.f_norm_rms_eps);
+                        ggml_tensor * ffn_in_r = ffn_gr_r.mixed_input;
+                        if (lw && (size_t) r < lw->ffn_embd.size() && lw->ffn_embd[(size_t) r] != nullptr) {
+                            ffn_in_r = ggml_add(ctx0, ffn_in_r, lw->ffn_embd[(size_t) r]);
+                        }
+                        ggml_tensor * ffn_out_r = llm_build_std_moe_ffn(ctx0, lctx, nullptr, ffn_in_r,
+                                lyr.ffn_gate_inp, nullptr,
+                                lyr.ffn_up_exps, nullptr, lyr.ffn_gate_exps, nullptr,
+                                lyr.ffn_down_exps, nullptr, nullptr,
+                                lyr.ffn_up_shexp, nullptr, lyr.ffn_gate_shexp, nullptr,
+                                lyr.ffn_down_shexp, nullptr, n_expert, layer_n_expert_used,
+                                LLM_FFN_SILU, true, false, 0.0f,
+                                LLM_EXPERT_GATING_FUNC_SOFTMAX, LLM_FFN_SILU,
+                                cb, il_r, gf, false, nullptr, nullptr, lyr.ffn_gate_inp_shexp);
+                        if (lw && lw->ffn_shexp_down_lora_a && lw->ffn_shexp_down_lora_b) {
+                            ffn_out_r = llama_mhc_loop_apply_lora(ctx0, ffn_out_r, ffn_in_r,
+                                    lw->ffn_shexp_down_lora_a, lw->ffn_shexp_down_lora_b, lw->lora_scale);
+                        }
+                        hidden = qwen4exp_build_stream_injection(ctx0, ffn_gr_r.hyper_input,
+                                ffn_out_r, ffn_gr_r.injection_weights, hidden_size, stream_count);
+                        ggml_build_forward_expand(gf, hidden);
+                    }
+                    loop_h_prev = hidden;
+                }
+            }
+        }
 
         if (!is_mtp && il + 1 < il_end &&
             lctx.cparams.cb_eval == nullptr &&

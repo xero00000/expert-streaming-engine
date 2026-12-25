@@ -2717,6 +2717,83 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.ple_cartridge_temp = std::max(1e-4f, std::stof(argv[i]));
         return true;
     }
+    if (arg == "--loop-layers") {
+        CHECK_ARG;
+        const std::string spec = argv[i];
+        const size_t sep = spec.find(':');
+        if (sep == std::string::npos) {
+            fprintf(stderr, "error: --loop-layers expects START:END (e.g. 24:32)\n");
+            invalid_param = true;
+            return true;
+        }
+        params.loop_start_layer = std::stoi(spec.substr(0, sep));
+        params.loop_end_layer   = std::stoi(spec.substr(sep + 1));
+        if (params.loop_max <= 0) params.loop_max = 1;
+        if (params.loop_gate == "off") params.loop_gate = "always";
+        return true;
+    }
+    if (arg == "--loop-max") {
+        CHECK_ARG;
+        params.loop_max = std::max(0, std::stoi(argv[i]));
+        if (params.loop_max > 0 && params.loop_gate == "off") params.loop_gate = "always";
+        return true;
+    }
+    if (arg == "--loop-gate") {
+        CHECK_ARG;
+        params.loop_gate = argv[i];
+        if (params.loop_gate != "off" && params.loop_gate != "always" &&
+                params.loop_gate != "entropy" && params.loop_gate != "auto") {
+            fprintf(stderr, "error: --loop-gate must be off, always, entropy, or auto\n");
+            invalid_param = true;
+        }
+        return true;
+    }
+    if (arg == "--loop-beta") {
+        CHECK_ARG;
+        params.loop_beta = std::stof(argv[i]);
+        return true;
+    }
+    if (arg == "--loop-entropy-thresh") {
+        CHECK_ARG;
+        params.loop_entropy_thresh = std::clamp(std::stof(argv[i]), 0.0f, 1.0f);
+        return true;
+    }
+    if (arg == "--loop-gate-thresh") {
+        CHECK_ARG;
+        params.loop_gate_thresh = std::clamp(std::stof(argv[i]), 0.0f, 1.0f);
+        return true;
+    }
+    if (arg == "--loop-adapter") {
+        CHECK_ARG;
+        params.loop_adapter = argv[i];
+        return true;
+    }
+    if (arg == "--loop-prefill") {
+        params.loop_prefill = true;
+        return true;
+    }
+    if (arg == "--moe-experts") {
+        CHECK_ARG;
+        params.moe_n_expert_used = std::max(0, std::stoi(argv[i]));
+        return true;
+    }
+    if (arg == "--moe-topk-alpha") {
+        params.moe_topk_alpha = true;
+        return true;
+    }
+    if (arg == "--no-moe-topk-alpha") {
+        params.moe_topk_alpha = false;
+        return true;
+    }
+    if (arg == "--moe-weight-scale") {
+        CHECK_ARG;
+        params.moe_weight_scale = std::stof(argv[i]);
+        if (params.moe_weight_scale <= 0.0f) {
+            fprintf(stderr, "error: --moe-weight-scale must be > 0\n");
+            invalid_param = true;
+        }
+        return true;
+    }
     if (arg == "--ese-ple-cache-mib") {
         CHECK_ARG;
         params.qwen4exp_ple_cache_mib = std::stoll(argv[i]);
@@ -5442,6 +5519,44 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
         }
     }
 
+    // Configure ESE mHC-LoopMoE (Zero-KV-Growth Looped Latent Refinement)
+    {
+        auto parse_loop_gate = [](const std::string & s) -> llama_mhc_loop_gate_mode_c {
+            if (s == "always")  return LLAMA_MHC_LOOP_GATE_ALWAYS;
+            if (s == "entropy") return LLAMA_MHC_LOOP_GATE_ENTROPY;
+            if (s == "auto")    return LLAMA_MHC_LOOP_GATE_AUTO;
+            return LLAMA_MHC_LOOP_GATE_OFF;
+        };
+        if (!params.loop_adapter.empty()) {
+            if (llama_mhc_loop_load_adapter(lctx, params.loop_adapter.c_str()) < 0) {
+                fprintf(stderr, "%s: error: failed to load mHC-LoopMoE adapter '%s'\n", __func__, params.loop_adapter.c_str());
+                llama_free(lctx);
+                llama_free_model(model);
+                return iparams;
+            }
+            if (params.loop_gate != "off" || params.loop_max > 0 || params.loop_prefill) {
+                llama_mhc_loop_telemetry cur_tel = {};
+                llama_get_mhc_loop_telemetry(lctx, &cur_tel);
+                const int32_t s_l = params.loop_start_layer >= 0 ? params.loop_start_layer : cur_tel.start_layer;
+                const int32_t e_l = params.loop_end_layer > s_l  ? params.loop_end_layer   : cur_tel.end_layer;
+                const int32_t m_l = params.loop_max > 0          ? params.loop_max         : cur_tel.max_loops;
+                const auto g_m    = params.loop_gate != "off"    ? parse_loop_gate(params.loop_gate)
+                                                                 : static_cast<llama_mhc_loop_gate_mode_c>(cur_tel.gate_mode);
+                llama_mhc_loop_configure(lctx, s_l, e_l, m_l, g_m,
+                        params.loop_beta, params.loop_entropy_thresh, params.loop_gate_thresh, params.loop_prefill);
+            }
+        } else if (params.loop_start_layer >= 0 && params.loop_end_layer > params.loop_start_layer && params.loop_max > 0) {
+            const auto g_m = parse_loop_gate(params.loop_gate == "off" ? "always" : params.loop_gate);
+            if (llama_mhc_loop_configure(lctx, params.loop_start_layer, params.loop_end_layer, params.loop_max,
+                    g_m, params.loop_beta, params.loop_entropy_thresh, params.loop_gate_thresh, params.loop_prefill) < 0) {
+                fprintf(stderr, "%s: error: invalid --loop-layers configuration\n", __func__);
+                llama_free(lctx);
+                llama_free_model(model);
+                return iparams;
+            }
+        }
+    }
+
     if (params.ignore_eos) {
         params.sparams.logit_bias[llama_token_eos(model)] = -INFINITY;
     }
@@ -5764,6 +5879,9 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.scheduler_async   = params.scheduler_async;
     cparams.min_experts       = params.min_experts;
     cparams.thresh_experts    = params.thresh_experts;
+    cparams.moe_n_expert_used = params.moe_n_expert_used;
+    cparams.moe_topk_alpha    = params.moe_topk_alpha;
+    cparams.moe_weight_scale  = params.moe_weight_scale;
     cparams.only_active_experts = params.only_active_exps;
     cparams.prefetch_experts  = params.prefetch_experts;
     cparams.prefetch_experts_threads = params.prefetch_experts_threads;

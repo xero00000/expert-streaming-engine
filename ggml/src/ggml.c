@@ -29575,15 +29575,25 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
         case GGML_OP_SOFT_MAX:
             {
                 if (fusion && i + 4 < cgraph->n_nodes &&
+                    cgraph->nodes[i+0]->src[0] != NULL &&
+                    cgraph->nodes[i+0]->src[1] == NULL &&
+                    cgraph->nodes[i+0]->src[2] == NULL &&
+                    cgraph->nodes[i+0]->src[0]->type == GGML_TYPE_F32 &&
+                    cgraph->nodes[i+0]->ne[2] == 1 && cgraph->nodes[i+0]->ne[3] == 1 &&
                     cgraph->nodes[i+1]->op == GGML_OP_RESHAPE  &&
+                    cgraph->nodes[i+1]->src[0] == cgraph->nodes[i+0] &&
                     cgraph->nodes[i+2]->op == GGML_OP_ARGSORT  &&
+                    cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+0] &&
                     cgraph->nodes[i+3]->op == GGML_OP_VIEW     &&
+                    cgraph->nodes[i+3]->src[0] == cgraph->nodes[i+2] &&
                     cgraph->nodes[i+4]->op == GGML_OP_GET_ROWS &&
+                    cgraph->nodes[i+4]->src[0] == cgraph->nodes[i+1] &&
+                    cgraph->nodes[i+4]->src[1] == cgraph->nodes[i+3] &&
                     cgraph->nodes[i+0]->type == GGML_TYPE_F32  &&
                     cgraph->nodes[i+4]->type == GGML_TYPE_F32  &&
                     cgraph->nodes[i+3]->type == GGML_TYPE_I32) {
                     iqk_topk_moe(cgraph->nodes[i]->ne[0], cgraph->nodes[i+4]->ne[1], cgraph->nodes[i]->ne[1],
-                            (const float *)cgraph->nodes[i]->data, (float *)cgraph->nodes[i+4]->data, (int32_t *)cgraph->nodes[i+3]->data,
+                            (const float *)cgraph->nodes[i]->src[0]->data, (float *)cgraph->nodes[i+4]->data, (int32_t *)cgraph->nodes[i+3]->data,
                             params->ith, params->nth);
                     i += 4;
                 } else {

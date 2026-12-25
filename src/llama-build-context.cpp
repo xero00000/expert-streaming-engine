@@ -69,7 +69,9 @@ llm_build_context::llm_build_context(
         // its own VRAM slots on demand and must not force a 256-expert CPU scan
         // during warmup (which would fault 60+ GiB from disk on over-RAM models).
         n_expert_used    (warmup && cparams.expert_hybrid_gpu_experts == 0 && !lctx.gpu_expert_cache.active
-                          ? hparams.n_expert : hparams.n_expert_used),
+                          ? hparams.n_expert
+                          : (cparams.moe_n_expert_used > 0 && cparams.moe_n_expert_used <= (int) hparams.n_expert
+                             ? (uint32_t) cparams.moe_n_expert_used : hparams.n_expert_used)),
         freq_base        (cparams.rope_freq_base),
         freq_scale       (cparams.rope_freq_scale),
         ext_factor       (cparams.yarn_ext_factor),
@@ -1997,7 +1999,15 @@ llm_expert_gating_func_type   gating_op,
     if (norm_w) {
         weights = ggml_reshape_2d(ctx, weights, n_expert_used, n_tokens);
 
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]
+        const int64_t k_train = (int64_t) lctx.model.hparams.n_expert_used;
+        ggml_tensor * weights_for_sum = weights;
+        if (lctx.cparams.moe_topk_alpha && k_train > 0 && n_expert_used > k_train) {
+            // Eq. 4 alpha rescaling: (p_i / sum_k) * (sum_k / sum_k_train) == p_i / sum_k_train.
+            // Preserves exact k_train weights on top-k_train experts while adding extra experts
+            // (k_train+1..k) with undistorted relative probabilities (sum(w) = alpha >= 1).
+            weights_for_sum = ggml_cont(ctx, ggml_view_2d(ctx, weights, k_train, n_tokens, weights->nb[1], 0));
+        }
+        ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights_for_sum); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (lctx.model.arch == LLM_ARCH_LAGUNA) {
@@ -2018,6 +2028,10 @@ llm_expert_gating_func_type   gating_op,
     if (scale_w && std::abs(w_scale-1) > 1e-5f) {
         weights = ggml_scale(ctx, weights, w_scale);
         cb(weights, "ffn_moe_weights_scaled", il);
+    }
+    if (std::abs(lctx.cparams.moe_weight_scale - 1.0f) > 1e-5f) {
+        weights = ggml_scale(ctx, weights, lctx.cparams.moe_weight_scale);
+        cb(weights, "ffn_moe_weights_user_scaled", il);
     }
 
     if (graph) {
@@ -5116,7 +5130,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
         ggml_tensor * KQ_mask, ggml_tensor * sinks, ggml_tensor * inp_attn_scale, float KQ_scale, float f_attn_scale,
         int n_swa, int il, bool do_rope, bool add_graph_split, bool add_input, bool is_norm, bool is_multi,
         ggml_tensor * post_norm, int kv_il, float post_norm_eps, post_norm_data * pnd,
-        ggml_tensor ** k_view, ggml_tensor ** v_view, ggml_tensor * kv_idx, ggml_tensor * v_res) {
+        ggml_tensor ** k_view, ggml_tensor ** v_view, ggml_tensor * kv_idx, ggml_tensor * v_res, bool kv_read_only) {
 
     float freq_base_l  = n_swa > 0 ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
     float freq_scale_l = n_swa > 0 ? hparams.rope_freq_scale_train_swa : hparams.rope_freq_scale_train;
@@ -5544,7 +5558,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
     if (auto wqkv_gate = model.layers[il].wqkv_gate; wqkv_gate != nullptr) {
         cur = llm_build_kv(ctx0, lctx, kv_self, gf,
                 nullptr, nullptr,
-                Kcur, Vcur, Qcur, KQ_mask, n_tokens, kv_head, n_kv, KQ_scale, cb, il, sinks, n_swa, kv_il,
+                kv_read_only ? nullptr : Kcur, kv_read_only ? nullptr : Vcur, Qcur, KQ_mask, n_tokens, kv_head, n_kv, KQ_scale, cb, il, sinks, n_swa, kv_il,
                 k_view, v_view, swa_head);
         cb(cur, "wqkv", il);
         auto gate = llm_build_lora_mm(lctx, ctx0, wqkv_gate, input_normed);
@@ -5586,7 +5600,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
     } else {
         if (gate) {
             cur = llm_build_kv(ctx0, lctx, kv_self, gf, nullptr, nullptr,
-                    Kcur, Vcur, Qcur, KQ_mask, n_tokens, kv_head, n_kv, KQ_scale, cb, il, sinks, n_swa, kv_il,
+                    kv_read_only ? nullptr : Kcur, kv_read_only ? nullptr : Vcur, Qcur, KQ_mask, n_tokens, kv_head, n_kv, KQ_scale, cb, il, sinks, n_swa, kv_il,
                     k_view, v_view, swa_head);
             cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
             cb(cur, "qkv_gated", il);
@@ -5599,7 +5613,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
         } else {
             cur = llm_build_kv(ctx0, lctx, kv_self, gf,
                     model.layers[il].wo, model.layers[il].bo,
-                    Kcur, Vcur, Qcur, KQ_mask, n_tokens, kv_head, n_kv, KQ_scale, cb, il, sinks, n_swa, kv_il,
+                    kv_read_only ? nullptr : Kcur, kv_read_only ? nullptr : Vcur, Qcur, KQ_mask, n_tokens, kv_head, n_kv, KQ_scale, cb, il, sinks, n_swa, kv_il,
                     k_view, v_view, swa_head, kv_idx);
         }
     }

@@ -475,6 +475,9 @@ struct gpt_params {
     int  dsa_top_k         = -1;    // DSA top-k override (<0 => use the model's configured indexer_top_k)
     int  min_experts       = -1;
     float thresh_experts   = 0;
+    int  moe_n_expert_used = 0;
+    bool moe_topk_alpha    = false;
+    float moe_weight_scale = 1.0f;
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool ignore_eos        = false; // ignore generated EOS tokens
@@ -516,6 +519,17 @@ struct gpt_params {
     std::string ple_cartridge_router = "auto"; // auto | always | off
     int32_t     ple_cartridge_topk   = 1;
     float       ple_cartridge_temp   = 0.15f;
+
+    // ESE mHC-LoopMoE: Zero-KV-Growth Looped Latent Refinement
+    int32_t     loop_start_layer    = -1;
+    int32_t     loop_end_layer      = -1;
+    int32_t     loop_max            = 0;
+    std::string loop_gate           = "off"; // off | always | entropy | auto
+    float       loop_beta           = 0.25f;
+    float       loop_entropy_thresh = 0.65f;
+    float       loop_gate_thresh    = 0.50f;
+    bool        loop_prefill        = false;
+    std::string loop_adapter;
     int64_t expert_vram_cache_mib = 0; // explicit per-device capacity; 0 disables
     int64_t expert_vram_reserve_mib = 0;
     int64_t expert_l2_ram_mib = -1; // -1 = auto, 0 = disable L2 RAM tier, >0 = strict bounded pinned L2 MiB

@@ -4221,6 +4221,36 @@ void server_context::process_single_task(server_task&& task) {
                 {"memory_bytes",   ple_tel.memory_bytes},
                 {"cartridges",     std::move(ple_list)},
             };
+
+            llama_mhc_loop_telemetry loop_tel = {};
+            llama_get_mhc_loop_telemetry(ctx, &loop_tel);
+            const char * loop_gate_str =
+                loop_tel.gate_mode == LLAMA_MHC_LOOP_GATE_ALWAYS  ? "always"  :
+                loop_tel.gate_mode == LLAMA_MHC_LOOP_GATE_ENTROPY ? "entropy" :
+                loop_tel.gate_mode == LLAMA_MHC_LOOP_GATE_AUTO    ? "auto"    : "off";
+            const double avg_extra = loop_tel.total_tokens > 0
+                ? double(loop_tel.total_extra_loops) / double(loop_tel.total_tokens)
+                : 0.0;
+            res.data["ese"]["mhc_loop"] = {
+                {"enabled",           loop_tel.enabled},
+                {"has_adapter",       loop_tel.has_adapter},
+                {"start_layer",       loop_tel.start_layer},
+                {"end_layer",         loop_tel.end_layer},
+                {"max_loops",         loop_tel.max_loops},
+                {"gate_mode",         loop_gate_str},
+                {"damped_beta",       loop_tel.damped_beta},
+                {"entropy_threshold", loop_tel.entropy_threshold},
+                {"gate_threshold",    loop_tel.gate_threshold},
+                {"total_tokens",      loop_tel.total_tokens},
+                {"looped_tokens",     loop_tel.looped_tokens},
+                {"total_extra_loops", loop_tel.total_extra_loops},
+                {"avg_extra_loops",   avg_extra},
+                {"entropy_triggers",  loop_tel.entropy_triggers},
+                {"gate_triggers",     loop_tel.gate_triggers},
+                {"last_p_max",        loop_tel.last_p_max},
+                {"last_gate_prob",    loop_tel.last_gate_prob},
+                {"memory_bytes",      loop_tel.memory_bytes},
+            };
         }
 
         llama_resource_snapshot resource = {};

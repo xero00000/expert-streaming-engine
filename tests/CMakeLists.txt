@@ -577,3 +577,11 @@ target_include_directories(test-ple-cartridge PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-ple-cartridge COMMAND $<TARGET_FILE:test-ple-cartridge>)
+
+add_executable(test-mhc-loop test-mhc-loop.cpp)
+target_link_libraries(test-mhc-loop PRIVATE llama)
+target_include_directories(test-mhc-loop PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+add_test(NAME test-mhc-loop COMMAND $<TARGET_FILE:test-mhc-loop>)
