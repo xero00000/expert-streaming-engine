@@ -9642,6 +9642,13 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
     }
     if (lctx.inp_qwen4exp_ple) {
+        if (lctx.mhc_loop.pass.read_only_commit &&
+            !lctx.mhc_loop.pass.saved_ple_p1.empty() &&
+            size_t(ggml_nelements(lctx.inp_qwen4exp_ple)) == lctx.mhc_loop.pass.saved_ple_p1.size()) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_qwen4exp_ple->buffer));
+            std::memcpy(lctx.inp_qwen4exp_ple->data, lctx.mhc_loop.pass.saved_ple_p1.data(),
+                    lctx.mhc_loop.pass.saved_ple_p1.size() * sizeof(float));
+        } else {
         if ((batch.token == nullptr && batch.embd == nullptr) || batch.pos == nullptr ||
                 batch.n_seq_id == nullptr || batch.seq_id == nullptr ||
                 lctx.qwen4exp_ple_sequences == nullptr ||
@@ -9730,6 +9737,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 lctx.qwen4exp_ple_cartridges->stage_abort();
             }
             throw;
+        }
         }
     }
 
@@ -13405,6 +13413,13 @@ static int llama_decode_internal(
             }
         }
 
+        // ESE mHC-LoopMoE: Always-mode telemetry accounting (runs even if target_argmax_only cleared res)
+        if (mhc_loop_can_run && cparams.mtp_op_type == MTP_OP_NONE && lctx.mhc_loop.pass.active_loops > 0) {
+            lctx.mhc_loop.total_tokens      += uint64_t(n_tokens);
+            lctx.mhc_loop.looped_tokens     += uint64_t(n_tokens);
+            lctx.mhc_loop.total_extra_loops += uint64_t(n_tokens) * uint64_t(lctx.mhc_loop.pass.active_loops);
+        }
+
         // extract logits
         {
             const bool dflash_skip_logits = (llm_arch_is_dflash_family(lctx.model.arch)
@@ -13496,13 +13511,9 @@ static int llama_decode_internal(
                     } else {
                         ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
                     }
-                    // ESE mHC-LoopMoE: Telemetry accounting & Two-Stage Selective Pivot Halting
-                    if (mhc_loop_can_run && cparams.mtp_op_type == MTP_OP_NONE && n_outputs_new > 0) {
-                        if (lctx.mhc_loop.pass.active_loops > 0) {
-                            lctx.mhc_loop.total_tokens      += uint64_t(n_tokens);
-                            lctx.mhc_loop.looped_tokens     += uint64_t(n_tokens);
-                            lctx.mhc_loop.total_extra_loops += uint64_t(n_tokens) * uint64_t(lctx.mhc_loop.pass.active_loops);
-                        } else if (mhc_loop_selective && n_outputs_new == 1) {
+                    // ESE mHC-LoopMoE: Two-Stage Selective Pivot Halting (Pass 1 -> optional Read-Only Pass 2)
+                    if (mhc_loop_can_run && cparams.mtp_op_type == MTP_OP_NONE && n_outputs_new > 0 &&
+                        lctx.mhc_loop.pass.active_loops == 0 && mhc_loop_selective && n_outputs_new == 1) {
                             ggml_backend_synchronize(backend_res);
                             float gate_prob = 0.0f;
                             if (lctx.mhc_loop.pass.gate_out_tensor != nullptr) {
@@ -13532,6 +13543,14 @@ static int llama_decode_internal(
                                 lctx.mhc_loop.total_extra_loops += uint64_t(lctx.mhc_loop.config.max_loops);
 
                                 // Pass 2: Read-Only Loop Refinement (KV/GDN/PLE already committed by Pass 1!)
+                                lctx.mhc_loop.pass.saved_ple_p1.clear();
+                                if (lctx.inp_qwen4exp_ple != nullptr && lctx.inp_qwen4exp_ple->data != nullptr &&
+                                    ggml_backend_buffer_is_host(lctx.inp_qwen4exp_ple->buffer)) {
+                                    const size_t n_ple = size_t(ggml_nelements(lctx.inp_qwen4exp_ple));
+                                    lctx.mhc_loop.pass.saved_ple_p1.resize(n_ple);
+                                    std::memcpy(lctx.mhc_loop.pass.saved_ple_p1.data(),
+                                            lctx.inp_qwen4exp_ple->data, n_ple * sizeof(float));
+                                }
                                 const uint32_t saved_kv_head = kv_self.head;
                                 kv_self.head = (saved_kv_head >= n_tokens) ? (saved_kv_head - n_tokens) : (kv_self.size - n_tokens);
                                 lctx.mhc_loop.pass.read_only_commit = true;
@@ -13585,14 +13604,15 @@ static int llama_decode_internal(
                                         ggml_backend_t b_p2 = ggml_backend_sched_get_tensor_backend(lctx.sched, res_p2);
                                         if (b_p2 != nullptr) {
                                             ggml_backend_tensor_get_async(b_p2, res_p2, logits_out, 0, n_vocab * sizeof(float));
+                                            ggml_backend_synchronize(b_p2);
                                         }
                                     }
                                 }
                                 kv_self.head = saved_kv_head;
                                 lctx.mhc_loop.pass.read_only_commit = false;
                                 lctx.mhc_loop.pass.active_loops     = 0;
+                                lctx.mhc_loop.pass.saved_ple_p1.clear();
                             }
-                        }
                     }
                     // MTP draft/update contexts never participate in target prefix rollback
                     // or state serialization, so skip the synchronous 1 MB last-logits copy.
@@ -24606,6 +24626,11 @@ bool llama_get_mtp_argmax_token_prob(llama_context * ctx, llama_token * out_toke
 
 void llama_set_target_argmax_only(llama_context * ctx, bool enabled) {
     if (!ctx) return;
+    if (enabled && ctx->mhc_loop.config.enabled &&
+        (ctx->mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::AUTO ||
+         ctx->mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::ENTROPY)) {
+        enabled = false;
+    }
     if (ctx->target_argmax_only != enabled) {
         ctx->target_argmax_only = enabled;
         ctx->target_argmax_valid = false;

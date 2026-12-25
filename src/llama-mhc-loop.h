@@ -121,6 +121,7 @@ struct llama_mhc_loop_pass_state {
     bool          read_only_commit = false; // true on Pass 2: Loop-0 already committed KV/GDN/PLE, do not rewrite!
     bool          emit_gate_probe = false; // true on Pass 1 (AUTO): emit scalar Benefit-Gate prob tensor
     ggml_tensor * gate_out_tensor = nullptr;
+    std::vector<float> saved_ple_p1;
 };
 
 // Persistent per-context mHC-LoopMoE state & telemetry.
