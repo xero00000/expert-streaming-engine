@@ -13003,23 +13003,22 @@ static int llama_decode_internal(
             !cparams.warmup &&
             !lctx.fusespec.pass.active &&
             lctx.mhc_loop.config.is_valid(mhc_n_trunk);
-        const bool mhc_loop_selective =
+        const bool mhc_loop_inline_auto =
             mhc_loop_can_run &&
-            n_tokens == 1 &&
-            lctx.n_outputs == 1 &&
-            (lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::ENTROPY ||
-             lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::AUTO);
+            (n_tokens == 1 || lctx.mhc_loop.config.loop_prefill) &&
+            lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::AUTO &&
+            lctx.mhc_loop.adapter != nullptr &&
+            lctx.mhc_loop.adapter->has_gate_head();
+        const bool mhc_loop_selective = false; // replaced by zero-corruption single-pass in-graph gating
         lctx.mhc_loop.pass.read_only_commit = false;
         lctx.mhc_loop.pass.gate_out_tensor  = nullptr;
         if (mhc_loop_can_run && lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::ALWAYS &&
             (n_tokens == 1 || lctx.mhc_loop.config.loop_prefill)) {
             lctx.mhc_loop.pass.active_loops    = lctx.mhc_loop.config.max_loops;
             lctx.mhc_loop.pass.emit_gate_probe = false;
-        } else if (mhc_loop_selective) {
-            lctx.mhc_loop.pass.active_loops    = 0;
-            lctx.mhc_loop.pass.emit_gate_probe =
-                (lctx.mhc_loop.config.gate_mode == llama_mhc_loop_gate_mode::AUTO &&
-                 lctx.mhc_loop.adapter != nullptr && lctx.mhc_loop.adapter->has_gate_head());
+        } else if (mhc_loop_inline_auto) {
+            lctx.mhc_loop.pass.active_loops    = lctx.mhc_loop.config.max_loops;
+            lctx.mhc_loop.pass.emit_gate_probe = true;
         } else {
             lctx.mhc_loop.pass.active_loops    = 0;
             lctx.mhc_loop.pass.emit_gate_probe = false;
@@ -13413,11 +13412,31 @@ static int llama_decode_internal(
             }
         }
 
-        // ESE mHC-LoopMoE: Always-mode telemetry accounting (runs even if target_argmax_only cleared res)
+        // ESE mHC-LoopMoE: Single-pass telemetry accounting (works for both ALWAYS and in-graph AUTO, even under target_argmax_only!)
         if (mhc_loop_can_run && cparams.mtp_op_type == MTP_OP_NONE && lctx.mhc_loop.pass.active_loops > 0) {
-            lctx.mhc_loop.total_tokens      += uint64_t(n_tokens);
-            lctx.mhc_loop.looped_tokens     += uint64_t(n_tokens);
-            lctx.mhc_loop.total_extra_loops += uint64_t(n_tokens) * uint64_t(lctx.mhc_loop.pass.active_loops);
+            if (mhc_loop_inline_auto && lctx.mhc_loop.pass.gate_out_tensor != nullptr) {
+                ggml_backend_t backend_gate = ggml_backend_sched_get_tensor_backend(
+                        lctx.sched, lctx.mhc_loop.pass.gate_out_tensor);
+                if (backend_gate != nullptr) {
+                    ggml_backend_synchronize(backend_gate);
+                    std::vector<float> gprobs((size_t) n_tokens, 0.0f);
+                    ggml_backend_tensor_get(lctx.mhc_loop.pass.gate_out_tensor,
+                            gprobs.data(), 0, (size_t) n_tokens * sizeof(float));
+                    for (uint32_t ti = 0; ti < n_tokens; ++ti) {
+                        lctx.mhc_loop.total_tokens++;
+                        lctx.mhc_loop.last_gate_prob = gprobs[ti];
+                        if (gprobs[ti] >= lctx.mhc_loop.config.gate_threshold) {
+                            lctx.mhc_loop.gate_triggers++;
+                            lctx.mhc_loop.looped_tokens++;
+                            lctx.mhc_loop.total_extra_loops += uint64_t(lctx.mhc_loop.pass.active_loops);
+                        }
+                    }
+                }
+            } else {
+                lctx.mhc_loop.total_tokens      += uint64_t(n_tokens);
+                lctx.mhc_loop.looped_tokens     += uint64_t(n_tokens);
+                lctx.mhc_loop.total_extra_loops += uint64_t(n_tokens) * uint64_t(lctx.mhc_loop.pass.active_loops);
+            }
         }
 
         // extract logits

@@ -102,6 +102,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
     lctx.mhc_loop.pass.gate_out_tensor = nullptr;
     ggml_tensor * mhc_loop_h_in_0 = nullptr;
     std::vector<ggml_tensor *> mhc_loop_gdn_out_0((size_t) std::max(0, n_trunk), nullptr);
+    std::vector<ggml_tensor *> mhc_loop_conv_pre((size_t) std::max(0, n_trunk), nullptr);
 
     bool qwen4exp_gpu_sparse_decode = false;
     if (qsa_ratio > 0 && !is_mtp && !fs_branched_q4 && n_tokens >= 1 && n_tokens <= 8 && lctx.cparams.cb_eval == nullptr &&
@@ -529,9 +530,14 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
         ggml_tensor * block_output = nullptr;
         if (hparams.is_recurrent(il)) {
+            if (mhc_active_loops > 0 && il >= mhc_loop_start && il < mhc_loop_end &&
+                n_tokens == 1 && delta->batch_shares_one_seq()) {
+                // Capture pre-step conv_state BEFORE Loop-0 updates s_l[il] so Loop-1+ runs exact ssm_conv1d!
+                mhc_loop_conv_pre[(size_t) il] = delta->snapshot_qwen4exp_conv_state(ctx0, gf, il);
+            }
             if (mhc_loop_ro_commit && n_tokens == 1 && delta->batch_shares_one_seq()) {
                 block_output = delta->build_qwen4exp_attn_linear_readonly(
-                        ctx0, gf, attn_gr.mixed_input, il, cb);
+                        ctx0, gf, attn_gr.mixed_input, il, cb, nullptr);
             } else {
                 block_output = delta->build_qwen4exp_attn_linear(
                         ctx0, gf, attn_gr.mixed_input, nullptr, il, cb, ple_prefix_states, mhc_loop_ro_commit);
@@ -831,16 +837,18 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
         // ESE mHC-LoopMoE: Zero-KV-Growth Latent Refinement Core
         if (mhc_loop_cfg_valid && il == mhc_loop_end - 1) {
+            ggml_tensor * loop_h_0 = hidden;
+            ggml_tensor * gate_prob = nullptr;
             if (lctx.mhc_loop.pass.emit_gate_probe && loop_adp != nullptr && loop_adp->has_gate_head()) {
-                ggml_tensor * gate_prob = llama_mhc_loop_build_benefit_gate(
-                        ctx0, hidden, *loop_adp, loop_adp->rms_eps);
+                gate_prob = llama_mhc_loop_build_benefit_gate(
+                        ctx0, loop_h_0, *loop_adp, loop_adp->rms_eps);
                 cb(gate_prob, "mhc_loop_gate_out", il);
                 ggml_set_output(gate_prob);
                 ggml_build_forward_expand(gf, gate_prob);
                 lctx.mhc_loop.pass.gate_out_tensor = gate_prob;
             }
             if (mhc_active_loops > 0 && mhc_loop_h_in_0 != nullptr) {
-                ggml_tensor * loop_h_prev = hidden;
+                ggml_tensor * loop_h_prev = loop_h_0;
                 const float bridge_eps = loop_adp ? loop_adp->rms_eps : hparams.f_norm_rms_eps;
                 for (int32_t r = 0; r < mhc_active_loops; ++r) {
                     const auto * br = loop_adp ? loop_adp->bridge_for_iter(r) : nullptr;
@@ -862,11 +870,11 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                         ggml_tensor * attn_out_r = nullptr;
                         if (hparams.is_recurrent(il_r)) {
                             if (n_tokens == 1 && delta->batch_shares_one_seq()) {
-                                // Pure associative read against Loop-0's committed S_t (0 state writes!)
+                                // Pure associative read against Loop-0's committed S_t with exact pre-step conv1d!
                                 attn_out_r = delta->build_qwen4exp_attn_linear_readonly(
-                                        ctx0, gf, attn_in_r, il_r, cb);
+                                        ctx0, gf, attn_in_r, il_r, cb, mhc_loop_conv_pre[(size_t) il_r]);
                             } else if (mhc_loop_gdn_out_0[(size_t) il_r] != nullptr) {
-                                // Prefill loop (--loop-prefill): preserve Loop-0 causal GDN output (0 future leakage)
+                                // Prefill / batched loop: preserve Loop-0 causal GDN output (0 future leakage)
                                 attn_out_r = mhc_loop_gdn_out_0[(size_t) il_r];
                             } else {
                                 attn_out_r = delta->build_qwen4exp_attn_linear(
@@ -916,6 +924,18 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                         ggml_build_forward_expand(gf, hidden);
                     }
                     loop_h_prev = hidden;
+                }
+                // In-graph Oracle Benefit-Gate hard selection (AUTO mode):
+                // Keeps Loop-0 output bit-exact on easy tokens (gate_prob < thresh) and commits
+                // refined Loop-r output on hard pivot tokens (gate_prob >= thresh) in ONE single pass!
+                if (loop_cfg.gate_mode == llama_mhc_loop_gate_mode::AUTO && gate_prob != nullptr) {
+                    ggml_tensor * g_mask = ggml_clamp(ctx0,
+                            ggml_scale(ctx0, ggml_scale_bias(ctx0, gate_prob, 1.0f, -loop_cfg.gate_threshold), 1.0e6f),
+                            0.0f, 1.0f); // [1, n_tokens] in {0, 1}
+                    ggml_tensor * delta_h = ggml_sub(ctx0, hidden, loop_h_0);
+                    hidden = ggml_add(ctx0, loop_h_0, ggml_mul(ctx0, delta_h, g_mask));
+                    cb(hidden, "mhc_loop_gated_out", il);
+                    ggml_build_forward_expand(gf, hidden);
                 }
             }
         }

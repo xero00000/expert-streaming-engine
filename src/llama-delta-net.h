@@ -64,11 +64,15 @@ struct delta_net {
             ggml_tensor * mixed_input, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb,
             ggml_tensor * ple_prefix_states = nullptr, bool read_only = false) const;
 
+    // Snapshot pre-step Qwen4Exp GDN conv_state before Loop-0 mutates s_l[il] (for exact read-only conv1d in Loop-1+).
+    ggml_tensor * snapshot_qwen4exp_conv_state(ggml_context * ctx0, ggml_cgraph * gf, int il) const;
+
     // Zero-KV/state-growth associative memory lookup for mHC-LoopMoE refinement passes (r >= 1):
-    // projects refined q_r and z_r, queries Loop-0's committed S_t in kv_self.s_l[il] via a
-    // single ggml_mul_mat without mutating conv_state or ssm_state.
+    // projects refined q_r and z_r (with exact pre-step conv1d when provided), queries Loop-0's
+    // committed S_t in kv_self.s_l[il] via a single ggml_mul_mat without mutating conv_state or ssm_state.
     ggml_tensor * build_qwen4exp_attn_linear_readonly(ggml_context * ctx0, ggml_cgraph * gf,
-            ggml_tensor * mixed_input, int il, const llm_build_cb & cb) const;
+            ggml_tensor * mixed_input, int il, const llm_build_cb & cb,
+            ggml_tensor * conv_state_pre = nullptr) const;
 
     ggml_tensor * build_layer_kda(ggml_context * ctx0, ggml_cgraph * gf,
             ggml_tensor * cur, ggml_tensor * inp_out_ids, int il, const llm_build_cb & cb) const;
