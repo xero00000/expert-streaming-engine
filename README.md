@@ -19,6 +19,7 @@ Expert Streaming Engine (ESE) is a local inference engine and desktop app built 
 [Local MoE Trainer (`ese-moe-trainer`)](https://github.com/xero00000/ese-moe-trainer) ·
 [Bit-Exact INT4 RL (`zerodrift-intrl`)](https://github.com/xero00000/zerodrift-intrl) ·
 [Meet ESE Studio](#meet-ese-studio-20) ·
+[Discord Community](https://discord.gg/A7cHGupjKx) ·
 [Downloads](https://github.com/xero00000/expert-streaming-engine/releases)
 
 [![Latest published release](https://img.shields.io/github/v/release/xero00000/expert-streaming-engine)](https://github.com/xero00000/expert-streaming-engine/releases/latest)
@@ -26,6 +27,7 @@ Expert Streaming Engine (ESE) is a local inference engine and desktop app built 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Companion Trainer: ese-moe-trainer](https://img.shields.io/badge/companion%20trainer-ese--moe--trainer-059669.svg)](https://github.com/xero00000/ese-moe-trainer)
 [![Companion Lab: ZeroDrift-IntRL](https://img.shields.io/badge/companion%20lab-ZeroDrift--IntRL-7c3aed.svg)](https://github.com/xero00000/zerodrift-intrl)
+[![Discord Community](https://img.shields.io/badge/Discord-Join%20ESE%20Community-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/A7cHGupjKx)
 
 ---
 
