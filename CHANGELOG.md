@@ -6,6 +6,22 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.11.1] - 2026-12-26
+
+### Fixed
+
+- **ESE Studio Profile Saving (`unsupported unit type`), Linux `"Report error"` Opener & Duplicate Auto-Tuner Panels (GitHub Issues #30, #31)** (`studio/src-tauri/src/lib.rs`, `studio/src/App.tsx`, `studio/tests/package-metadata.test.mjs`):
+  - Recursively strips JSON `null` keys from `ModelProfile.launch_config` before TOML serialization and orders TOML table fields after scalar fields in `ModelProfile`, fixing `"unsupported unit type"` when saving profiles and `.launch.txt` files.
+  - Adds an allowlisted `open_external_url` Tauri command that strips Linux AppImage env vars before launching `xdg-open` / `gio open` / `sensible-browser` (with clipboard fallback), clears stale global notices on view switch or chat send, and hides `"Report error"` on informational notices.
+  - Removes duplicate `Repeatable Auto-Tuner` panels from Chat, Models, Model hub, and Settings so it renders exclusively in Config sweeper.
+- **`Qwen4Exp` Multi-Slot Quantized KV Flash-Attention & CPU `iqk_topk_moe` Input** (`src/graphs/build_qwen4exp.cpp`, `ggml/src/ggml.c`):
+  - Casts gathered `F32` K/V rows to `F16` under flash-attention for multi-slot (`-np >= 2`) quantized KV serving on `Qwen4Exp`, and fixes CPU `iqk_topk_moe` fusion input handling.
+
+### Added
+
+- **Native `mHC-LoopMoE` Runtime & MoE Top-K Eq. 4 Alpha Flags** (`src/graphs/build_qwen4exp.cpp`, `src/llama-mhc-loop.{h,cpp}`, `common/common.{h,cpp}`):
+  - Adds native runtime execution for selective `mHC-LoopMoE` adapters (in-graph Oracle Benefit-Gate selection, exact pre-step `ssm_conv1d` snapshot, Pass-1 PLE reuse) and MoE top-k Eq. 4 alpha scaling controls, plus the public ESE Discord badge (`README.md`).
+
 ## [2.11.0] - 2026-12-24
 
 ### Added
