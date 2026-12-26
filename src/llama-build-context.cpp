@@ -3427,6 +3427,13 @@ static ggml_tensor * llm_build_kqv(
                 auto * ids = ggml_view_2d(ctx, input.rows, input.key_count, n_head_kv, input.rows->nb[1], 0);
                 ordered_k = qwen4exp_build_cache_rows(ctx, physical_k, ids);
                 ordered_v = qwen4exp_build_cache_rows(ctx, physical_v, ids);
+                // Packed/BF16 KV rows dequantize to F32 during multi-slot gather, which CUDA MMA FA
+                // (with QSA kv_idx) and CPU iqk_flash_attn both reject. Cast gathered rows to F16 so
+                // flash attention stays 100% on GPU Tensor Cores and halves transient gather memory.
+                if (cparams.flash_attn) {
+                    if (ordered_k->type == GGML_TYPE_F32) ordered_k = ggml_cast(ctx, ordered_k, GGML_TYPE_F16);
+                    if (ordered_v->type == GGML_TYPE_F32) ordered_v = ggml_cast(ctx, ordered_v, GGML_TYPE_F16);
+                }
             }
             if (!cparams.flash_attn) ordered_v = ggml_cont(ctx, ggml_transpose(ctx, ordered_v));
             auto * queries = ggml_view_3d(ctx, q_cur, q_cur->ne[0], q_cur->ne[1], input.query_count,
