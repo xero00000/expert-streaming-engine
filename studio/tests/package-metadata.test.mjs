@@ -199,4 +199,8 @@ test("Auto-Tuner panel appears only in Config Sweeper and bug reporting uses san
     "Auto-Tuner panel must live inside the sweeper view",
   );
   assert.match(app, /invoke\("open_external_url"/);
+  assert.match(app, /notice notice-\$\{tone\}/);
+  const css = readFileSync(join(studioRoot, "src", "App.css"), "utf8");
+  assert.match(css, /\.notice\.notice-success/);
+  assert.match(css, /\.notice\.notice-info/);
 });

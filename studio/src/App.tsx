@@ -276,13 +276,24 @@ function App() {
   const [updateProgress, setUpdateProgress] = useState(0);
   const chatEnd = useRef<HTMLDivElement>(null);
 
-  const isInformationalNotice = (message: string) =>
-    message.startsWith("Applied verified profile")
-    || message.startsWith("Saved profile")
-    || message.startsWith("Reloaded editable flags")
-    || message.startsWith("Imported auto-tuner flags")
-    || message.startsWith("No .launch.txt exists yet")
-    || message.startsWith("Could not launch your browser automatically. Copied");
+  const noticeTone = (message: string): "success" | "info" | "error" => {
+    if (
+      message.startsWith("Applied verified profile")
+      || message.startsWith("Saved profile")
+      || message.startsWith("Reloaded editable flags")
+      || message.startsWith("Imported auto-tuner flags")
+    ) {
+      return "success";
+    }
+    if (
+      message.startsWith("No .launch.txt exists yet")
+      || message.startsWith("Could not launch your browser automatically. Copied")
+      || message.startsWith("Terminal launch requires")
+    ) {
+      return "info";
+    }
+    return "error";
+  };
 
   const navigateTo = (next: View) => {
     setNotice(undefined);
@@ -915,7 +926,18 @@ function App() {
         </header>
 
         <section className="content">
-          {notice && <div className="notice" role="alert"><span>{notice}</span><div className="notice-actions">{native && !isInformationalNotice(notice) && <button className="report-error" onClick={() => void reportError(view, notice)}><Bug size={13} />Report error</button>}<button className="dismiss-notice" onClick={() => setNotice(undefined)} aria-label="Dismiss"><X size={14} /></button></div></div>}
+          {notice && (() => {
+            const tone = noticeTone(notice);
+            return (
+              <div className={`notice notice-${tone}`} role={tone === "error" ? "alert" : "status"}>
+                <span>{notice}</span>
+                <div className="notice-actions">
+                  {native && tone === "error" && <button className="report-error" onClick={() => void reportError(view, notice)}><Bug size={13} />Report error</button>}
+                  <button className="dismiss-notice" onClick={() => setNotice(undefined)} aria-label="Dismiss"><X size={14} /></button>
+                </div>
+              </div>
+            );
+          })()}
 
           {view === "hotspot" && <HotspotPane native={native} platform={snapshot.platform} models={snapshot.models} selectedModel={selected} onStatusChange={setHotspotStatus} />}
 
