@@ -276,6 +276,19 @@ function App() {
   const [updateProgress, setUpdateProgress] = useState(0);
   const chatEnd = useRef<HTMLDivElement>(null);
 
+  const isInformationalNotice = (message: string) =>
+    message.startsWith("Applied verified profile")
+    || message.startsWith("Saved profile")
+    || message.startsWith("Reloaded editable flags")
+    || message.startsWith("Imported auto-tuner flags")
+    || message.startsWith("No .launch.txt exists yet")
+    || message.startsWith("Could not launch your browser automatically. Copied");
+
+  const navigateTo = (next: View) => {
+    setNotice(undefined);
+    setView(next);
+  };
+
   const reportError = async (area: string, error: string) => {
     const params = new URLSearchParams({
       title: `[Bug] Studio ${area} failure`,
@@ -301,10 +314,20 @@ function App() {
         "> This draft was generated locally. Review every field and remove any private or identifying information before submitting.",
       ].join("\n"),
     });
+    const reportUrl = `https://github.com/xero00000/expert-streaming-engine/issues/new?${params}`;
     try {
-      await openUrl(`https://github.com/xero00000/expert-streaming-engine/issues/new?${params}`);
+      try {
+        await invoke("open_external_url", { url: reportUrl });
+      } catch {
+        await openUrl(reportUrl);
+      }
     } catch (openError) {
-      setNotice(`Could not open the bug report: ${String(openError)}`);
+      const copied = await navigator.clipboard?.writeText(reportUrl).then(() => true).catch(() => false);
+      setNotice(
+        copied
+          ? "Could not launch your browser automatically. Copied the GitHub bug report link to your clipboard."
+          : `Could not open the bug report: ${String(openError)}`,
+      );
     }
   };
 
@@ -653,7 +676,9 @@ function App() {
         memoryPolicy: modelConfig.policy !== "auto" ? modelConfig.policy : undefined,
         gpuLayers: modelConfig.gpuLayers ?? undefined,
         slots: modelConfig.slots || concurrentSessions,
-        launchConfig: modelConfig as unknown as Record<string, unknown>,
+        launchConfig: Object.fromEntries(
+          Object.entries(modelConfig).filter(([, value]) => value !== null && value !== undefined),
+        ),
         customFlagsEnabled,
         customFlagsText: customFlagsEnabled ? flagsDoc : (customFlagsText || undefined),
         source: selected.source === "discovered" ? "custom" : selected.source,
@@ -754,6 +779,7 @@ function App() {
   const sendChat = async (text: string, history = chatMessages) => {
     const content = text.trim();
     if (!content || !native || !chatStatus.ready || chatRunning) return;
+    setNotice(undefined);
     const requestId = crypto.randomUUID();
     const userMessage: ChatEntry = { id: crypto.randomUUID(), role: "user", content };
     const assistantMessage: ChatEntry = { id: requestId, role: "assistant", content: "" };
@@ -858,7 +884,7 @@ function App() {
           <button
             type="button"
             className={`mobile-status-pill ${hotspotStatus?.ready || chatStatus.ready ? "ready" : hotspotStatus?.active || chatStatus.active ? "starting" : "offline"}`}
-            onClick={() => setView("hotspot")}
+            onClick={() => navigateTo("hotspot")}
           >
             <i />
             {hotspotStatus?.ready ? "LAN Live" : hotspotStatus?.active ? "Starting" : chatStatus.ready ? "Ready" : "Hotspot"}
@@ -866,7 +892,7 @@ function App() {
           <button type="button" className="icon-button" onClick={() => void refresh()} aria-label="Refresh">
             <RefreshCw size={16} className={loading ? "spin" : ""} />
           </button>
-          <button type="button" className={`icon-button ${view === "settings" ? "active" : ""}`} onClick={() => setView("settings")} aria-label="Settings">
+          <button type="button" className={`icon-button ${view === "settings" ? "active" : ""}`} onClick={() => navigateTo("settings")} aria-label="Settings">
             <Settings size={16} />
           </button>
         </div>
@@ -875,21 +901,21 @@ function App() {
       <aside className="sidebar">
         <div className="brand"><span className="brand-mark">E</span><span><strong>ESE Studio</strong><small>Expert Streaming Engine</small></span></div>
         <nav aria-label="Primary">
-          {nav.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? "active" : ""} onClick={() => setView(id)}><Icon size={16} />{label}{id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}</button>)}
+          {nav.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? "active" : ""} onClick={() => navigateTo(id)}><Icon size={16} />{label}{id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}</button>)}
         </nav>
         <div className="sidebar-spacer" />
         <div className={`runtime-card ${snapshot.eseBinary ? "ready" : "unavailable"}`}><span><i />{snapshot.eseBinary ? "Runtime ready" : "Runtime unavailable"}</span><small>{snapshot.eseBinary ?? "ESE launcher not found"}</small></div>
-        <nav aria-label="Secondary"><button className={view === "settings" ? "active" : ""} onClick={() => setView("settings")}><Settings size={16} />Settings</button></nav>
+        <nav aria-label="Secondary"><button className={view === "settings" ? "active" : ""} onClick={() => navigateTo("settings")}><Settings size={16} />Settings</button></nav>
       </aside>
 
       <main className={`workspace ${terminalOpen ? "with-terminal" : ""}`} style={terminalOpen ? { gridTemplateRows: `auto minmax(100px, 1fr) ${clampTerminalHeight(terminalHeight)}px` } : undefined}>
         <header className="topbar">
           <div><h1>{viewTitle}</h1><p>{viewSubtitle}</p></div>
-          <div className="top-actions"><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh" title="Refresh"><RefreshCw size={16} className={loading ? "spin" : ""} /></button>{view === "models" && <button className="primary" onClick={() => setView("settings")}><Plus size={15} />Add model folder</button>}</div>
+          <div className="top-actions"><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh" title="Refresh"><RefreshCw size={16} className={loading ? "spin" : ""} /></button>{view === "models" && <button className="primary" onClick={() => navigateTo("settings")}><Plus size={15} />Add model folder</button>}</div>
         </header>
 
         <section className="content">
-          {notice && <div className="notice" role="alert"><span>{notice}</span><div className="notice-actions">{native && !notice.startsWith("Applied verified profile") && <button className="report-error" onClick={() => void reportError(view, notice)}><Bug size={13} />Report error</button>}<button className="dismiss-notice" onClick={() => setNotice(undefined)} aria-label="Dismiss"><X size={14} /></button></div></div>}
+          {notice && <div className="notice" role="alert"><span>{notice}</span><div className="notice-actions">{native && !isInformationalNotice(notice) && <button className="report-error" onClick={() => void reportError(view, notice)}><Bug size={13} />Report error</button>}<button className="dismiss-notice" onClick={() => setNotice(undefined)} aria-label="Dismiss"><X size={14} /></button></div></div>}
 
           {view === "hotspot" && <HotspotPane native={native} platform={snapshot.platform} models={snapshot.models} selectedModel={selected} onStatusChange={setHotspotStatus} />}
 
@@ -900,51 +926,6 @@ function App() {
               <div ref={chatEnd} />
             </div>
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void sendChat(chatDraft); }}><textarea value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendChat(chatDraft); } }} placeholder={chatStatus.ready ? "Message your local model" : chatStatus.active ? "Waiting for the model to become ready" : "Start a model to enable chat"} aria-label="Chat message" rows={2} disabled={!chatStatus.ready || chatRunning} /><div><small>Enter to send · Shift+Enter for a new line</small>{chatRunning ? <button type="button" className="chat-stop" onClick={() => void stopChat()}><StopCircle size={15} />Stop</button> : <button type="submit" className="primary" disabled={!chatStatus.ready || !chatDraft.trim()}><Send size={15} />Send</button>}</div></form>
-            <section className="panel auto-tuner-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
-                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
-                </div>
-                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
-              </div>
-              <div className="config-grid-3">
-                <label className="field">
-                  <span>Sweep depth</span>
-                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
-                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
-                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
-                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <span>Contexts to sweep (comma-separated)</span>
-                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
-                </label>
-                <label className="field">
-                  <span>Slot counts (comma-separated)</span>
-                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
-                </label>
-              </div>
-              <div className="tuner-toggles">
-                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
-                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
-              </div>
-              <label className="field">
-                <span>Output editable .launch.txt file</span>
-                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
-              </label>
-              <div className="tuner-actions">
-                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
-                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
-                </button>
-                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
-                  <Sparkles size={14} /> Import winning .launch.txt to Model
-                </button>
-              </div>
-            </section>
           </div>}
 
           {view === "telemetry" && <MissionControlPane native={native} initialUrl={telemetryOverrideUrl} modelLabel={telemetryModelLabel || chatStatus.modelId} />}
@@ -962,51 +943,6 @@ function App() {
                 <label className="field"><span>Download to model folder</span><select value={downloadRoot} onChange={(event) => setDownloadRoot(event.target.value)}>{snapshot.modelRoots.map((root) => <option key={root} value={root}>{root}</option>)}</select></label>
                 {visibleDownloadStatus && <div className={`download-card ${visibleDownloadStatus.state}`}><div><strong>{visibleDownloadStatus.state === "downloading" ? "Downloading model" : visibleDownloadStatus.state === "complete" ? "Download complete" : visibleDownloadStatus.state === "cancelled" ? "Download paused" : "Download failed"}</strong><span>{visibleDownloadStatus.currentFile ?? visibleDownloadStatus.repoId}</span></div><div className="progress-track" role="progressbar" aria-label="Model download" aria-valuemin={0} aria-valuemax={visibleDownloadStatus.totalBytes} aria-valuenow={Math.min(visibleDownloadStatus.completedBytes, visibleDownloadStatus.totalBytes)}><span style={{ width: `${visibleDownloadStatus.totalBytes ? Math.min(100, visibleDownloadStatus.completedBytes / visibleDownloadStatus.totalBytes * 100) : 0}%` }} /></div><div className="progress-meta"><span>{formatBytes(visibleDownloadStatus.completedBytes)} of {formatBytes(visibleDownloadStatus.totalBytes)}</span><span>{visibleDownloadStatus.state === "downloading" && visibleDownloadStatus.bytesPerSecond ? `${formatSpeed(visibleDownloadStatus.bytesPerSecond)} · ${formatEta(visibleDownloadStatus.etaSeconds)}` : visibleDownloadStatus.state}</span></div>{visibleDownloadStatus.error && <><small className="download-error">{visibleDownloadStatus.error}</small><button className="report-error error-card-action" onClick={() => void reportError("model download", visibleDownloadStatus.error!)}><Bug size={13} />Report error</button></>}</div>}
                 <div className="hub-actions"><small>Downloads resume from partial files after cancellation.</small>{visibleDownloadStatus?.state === "downloading" ? <button onClick={() => void invoke("cancel_hf_download")}>Cancel safely</button> : <button className="primary" onClick={() => void startHubDownload()} disabled={!downloadRoot || !hubVariantId}><CloudDownload size={14} />Download selected quant</button>}</div></> : <EmptyState title="Choose a repository" detail="Hardware recommendations appear here after Studio inspects its GGUF files." />}
-            </section>
-            <section className="panel auto-tuner-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
-                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
-                </div>
-                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
-              </div>
-              <div className="config-grid-3">
-                <label className="field">
-                  <span>Sweep depth</span>
-                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
-                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
-                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
-                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <span>Contexts to sweep (comma-separated)</span>
-                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
-                </label>
-                <label className="field">
-                  <span>Slot counts (comma-separated)</span>
-                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
-                </label>
-              </div>
-              <div className="tuner-toggles">
-                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
-                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
-              </div>
-              <label className="field">
-                <span>Output editable .launch.txt file</span>
-                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
-              </label>
-              <div className="tuner-actions">
-                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
-                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
-                </button>
-                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
-                  <Sparkles size={14} /> Import winning .launch.txt to Model
-                </button>
-              </div>
             </section>
           </div>}
 
@@ -1092,51 +1028,6 @@ function App() {
                 </div>
               );
             })()}
-            <section className="panel auto-tuner-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
-                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
-                </div>
-                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
-              </div>
-              <div className="config-grid-3">
-                <label className="field">
-                  <span>Sweep depth</span>
-                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
-                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
-                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
-                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <span>Contexts to sweep (comma-separated)</span>
-                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
-                </label>
-                <label className="field">
-                  <span>Slot counts (comma-separated)</span>
-                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
-                </label>
-              </div>
-              <div className="tuner-toggles">
-                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
-                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
-              </div>
-              <label className="field">
-                <span>Output editable .launch.txt file</span>
-                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
-              </label>
-              <div className="tuner-actions">
-                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
-                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
-                </button>
-                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
-                  <Sparkles size={14} /> Import winning .launch.txt to Model
-                </button>
-              </div>
-            </section>
           </div>}
 
           {view === "apps" && <><div className="apps-grid">{snapshot.apps.map((app) => <article className="app-card" key={app.id}><span className="app-icon"><SquareTerminal size={20} /></span><div><h2>{app.name}</h2><code>{app.command} {app.args.join(" ")}</code><p>{app.endpointAware ? chatStatus.ready ? "Receives the active model endpoint, identity, context, and tuning details in its terminal session." : "Requires a ready local model so Studio can pass its endpoint and tuning details." : "Runs in a persistent terminal tab. The session stays alive when models change."}</p></div><button className="primary" onClick={() => void launchApp(app)} disabled={app.endpointAware && !chatStatus.ready}><Play size={14} fill="currentColor" />{app.endpointAware && !chatStatus.ready ? "Start a model first" : "Launch"}</button></article>)}<button className="add-card" onClick={() => setShowAppEditor(true)}><Plus size={18} />Add a custom app<span>Command, arguments, and optional working directory</span></button></div>{showAppEditor && <section className="panel inline-editor"><div className="panel-heading"><div><h2>Custom terminal app</h2><p>The command runs directly in a native PTY. Arguments are stored in portable TOML.</p></div><button className="icon-button" onClick={() => setShowAppEditor(false)} aria-label="Close"><X size={14} /></button></div><div className="editor-grid"><label className="field"><span>Name</span><input value={appDraft.name} onChange={(event) => setAppDraft({ ...appDraft, name: event.target.value })} placeholder="My coding agent" /></label><label className="field"><span>Command</span><input value={appDraft.command} onChange={(event) => setAppDraft({ ...appDraft, command: event.target.value })} placeholder="agent-command" /></label><label className="field"><span>Arguments</span><input value={appDraft.args} onChange={(event) => setAppDraft({ ...appDraft, args: event.target.value })} placeholder="--optional flags" /></label><label className="field"><span>Working directory</span><input value={appDraft.workingDirectory} onChange={(event) => setAppDraft({ ...appDraft, workingDirectory: event.target.value })} placeholder="/home/me/project" /></label></div><button className="primary" onClick={() => void addApp()} disabled={!native || !appDraft.name.trim() || !appDraft.command.trim()}>Save app</button></section>}</>}
@@ -1282,51 +1173,6 @@ function App() {
                 <p>Model and app settings use portable TOML. Keep secrets in environment variables or your operating system's credential manager. The visible path makes the configuration easy to inspect, back up, or edit with your preferred tool.</p>
               </section>
             </div>
-            <section className="panel auto-tuner-panel">
-              <div className="panel-heading">
-                <div>
-                  <h2>Repeatable Auto-Tuner (ese_auto_tuner.py)</h2>
-                  <p>Sweeps ESE Auto, Resident + <code>-ot exps=CPU</code> + adaptive expert VRAM cache + <code>--swa-compress</code>, Cache policy, KV precision, multi-GPU splits, and Qwen4 PLE mmap cache, saving an editable <code>.launch.txt</code> profile.</p>
-                </div>
-                <span className="version-badge">{tunerScriptPath ? "Script ready" : "CLI script"}</span>
-              </div>
-              <div className="config-grid-3">
-                <label className="field">
-                  <span>Sweep depth</span>
-                  <select value={tunerMode} onChange={(e) => setTunerMode(e.target.value as "quick" | "standard" | "thorough")}>
-                    <option value="quick">Quick (f16 / q8_0 + fast resident)</option>
-                    <option value="standard">Standard (auto + resident/SWA + cache + splits)</option>
-                    <option value="thorough">Thorough (wide expert cache + batch + TurboKV)</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <span>Contexts to sweep (comma-separated)</span>
-                  <input value={tunerContexts} onChange={(e) => setTunerContexts(e.target.value)} placeholder="65536,131072" />
-                </label>
-                <label className="field">
-                  <span>Slot counts (comma-separated)</span>
-                  <input value={tunerSlots} onChange={(e) => setTunerSlots(e.target.value)} placeholder="1,2" />
-                </label>
-              </div>
-              <div className="tuner-toggles">
-                <label className="toggle"><input type="checkbox" checked={tunerSwaCompress} onChange={(e) => setTunerSwaCompress(e.target.checked)} /><span />Test --swa-compress (1-slot)</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDosaFast} onChange={(e) => setTunerDosaFast(e.target.checked)} /><span />Test --dosa-pp-fast</label>
-                <label className="toggle"><input type="checkbox" checked={tunerSam} onChange={(e) => setTunerSam(e.target.checked)} /><span />Test SAM self-spec</label>
-                <label className="toggle"><input type="checkbox" checked={tunerDryRun} onChange={(e) => setTunerDryRun(e.target.checked)} /><span />Dry-run preview only</label>
-              </div>
-              <label className="field">
-                <span>Output editable .launch.txt file</span>
-                <input value={tunerLastFlagsPath} onChange={(e) => setTunerLastFlagsPath(e.target.value)} placeholder="/path/to/model.launch.txt" />
-              </label>
-              <div className="tuner-actions">
-                <button className="primary" type="button" onClick={() => void runRepeatableAutoTuner()} disabled={!selected || !selectedLaunchable || !native}>
-                  <Play size={14} fill="currentColor" /> {tunerDryRun ? "Preview matrix in Terminal" : "Run Auto-Tuner in Terminal"}
-                </button>
-                <button type="button" onClick={() => void importTunerFlagsFile()} disabled={!selected || !native || !tunerLastFlagsPath.trim()}>
-                  <Sparkles size={14} /> Import winning .launch.txt to Model
-                </button>
-              </div>
-            </section>
           </div>}
         </section>
 
@@ -1335,7 +1181,7 @@ function App() {
       </main>
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
         {nav.filter((item) => item.mobilePrimary).map(({ id, shortLabel, icon: Icon }) => (
-          <button key={id} type="button" className={view === id ? "active" : ""} onClick={() => setView(id)}>
+          <button key={id} type="button" className={view === id ? "active" : ""} onClick={() => navigateTo(id)}>
             <span className="mobile-nav-icon">
               <Icon size={20} />
               {id === "hotspot" && hotspotStatus?.ready && <i className="nav-live-dot" />}

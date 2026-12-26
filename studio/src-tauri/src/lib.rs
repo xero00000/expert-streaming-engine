@@ -72,17 +72,17 @@ struct ModelProfile {
     gpu_layers: Option<u32>,
     #[serde(default)]
     slots: Option<u32>,
-    #[serde(default, alias = "launch_config")]
-    launch_config: Option<serde_json::Value>,
     #[serde(default, alias = "custom_flags_enabled")]
     custom_flags_enabled: bool,
     #[serde(default, alias = "custom_flags_text")]
     custom_flags_text: Option<String>,
     #[serde(default, alias = "launch_profile_path")]
     launch_profile_path: Option<PathBuf>,
+    source: String,
     #[serde(default, alias = "runtime_support")]
     runtime_support: Option<RuntimeSupport>,
-    source: String,
+    #[serde(default, alias = "launch_config")]
+    launch_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,13 +474,43 @@ fn load_config() -> Result<StudioConfig, String> {
     })
 }
 
+fn strip_json_nulls(value: serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(items) => Some(serde_json::Value::Array(
+            items.into_iter().filter_map(strip_json_nulls).collect(),
+        )),
+        serde_json::Value::Object(map) => {
+            let cleaned = map
+                .into_iter()
+                .filter_map(|(key, val)| strip_json_nulls(val).map(|clean| (key, clean)))
+                .collect();
+            Some(serde_json::Value::Object(cleaned))
+        }
+        other => Some(other),
+    }
+}
+
+fn sanitize_config_for_toml(config: &StudioConfig) -> StudioConfig {
+    let mut sanitized = config.clone();
+    for model in &mut sanitized.models {
+        model.launch_config = model.launch_config.take().and_then(strip_json_nulls);
+    }
+    sanitized
+}
+
+fn serialize_config_toml(config: &StudioConfig) -> Result<String, String> {
+    let sanitized = sanitize_config_for_toml(config);
+    toml::to_string_pretty(&sanitized).map_err(|error| error.to_string())
+}
+
 fn write_config(config: &StudioConfig) -> Result<(), String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     }
-    let serialized = toml::to_string_pretty(config).map_err(|error| error.to_string())?;
+    let serialized = serialize_config_toml(config)?;
     let temporary = path.with_extension(format!("toml.{}.tmp", std::process::id()));
     fs::write(&temporary, serialized)
         .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
@@ -921,6 +951,7 @@ fn save_model_profile(
     flags_text: Option<String>,
 ) -> Result<ModelProfile, String> {
     let mut config = load_config()?;
+    profile.launch_config = profile.launch_config.take().and_then(strip_json_nulls);
     let txt_path = launch_profile_file_path(&profile.id)?;
     if let Some(content) = flags_text.or_else(|| profile.custom_flags_text.clone()) {
         write_launch_profile_atomic(&txt_path, &content)?;
@@ -1442,6 +1473,106 @@ pub(crate) fn sanitize_process_command(command: &mut ProcessCommand) {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = command;
+    }
+}
+
+fn is_allowed_external_url(url: &str) -> bool {
+    url.starts_with("https://github.com/xero00000/expert-streaming-engine/")
+}
+
+#[cfg(target_os = "linux")]
+fn sanitize_external_browser_command(command: &mut ProcessCommand) {
+    sanitize_process_command(command);
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        let appdir = appdir.trim();
+        if !appdir.is_empty() {
+            for key in [
+                "XDG_DATA_DIRS",
+                "GIO_MODULE_DIR",
+                "GDK_PIXBUF_MODULE_FILE",
+                "GDK_PIXBUF_MODULEDIR",
+            ] {
+                let Ok(value) = std::env::var(key) else {
+                    continue;
+                };
+                let parts: Vec<&str> = value.split(':').collect();
+                if !parts
+                    .iter()
+                    .any(|part| !part.is_empty() && path_within_appdir(part, appdir))
+                {
+                    continue;
+                }
+                let filtered: Vec<&str> = parts
+                    .into_iter()
+                    .filter(|part| !part.is_empty() && !path_within_appdir(part, appdir))
+                    .collect();
+                if filtered.is_empty() {
+                    command.env_remove(key);
+                } else {
+                    command.env(key, filtered.join(":"));
+                }
+            }
+        }
+    }
+    for key in ["APPDIR", "APPIMAGE", "OWD"] {
+        command.env_remove(key);
+    }
+}
+
+#[tauri::command]
+fn open_external_url(url: String, app: AppHandle) -> Result<(), String> {
+    if !is_allowed_external_url(&url) {
+        return Err("refused to open URL outside the ESE repository".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        let candidates: [(&str, Vec<&str>); 3] = [
+            ("xdg-open", vec![url.as_str()]),
+            ("gio", vec!["open", url.as_str()]),
+            ("sensible-browser", vec![url.as_str()]),
+        ];
+        let mut last_error = String::from("no desktop URL opener succeeded");
+        for (program, args) in candidates {
+            let mut command = ProcessCommand::new(program);
+            sanitize_external_browser_command(&mut command);
+            command
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            let Ok(mut child) = command.spawn() else {
+                continue;
+            };
+            thread::sleep(Duration::from_millis(120));
+            match child.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = child.stderr.take() {
+                        let _ = pipe.read_to_string(&mut stderr);
+                    }
+                    let detail = stderr.trim();
+                    last_error = if detail.is_empty() {
+                        format!("{program} exited with {status}")
+                    } else {
+                        format!("{program} exited with {status}: {detail}")
+                    };
+                }
+                Err(error) => {
+                    last_error = format!("failed checking {program}: {error}");
+                }
+            }
+        }
+        Err(last_error)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_url(&url, None::<&str>)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -2362,6 +2493,7 @@ pub fn run() {
             cancel_hf_download,
             save_config,
             save_model_profile,
+            open_external_url,
             read_launch_flags_file,
             write_launch_flags_file,
             locate_auto_tuner_script,
@@ -2693,5 +2825,94 @@ mod tests {
         );
         assert!(tokens.contains(&"--".to_string()));
         assert!(tokens.contains(&"--swa-compress".to_string()));
+    }
+
+    #[test]
+    fn studio_config_toml_strips_null_launch_config_fields_and_roundtrips() {
+        let profile = ModelProfile {
+            id: "gemma-4-26b".into(),
+            name: "gemma-4-26B-A4B-it-qat-UD-Q4 K XL".into(),
+            path: PathBuf::from("/models/gemma-4-26B.gguf"),
+            size_bytes: Some(16_000_000_000),
+            available: true,
+            architecture: Some("qwen4exp".into()),
+            quantization: Some("Q4_K_M".into()),
+            context: Some(131_072),
+            trained_context: Some(262_144),
+            context_configured: true,
+            kv_type: Some("q8_0".into()),
+            batch_size: None,
+            ubatch_size: None,
+            tensor_split: None,
+            memory_policy: Some("resident".into()),
+            gpu_layers: Some(99),
+            slots: Some(1),
+            custom_flags_enabled: true,
+            custom_flags_text: Some("--policy resident -c 131072 --jinja\n".into()),
+            launch_profile_path: Some(PathBuf::from("/tmp/gemma-4-26b.launch.txt")),
+            source: "custom".into(),
+            runtime_support: runtime_support_for(Some("qwen4exp")),
+            launch_config: Some(serde_json::json!({
+                "policy": "resident",
+                "context": 131072,
+                "threads": null,
+                "batchSize": null,
+                "gpuLayers": 99,
+                "flashKvTopKPages": 512,
+                "nested": { "keep": "yes", "drop": null },
+                "list": [1, null, 2]
+            })),
+        };
+        let config = StudioConfig {
+            version: 1,
+            onboarding_complete: true,
+            help_improve_ese: false,
+            model_roots: vec![PathBuf::from("/models")],
+            models: vec![profile],
+            apps: Vec::new(),
+            safe_context_margin: default_safe_margin(),
+        };
+
+        let serialized = serialize_config_toml(&config)
+            .expect("StudioConfig with JSON nulls and tables must serialize cleanly to TOML");
+        let parsed: StudioConfig =
+            toml::from_str(&serialized).expect("serialized StudioConfig TOML must parse back");
+        assert_eq!(parsed.models.len(), 1);
+        let saved = &parsed.models[0];
+        assert_eq!(saved.source, "custom");
+        assert!(saved.custom_flags_enabled);
+        let lc = saved
+            .launch_config
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .expect("launch_config object should survive TOML round-trip");
+        assert_eq!(
+            lc.get("policy").and_then(serde_json::Value::as_str),
+            Some("resident")
+        );
+        assert!(!lc.contains_key("threads"));
+        assert!(!lc.contains_key("batchSize"));
+        assert_eq!(
+            lc.get("nested")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|o| o.get("keep"))
+                .and_then(serde_json::Value::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            lc.get("list")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn external_url_allowlist_restricts_to_ese_repository() {
+        assert!(is_allowed_external_url(
+            "https://github.com/xero00000/expert-streaming-engine/issues/new?title=bug"
+        ));
+        assert!(!is_allowed_external_url("https://example.com/"));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
     }
 }

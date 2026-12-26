@@ -186,3 +186,17 @@ test("Studio presents reasoning and runtime actions from measured state", () => 
   assert.match(types, /runtimeSupport\?: RuntimeSupport;/);
   assert.doesNotMatch(app, />Scanning<\/span>/);
 });
+
+test("Auto-Tuner panel appears only in Config Sweeper and bug reporting uses sanitized opener", () => {
+  const app = readFileSync(join(studioRoot, "src", "App.tsx"), "utf8");
+  const tunerMatches = [...app.matchAll(/className="panel auto-tuner-panel"/g)];
+  assert.equal(tunerMatches.length, 1, "Auto-Tuner panel must only render in the Config Sweeper tab");
+  const sweeperStart = app.indexOf('{view === "sweeper" &&');
+  const settingsStart = app.indexOf('{view === "settings" &&');
+  assert.ok(sweeperStart > 0 && settingsStart > sweeperStart);
+  assert.ok(
+    tunerMatches[0].index > sweeperStart && tunerMatches[0].index < settingsStart,
+    "Auto-Tuner panel must live inside the sweeper view",
+  );
+  assert.match(app, /invoke\("open_external_url"/);
+});
