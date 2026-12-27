@@ -1186,6 +1186,10 @@ struct llama_context {
         uint64_t                              vmm_grow_count         = 0;
         uint64_t                              vmm_shrink_count       = 0;
         uint64_t                              vmm_reclaimed_bytes    = 0;
+        bool                                  vram_draft_mode        = false;
+        std::vector<llama_pos>                vram_draft_saved_q4_pos;
+        std::vector<uint8_t>                  vram_draft_saved_q4_argmax;
+        std::vector<float>                    vram_draft_saved_q4_logits;
     } gpu_expert_cache;
     std::vector<ggml_gpu_expert_step> gpu_expert_steps;
     const struct ggml_cgraph *        gpu_expert_graph = nullptr;

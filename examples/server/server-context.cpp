@@ -5404,7 +5404,9 @@ void server_context::add_sampled_tokens() {
                     : slot.cache_tokens.get_text_tokens();
 
             auto & params_spec = slot.params.speculative;
-            const llama_pos draft_base_pos = slot.uses_mtp() ? slot.cache_tokens.pos_next() : -1;
+            const llama_pos draft_base_pos =
+                (slot.uses_mtp() || params_spec.has_stage_type(COMMON_SPECULATIVE_TYPE_VRAM_DRAFT))
+                    ? slot.cache_tokens.pos_next() : -1;
             common_speculative_draft_result draft_result = common_speculative_draft_ex(
                 slot.spec,
                 ctx,

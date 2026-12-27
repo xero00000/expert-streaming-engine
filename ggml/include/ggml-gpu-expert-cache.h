@@ -149,6 +149,14 @@ GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_destroy(
 GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
         struct ggml_cuda_gpu_expert_cache * cache);
 
+// Toggle zero-copy read-only L1-VRAM speculative draft mode (CacheSpec-MoE).
+// When enabled, decode steps only run experts already resident in L1 VRAM
+// (misses remap to -1 with 0 PCIe/NVMe gather, 0 eviction, 0 lookahead, and
+// 0 cache-stats mutation) inside unbroken CUDA Graphs with zero re-capture.
+GGML_API GGML_CALL void ggml_backend_cuda_gpu_expert_cache_set_vram_draft(
+        struct ggml_cuda_gpu_expert_cache * cache,
+        bool enabled);
+
 // Live resize a single layer's VRAM slot count (growing after prefill VRAM reclamation or
 // shrinking back before a multi-turn prefill). D2D-copies min(old_slots, new_slots) warm
 // resident expert weight slices from the layer's old VRAM slab into `new_desc->vram_data`

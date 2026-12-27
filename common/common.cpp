@@ -339,8 +339,9 @@ bool common_speculative_validate_chain(const common_params_speculative & params,
 
         if (second != COMMON_SPECULATIVE_TYPE_MTP &&
                 second != COMMON_SPECULATIVE_TYPE_DRAFT &&
+                second != COMMON_SPECULATIVE_TYPE_VRAM_DRAFT &&
                 !common_speculative_type_is_dflash_family(second)) {
-            return fail("two-stage speculative mode currently supports only MTP, DFlash/DSpark, or draft-model fallback after self-spec");
+            return fail("two-stage speculative mode currently supports only MTP, DFlash/DSpark, vram-draft, or draft-model fallback after self-spec");
         }
     }
 
@@ -4325,7 +4326,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                               "  cpu          serialise architecture state via host storage; re-decode on rejection\n"
                                                               "  --recurrent-ckpt-mode remains as a deprecated alias" });
     options.push_back({ "*", "--spec-type SPEC[:k=v,...]",      "canonical speculative stage entry; repeat for a supported two-stage chain.\n"
-                                                              "types: none, draft, dflash, dspark, fusespec, mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix (alias: sam)\n"
+                                                              "types: none, draft, dflash, dspark, fusespec, vram-draft (alias: cachespec), mtp, ngram-cache, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, suffix (alias: sam)\n"
                                                               "canonical keys: n_max,n_min,p_min,heads,ngram_size_n,ngram_size_m,ngram_min_hits,suffix_min_match_len,suffix_max_depth,suffix_corpus (alias: workspace)\n"
                                                               "MTP heads: heads=1 is the default; heads>1 and heads=0 (all model heads) are experimental\n"
                                                               "for comma-bearing string values, quote the value inside the stage payload for normal shell use\n"

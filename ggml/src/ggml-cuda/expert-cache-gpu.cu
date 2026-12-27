@@ -1490,7 +1490,8 @@ __global__ void gpu_expert_resolve_kernel(
         int32_t  policy_d_max_misses,
         ese_cond_handle_t cond_handle,
         int32_t  tok_begin = 0,
-        int32_t  tok_end   = -1) {
+        int32_t  tok_end   = -1,
+        const int32_t * __restrict__ d_vram_draft_only = nullptr) {
     __shared__ int32_t  s_ids[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_slot[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_dup_of[GGML_GPU_EXPERT_MAX_TOPK];
@@ -1513,6 +1514,39 @@ __global__ void gpu_expert_resolve_kernel(
     const bool    full_batch  = (tok_begin <= 0 && eff_tok_end >= n_tokens);
     const int32_t lane    = (int32_t) threadIdx.x;
     const int32_t total_k = n_tokens * n_expert_used;
+
+    // CacheSpec-MoE read-only L1-VRAM draft fast path (CUDA Graph safe, zero re-capture):
+    // Remap resident L1 hits -> slot, misses -> -1 (skipped as 0 in mmvq/iqk_mmvq),
+    // Pass-2 remap -> -2 (preserve Pass 1), *d_n_misses = 0, zero eviction/stats mutation.
+    if (d_vram_draft_only != nullptr) {
+        int32_t vd = 0;
+        if (lane == 0) {
+            vd = __ldcg(d_vram_draft_only);
+        }
+        vd = __shfl_sync(0xffffffffu, vd, 0);
+        if (vd != 0) {
+            for (int32_t j = lane; j < total_k; j += WARP_SIZE) {
+                const int32_t tok = j / n_expert_used;
+                const int32_t k   = j - tok * n_expert_used;
+                int32_t sl = -1;
+                if (tok >= tok_begin && tok < eff_tok_end) {
+                    const int32_t e = d_ids[tok * ids_row_stride + k];
+                    if (e >= 0 && e < n_expert) {
+                        sl = d_expert_to_slot[e];
+                    }
+                }
+                d_remap_ids[j] = sl;
+                if (d_remap_misses != nullptr) {
+                    d_remap_misses[j] = -2;
+                }
+            }
+            if (lane == 0) {
+                *d_n_misses = 0;
+                ese_set_graph_conditional(cond_handle, 0u);
+            }
+            return;
+        }
+    }
     const bool    fast_decode_step1 = (full_batch && n_tokens == 1 && total_k <= WARP_SIZE && probe_mode == 0 && policy_d_max_misses <= 0);
     const bool    use_o1_dedup = (!fast_decode_step1 && n_expert <= GGML_GPU_EXPERT_MAX_EXPERTS);
 
@@ -2017,7 +2051,8 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
         uint64_t expert_total_bytes,
         int32_t  use_lfu,
         int32_t  probe_only,
-        ese_cond_handle_t cond_handle) {
+        ese_cond_handle_t cond_handle,
+        const int32_t * __restrict__ d_vram_draft_only = nullptr) {
     __shared__ float    s_logits[GGML_GPU_EXPERT_MAX_EXPERTS];
     __shared__ int32_t  s_pred[k_max_pred_k];
     __shared__ float    s_pred_val[k_max_pred_k];
@@ -2028,6 +2063,20 @@ __global__ void gpu_expert_prefetch_lookahead_kernel(
     __shared__ uint32_t s_cur_step;
 
     const int32_t lane   = (int32_t) threadIdx.x;
+    if (d_vram_draft_only != nullptr) {
+        int32_t vd = 0;
+        if (lane == 0) {
+            vd = __ldcg(d_vram_draft_only);
+        }
+        vd = __shfl_sync(0xffffffffu, vd, 0);
+        if (vd != 0) {
+            if (lane == 0) {
+                *d_n_misses = 0;
+                ese_set_graph_conditional(cond_handle, 0u);
+            }
+            return;
+        }
+    }
     const int32_t eff_ne = n_expert <= GGML_GPU_EXPERT_MAX_EXPERTS ? n_expert : GGML_GPU_EXPERT_MAX_EXPERTS;
     const int32_t eff_k  = pred_k <= k_max_pred_k ? (pred_k <= eff_ne ? pred_k : eff_ne) : k_max_pred_k;
     const int32_t scan_k = (eff_k < eff_ne) ? (eff_k + 1) : eff_k;
@@ -6308,7 +6357,8 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
         uint32_t                       up_type,
         uint32_t                       gate_type,
         uint32_t                       down_type,
-        uint32_t                       is_fused_up_gate) {
+        uint32_t                       is_fused_up_gate,
+        const int32_t * __restrict__   d_vram_draft_only = nullptr) {
     __shared__ int32_t  s_ids[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_slot[GGML_GPU_EXPERT_MAX_TOPK];
     __shared__ int32_t  s_dup_of[GGML_GPU_EXPERT_MAX_TOPK];
@@ -6326,6 +6376,33 @@ __global__ void gpu_expert_hybrid_resolve_and_ring_kernel(
 
     const int32_t lane    = (int32_t) threadIdx.x;
     const int32_t total_k = n_tokens * n_expert_used;
+
+    if (d_vram_draft_only != nullptr) {
+        int32_t vd = 0;
+        if (lane == 0) {
+            vd = __ldcg(d_vram_draft_only);
+        }
+        vd = __shfl_sync(0xffffffffu, vd, 0);
+        if (vd != 0) {
+            for (int32_t j = lane; j < total_k; j += WARP_SIZE) {
+                const int32_t tok = j / n_expert_used;
+                const int32_t k   = j - tok * n_expert_used;
+                const int32_t e   = d_ids[tok * ids_row_stride + k];
+                const int32_t sl  = (e >= 0 && e < n_expert) ? d_expert_to_slot[e] : -1;
+                d_remap_ids[j] = sl;
+                if (d_remap_misses != nullptr) {
+                    d_remap_misses[j] = -2;
+                }
+            }
+            if (lane == 0) {
+                *d_n_misses = 0;
+                hslot->n_cpu_routes = 0;
+                hslot->done_flag = 1u;
+                __threadfence_system();
+            }
+            return;
+        }
+    }
 
     if (lane == 0) {
         const uint32_t step = (*d_step_counter) + 1u;
@@ -7607,10 +7684,37 @@ struct hybrid_cpu_worker {
             });
 
             // Barrier 2: Fused parallel Activation + block-aligned Q8 quantization across all (expert, tok) vectors!
-            const int32_t blck_down = (typeB_down == GGML_TYPE_F32) ? 32 : (int32_t) ggml_blck_size(typeB_down);
-            const size_t  ts_down   = (typeB_down == GGML_TYPE_F32) ? (32u * sizeof(float)) : ggml_type_size(typeB_down);
-            const bool can_block_par = (blck_down > 0 && (n_ff % blck_down) == 0);
-            const int32_t n_blocks_per_vec = can_block_par ? (n_ff / blck_down) : 1;
+            // NOTE: GGML_TYPE_Q8_{0,1,2}_X4 pack 4 consecutive QK8_* (128) elements into interleaved
+            //       block_q8_*_x4 superblocks, with only the final (< 4 blocks) tail stored unpacked.
+            //       Quantizing 1 block (32 elems) at a time yields nb4 = 0 and corrupts iqk_mul_mat!
+            //       Always chunk by superblock multiples (4 * blck_down = 128) for X4 types so full
+            //       superblocks and any partial tail (< 128) match whole-row quantization bit-for-bit.
+            const bool is_q8_x4_down =
+                (typeB_down == GGML_TYPE_Q8_0_X4 ||
+                 typeB_down == GGML_TYPE_Q8_1_X4 ||
+                 typeB_down == GGML_TYPE_Q8_2_X4);
+            const bool is_block_indep_down =
+                (typeB_down == GGML_TYPE_F32 ||
+                 typeB_down == GGML_TYPE_F16 ||
+                 typeB_down == GGML_TYPE_BF16 ||
+                 typeB_down == GGML_TYPE_Q8_0 ||
+                 typeB_down == GGML_TYPE_Q8_1 ||
+                 typeB_down == GGML_TYPE_Q8_K ||
+                 typeB_down == GGML_TYPE_Q8_K16 ||
+                 typeB_down == GGML_TYPE_Q8_K32 ||
+                 typeB_down == GGML_TYPE_Q8_K64 ||
+                 typeB_down == GGML_TYPE_Q8_K128 ||
+                 is_q8_x4_down);
+            const int32_t raw_blck = (typeB_down == GGML_TYPE_F32 || typeB_down == GGML_TYPE_F16 || typeB_down == GGML_TYPE_BF16)
+                ? 32 : (int32_t) ggml_blck_size(typeB_down);
+            const size_t raw_ts = (typeB_down == GGML_TYPE_F32) ? (32u * sizeof(float))
+                : (typeB_down == GGML_TYPE_F16 || typeB_down == GGML_TYPE_BF16) ? (32u * sizeof(uint16_t))
+                : ggml_type_size(typeB_down);
+            const int32_t blck_down = is_q8_x4_down ? (raw_blck * 4) : raw_blck;
+            const size_t  ts_down   = is_q8_x4_down ? (raw_ts * 4u)  : raw_ts;
+            const bool can_block_par = is_block_indep_down && raw_blck > 0 && (n_ff % raw_blck) == 0 &&
+                (is_q8_x4_down || (n_ff % blck_down) == 0);
+            const int32_t n_blocks_per_vec = can_block_par ? ((n_ff + blck_down - 1) / blck_down) : 1;
             const int32_t total_work_units = (int32_t) total_vecs * n_blocks_per_vec;
 
             run_parallel([&](int ith, int nth) {
@@ -7621,7 +7725,7 @@ struct hybrid_cpu_worker {
                     const int32_t vec_idx = w / n_blocks_per_vec;
                     const int32_t blk_idx = w % n_blocks_per_vec;
                     const int32_t elem_off = can_block_par ? (blk_idx * blck_down) : 0;
-                    const int32_t elem_cnt = can_block_par ? blck_down : n_ff;
+                    const int32_t elem_cnt = can_block_par ? std::min<int32_t>(blck_down, n_ff - elem_off) : n_ff;
                     const size_t  base_f   = (size_t) vec_idx * (size_t) n_ff + (size_t) elem_off;
                     for (int32_t k = 0; k < elem_cnt; ++k) {
                         const size_t idx = base_f + (size_t) k;
@@ -7850,6 +7954,9 @@ struct ggml_cuda_gpu_expert_cache {
     std::vector<std::unique_ptr<l2_ram_pool>> l2_pools;
     int32_t                         * h_bounce_meta       = nullptr; // [1 + 3 * GGML_GPU_EXPERT_MAX_EXPERTS]
     int32_t                         * h_prefill_bounds    = nullptr; // [GGML_GPU_EXPERT_MAX_EXPERTS + 1]
+    std::atomic<bool>                 vram_draft_only{false};
+    int32_t                         * h_vram_draft_only   = nullptr; // mapped pinned flag for CUDA Graphs
+    int32_t                         * d_vram_draft_only[GGML_CUDA_MAX_DEVICES] = {};
     std::unique_ptr<bounce_copy_pool> bounce_pool;
     std::vector<bounce_copy_task>     bounce_tasks;
     std::vector<direct_io_req>        dio_reqs;
@@ -8082,6 +8189,9 @@ static void dispatch_gather_misses(
     // Over-RAM Bounce-Buffer path: single-sync speculative D2H readback of n_misses +
     // top-K miss lists, followed by exclusive L1->L2 victim D2H writeback, direct P2P/L2 H2D,
     // and split 1 MiB io_uring O_DIRECT / striped memcpy for L3 misses.
+    if (cache->vram_draft_only.load(std::memory_order_acquire)) {
+        return;
+    }
     int32_t * h_n_misses = cache->h_bounce_meta;
     int32_t * h_miss_e   = cache->h_bounce_meta + 1;
     int32_t * h_miss_s   = cache->h_bounce_meta + 1 + GGML_GPU_EXPERT_MAX_EXPERTS;
@@ -8458,6 +8568,9 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
     }
     ggml_cuda_gpu_expert_cache * cache = step.cache;
     const bool bounce_async = !cache->uva_mode && cache->mailbox_worker == nullptr;
+    if (bounce_async && cache->vram_draft_only.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (bounce_async &&
         (cache->pf_worker == nullptr || aux_stream == nullptr || aux_stream == compute_stream ||
          ready_event == nullptr || done_event == nullptr)) {
@@ -8539,7 +8652,9 @@ bool ggml_cuda_gpu_expert_prefetch_lookahead_async(
             st.expert_total_bytes,
             use_lfu,
             probe ? 1 : 0,
-            cond_cap.handle);
+            cond_cap.handle,
+            (st.desc.device >= 0 && st.desc.device < GGML_CUDA_MAX_DEVICES)
+                ? cache->d_vram_draft_only[st.desc.device] : nullptr);
 
     if (!will_gather) {
         return false;
@@ -8729,7 +8844,9 @@ void ggml_cuda_gpu_expert_prepare_micro_pass(
             get_policy_d_max_misses(),
             cond_cap.handle,
             t0,
-            t1);
+            t1,
+            (st.desc.device >= 0 && st.desc.device < GGML_CUDA_MAX_DEVICES)
+                ? cache->d_vram_draft_only[st.desc.device] : nullptr);
     dispatch_gather_misses(cache, st, compute_stream, get_gather_blocks(), cond_cap);
 }
 
@@ -9024,7 +9141,9 @@ static bool dispatch_hybrid_resolve(
             (uint32_t) up_t,
             (uint32_t) gate_t,
             (uint32_t) down_t,
-            fused_ug);
+            fused_ug,
+            (st.desc.device >= 0 && st.desc.device < GGML_CUDA_MAX_DEVICES)
+                ? cache->d_vram_draft_only[st.desc.device] : nullptr);
     return true;
 }
 
@@ -9174,7 +9293,11 @@ void ggml_cuda_gpu_expert_prepare(
             use_lfu,
             probe_mode,
             get_policy_d_max_misses(),
-            cond_cap.handle);
+            cond_cap.handle,
+            0,
+            -1,
+            (st.desc.device >= 0 && st.desc.device < GGML_CUDA_MAX_DEVICES)
+                ? cache->d_vram_draft_only[st.desc.device] : nullptr);
 
     dispatch_gather_misses(cache, st, compute_stream, get_gather_blocks(), cond_cap);
 }
@@ -9257,7 +9380,11 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
                 use_lfu,
                 probe_mode,
                 get_policy_d_max_misses(),
-                cond_cap.handle);
+                cond_cap.handle,
+                0,
+                -1,
+                (st.desc.device >= 0 && st.desc.device < GGML_CUDA_MAX_DEVICES)
+                    ? cache->d_vram_draft_only[st.desc.device] : nullptr);
     }
 
     // 2) Fork ONLY the miss gather (reading persistent d_n_misses/d_miss_*) onto aux_stream!
@@ -9266,6 +9393,10 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
     CUDA_CHECK(cudaEventRecord(route_event, compute_stream));
     CUDA_CHECK(cudaStreamWaitEvent(aux_stream, route_event, 0));
     if (!cache->uva_mode && cache->mailbox_worker == nullptr && cache->pf_worker != nullptr && aux_stream != compute_stream) {
+        if (cache->vram_draft_only.load(std::memory_order_acquire)) {
+            CUDA_CHECK(cudaEventRecord(done_event, aux_stream));
+            return;
+        }
         cache->pf_worker->wait_idle();
         const int32_t max_demand = std::min<int32_t>(
                 std::min<int32_t>(n_tok * k_used, (int32_t) st.desc.n_slots),
@@ -11382,6 +11513,28 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
         (void) cudaGetLastError();
         ok = false;
     }
+    if (ok) {
+        if (cudaHostAlloc(&cache->h_vram_draft_only, sizeof(int32_t),
+                cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+            *cache->h_vram_draft_only = 0;
+            for (int i = 0; i < n_layers; ++i) {
+                const int d = layers[i].device;
+                if (d >= 0 && d < GGML_CUDA_MAX_DEVICES && cache->d_vram_draft_only[d] == nullptr) {
+                    ggml_cuda_set_device(d);
+                    void * dp = nullptr;
+                    if (cudaHostGetDevicePointer(&dp, cache->h_vram_draft_only, 0) == cudaSuccess) {
+                        cache->d_vram_draft_only[d] = reinterpret_cast<int32_t *>(dp);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+            ggml_cuda_set_device(layers[0].device);
+        } else {
+            (void) cudaGetLastError();
+            cache->h_vram_draft_only = nullptr;
+        }
+    }
 
     auto init_bounce_buffers = [&]() -> bool {
         if (cache->h_bounce_buf[0] != nullptr) {
@@ -12114,6 +12267,13 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_destroy(
         (void) cudaFreeHost(cache->h_prefill_bounds);
         cache->h_prefill_bounds = nullptr;
     }
+    if (cache->h_vram_draft_only != nullptr) {
+        (void) cudaFreeHost(cache->h_vram_draft_only);
+        cache->h_vram_draft_only = nullptr;
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            cache->d_vram_draft_only[d] = nullptr;
+        }
+    }
     for (const auto & sp : cache->pinned_spans) {
         if (sp.we_registered) {
             (void) cudaHostUnregister(reinterpret_cast<void *>(sp.base));
@@ -12122,11 +12282,25 @@ GGML_CALL void ggml_backend_cuda_gpu_expert_cache_destroy(
     delete cache;
 }
 
+GGML_CALL void ggml_backend_cuda_gpu_expert_cache_set_vram_draft(
+        struct ggml_cuda_gpu_expert_cache * cache,
+        bool enabled) {
+    if (!cache) {
+        return;
+    }
+    cache->vram_draft_only.store(enabled, std::memory_order_release);
+    if (cache->h_vram_draft_only != nullptr) {
+        *reinterpret_cast<volatile int32_t *>(cache->h_vram_draft_only) = enabled ? 1 : 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+}
+
 GGML_CALL void ggml_backend_cuda_gpu_expert_cache_reset(
         struct ggml_cuda_gpu_expert_cache * cache) {
     if (!cache) {
         return;
     }
+    ggml_backend_cuda_gpu_expert_cache_set_vram_draft(cache, false);
     ggml_cuda_gpu_expert_wait_prefetch_host(cache);
     if (cache->mailbox_worker != nullptr) {
         cache->mailbox_worker->clear_pending_releases();

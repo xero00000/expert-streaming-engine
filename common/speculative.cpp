@@ -38,6 +38,7 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_DFLASH,
     COMMON_SPECULATIVE_TYPE_DSPARK,
     COMMON_SPECULATIVE_TYPE_FUSESPEC,
+    COMMON_SPECULATIVE_TYPE_VRAM_DRAFT,
     COMMON_SPECULATIVE_TYPE_MTP,
     COMMON_SPECULATIVE_TYPE_EAGLE3,
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,
@@ -56,6 +57,8 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DFLASH},
     {"dspark",        COMMON_SPECULATIVE_TYPE_DSPARK},
     {"fusespec",      COMMON_SPECULATIVE_TYPE_FUSESPEC},
+    {"vram_draft",    COMMON_SPECULATIVE_TYPE_VRAM_DRAFT},
+    {"cachespec",     COMMON_SPECULATIVE_TYPE_VRAM_DRAFT},
     {"mtp",           COMMON_SPECULATIVE_TYPE_MTP},
     {"eagle3",        COMMON_SPECULATIVE_TYPE_EAGLE3},
     {"ngram_simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
@@ -1211,6 +1214,7 @@ struct common_speculative {
 };
 
 #include "speculative-fusespec-impl.h"
+#include "speculative-vram-draft-impl.h"
 
 static common_speculative_state_fusespec * common_speculative_get_fusespec_state(common_speculative * spec) {
     if (spec == nullptr) return nullptr;
@@ -1338,6 +1342,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DFLASH:        return "dflash";
         case COMMON_SPECULATIVE_TYPE_DSPARK:        return "dspark";
         case COMMON_SPECULATIVE_TYPE_FUSESPEC:      return "fusespec";
+        case COMMON_SPECULATIVE_TYPE_VRAM_DRAFT:    return "vram-draft";
         case COMMON_SPECULATIVE_TYPE_MTP:           return "mtp";
         case COMMON_SPECULATIVE_TYPE_EAGLE3:        return "eagle3";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram_simple";
@@ -1621,6 +1626,15 @@ common_speculative * common_speculative_init(
                 impls.push_back(std::move(state));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_VRAM_DRAFT: {
+                auto state = std::make_unique<common_speculative_state_vram_draft>(ctx_tgt);
+                if (!state->ready) {
+                    LOG_ERR("%s: failed to initialize vram-draft speculative state\n", __func__);
+                    return nullptr;
+                }
+                impls.push_back(std::move(state));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_MTP: {
                 llama_context * ctx_mtp = ctx_dft;
                 if (!ctx_mtp) {
@@ -1711,7 +1725,8 @@ common_speculative * common_speculative_init(
         if (actual_type != COMMON_SPECULATIVE_TYPE_NONE &&
             actual_type != COMMON_SPECULATIVE_TYPE_EAGLE3 &&
             actual_type != COMMON_SPECULATIVE_TYPE_DSPARK &&
-            actual_type != COMMON_SPECULATIVE_TYPE_FUSESPEC) {
+            actual_type != COMMON_SPECULATIVE_TYPE_FUSESPEC &&
+            actual_type != COMMON_SPECULATIVE_TYPE_VRAM_DRAFT) {
             result->tuner = std::make_unique<spec_tuner>();
             result->tuner->init(actual_type, result->configs[0].params, llama_get_model(ctx_tgt));
             LOG_DBG("Autotune initialized for %s, tuning %zu parameters\n",

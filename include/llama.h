@@ -2256,6 +2256,17 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
             struct llama_context * ctx,
             const struct llama_fusespec_pass * pass);
 
+    // CacheSpec-MoE (--spec-type vram-draft): toggle zero-copy read-only L1-VRAM
+    // speculative draft mode on the active GPU expert cache (CUDA Graph safe).
+    LLAMA_API void llama_set_vram_draft_mode(
+            struct llama_context * ctx,
+            bool enabled);
+
+    // Returns true when this context has an active partial-VRAM GPU expert cache
+    // suitable for CacheSpec-MoE self-speculative drafting.
+    LLAMA_API bool llama_has_gpu_expert_cache(
+            const struct llama_context * ctx);
+
     // Remove all ephemeral drafting KV cells and rejected verification cells [k_star..n_verify-1]
     // from the most recent FuseSpec decode pass without position-overlap hazards.
     LLAMA_API bool llama_fusespec_kv_cleanup(

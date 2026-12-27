@@ -26192,6 +26192,44 @@ void llama_set_fusespec_pass(struct llama_context * ctx, const struct llama_fuse
     }
 }
 
+void llama_set_vram_draft_mode(struct llama_context * ctx, bool enabled) {
+    if (!ctx) return;
+    if (ctx->gpu_expert_cache.vram_draft_mode == enabled) {
+        return;
+    }
+    if (enabled) {
+        // Preserve Qwen4Exp's last-logit cache so per-step speculative checkpointing
+        // after vram-draft rollback sees the exact pre-draft target logit state.
+        ctx->gpu_expert_cache.vram_draft_saved_q4_pos    = ctx->qwen4exp_last_logit_pos;
+        ctx->gpu_expert_cache.vram_draft_saved_q4_argmax = ctx->qwen4exp_last_logits_argmax_only;
+        ctx->gpu_expert_cache.vram_draft_saved_q4_logits = ctx->qwen4exp_last_logits;
+    } else {
+        if (!ctx->gpu_expert_cache.vram_draft_saved_q4_pos.empty()) {
+            ctx->qwen4exp_last_logit_pos          = std::move(ctx->gpu_expert_cache.vram_draft_saved_q4_pos);
+            ctx->qwen4exp_last_logits_argmax_only = std::move(ctx->gpu_expert_cache.vram_draft_saved_q4_argmax);
+            ctx->qwen4exp_last_logits             = std::move(ctx->gpu_expert_cache.vram_draft_saved_q4_logits);
+        }
+    }
+    ctx->gpu_expert_cache.vram_draft_mode = enabled;
+#ifdef GGML_USE_CUDA
+    if (ctx->gpu_expert_cache.active && ctx->gpu_expert_cache.handle != nullptr) {
+        ggml_backend_cuda_gpu_expert_cache_set_vram_draft(ctx->gpu_expert_cache.handle, enabled);
+    }
+#endif
+}
+
+bool llama_has_gpu_expert_cache(const struct llama_context * ctx) {
+    if (!ctx || !ctx->gpu_expert_cache.active || ctx->gpu_expert_cache.handle == nullptr) {
+        return false;
+    }
+    for (const auto & lay : ctx->gpu_expert_cache.layers) {
+        if (lay.device >= 0 && lay.n_slots > 0 && lay.n_slots < lay.n_expert) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool llama_fusespec_kv_cleanup(struct llama_context * ctx, llama_seq_id seq_id, int32_t k_star) {
     if (!ctx) return false;
     if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {

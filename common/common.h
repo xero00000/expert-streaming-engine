@@ -168,6 +168,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DFLASH,        // DFlash draft model
     COMMON_SPECULATIVE_TYPE_DSPARK,
     COMMON_SPECULATIVE_TYPE_FUSESPEC,      // FuseSpec single-pass self-speculative row-gated LoRA
+    COMMON_SPECULATIVE_TYPE_VRAM_DRAFT,    // CacheSpec-MoE read-only L1-VRAM self-speculative drafting
     COMMON_SPECULATIVE_TYPE_MTP,           // MTP model
     COMMON_SPECULATIVE_TYPE_EAGLE3,        // eagle draft model
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding
