@@ -10242,7 +10242,11 @@ static bool cuda_graph_capture_requires_fresh_instance(ggml_cuda_graph * graph) 
     // recaptures keep the existing parameter-update path.
     for (const auto node : graph->nodes) {
         cudaGraphNodeType type;
-        CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+        const cudaError_t err = cudaGraphNodeGetType(node, &type);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return true;
+        }
         if (type != cudaGraphNodeTypeKernel && type != cudaGraphNodeTypeEmpty) return true;
     }
     return false;

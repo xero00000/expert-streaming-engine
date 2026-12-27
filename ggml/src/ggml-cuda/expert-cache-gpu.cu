@@ -8983,7 +8983,9 @@ void ggml_cuda_gpu_expert_prepare_micro_pass(
     const int32_t t1 = std::min<int32_t>(n_tok, t0 + tok_per_pass);
     if (t0 >= t1) return;
 
-    st.prefill_resident_valid = false;
+    if (!st.vram_preloaded_full) {
+        st.prefill_resident_valid = false;
+    }
     const int32_t * d_ids = reinterpret_cast<const int32_t *>(step.ids_tensor->data);
     int32_t * d_remap = (step.remap_ids_tensor && step.remap_ids_tensor->data)
         ? reinterpret_cast<int32_t *>(step.remap_ids_tensor->data)
@@ -9427,7 +9429,9 @@ void ggml_cuda_gpu_expert_prepare(
         return;
     }
 
-    st.prefill_resident_valid = false;
+    if (!st.vram_preloaded_full) {
+        st.prefill_resident_valid = false;
+    }
 
     int32_t * d_remap = (step.remap_ids_tensor && step.remap_ids_tensor->data)
         ? reinterpret_cast<int32_t *>(step.remap_ids_tensor->data)
@@ -9514,7 +9518,9 @@ void ggml_cuda_gpu_expert_prepare_decode_async(
         return;
     }
 
-    st.prefill_resident_valid = false;
+    if (!st.vram_preloaded_full) {
+        st.prefill_resident_valid = false;
+    }
 
     const int32_t * d_ids = reinterpret_cast<const int32_t *>(step.ids_tensor->data);
     int32_t * d_remap = (step.remap_ids_tensor && step.remap_ids_tensor->data)
