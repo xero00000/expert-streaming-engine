@@ -422,6 +422,9 @@ llama_test(test-flash-kv)
 llama_build(test-flash-kv-stream.cpp)
 llama_test(test-flash-kv-stream)
 
+llama_build(test-kvbits-attn.cpp)
+llama_test(test-kvbits-attn)
+
 llama_build(test-gpu-expert-cache.cpp)
 llama_test(test-gpu-expert-cache)
 
