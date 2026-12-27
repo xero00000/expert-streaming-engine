@@ -167,6 +167,7 @@ common_params_speculative common_params_speculative::with_stage_overrides(const 
 
     if (stage.has_n_max_override()) {
         result.n_max = stage.n_max;
+        result.n_max_user_set = true;
     }
     if (stage.has_n_min_override()) {
         result.n_min = stage.n_min;
@@ -3753,6 +3754,12 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.flash_kv_mgf = true;
         return true;
     }
+    if (arg == "--kvbits") {
+        CHECK_ARG
+        params.kvbits_path = argv[i];
+        params.kvbits_enabled = true;
+        return true;
+    }
     if (arg == "--pos") {
         CHECK_ARG
         params.i_pos = std::stoi(argv[i]);
@@ -3968,6 +3975,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --flash-kv-top-k-pages N", "opt-in ESE FlashKV sparse Top-K page budget per full-attn layer during decode (16 tok/page, 0 = dense)" });
     options.push_back({ "*",           "       --flash-kv-sparse",        "shorthand for --flash-kv-top-k-pages 128 (2,048 active tokens/layer during sparse live decode)" });
     options.push_back({ "*",           "       --flash-kv-mgf",           "use Phase 6D Gaussian MGF variance-aware page scoring in FlashKV GPU sparse cache (env: ESE_FLASH_KV_MGF=1)" });
+    options.push_back({ "*",           "       --kvbits PATH|auto",       "enable KVBits (2,052 B/tok) shared INT4 cyclic-ring KV runtime with a .kvbits codec sidecar ('auto' searches alongside model; off by default)" });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
     options.push_back({ "*",           "-ub,   --ubatch-size N",        "physical maximum batch size (default: %d)", params.n_ubatch });
@@ -5915,6 +5923,8 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.flash_kv_top_k_pages = params.flash_kv_top_k_pages;
     cparams.flash_kv_sparse_page_tokens = params.flash_kv_sparse_page_tokens;
     cparams.flash_kv_mgf = params.flash_kv_mgf;
+    cparams.kvbits_path = params.kvbits_path.empty() ? nullptr : params.kvbits_path.c_str();
+    cparams.kvbits_enabled = params.kvbits_enabled || !params.kvbits_path.empty();
     cparams.expert_l2_ram_bytes = params.expert_l2_ram_mib >= 0
         ? (int64_t) (uint64_t(params.expert_l2_ram_mib) * expert_mib)
         : -1;

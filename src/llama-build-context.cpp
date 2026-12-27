@@ -1577,6 +1577,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     if (!up_b && !up_s && !gate_b && !gate_s && !down_b && !down_s &&
         // gateless FFNs (relu^2(up)) have no gate tensor; this used to dereference it
         up->extra && gate && gate->extra && down->extra && type_gate == LLM_FFN_PAR &&
+        !llm_lora_touches_any(lctx, {up, gate}) &&
         (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || type_op == LLM_FFN_SWIGLU_OAI || (type_op == LLM_FFN_SITU && lctx.model.n_gpu_layers == 0) || (type_op == LLM_FFN_GELU && !act_scales))) {
         auto unary_op = type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
                         type_op == LLM_FFN_RELU ? GGML_UNARY_OP_RELU :
@@ -1603,7 +1604,9 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             if (input->op != GGML_OP_REDUCE) {
                 cur->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
             }
-            if (can_fuse_up_gate(split_u, split_g)) {
+            if (lctx.cparams.fused_up_gate &&
+                !llm_lora_touches_any(lctx, {up, gate, split_u, split_g}) &&
+                can_fuse_up_gate(split_u, split_g)) {
                 cur = ggml_fused_up_gate(ctx, split_u, split_g, cur, unary_op);
                 cb(cur, "ffn_up_gate", il_cb);
                 *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
@@ -1612,8 +1615,35 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             } else {
                 auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
                 auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
-                cur = ggml_swiglu_oai(ctx, gate_cur, up_cur, 1.702f, 7.0f);
-                cb(cur, "ffn_swiglu_oai", il_cb);
+                switch (type_op) {
+                    case LLM_FFN_SILU:
+                    case LLM_FFN_RELU:
+                    case LLM_FFN_GELU: {
+                        cur = ggml_fused_mul_unary(ctx, gate_cur, up_cur,
+                                type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
+                                type_op == LLM_FFN_RELU ? GGML_UNARY_OP_RELU : GGML_UNARY_OP_GELU);
+                        *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
+                        cb(cur, type_op == LLM_FFN_SILU ? "ffn_silu" :
+                                type_op == LLM_FFN_RELU ? "ffn_relu" : "ffn_gelu", il_cb);
+                    } break;
+                    case LLM_FFN_SITU: {
+                        const auto & hp = lctx.model.hparams;
+                        auto situ_gate = [&](ggml_tensor * x, float beta) {
+                            return ggml_mul(ctx, ggml_softcap(ctx, x, 1.0f/beta, beta), ggml_sigmoid(ctx, x));
+                        };
+                        auto situ_up = [&](ggml_tensor * x, float beta) {
+                            return beta > 0.0f ? ggml_softcap(ctx, x, 1.0f/beta, beta) : x;
+                        };
+                        cur = ggml_mul(ctx, situ_gate(gate_cur, hp.situ_beta), situ_up(up_cur, hp.situ_linear_beta));
+                        cb(cur, "ffn_situ", il_cb);
+                    } break;
+                    case LLM_FFN_SWIGLU_OAI: {
+                        cur = ggml_swiglu_oai(ctx, gate_cur, up_cur, 1.702f, 7.0f);
+                        cb(cur, "ffn_swiglu_oai", il_cb);
+                    } break;
+                    default:
+                        GGML_ABORT("unsupported split-tensor FFN op");
+                }
             }
             cur = llm_build_lora_mm(lctx, ctx, split_d, cur);
             cb(cur, "ffn_down", il_cb);
@@ -1647,7 +1677,9 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         }
         auto cur = ggml_reduce(ctx, ffn.data(), u->n_device, GGML_OP_ADD);
         cb(cur, "ffn_combined", il);
-        ggml_build_forward_expand(graph, cur);
+        if (graph) {
+            ggml_build_forward_expand(graph, cur);
+        }
         return cur;
     }
 

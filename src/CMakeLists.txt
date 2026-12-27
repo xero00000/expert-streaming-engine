@@ -50,6 +50,8 @@ add_library(llama
             llama-flash-kv-sparse.cpp
             llama-flash-kv.h
             llama-flash-kv.cpp
+            llama-kvbits.h
+            llama-kvbits.cpp
             llama-kv-tier-policy.h
             llama-kv-tier-policy.cpp
             llama-mapped-draft.h

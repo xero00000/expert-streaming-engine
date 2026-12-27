@@ -425,6 +425,10 @@ llama_test(test-flash-kv-stream)
 llama_build(test-kvbits-attn.cpp)
 llama_test(test-kvbits-attn)
 
+llama_build(test-kvbits-runtime.cpp)
+target_include_directories(test-kvbits-runtime PRIVATE ${CMAKE_SOURCE_DIR}/src)
+llama_test(test-kvbits-runtime)
+
 llama_build(test-gpu-expert-cache.cpp)
 llama_test(test-gpu-expert-cache)
 

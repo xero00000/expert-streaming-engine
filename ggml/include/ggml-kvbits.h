@@ -86,6 +86,27 @@ GGML_API int ggml_cuda_kvbits_run_device_test(
         double      * out_kernel_us,
         int           benchmark_iters);
 
+// Set active CUDA device / synchronize device for KVBits host runtime integration.
+// Returns 0 on success, 1 if CUDA is unavailable, negative on error.
+GGML_API int ggml_cuda_kvbits_set_device(int device);
+GGML_API int ggml_cuda_kvbits_device_sync(int device);
+
+// Multi-stream concurrent Split-K stress test (verifies race-free, UAF-free stream-ordered scratch
+// across concurrent CUDA streams with interleaved T resizes).
+// Returns 0 on success, 1 if CUDA is unavailable, negative on error.
+GGML_API int ggml_cuda_kvbits_run_multistream_stress_test(
+        int      device,
+        int32_t  n_streams,
+        int32_t  iters_per_stream,
+        int32_t  B,
+        int32_t  Hq,
+        int32_t  R,
+        int32_t  G_slice,
+        int32_t  S_slice,
+        int32_t  D_head,
+        int32_t  D_val,
+        double * out_max_abs_err);
+
 #ifdef __cplusplus
 }
 #endif

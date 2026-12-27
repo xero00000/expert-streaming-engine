@@ -2017,6 +2017,9 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         const bool has_flat_p_min = json_value_ptr(data, "speculative.p_min") != nullptr;
 
         slot.params.speculative.n_max = json_value(data, "speculative.n_max", params_base.speculative.n_max);
+        if (has_flat_n_max) {
+            slot.params.speculative.n_max_user_set = true;
+        }
         slot.params.speculative.n_min = json_value(data, "speculative.n_min", params_base.speculative.n_min);
         slot.params.speculative.p_min = json_value(data, "speculative.p_min", params_base.speculative.p_min);
 
@@ -4183,6 +4186,23 @@ void server_context::process_single_task(server_task&& task) {
                     {"cow_tokens_saved",            metrics.radix_cow_tokens_saved},
                     {"chunked_prefill_tokens",      params_base.chunked_prefill_tokens},
                     {"chunked_prefill_interleaves", metrics.chunked_prefill_interleaves},
+                }},
+                {"kvbits", {
+                    {"active",            tel.kvbits_active},
+                    {"cuda_active",       tel.kvbits_cuda_active},
+                    {"r",                 tel.kvbits_r},
+                    {"g_slice",           tel.kvbits_g_slice},
+                    {"s_slice",           tel.kvbits_s_slice},
+                    {"bytes_per_token",   tel.kvbits_bytes_per_token},
+                    {"n_tokens",          tel.kvbits_n_tokens},
+                    {"capacity_tokens",   tel.kvbits_capacity_tokens},
+                    {"vram_bytes",        tel.kvbits_vram_bytes},
+                    {"fp16_equiv_bytes",  tel.kvbits_fp16_equiv_bytes},
+                    {"compression_ratio", tel.kvbits_vram_bytes > 0
+                        ? (double) tel.kvbits_fp16_equiv_bytes / (double) tel.kvbits_vram_bytes : 1.0},
+                    {"codec_bytes",       tel.kvbits_codec_bytes},
+                    {"encode_calls",      tel.kvbits_encode_calls},
+                    {"attn_calls",        tel.kvbits_attn_calls},
                 }},
             };
 

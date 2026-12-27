@@ -221,7 +221,39 @@ int main() {
     for (const auto & tc : cases) {
         any_ran |= run_case(tc);
     }
+
+    // P3 #10: Verify S_slice == 0 (and invalid slice bounds) are strictly rejected before kernel launch.
+    {
+        float dummy_f = 0.0f;
+        uint8_t dummy_u8 = 0u;
+        const int rc_zero_s = ggml_cuda_kvbits_cyclic_attn(
+                &dummy_f, &dummy_f, &dummy_f, &dummy_f, &dummy_u8, &dummy_f, &dummy_f, &dummy_f, &dummy_f,
+                1, 1, 16, 4096, 0, 0, 64, 64, 0, 0.125f, nullptr);
+        CHECK(rc_zero_s == -1);
+        const int rc_neg_s = ggml_cuda_kvbits_cyclic_attn(
+                &dummy_f, &dummy_f, &dummy_f, &dummy_f, &dummy_u8, &dummy_f, &dummy_f, &dummy_f, &dummy_f,
+                1, 1, 16, 4096, 0, -4, 64, 64, 0, 0.125f, nullptr);
+        CHECK(rc_neg_s == -1);
+        const int rc_gt_s = ggml_cuda_kvbits_cyclic_attn(
+                &dummy_f, &dummy_f, &dummy_f, &dummy_f, &dummy_u8, &dummy_f, &dummy_f, &dummy_f, &dummy_f,
+                1, 1, 16, 4096, 256, 128, 64, 64, 0, 0.125f, nullptr);
+        CHECK(rc_gt_s == -1);
+        std::printf("PASS %-24s | S_slice==0 -> %d, S_slice<0 -> %d, G_slice>S_slice -> %d\n",
+                "arg_validation_s_slice", rc_zero_s, rc_neg_s, rc_gt_s);
+    }
+
+    // P1 #3: Verify concurrent multi-stream Split-K (T=1024 <-> 2048 <-> 4096 on 4 concurrent streams)
+    // has ZERO data race, ZERO resize UAF, and matches isolated single-stream references.
     if (any_ran) {
+        double stress_max_err = 0.0;
+        const int rc_stress = ggml_cuda_kvbits_run_multistream_stress_test(
+                0, /*n_streams=*/4, /*iters_per_stream=*/12,
+                /*B=*/1, /*Hq=*/8, /*R=*/4096, /*G_slice=*/256, /*S_slice=*/1536,
+                /*D_head=*/64, /*D_val=*/64, &stress_max_err);
+        CHECK(rc_stress == 0);
+        CHECK(stress_max_err <= 1e-5);
+        std::printf("PASS %-24s | 4 concurrent streams x 12 iters (T=1024/2048/4096) | max_err=%.2e\n",
+                "multistream_splitk_race", stress_max_err);
         std::printf("ALL test-kvbits-attn CUDA checks PASSED!\n");
     }
     return 0;

@@ -1250,6 +1250,7 @@ static common_params_speculative common_speculative_get_runtime_params(
 
     result.type = config.type;
     result.n_max = stage.has_n_max_override() ? stage.n_max : params.n_max;
+    result.n_max_user_set = config.params.n_max_user_set || stage.has_n_max_override() || params.n_max_user_set;
     result.n_min = stage.has_n_min_override() ? stage.n_min : params.n_min;
     result.p_min = stage.has_p_min_override() ? stage.p_min : params.p_min;
     result.mtp_heads = stage.has_mtp_heads_override() ? stage.mtp_heads : params.mtp_heads;

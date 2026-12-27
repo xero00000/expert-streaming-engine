@@ -654,6 +654,10 @@ extern "C" {
         // Automatically arbitrates VRAM across Expert Cache <-> FlashKV <-> Prefill Scratch
         // without manual --expert-vram-cache-mib / --flash-kv-stream sizing.
         bool auto_vram;
+        // ESE v2.12.1: KVBits (2,052 B/tok) shared INT4 cyclic-ring KV codec sidecar.
+        // NULL / false disables KVBits completely with zero memory or latency overhead.
+        const char * kvbits_path;
+        bool kvbits_enabled;
     };
 
     enum llama_expert_hybrid_guard_status {
@@ -2471,9 +2475,43 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
         uint64_t kv_shared_cells;
         uint64_t kv_radix_saved_cells;
         uint64_t kv_radix_saved_bytes;
+
+        bool     kvbits_active;
+        bool     kvbits_cuda_active;
+        uint32_t kvbits_r;
+        uint32_t kvbits_g_slice;
+        uint32_t kvbits_s_slice;
+        uint32_t kvbits_bytes_per_token;
+        uint32_t kvbits_n_tokens;
+        uint32_t kvbits_capacity_tokens;
+        uint64_t kvbits_vram_bytes;
+        uint64_t kvbits_fp16_equiv_bytes;
+        uint64_t kvbits_codec_bytes;
+        uint64_t kvbits_encode_calls;
+        uint64_t kvbits_attn_calls;
     };
 
     LLAMA_API void llama_get_ese_telemetry(const struct llama_context * ctx, struct llama_ese_telemetry * out);
+
+    // ESE v2.12.1: KVBits shared INT4 cyclic-ring runtime C API (zero overhead when disabled).
+    LLAMA_API bool     llama_kvbits_is_active(const struct llama_context * ctx);
+    LLAMA_API uint32_t llama_kvbits_bytes_per_token(const struct llama_context * ctx);
+    LLAMA_API uint64_t llama_kvbits_vram_bytes(const struct llama_context * ctx);
+    LLAMA_API uint32_t llama_kvbits_n_tokens(const struct llama_context * ctx);
+    LLAMA_API void     llama_kvbits_clear(struct llama_context * ctx);
+    LLAMA_API int32_t  llama_kvbits_encode_centered_kv(
+            struct llama_context * ctx,
+            int32_t                pos_start,
+            int32_t                n_tok,
+            const float          * kv_layers_f32);
+    LLAMA_API int32_t  llama_kvbits_decode_layer_attn(
+            struct llama_context * ctx,
+            int32_t                layer_idx,
+            const float          * q_rope,
+            int32_t                B,
+            int32_t                Hq,
+            float                  attn_scale,
+            float                * out);
 
 #ifdef __cplusplus
 }

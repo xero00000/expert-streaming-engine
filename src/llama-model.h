@@ -724,6 +724,7 @@ struct llama_model {
     std::vector<float>   aux_buffer;
 
     // gguf metadata
+    std::string source_path;
     std::unordered_map<std::string, std::string> gguf_kv;
 
     // layer -> buffer type mapping

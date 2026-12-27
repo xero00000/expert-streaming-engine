@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -314,81 +314,80 @@ impl SweepManager {
             "standard" => 2,
             _ => 1,
         };
+        let flash_kv_modes = resolve_flash_kv_modes(&plan.flash_kv_modes, promoted);
+        let speculative_modes = resolve_speculative_modes(&plan.speculative_modes);
         for kv_type in &plan.kv_types {
             for batch_size in &plan.batch_sizes {
                 for slots in &plan.slot_counts {
-                    if existing.as_ref().is_some_and(|status| {
-                        status.results.iter().any(|result| {
-                            let matched_kv = result
-                                .requested_kv_type
-                                .as_deref()
-                                .unwrap_or(result.kv_type.as_str());
-                            result.phase == "tuning"
-                                && result.context == promoted
-                                && matched_kv == kv_type.as_str()
-                                && result.batch_size == *batch_size
-                                && result.slots == *slots
-                        })
-                    }) {
-                        continue;
-                    }
-                    if self.cancelled(&app) {
-                        return;
-                    }
-                    if let Some(message) = crate::gpu_blocker_message() {
-                        self.fail(&app, message);
-                        return;
-                    }
-                    self.update(&app, |status| {
-                        status.current_label = format!(
-                            "Benchmarking {promoted} context · {kv_type} KV · batch {batch_size} · {slots} session(s)"
-                        );
-                    });
-                    let fkv_mode =
-                        if plan.flash_kv_modes.iter().any(|m| m == "sparse") && promoted >= 32768 {
-                            "sparse"
-                        } else {
-                            "auto"
-                        };
-                    let spec_mode = if plan.speculative_modes.iter().any(|m| m == "sam") {
-                        "sam"
-                    } else if plan.speculative_modes.iter().any(|m| m == "ngram-mod") {
-                        "ngram-mod"
-                    } else {
-                        "none"
-                    };
-                    let result = run_trial(
-                        &ese_binary,
-                        &plan.model_path,
-                        promoted,
-                        kv_type,
-                        *batch_size,
-                        true,
-                        repetitions,
-                        *slots,
-                        fkv_mode,
-                        spec_mode,
-                        &self.cancel,
-                        &checkpoint_directory(&self.current().ok().flatten()),
-                    );
-                    if let Some(message) = crate::gpu_blocker_message() {
-                        self.fail(&app, message);
-                        return;
-                    }
-                    if result.error.as_deref() == Some("cancelled") {
-                        self.cancelled(&app);
-                        return;
-                    }
-                    self.update(&app, |status| {
-                        status.completed_trials += 1;
-                        if candidate_is_better(status, &result) {
-                            status.best_tokens_per_second = result.tokens_per_second;
-                            status.best_kv_type = Some(result.kv_type.clone());
-                            status.best_batch_size = Some(result.batch_size);
-                            status.best_slots = Some(result.slots);
+                    for fkv_mode in &flash_kv_modes {
+                        for spec_mode in &speculative_modes {
+                            if existing.as_ref().is_some_and(|status| {
+                                status.results.iter().any(|result| {
+                                    let matched_kv = result
+                                        .requested_kv_type
+                                        .as_deref()
+                                        .unwrap_or(result.kv_type.as_str());
+                                    let matched_fkv =
+                                        result.flash_kv_mode.as_deref().unwrap_or("auto");
+                                    let matched_spec =
+                                        result.speculative_mode.as_deref().unwrap_or("none");
+                                    result.phase == "tuning"
+                                        && result.context == promoted
+                                        && matched_kv == kv_type.as_str()
+                                        && result.batch_size == *batch_size
+                                        && result.slots == *slots
+                                        && matched_fkv == fkv_mode.as_str()
+                                        && matched_spec == spec_mode.as_str()
+                                })
+                            }) {
+                                continue;
+                            }
+                            if self.cancelled(&app) {
+                                return;
+                            }
+                            if let Some(message) = crate::gpu_blocker_message() {
+                                self.fail(&app, message);
+                                return;
+                            }
+                            self.update(&app, |status| {
+                                status.current_label = format!(
+                                    "Benchmarking {promoted} context · {kv_type} KV · batch {batch_size} · {slots} session(s) · {fkv_mode}/{spec_mode}"
+                                );
+                            });
+                            let result = run_trial(
+                                &ese_binary,
+                                &plan.model_path,
+                                promoted,
+                                kv_type,
+                                *batch_size,
+                                true,
+                                repetitions,
+                                *slots,
+                                fkv_mode,
+                                spec_mode,
+                                &self.cancel,
+                                &checkpoint_directory(&self.current().ok().flatten()),
+                            );
+                            if let Some(message) = crate::gpu_blocker_message() {
+                                self.fail(&app, message);
+                                return;
+                            }
+                            if result.error.as_deref() == Some("cancelled") {
+                                self.cancelled(&app);
+                                return;
+                            }
+                            self.update(&app, |status| {
+                                status.completed_trials += 1;
+                                if candidate_is_better(status, &result) {
+                                    status.best_tokens_per_second = result.tokens_per_second;
+                                    status.best_kv_type = Some(result.kv_type.clone());
+                                    status.best_batch_size = Some(result.batch_size);
+                                    status.best_slots = Some(result.slots);
+                                }
+                                status.results.push(result);
+                            });
                         }
-                        status.results.push(result);
-                    });
+                    }
                 }
             }
         }
@@ -473,6 +472,37 @@ fn persist(status: &SweepStatus) {
             let _ = fs::rename(temporary, &status.checkpoint_path);
         }
     }
+}
+
+fn resolve_flash_kv_modes(planned: &[String], promoted_context: u64) -> Vec<String> {
+    let mut modes = Vec::new();
+    for mode in planned {
+        let effective = if mode == "sparse" && promoted_context < 32768 {
+            "auto"
+        } else {
+            mode.as_str()
+        };
+        if !modes.iter().any(|existing: &String| existing == effective) {
+            modes.push(effective.to_owned());
+        }
+    }
+    if modes.is_empty() {
+        modes.push("auto".into());
+    }
+    modes
+}
+
+fn resolve_speculative_modes(planned: &[String]) -> Vec<String> {
+    let mut modes = Vec::new();
+    for mode in planned {
+        if !modes.iter().any(|existing: &String| existing == mode) {
+            modes.push(mode.clone());
+        }
+    }
+    if modes.is_empty() {
+        modes.push("none".into());
+    }
+    modes
 }
 
 fn floor_context(context: u64) -> u64 {
@@ -653,20 +683,24 @@ pub fn plan(request: &SweepRequest) -> Result<SweepPlan, String> {
     } else {
         vec![1]
     };
-    let flash_kv_modes = if request.max_context >= 32768 && request.preset != "quick" {
-        vec!["auto".into(), "sparse".into()]
+    let promoted_context =
+        floor_context((request.max_context as f64 * request.safe_margin as f64) as u64);
+    let flash_kv_modes = if promoted_context >= 32768 && request.preset != "quick" {
+        vec!["sparse".into()]
     } else {
         vec!["auto".into()]
     };
     let speculative_modes = if request.objective == "max-throughput" && request.preset != "quick" {
-        vec!["none".into(), "sam".into()]
+        vec!["sam".into()]
     } else {
         vec!["none".into()]
     };
-    let promoted_context =
-        floor_context((request.max_context as f64 * request.safe_margin as f64) as u64);
-    let trial_count =
-        candidate_contexts.len() + kv_types.len() * batch_sizes.len() * slot_counts.len();
+    let trial_count = candidate_contexts.len()
+        + kv_types.len()
+            * batch_sizes.len()
+            * slot_counts.len()
+            * flash_kv_modes.len().max(1)
+            * speculative_modes.len().max(1);
     Ok(SweepPlan {
         model_path: request.model_path.clone(),
         preset: request.preset.clone(),
@@ -732,7 +766,7 @@ fn run_trial(
     let started = Instant::now();
     let phase = if benchmark { "tuning" } else { "capacity" };
     let log_path = log_root.join(format!(
-        "trial-{phase}-{context}-{kv_type}-{batch_size}-slots{slots}.log"
+        "trial-{phase}-{context}-{kv_type}-{batch_size}-slots{slots}-{flash_kv_mode}-{speculative_mode}.log"
     ));
     let mut result = TrialResult {
         phase: phase.into(),
@@ -952,7 +986,11 @@ fn completion_speed(port: u16) -> Result<f64, String> {
 }
 
 fn completion_tokens(port: u16) -> Result<f64, String> {
-    completion_response(port)?["timings"]["predicted_n"]
+    completion_tokens_with_predict(port, 32)
+}
+
+fn completion_tokens_with_predict(port: u16, n_predict: u32) -> Result<f64, String> {
+    completion_response_with_predict(port, n_predict)?["timings"]["predicted_n"]
         .as_f64()
         .ok_or_else(|| "completion response omitted generated token count".into())
 }
@@ -961,31 +999,43 @@ fn completion_throughput(port: u16, slots: u32) -> Result<f64, String> {
     if slots <= 1 {
         return completion_speed(port);
     }
-    let started = Instant::now();
-    let total_tokens = thread::scope(|scope| {
+    // Synchronize all concurrent slot workers with a start barrier and generate enough
+    // tokens per slot (96) that fast models reliably overlap while `/health` is polled.
+    const CONCURRENT_N_PREDICT: u32 = 96;
+    let start_barrier = Barrier::new(slots as usize + 1);
+    let (total_tokens, elapsed) = thread::scope(|scope| {
         let handles = (0..slots)
-            .map(|_| scope.spawn(|| completion_tokens(port)))
+            .map(|_| {
+                let barrier = &start_barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    completion_tokens_with_predict(port, CONCURRENT_N_PREDICT)
+                })
+            })
             .collect::<Vec<_>>();
+        start_barrier.wait();
+        let started = Instant::now();
         let mut peak_processing = 0_u32;
         while handles.iter().any(|handle| !handle.is_finished()) {
             if let Ok(processing) = health_slots_processing(port) {
                 peak_processing = peak_processing.max(processing);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
+        let elapsed = started.elapsed().as_secs_f64();
         if peak_processing < slots {
             return Err(format!(
                 "server processed only {peak_processing} of {slots} requested concurrent sessions"
             ));
         }
-        handles.into_iter().try_fold(0.0, |total, handle| {
+        let tokens = handles.into_iter().try_fold(0.0, |total, handle| {
             let tokens = handle
                 .join()
                 .map_err(|_| "concurrent completion worker panicked".to_string())??;
             Ok::<_, String>(total + tokens)
-        })
+        })?;
+        Ok((tokens, elapsed))
     })?;
-    let elapsed = started.elapsed().as_secs_f64();
     if elapsed <= 0.0 {
         return Err("concurrent completion elapsed time was zero".into());
     }
@@ -1003,10 +1053,14 @@ fn health_slots_processing(port: u16) -> Result<u32, String> {
 }
 
 fn completion_response(port: u16) -> Result<Value, String> {
+    completion_response_with_predict(port, 32)
+}
+
+fn completion_response_with_predict(port: u16, n_predict: u32) -> Result<Value, String> {
     let prompt = "A careful local inference benchmark checks stable throughput. ".repeat(64);
     let body = serde_json::json!({
         "prompt": prompt,
-        "n_predict": 32,
+        "n_predict": n_predict,
         "temperature": 0,
         "cache_prompt": false,
     })
@@ -1151,7 +1205,121 @@ mod tests {
         req.objective = "max-throughput".into();
         let plan = plan(&req).expect("exhaustive plan should be valid");
         assert!(plan.kv_types.iter().any(|k| k == "turbo4_0"));
-        assert!(plan.speculative_modes.iter().any(|s| s == "sam"));
+        assert_eq!(plan.speculative_modes, ["sam"]);
+        assert_eq!(plan.flash_kv_modes, ["sparse"]);
+        assert_eq!(
+            plan.trial_count,
+            plan.candidate_contexts.len()
+                + plan.kv_types.len()
+                    * plan.batch_sizes.len()
+                    * plan.slot_counts.len()
+                    * plan.flash_kv_modes.len()
+                    * plan.speculative_modes.len()
+        );
+    }
+
+    #[test]
+    fn resolved_flash_kv_modes_downgrade_sparse_below_32k_and_deduplicate() {
+        assert_eq!(
+            resolve_flash_kv_modes(&["auto".into(), "sparse".into()], 16_384),
+            vec!["auto"]
+        );
+        assert_eq!(
+            resolve_flash_kv_modes(&["auto".into(), "sparse".into()], 65_536),
+            vec!["auto", "sparse"]
+        );
+        assert_eq!(resolve_speculative_modes(&[]), vec!["none"]);
+    }
+
+    #[test]
+    fn concurrent_completion_barrier_observes_full_slot_overlap() {
+        use std::sync::atomic::AtomicU32;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
+        let port = listener.local_addr().expect("mock addr").port();
+        let active = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_srv = Arc::clone(&active);
+        let stop_srv = Arc::clone(&stop);
+
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let server = thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_srv.load(AtomicOrdering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let active_conn = Arc::clone(&active_srv);
+                        conns.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut raw = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let mut header_end = None;
+                            let mut content_len = 0_usize;
+                            while let Ok(n) = stream.read(&mut chunk) {
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&chunk[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let end = pos + 4;
+                                        header_end = Some(end);
+                                        let hdr = String::from_utf8_lossy(&raw[..end]);
+                                        for line in hdr.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if raw.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&raw);
+                            if req.starts_with("GET /health ") {
+                                let cur = active_conn.load(AtomicOrdering::SeqCst);
+                                let body = format!("{{\"status\":\"ok\",\"slots_processing\":{cur}}}");
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                            } else if req.starts_with("POST /completion ") {
+                                active_conn.fetch_add(1, AtomicOrdering::SeqCst);
+                                thread::sleep(Duration::from_millis(80));
+                                active_conn.fetch_sub(1, AtomicOrdering::SeqCst);
+                                let body = "{\"timings\":{\"predicted_n\":96,\"predicted_ms\":80.0}}";
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                            }
+                            let _ = stream.flush();
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let tps = completion_throughput(port, 3).expect("3 concurrent slots should overlap");
+        stop.store(true, AtomicOrdering::SeqCst);
+        let _ = server.join();
+        assert!(tps > 0.0 && tps.is_finite());
     }
 
     fn make_trial(

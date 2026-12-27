@@ -36,6 +36,7 @@
 #include "llama-kv-padding.h"
 #include "llama-kv-tier-policy.h"
 #include "llama-flash-kv.h"
+#include "llama-kvbits.h"
 #include "llama-mapped-draft.h"
 #include "llama-qwen4exp-ple.h"
 #include "llama-qwen4exp-ple-cartridge.h"
@@ -1811,11 +1812,11 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            mtp_n_heads == the_prev->mtp_n_heads &&
            mtp_argmax_only == the_prev->mtp_argmax_only &&
            target_argmax_only == the_prev->target_argmax_only &&
+           the_prev->seq_fingerprint == seq_fingerprint &&
            the_prev->model_state_hash == model_state_hash &&
            ggml_backend_sched_get_expert_hybrid_guard_status(sched) ==
                    the_prev->expert_hybrid_guard_status &&
            update_cache_copies();
-    GGML_UNUSED(seq_fingerprint);
     return result;
 }
 
@@ -2243,6 +2244,7 @@ void llama_context::set_mtp_n_heads(int32_t value) {
 }
 
 llama_context::~llama_context() {
+    kvbits.reset();
     if (flash_kv) {
         llama_flash_kv_free(this);
     }
@@ -9195,6 +9197,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
                 params.kv_overrides, params.tensor_buft_overrides,
                 params.ngram_file ? params.ngram_file : "", params.nvfp4_precision, params.fp8_precision);
 
+        model.source_path = fname;
         model.dsv41_directory = std::filesystem::absolute(std::filesystem::path(fname)).parent_path().string();
         model.hparams.vocab_only = params.vocab_only;
 
@@ -14896,6 +14899,8 @@ struct llama_context_params llama_context_default_params() {
         /*.flash_kv_mgf                =*/ false,
         /*.expert_l2_ram_bytes         =*/ -1,
         /*.auto_vram                   =*/ false,
+        /*.kvbits_path                 =*/ nullptr,
+        /*.kvbits_enabled              =*/ false,
     };
 
     return result;
@@ -15455,6 +15460,8 @@ static struct llama_context * llama_init_from_model(
             }
         }
     }
+    cparams.kvbits_path    = params.kvbits_path ? std::string(params.kvbits_path) : std::string();
+    cparams.kvbits_enabled = params.kvbits_enabled || !cparams.kvbits_path.empty();
     cparams.mla_attn         = params.mla_attn;
     cparams.attn_max_batch   = params.attn_max_batch;
     cparams.fused_moe_up_gate= params.fused_moe_up_gate;
@@ -16206,6 +16213,63 @@ static struct llama_context * llama_init_from_model(
                     "(%u sink + %u window, window %u)\n", __func__,
                     ctx->kv_self.size_swa, ctx->kv_self.sink_rows,
                     ctx->kv_self.size_swa - ctx->kv_self.sink_rows, ctx->kv_self.window_swa);
+        }
+
+        // ESE v2.12.1: Opt-in KVBits (2,052 B/tok) shared INT4 cyclic-ring KV runtime.
+        // Completely skipped (0 B allocated, 0 latency overhead) when disabled.
+        if (cparams.kvbits_enabled || !cparams.kvbits_path.empty()) {
+            const bool is_auto = cparams.kvbits_path.empty() || cparams.kvbits_path == "auto";
+            const std::string resolved_path = is_auto
+                ? llama_kvbits_codec::resolve_auto_path(model->source_path)
+                : cparams.kvbits_path;
+            if (resolved_path.empty()) {
+                LLAMA_LOG_INFO("%s: --kvbits auto: no .kvbits sidecar codec found alongside '%s'; KVBits remains inactive\n",
+                        __func__, model->source_path.c_str());
+            } else {
+                int32_t kvbits_dev = -1;
+#ifdef GGML_USE_CUDA
+                for (ggml_backend_t b : ctx->backends) {
+                    if (ggml_backend_is_cuda(b)) {
+                        kvbits_dev = ggml_backend_cuda_get_device(b);
+                        break;
+                    }
+                }
+#endif
+                std::string kvbits_err;
+                ctx->kvbits = llama_kvbits_runtime::load_and_init(resolved_path, kv_size, kvbits_dev, &kvbits_err);
+                if (!ctx->kvbits) {
+                    LLAMA_LOG_ERROR("%s: failed to initialize KVBits codec '%s': %s\n",
+                            __func__, resolved_path.c_str(), kvbits_err.c_str());
+                    llama_free(ctx);
+                    return nullptr;
+                }
+                const uint32_t model_n_head_q  = hparams.n_head(0);
+                const uint32_t model_n_head_kv = hparams.n_head_kv(0);
+                const uint32_t model_head_dim  = hparams.n_embd_head_k(0);
+                if (!ctx->kvbits->check_model_compat(
+                        hparams.n_layer, model_n_head_q, model_n_head_kv, model_head_dim, &kvbits_err)) {
+                    LLAMA_LOG_ERROR("%s: KVBits codec '%s' is incompatible with model: %s\n",
+                            __func__, resolved_path.c_str(), kvbits_err.c_str());
+                    llama_free(ctx);
+                    return nullptr;
+                }
+                LLAMA_LOG_INFO("%s: KVBits active: codec='%s' R=%u (G=%u, B=%u, S=%u) -> %u B/tok across %u layers "
+                        "(%.2f MiB @ %u ctx vs %.2f MiB FP16 = %.2fx compression, codec=%.2f MiB, backend=%s)\n",
+                        __func__,
+                        resolved_path.c_str(),
+                        ctx->kvbits->codec.header.R,
+                        ctx->kvbits->codec.header.G_slice,
+                        ctx->kvbits->codec.header.B_slice,
+                        ctx->kvbits->codec.header.S_slice,
+                        ctx->kvbits->bytes_per_token(),
+                        ctx->kvbits->codec.header.n_layer,
+                        (double) ctx->kvbits->kv_ring_bytes() / (1024.0 * 1024.0),
+                        ctx->kvbits->capacity_tokens,
+                        (double) ctx->kvbits->fp16_equiv_bytes() / (1024.0 * 1024.0),
+                        ctx->kvbits->compression_ratio(),
+                        (double) ctx->kvbits->codec_bytes() / (1024.0 * 1024.0),
+                        ctx->kvbits->cuda_active ? "CUDA" : "CPU");
+            }
         }
 
         // graph outputs buffer
@@ -17668,7 +17732,20 @@ void llama_free(struct llama_context * ctx) {
                     sst.update_us / 1000.0);
         }
     }
-    if (ctx && (ctx->gpu_expert_cache.active || ctx->kv_self.stream.active)) {
+    if (ctx && ctx->kvbits && (ctx->kvbits->encode_calls > 0 || ctx->kvbits->attn_calls > 0)) {
+        LLAMA_LOG_INFO("%s: KVBits stats: tokens=%u/%u (%u B/tok, %.2f MiB ring, %.2fx vs FP16), "
+                "encode_calls=%" PRIu64 ", attn_calls=%" PRIu64 ", backend=%s\n",
+                __func__,
+                ctx->kvbits->n_tokens,
+                ctx->kvbits->capacity_tokens,
+                ctx->kvbits->bytes_per_token(),
+                (double) ctx->kvbits->kv_ring_bytes() / (1024.0 * 1024.0),
+                ctx->kvbits->compression_ratio(),
+                ctx->kvbits->encode_calls,
+                ctx->kvbits->attn_calls,
+                ctx->kvbits->cuda_active ? "CUDA" : "CPU");
+    }
+    if (ctx && (ctx->gpu_expert_cache.active || ctx->kv_self.stream.active || ctx->kvbits != nullptr)) {
         llama_ese_telemetry tel = {};
         llama_get_ese_telemetry(ctx, &tel);
         std::string extra_diet;
@@ -18636,6 +18713,9 @@ void llama_kv_cache_clear(struct llama_context * ctx) {
     }
     if (ctx->qwen4exp_ple_cartridges) {
         ctx->qwen4exp_ple_cartridges->seq_clear();
+    }
+    if (ctx->kvbits) {
+        ctx->kvbits->clear();
     }
     llama_reset_dsv4_state(ctx);
 }
@@ -19692,6 +19772,13 @@ bool llama_kv_cache_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llam
     }
     if (result && ctx->qwen4exp_ple_cartridges) {
         ctx->qwen4exp_ple_cartridges->seq_remove(seq_id, p0, p1);
+    }
+    if (result && ctx->kvbits && p1 < 0) {
+        if (p0 <= 0) {
+            ctx->kvbits->clear();
+        } else {
+            ctx->kvbits->truncate((uint32_t) p0);
+        }
     }
     if (result && llm_arch_is_dsv4(ctx->model.arch) && p0 <= 0 && p1 < 0) {
         llama_reset_dsv4_state(ctx, seq_id);
@@ -21552,6 +21639,21 @@ void llama_get_ese_telemetry(const struct llama_context * ctx, struct llama_ese_
         }
     }
     out->kv_radix_saved_bytes = out->kv_radix_saved_cells * bytes_per_cell;
+    if (ctx->kvbits) {
+        out->kvbits_active           = true;
+        out->kvbits_cuda_active      = ctx->kvbits->cuda_active;
+        out->kvbits_r                = ctx->kvbits->codec.header.R;
+        out->kvbits_g_slice          = ctx->kvbits->codec.header.G_slice;
+        out->kvbits_s_slice          = ctx->kvbits->codec.header.S_slice;
+        out->kvbits_bytes_per_token  = ctx->kvbits->bytes_per_token();
+        out->kvbits_n_tokens         = ctx->kvbits->n_tokens;
+        out->kvbits_capacity_tokens  = ctx->kvbits->capacity_tokens;
+        out->kvbits_vram_bytes       = ctx->kvbits->kv_ring_bytes();
+        out->kvbits_fp16_equiv_bytes = ctx->kvbits->fp16_equiv_bytes();
+        out->kvbits_codec_bytes      = ctx->kvbits->codec_bytes();
+        out->kvbits_encode_calls     = ctx->kvbits->encode_calls;
+        out->kvbits_attn_calls       = ctx->kvbits->attn_calls;
+    }
 }
 
 uint32_t llama_flash_kv_nvme_layer_count(const struct llama_context * ctx) {
@@ -26655,6 +26757,63 @@ void llama_get_mhc_loop_telemetry(
     out->last_p_max        = ml.last_p_max;
     out->last_gate_prob    = ml.last_gate_prob;
     out->memory_bytes      = ml.adapter ? ml.adapter->memory_bytes : 0;
+}
+
+bool llama_kvbits_is_active(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->kvbits != nullptr;
+}
+
+uint32_t llama_kvbits_bytes_per_token(const struct llama_context * ctx) {
+    return (ctx && ctx->kvbits) ? ctx->kvbits->bytes_per_token() : 0u;
+}
+
+uint64_t llama_kvbits_vram_bytes(const struct llama_context * ctx) {
+    return (ctx && ctx->kvbits) ? ctx->kvbits->kv_ring_bytes() : 0u;
+}
+
+uint32_t llama_kvbits_n_tokens(const struct llama_context * ctx) {
+    return (ctx && ctx->kvbits) ? ctx->kvbits->n_tokens : 0u;
+}
+
+void llama_kvbits_clear(struct llama_context * ctx) {
+    if (ctx && ctx->kvbits) {
+        ctx->kvbits->clear();
+    }
+}
+
+int32_t llama_kvbits_encode_centered_kv(
+        struct llama_context * ctx,
+        int32_t                pos_start,
+        int32_t                n_tok,
+        const float          * kv_layers_f32) {
+    if (!ctx || !ctx->kvbits) {
+        return -1;
+    }
+    std::string err;
+    if (!ctx->kvbits->encode_centered_kv(pos_start, n_tok, kv_layers_f32, &err)) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.c_str());
+        return -2;
+    }
+    return 0;
+}
+
+int32_t llama_kvbits_decode_layer_attn(
+        struct llama_context * ctx,
+        int32_t                layer_idx,
+        const float          * q_rope,
+        int32_t                B,
+        int32_t                Hq,
+        float                  attn_scale,
+        float                * out) {
+    if (!ctx || !ctx->kvbits) {
+        return -1;
+    }
+    std::string err;
+    if (!ctx->kvbits->decode_layer_attn(layer_idx, q_rope, B, Hq, attn_scale, out, &err)) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.c_str());
+        return -2;
+    }
+    return 0;
 }
 
 std::vector<llama_model *> & llama_all_loaded_models() {

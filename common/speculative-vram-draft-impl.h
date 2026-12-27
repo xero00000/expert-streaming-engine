@@ -126,7 +126,7 @@ struct common_speculative_state_vram_draft : public common_speculative_state {
         int32_t n_draft_max = params.n_max;
         if (env_max_cap > 0) {
             n_draft_max = std::min<int32_t>(n_draft_max, env_max_cap);
-        } else if (n_draft_max == 16) {
+        } else if (!params.n_max_user_set && n_draft_max == 16) {
             n_draft_max = 4;
         }
         n_draft_max = std::min<int32_t>(n_draft_max, std::max<int32_t>(0, n_ctx - (int32_t) base_pos - 2));
@@ -140,9 +140,13 @@ struct common_speculative_state_vram_draft : public common_speculative_state {
         if (need_recurrent_ckpt) {
             // Snapshot exact pre-draft recurrent/SSM state (prefer fast VRAM GPU_FALLBACK,
             // falling back to CPU serialization if VRAM checkpointing is unavailable).
-            int mode = llama_spec_ckpt_init(ctx_tgt, LLAMA_SPEC_CKPT_GPU_FALLBACK, 1);
+            // Size checkpoint capacity to cover multi-slot sessions (`n_seq_max` / `draft_seq_id + 1`).
+            const int32_t ckpt_slots = std::max<int32_t>(
+                    1,
+                    std::max<int32_t>((int32_t) llama_n_seq_max(ctx_tgt), (int32_t) draft_seq_id + 1));
+            int mode = llama_spec_ckpt_init(ctx_tgt, LLAMA_SPEC_CKPT_GPU_FALLBACK, ckpt_slots);
             if (mode == LLAMA_SPEC_CKPT_NONE) {
-                mode = llama_spec_ckpt_init(ctx_tgt, LLAMA_SPEC_CKPT_CPU, 1);
+                mode = llama_spec_ckpt_init(ctx_tgt, LLAMA_SPEC_CKPT_CPU, ckpt_slots);
             }
             if (mode == LLAMA_SPEC_CKPT_NONE || !llama_spec_ckpt_save_ex(ctx_tgt, draft_seq_id, false)) {
                 llama_spec_ckpt_discard_seq(ctx_tgt, draft_seq_id);

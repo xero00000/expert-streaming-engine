@@ -637,7 +637,7 @@ ggml_cgraph * llm_build_context::build_hy_v4_flash() {
                     layer.ffn_up,   nullptr, nullptr,
                     layer.ffn_gate, nullptr, nullptr,
                     layer.ffn_down, nullptr, nullptr,
-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il, gf);
         } else {
             // Router scores full-width cur; experts operate at latent width (1536)
             ggml_tensor * logits = llm_build_lora_mm(lctx, ctx0, layer.ffn_gate_inp, cur);
@@ -670,7 +670,7 @@ ggml_cgraph * llm_build_context::build_hy_v4_flash() {
                     layer.ffn_up_shexp,   nullptr, nullptr,
                     layer.ffn_gate_shexp, nullptr, nullptr,
                     layer.ffn_down_shexp, nullptr, nullptr,
-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il, gf);
             cb(shexp, "ffn_shexp", il);
 
             cur = ggml_add(ctx0, moe_out, shexp);

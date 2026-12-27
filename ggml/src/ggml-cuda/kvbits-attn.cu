@@ -13,10 +13,13 @@
 #include "common.cuh"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
-#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -583,31 +586,22 @@ static __global__ void ese_kvbits_cyclic_attn_smem_fallback_kernel(
     }
 }
 
-struct kvbits_splitk_scratch {
-    float * buf   = nullptr;
-    size_t  bytes = 0;
-};
-
-static std::mutex g_kvbits_scratch_mu;
-static kvbits_splitk_scratch g_kvbits_scratch[GGML_CUDA_MAX_DEVICES];
-
-static float * kvbits_ensure_scratch(int dev, size_t need_bytes) {
-    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return nullptr;
-    std::lock_guard<std::mutex> lk(g_kvbits_scratch_mu);
-    auto & sc = g_kvbits_scratch[dev];
-    if (sc.bytes < need_bytes) {
-        if (sc.buf) {
-            cudaFree(sc.buf);
-            sc.buf = nullptr;
-            sc.bytes = 0;
-        }
-        if (cudaMalloc(&sc.buf, need_bytes) != cudaSuccess) {
-            return nullptr;
-        }
-        sc.bytes = need_bytes;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+static bool kvbits_device_supports_mem_pools(int dev) {
+    static std::atomic<int> cached[GGML_CUDA_MAX_DEVICES];
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return false;
+    int val = cached[dev].load(std::memory_order_relaxed);
+    if (val != 0) {
+        return val > 0;
     }
-    return sc.buf;
+    int supported = 0;
+    if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, dev) != cudaSuccess) {
+        supported = 0;
+    }
+    cached[dev].store(supported ? 1 : -1, std::memory_order_relaxed);
+    return supported != 0;
 }
+#endif
 
 } // namespace
 
@@ -654,7 +648,7 @@ extern "C" int ggml_cuda_kvbits_cyclic_attn(
         return -1;
     }
     if (B <= 0 || Hq <= 0 || T < 0 || R <= 0 || (R & 1) != 0 || G_slice < 0 ||
-            G_slice > S_slice || S_slice > R || D_head <= 0 || (D_head & 1) != 0 || D_val <= 0) {
+            S_slice <= 0 || G_slice > S_slice || S_slice > R || D_head <= 0 || (D_head & 1) != 0 || D_val <= 0) {
         return -1;
     }
     const int32_t ring_len = R - G_slice;
@@ -681,14 +675,48 @@ extern "C" int ggml_cuda_kvbits_cyclic_attn(
         }
 
         int dev = 0;
-        cudaGetDevice(&dev);
-        const size_t ml_floats   = static_cast<size_t>(BH) * n_splits * 2;
-        const size_t ml_aligned  = ((ml_floats + 3u) / 4u) * 4u;
-        const size_t zbar_floats = static_cast<size_t>(BH) * n_splits * S_slice;
-        float * scratch = kvbits_ensure_scratch(dev, (ml_aligned + zbar_floats) * sizeof(float));
-        if (!scratch) {
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
             return -2;
         }
+        const size_t ml_floats     = static_cast<size_t>(BH) * n_splits * 2;
+        const size_t ml_aligned    = ((ml_floats + 3u) / 4u) * 4u;
+        const size_t zbar_floats   = static_cast<size_t>(BH) * n_splits * S_slice;
+        const size_t scratch_bytes = (ml_aligned + zbar_floats) * sizeof(float);
+
+        float * scratch = nullptr;
+        bool used_async_alloc = false;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+        if (kvbits_device_supports_mem_pools(dev)) {
+            if (cudaMallocAsync(&scratch, scratch_bytes, stream) == cudaSuccess) {
+                used_async_alloc = true;
+            } else {
+                (void) cudaGetLastError();
+                scratch = nullptr;
+            }
+        }
+#endif
+        if (!scratch) {
+            if (cudaMalloc(&scratch, scratch_bytes) != cudaSuccess) {
+                return -2;
+            }
+        }
+
+        auto free_scratch = [&]() -> cudaError_t {
+            if (!scratch) return cudaSuccess;
+            cudaError_t ferr = cudaSuccess;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+            if (used_async_alloc) {
+                ferr = cudaFreeAsync(scratch, stream);
+                scratch = nullptr;
+                return ferr;
+            }
+#endif
+            (void) cudaStreamSynchronize(stream);
+            ferr = cudaFree(scratch);
+            scratch = nullptr;
+            return ferr;
+        };
+
         float * partial_ml   = scratch;
         float * partial_zbar = scratch + ml_aligned;
 
@@ -697,11 +725,16 @@ extern "C" int ggml_cuda_kvbits_cyclic_attn(
                 partial_ml, partial_zbar,
                 B, Hq, T, R, G_slice, S_slice, D_head, D_val, norm_off, attn_scale, n_splits);
         cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) return static_cast<int>(err);
+        if (err != cudaSuccess) {
+            (void) free_scratch();
+            return static_cast<int>(err);
+        }
 
         ese_kvbits_splitk_merge_kernel<<<dim3(BH, 1, 1), dim3(KVBITS_THREADS, 1, 1), smem_zbar, stream>>>(
                 partial_ml, partial_zbar, w_v, out, BH, S_slice, D_val, n_splits);
-        return static_cast<int>(cudaGetLastError());
+        err = cudaGetLastError();
+        cudaError_t ferr = free_scratch();
+        return static_cast<int>(err != cudaSuccess ? err : ferr);
     }
 
     // Generic SMEM fallback for S_slice > 2048
@@ -847,4 +880,263 @@ extern "C" int ggml_cuda_kvbits_run_device_test(
 
     cleanup();
     return 0;
+}
+
+extern "C" int ggml_cuda_kvbits_set_device(int device) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        return 1;
+    }
+    if (device < 0 || device >= dev_count) {
+        return -1;
+    }
+    return cudaSetDevice(device) == cudaSuccess ? 0 : -2;
+}
+
+extern "C" int ggml_cuda_kvbits_device_sync(int device) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        return 1;
+    }
+    if (device >= 0 && device < dev_count) {
+        if (cudaSetDevice(device) != cudaSuccess) {
+            return -2;
+        }
+    }
+    return cudaDeviceSynchronize() == cudaSuccess ? 0 : -3;
+}
+
+extern "C" int ggml_cuda_kvbits_run_multistream_stress_test(
+        int      device,
+        int32_t  n_streams,
+        int32_t  iters_per_stream,
+        int32_t  B,
+        int32_t  Hq,
+        int32_t  R,
+        int32_t  G_slice,
+        int32_t  S_slice,
+        int32_t  D_head,
+        int32_t  D_val,
+        double * out_max_abs_err) {
+    if (n_streams <= 0 || iters_per_stream <= 0 || B <= 0 || Hq <= 0 ||
+            R <= 0 || (R & 1) != 0 || G_slice < 0 || S_slice <= 0 || G_slice > S_slice ||
+            S_slice > R || D_head <= 0 || (D_head & 1) != 0 || D_val <= 0) {
+        return -1;
+    }
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        return 1;
+    }
+    if (device < 0 || device >= dev_count) {
+        device = 0;
+    }
+    if (cudaSetDevice(device) != cudaSuccess) {
+        return -2;
+    }
+
+    // Interleaved Split-K sequence lengths forcing distinct n_splits and scratch sizes concurrently
+    const int32_t k_T_choices[3] = { 1024, 2048, 4096 };
+    const int32_t T_max = 4096;
+    const float attn_scale = 1.0f / sqrtf(static_cast<float>(D_head));
+
+    struct stream_slot {
+        cudaStream_t stream = nullptr;
+        float   * d_qt = nullptr, * d_qr = nullptr, * d_mu = nullptr, * d_cb = nullptr;
+        float   * d_zf = nullptr, * d_zs = nullptr, * d_wv = nullptr, * d_if = nullptr;
+        uint8_t * d_zp = nullptr;
+        float   * d_out[3] = { nullptr, nullptr, nullptr };
+        std::vector<float> ref_out[3];
+        std::vector<float> got_out[3];
+        int32_t layer_offset = 0;
+    };
+
+    const size_t n_qt  = static_cast<size_t>(B) * Hq * S_slice;
+    const size_t n_qr  = static_cast<size_t>(B) * Hq * D_head;
+    const size_t n_mu  = static_cast<size_t>(Hq) * D_head;
+    const size_t n_cb  = static_cast<size_t>(Hq);
+    const size_t n_zf  = static_cast<size_t>(T_max) * R;
+    const size_t n_zp  = static_cast<size_t>(T_max) * (R >> 1);
+    const size_t n_zs  = static_cast<size_t>(T_max);
+    const size_t n_wv  = static_cast<size_t>(S_slice) * D_val;
+    const size_t n_if  = static_cast<size_t>(D_head >> 1);
+    const size_t n_out = static_cast<size_t>(B) * Hq * D_val;
+
+    std::vector<stream_slot> slots(static_cast<size_t>(n_streams));
+    auto cleanup = [&]() {
+        (void) cudaSetDevice(device);
+        for (auto & s : slots) {
+            if (s.stream) cudaStreamDestroy(s.stream);
+            if (s.d_qt) cudaFree(s.d_qt);
+            if (s.d_qr) cudaFree(s.d_qr);
+            if (s.d_mu) cudaFree(s.d_mu);
+            if (s.d_cb) cudaFree(s.d_cb);
+            if (s.d_zf) cudaFree(s.d_zf);
+            if (s.d_zp) cudaFree(s.d_zp);
+            if (s.d_zs) cudaFree(s.d_zs);
+            if (s.d_wv) cudaFree(s.d_wv);
+            if (s.d_if) cudaFree(s.d_if);
+            for (int k = 0; k < 3; ++k) {
+                if (s.d_out[k]) cudaFree(s.d_out[k]);
+            }
+        }
+    };
+
+    auto det_val = [](uint64_t seed, size_t idx, float amp) -> float {
+        uint64_t x = seed + idx * 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        x ^= (x >> 31);
+        const float u = static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+        return (u * 2.0f - 1.0f) * amp;
+    };
+
+    const int32_t ring_len = R - G_slice;
+    for (int32_t s = 0; s < n_streams; ++s) {
+        auto & sl = slots[static_cast<size_t>(s)];
+        sl.layer_offset = (ring_len > 0) ? ((s * 768) % ring_len) : 0;
+        if (cudaStreamCreateWithFlags(&sl.stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaMalloc(&sl.d_qt, n_qt * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sl.d_qr, n_qr * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sl.d_mu, n_mu * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sl.d_cb, n_cb * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sl.d_zf, n_zf * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sl.d_zp, n_zp) != cudaSuccess ||
+            cudaMalloc(&sl.d_zs, n_zs * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sl.d_wv, n_wv * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sl.d_if, n_if * sizeof(float)) != cudaSuccess) {
+            cleanup();
+            return -3;
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (cudaMalloc(&sl.d_out[k], n_out * sizeof(float)) != cudaSuccess) {
+                cleanup();
+                return -3;
+            }
+            sl.ref_out[k].resize(n_out);
+            sl.got_out[k].resize(n_out);
+        }
+
+        const uint64_t seed = 10007ULL * static_cast<uint64_t>(s + 1);
+        std::vector<float> h_qt(n_qt), h_qr(n_qr), h_mu(n_mu), h_cb(n_cb), h_zf(n_zf), h_wv(n_wv), h_if(n_if);
+        for (size_t i = 0; i < n_qt; ++i) h_qt[i] = det_val(seed + 1, i, 0.08f);
+        for (size_t i = 0; i < n_qr; ++i) h_qr[i] = det_val(seed + 2, i, 0.35f);
+        for (size_t i = 0; i < n_mu; ++i) h_mu[i] = det_val(seed + 3, i, 0.35f);
+        for (size_t i = 0; i < n_cb; ++i) h_cb[i] = det_val(seed + 4, i, 0.25f);
+        for (size_t i = 0; i < n_zf; ++i) h_zf[i] = det_val(seed + 5, i, 0.40f);
+        for (size_t i = 0; i < n_wv; ++i) h_wv[i] = det_val(seed + 6, i, 0.10f);
+        for (size_t p = 0; p < n_if; ++p) {
+            h_if[p] = powf(10000.0f, -2.0f * static_cast<float>(p) / static_cast<float>(D_head));
+        }
+
+        if (cudaMemcpy(sl.d_qt, h_qt.data(), n_qt * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(sl.d_qr, h_qr.data(), n_qr * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(sl.d_mu, h_mu.data(), n_mu * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(sl.d_cb, h_cb.data(), n_cb * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(sl.d_zf, h_zf.data(), n_zf * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(sl.d_wv, h_wv.data(), n_wv * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(sl.d_if, h_if.data(), n_if * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cleanup();
+            return -4;
+        }
+
+        if (ggml_cuda_kvbits_pack_int4(sl.d_zf, sl.d_zp, sl.d_zs, T_max, R, sl.stream) != 0 ||
+            cudaStreamSynchronize(sl.stream) != cudaSuccess) {
+            cleanup();
+            return -5;
+        }
+
+        // Capture isolated serial reference for each T choice (1024, 2048, 4096) on this stream
+        for (int k = 0; k < 3; ++k) {
+            if (ggml_cuda_kvbits_cyclic_attn(
+                    sl.d_qt, sl.d_qr, sl.d_mu, sl.d_cb, sl.d_zp, sl.d_zs, sl.d_wv, sl.d_if, sl.d_out[k],
+                    B, Hq, k_T_choices[k], R, G_slice, S_slice, D_head, D_val,
+                    sl.layer_offset, attn_scale, sl.stream) != 0 ||
+                cudaStreamSynchronize(sl.stream) != cudaSuccess ||
+                cudaMemcpy(sl.ref_out[k].data(), sl.d_out[k], n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cleanup();
+                return -6;
+            }
+        }
+    }
+
+    // Launch all streams concurrently from separate host threads with interleaved T resizes (1024 <-> 2048 <-> 4096)
+    std::atomic<int32_t> ready_count{0};
+    std::atomic<bool>    go_flag{false};
+    std::atomic<int>     first_err{0};
+    std::vector<double>  thread_max_err(static_cast<size_t>(n_streams), 0.0);
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(n_streams));
+
+    for (int32_t s = 0; s < n_streams; ++s) {
+        workers.emplace_back([&, s]() {
+            if (cudaSetDevice(device) != cudaSuccess) {
+                first_err.store(-10, std::memory_order_relaxed);
+                ready_count.fetch_add(1, std::memory_order_release);
+                return;
+            }
+            auto & sl = slots[static_cast<size_t>(s)];
+            ready_count.fetch_add(1, std::memory_order_release);
+            while (!go_flag.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            double local_max = 0.0;
+            for (int32_t it = 0; it < iters_per_stream; ++it) {
+                const int k = (s + it) % 3;
+                const int rc = ggml_cuda_kvbits_cyclic_attn(
+                        sl.d_qt, sl.d_qr, sl.d_mu, sl.d_cb, sl.d_zp, sl.d_zs, sl.d_wv, sl.d_if, sl.d_out[k],
+                        B, Hq, k_T_choices[k], R, G_slice, S_slice, D_head, D_val,
+                        sl.layer_offset, attn_scale, sl.stream);
+                if (rc != 0) {
+                    first_err.store(-11, std::memory_order_relaxed);
+                    return;
+                }
+                // Periodically validate without breaking concurrency on every step
+                if ((it % 3) == 2 || it == iters_per_stream - 1) {
+                    if (cudaStreamSynchronize(sl.stream) != cudaSuccess) {
+                        first_err.store(-12, std::memory_order_relaxed);
+                        return;
+                    }
+                    for (int ck = 0; ck < 3; ++ck) {
+                        if (cudaMemcpy(sl.got_out[ck].data(), sl.d_out[ck], n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            first_err.store(-13, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (size_t i = 0; i < n_out; ++i) {
+                            if (!std::isfinite(sl.got_out[ck][i])) {
+                                first_err.store(-14, std::memory_order_relaxed);
+                                return;
+                            }
+                            const double diff = std::fabs(static_cast<double>(sl.got_out[ck][i]) - static_cast<double>(sl.ref_out[ck][i]));
+                            if (diff > local_max) local_max = diff;
+                        }
+                    }
+                }
+            }
+            if (cudaStreamSynchronize(sl.stream) != cudaSuccess) {
+                first_err.store(-15, std::memory_order_relaxed);
+                return;
+            }
+            thread_max_err[static_cast<size_t>(s)] = local_max;
+        });
+    }
+
+    while (ready_count.load(std::memory_order_acquire) < n_streams) {
+        std::this_thread::yield();
+    }
+    go_flag.store(true, std::memory_order_release);
+    for (auto & th : workers) {
+        th.join();
+    }
+
+    double overall_max = 0.0;
+    for (double e : thread_max_err) {
+        if (e > overall_max) overall_max = e;
+    }
+    if (out_max_abs_err) {
+        *out_max_abs_err = overall_max;
+    }
+    const int ferr = first_err.load(std::memory_order_relaxed);
+    cleanup();
+    return ferr;
 }
