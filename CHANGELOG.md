@@ -6,6 +6,15 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.12.3] - 2026-12-27
+
+### Fixed
+
+- **Multi-Prompt Prefill Stall on Fully Preloaded VRAM Expert Layers** (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Guards `st.prefill_resident_valid = false` behind `if (!st.vram_preloaded_full)` in `ggml_cuda_gpu_expert_prepare_micro_pass`, `ggml_cuda_gpu_expert_prepare`, and `ggml_cuda_gpu_expert_prepare_decode_async` so layers whose experts are already fully preloaded in VRAM (`n_slots >= n_expert`) are not unnecessarily invalidated on every decode step and re-copied H2D over PCIe on subsequent prompts (eliminates a 14.7×–18.6× multi-prompt prefill stall).
+- **CUDA 12.x Conditional Graph Node Recapture Handling** (`ggml/src/ggml-cuda.cu`):
+  - Handles non-`cudaSuccess` returns from `cudaGraphNodeGetType(node, &type)` inside `cuda_graph_capture_requires_fresh_instance` (encountered on CUDA 12.x conditional graph nodes during multi-slot active-slot transitions) by clearing the last CUDA error via `cudaGetLastError()` and returning `true` to cleanly re-instantiate the graph instead of aborting.
+
 ## [2.12.2] - 2026-12-27
 
 ### Added
