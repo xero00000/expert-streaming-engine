@@ -6,6 +6,33 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-27
+
+### Added
+
+- **Day-1 `Hy4.1-flash` (`hy_v4_flash`) Architecture, Zero-RAM Lazy FP8 Engram & Pooled DSA** (`src/graphs/build_hy_v4_flash.cpp`, `src/llama-arch.{h,cpp}`, `src/llama-hparams.{h,cpp}`, `src/llama-load-tensors.cpp`, `src/llama-model-loader.cpp`, `src/llama-model.{h,cpp}`, `src/llama-vocab.cpp`, `src/llama.cpp`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/fattn-new-mma.cu`):
+  - Adds full `hy_v4_flash` graph and loader support: 4-stream iHC hyper-connections, hybrid 64-head SWA + 32-head Pooled DSA Gated Absorbed MLA with sinks, sandwich RMS norms, leading dense block + LatentMoE (`1536` latent width / `512` routed experts), clamped routed-expert SwiGLU, and `hy_v4` pre-tokenizer mapping.
+  - Preserves raw 1-byte `GGML_TYPE_F8_E4M3` `per_layer_token_embd.weight` (`59.01 GiB`) for zero-RAM lazy Engram `mmap` (`--defer-ple`), adds `GGML_TYPE_F8_E4M3` handling in `ggml_compute_forward_get_rows`, and records `cell.tok` in `llama_kv_cache_find_slot` so multi-turn Engram rolling hashes recover prior token history accurately.
+  - Verified live on `145 GiB Hy4.1-flash-Q3_K` across 26 GB multi-GPU VRAM (`1.88 tok/s` TG, `83.7%` L1 hit, `27.33 GiB` Peak Host RSS, `100%` exact Pooled DSA needle retrieval at `2,725` tokens at `14.19 tok/s` PP).
+- **`CacheSpec-MoE` (`--spec-type vram-draft` / `cachespec`) Zero-DMA Self-Speculative Drafting** (`common/speculative-vram-draft-impl.h`, `common/speculative.cpp`, `ggml/include/ggml-gpu-expert-cache.h`, `ggml/src/ggml-cuda/expert-cache-gpu.cu`, `include/llama.h`, `src/llama.cpp`, `common/common.{h,cpp}`, `examples/server/server-context.cpp`):
+  - Adds a zero-copy mapped-host toggle inside CUDA-graphed expert resolve kernels for zero-DMA VRAM-resident self-speculative drafting with `0.01 ms` KV rollback and lossless 0-byte greedy parity (`67.7%–73.4%` acceptance; `60.6%` across all 41 MoE layers on `Hy4.1-flash`).
+- **FlashKV Phase 6D MGF-Variance Page Scorer (`--flash-kv-mgf`)** (`ggml/src/ggml-cuda/flash-kv-sparse.cu`, `ggml/include/ggml-flash-kv-stream.h`, `common/common.{h,cpp}`, `include/llama.h`, `src/llama-cparams.h`, `src/llama.cpp`):
+  - Adds Gaussian Moment-Generating-Function (MGF) variance-aware sparse KV page scoring (`100.0%` hit rate, `7,040×` PCIe reduction, `+6.9%` TG).
+- **Clean-Room Apache-2.0 `KVBits` (`2 KB/token` Split-K CUDA Kernel)** (`ggml/include/ggml-kvbits.h`, `ggml/src/ggml-cuda/kvbits-attn.cu`, `tests/test-kvbits-attn.cpp`, `ggml/src/CMakeLists.txt`, `tests/CMakeLists.txt`):
+  - Adds a clean-room Apache-2.0 Split-K CUDA decode attention kernel and regression test suite (`0 B` register spills, `3.57e-08` FP64 parity, `14.8×` decode speedup at 16K context in `32.06 MiB`).
+- **Brand, Storefront & ESE Studio Reface + v2.12 Controls** (`docs/brand/ese-hero.svg`, `docs/brand/ese-hero-mobile.svg`, `README.md`, `studio/src/App.css`, `studio/src/components/{MissionControlPane,ModelConfigDrawer}.tsx`, `studio/src/launch-config.ts`, `studio/tests/launch-config.test.mjs`):
+  - Redesigns hero SVGs and streamlines `README.md` with Obsidian + Emerald branding and the companion **[Vane `v0.3.0`](https://github.com/xero00000/vane)** ecosystem link.
+  - Refaces ESE Studio to Obsidian + Emerald/Sky telemetry styling, wires `--flash-kv-mgf` and `CacheSpec-MoE` into the Model Config Drawer, and adds a live editable Local Power vs. API Cost Estimator strip in Mission Control.
+
+### Fixed
+
+- **R2 Hybrid GPU+CPU `Q8_{0,1,2}_X4` Superblock Chunking** (`ggml/src/ggml-cuda/expert-cache-gpu.cu`):
+  - Fixes activation quantization chunking for `GGML_TYPE_Q8_{0,1,2}_X4` to emit 4-block (128-element) interleaved superblocks instead of `nb4=0` unpacked blocks (`3.14×` faster prefill, `0`-byte diff vs pure GPU across 96 tokens on `Gemma-4`).
+- **Turing (`sm_75`) 576/512 FlashMLA Shared-Memory Overflow** (`ggml/src/ggml-cuda/fattn-new-mma.cu`):
+  - Caps Turing `sm_75` 576/512 FlashMLA `ncols` to `32` (`58.5 KiB <= 64 KiB` dynamic smem) to prevent shared-memory overflows on RTX 20-series GPUs.
+- **LoRA-Aware MoE Cache Bypass, State-Machine Hardening & Studio/Collector Fixes** (`src/graphs/build_{deepseek4,gemma4,qwen35,qwen4exp}.cpp`, `src/llama-build-context.{h,cpp}`, `src/llama.cpp`, `studio/src-tauri/src/{lib,sweep,telemetry}.rs`, `studio/src/{App.tsx,App.css,types.ts}`, `telemetry/collector/src/index.ts`, `scripts/publish-community-benchmarks.mjs`, `COMMUNITY_BENCHMARKS.md`):
+  - Bypasses resident MoE cache paths cleanly when LoRA adapters modify routed experts, hardens runtime/sweep state machines and telemetry collector handling, and styles Studio success/info notices separately so red remains error-only (#30).
+
 ## [2.11.1] - 2026-12-26
 
 ### Fixed
