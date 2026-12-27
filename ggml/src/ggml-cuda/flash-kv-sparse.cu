@@ -268,6 +268,20 @@ static float flash_kv_super_span_mult() {
     return mult;
 }
 
+static float flash_kv_mgf_beta() {
+    static const float beta = []() -> float {
+        const char * env = std::getenv("ESE_FLASH_KV_MGF_BETA");
+        if (env && env[0] != '\0') {
+            const float v = (float) std::atof(env);
+            if (v >= 0.0f && v <= 8.0f) {
+                return v;
+            }
+        }
+        return 1.0f;
+    }();
+    return beta;
+}
+
 // Dynamic per-token parameters uploaded via pinned H2D memcpy before cudaGraphLaunch.
 struct flash_kv_sparse_pass_arg {
     uint32_t write_row;
@@ -525,7 +539,8 @@ __global__ void flash_kv_sparse_quantize_f16_desc_kernel(
         uint32_t n_head_kv,
         uint32_t D,
         uint32_t d_pad,
-        uint32_t n_blks) {
+        uint32_t n_blks,
+        uint8_t mgf_mode) {
     const uint32_t lp  = blockIdx.x;
     const uint32_t hkv = blockIdx.y;
     if (lp >= chunk_pages || hkv >= n_head_kv) return;
@@ -540,7 +555,12 @@ __global__ void flash_kv_sparse_quantize_f16_desc_kernel(
             const float mn = __half2float(src_k_min[src_base + d]);
             const float mx = __half2float(src_k_max[src_base + d]);
             s_mid[d]  = 0.5f * (mx + mn);
-            s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+            if (mgf_mode != 0u) {
+                const float rng = fmaxf(mx - mn, 0.0f);
+                s_span[d] = (rng * rng) * (1.0f / 12.0f);
+            } else {
+                s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+            }
         } else {
             s_mid[d]  = 0.0f;
             s_span[d] = 0.0f;
@@ -589,7 +609,8 @@ __global__ void flash_kv_sparse_update_desc_prefill_kernel(
         uint32_t D,
         uint32_t D_alloc,
         uint32_t d_pad,
-        uint32_t n_blks) {
+        uint32_t n_blks,
+        uint8_t mgf_mode) {
     const uint32_t p   = first_page + blockIdx.x;
     const uint32_t hkv = blockIdx.y;
     if (p >= n_pages || hkv >= n_head_kv) {
@@ -617,50 +638,96 @@ __global__ void flash_kv_sparse_update_desc_prefill_kernel(
     const size_t q_base    = ((size_t) p * n_head_kv + hkv) * d_pad;
     const size_t s_base    = ((size_t) p * n_head_kv + hkv) * n_blks;
 
-    for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
-        if (d < D) {
-            float mn, mx;
-            uint32_t r = r_begin;
-            if (reset) {
-                float v0;
-                if (k_cur_f32 != nullptr) {
-                    v0 = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
-                } else {
-                    v0 = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+    if (mgf_mode != 0u) {
+        const uint32_t count_before = reset ? 0u : (r_begin - page_r0);
+        const uint32_t count_after  = r_end - page_r0;
+        const float    inv_cnt      = 1.0f / (float) (count_after > 0u ? count_after : 1u);
+        for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
+            if (d < D) {
+                float sum_v  = 0.0f;
+                float sum_v2 = 0.0f;
+                if (!reset) {
+                    if (is_open_resume) {
+                        sum_v  = d_open_k_min[open_base + d];
+                        sum_v2 = d_open_k_max[open_base + d];
+                    } else {
+                        const uint32_t b = d / k_desc_blk;
+                        const half2 sc   = d_k_scales[s_base + b];
+                        const float mu0  = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
+                        const float var0 = __high2float(sc) * (float) d_k_span_q8[q_base + d];
+                        sum_v  = (float) count_before * mu0;
+                        sum_v2 = (float) count_before * (var0 + mu0 * mu0);
+                    }
                 }
-                mn = v0;
-                mx = v0;
-                ++r;
-            } else if (is_open_resume) {
-                mn = d_open_k_min[open_base + d];
-                mx = d_open_k_max[open_base + d];
+                for (uint32_t r = r_begin; r < r_end; ++r) {
+                    float v;
+                    if (k_cur_f32 != nullptr) {
+                        v = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
+                    } else {
+                        v = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+                    }
+                    sum_v  += v;
+                    sum_v2  = fmaf(v, v, sum_v2);
+                }
+                if (keep_open) {
+                    d_open_k_min[open_base + d] = sum_v;
+                    d_open_k_max[open_base + d] = sum_v2;
+                }
+                const float mean = sum_v * inv_cnt;
+                const float var  = fmaxf(sum_v2 * inv_cnt - mean * mean, 0.0f);
+                s_mid[d]  = mean;
+                s_span[d] = var;
             } else {
-                const uint32_t b = d / k_desc_blk;
-                const half2 sc   = d_k_scales[s_base + b];
-                const float mid  = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
-                const float spn  = __high2float(sc) * (float) d_k_span_q8[q_base + d];
-                mn = mid - 2.0f * spn;
-                mx = mid + 2.0f * spn;
+                s_mid[d]  = 0.0f;
+                s_span[d] = 0.0f;
             }
-            for (; r < r_end; ++r) {
-                float v;
-                if (k_cur_f32 != nullptr) {
-                    v = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
+        }
+    } else {
+        for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
+            if (d < D) {
+                float mn, mx;
+                uint32_t r = r_begin;
+                if (reset) {
+                    float v0;
+                    if (k_cur_f32 != nullptr) {
+                        v0 = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
+                    } else {
+                        v0 = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+                    }
+                    mn = v0;
+                    mx = v0;
+                    ++r;
+                } else if (is_open_resume) {
+                    mn = d_open_k_min[open_base + d];
+                    mx = d_open_k_max[open_base + d];
                 } else {
-                    v = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+                    const uint32_t b = d / k_desc_blk;
+                    const half2 sc   = d_k_scales[s_base + b];
+                    const float mid  = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
+                    const float spn  = __high2float(sc) * (float) d_k_span_q8[q_base + d];
+                    mn = mid - 2.0f * spn;
+                    mx = mid + 2.0f * spn;
                 }
-                mn = fminf(mn, v);
-                mx = fmaxf(mx, v);
+                for (; r < r_end; ++r) {
+                    float v;
+                    if (k_cur_f32 != nullptr) {
+                        v = k_cur_f32[((size_t) (r - row_start) * n_head_kv + hkv) * D_alloc + d];
+                    } else {
+                        v = __half2float(stage_k_f16[((size_t) r * n_head_kv + hkv) * D_alloc + d]);
+                    }
+                    mn = fminf(mn, v);
+                    mx = fmaxf(mx, v);
+                }
+                if (keep_open) {
+                    d_open_k_min[open_base + d] = mn;
+                    d_open_k_max[open_base + d] = mx;
+                }
+                s_mid[d]  = 0.5f * (mx + mn);
+                s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+            } else {
+                s_mid[d]  = 0.0f;
+                s_span[d] = 0.0f;
             }
-            if (keep_open) {
-                d_open_k_min[open_base + d] = mn;
-                d_open_k_max[open_base + d] = mx;
-            }
-            s_mid[d]  = 0.5f * (mx + mn);
-            s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
-        } else {
-            s_mid[d]  = 0.0f;
-            s_span[d] = 0.0f;
         }
     }
     __syncthreads();
@@ -705,7 +772,8 @@ __global__ void flash_kv_sparse_build_super_desc_kernel(
         uint32_t n_head_kv,
         uint32_t D,
         uint32_t d_pad,
-        uint32_t n_blks) {
+        uint32_t n_blks,
+        uint8_t mgf_mode) {
     const uint32_t sp  = first_sp + blockIdx.x;
     const uint32_t hkv = blockIdx.y;
     if (sp >= n_super || hkv >= n_head_kv) {
@@ -727,27 +795,54 @@ __global__ void flash_kv_sparse_build_super_desc_kernel(
     for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
         if (d < D) {
             const uint32_t b = d / k_desc_blk;
-            float mn = INFINITY;
-            float mx = -INFINITY;
-            uint32_t vc = 0u;
-            for (uint32_t p = p_begin; p < p_end; ++p) {
-                if (d_page_valid[p] == 0u) continue;
-                const size_t qb = (size_t) p * page_q  + (size_t) hkv * d_pad;
-                const size_t sb = (size_t) p * page_sc + (size_t) hkv * n_blks;
-                const half2 sc  = d_k_scales[sb + b];
-                const float mid = __low2float(sc)  * (float) d_k_mid_q8[qb + d];
-                const float spn = __high2float(sc) * (float) d_k_span_q8[qb + d];
-                mn = fminf(mn, mid - 2.0f * spn);
-                mx = fmaxf(mx, mid + 2.0f * spn);
-                ++vc;
-            }
-            if (vc > 0u) {
-                s_mid[d]  = 0.5f * (mx + mn);
-                s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
-                valid_cnt = vc;
+            if (mgf_mode != 0u) {
+                float sum_mu = 0.0f;
+                float sum_e2 = 0.0f;
+                uint32_t vc  = 0u;
+                for (uint32_t p = p_begin; p < p_end; ++p) {
+                    if (d_page_valid[p] == 0u) continue;
+                    const size_t qb = (size_t) p * page_q  + (size_t) hkv * d_pad;
+                    const size_t sb = (size_t) p * page_sc + (size_t) hkv * n_blks;
+                    const half2 sc  = d_k_scales[sb + b];
+                    const float mu  = __low2float(sc)  * (float) d_k_mid_q8[qb + d];
+                    const float var = __high2float(sc) * (float) d_k_span_q8[qb + d];
+                    sum_mu += mu;
+                    sum_e2 += var + mu * mu;
+                    ++vc;
+                }
+                if (vc > 0u) {
+                    const float inv_vc = 1.0f / (float) vc;
+                    const float mu_s   = sum_mu * inv_vc;
+                    s_mid[d]  = mu_s;
+                    s_span[d] = fmaxf(sum_e2 * inv_vc - mu_s * mu_s, 0.0f);
+                    valid_cnt = vc;
+                } else {
+                    s_mid[d]  = 0.0f;
+                    s_span[d] = 0.0f;
+                }
             } else {
-                s_mid[d]  = 0.0f;
-                s_span[d] = 0.0f;
+                float mn = INFINITY;
+                float mx = -INFINITY;
+                uint32_t vc = 0u;
+                for (uint32_t p = p_begin; p < p_end; ++p) {
+                    if (d_page_valid[p] == 0u) continue;
+                    const size_t qb = (size_t) p * page_q  + (size_t) hkv * d_pad;
+                    const size_t sb = (size_t) p * page_sc + (size_t) hkv * n_blks;
+                    const half2 sc  = d_k_scales[sb + b];
+                    const float mid = __low2float(sc)  * (float) d_k_mid_q8[qb + d];
+                    const float spn = __high2float(sc) * (float) d_k_span_q8[qb + d];
+                    mn = fminf(mn, mid - 2.0f * spn);
+                    mx = fmaxf(mx, mid + 2.0f * spn);
+                    ++vc;
+                }
+                if (vc > 0u) {
+                    s_mid[d]  = 0.5f * (mx + mn);
+                    s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+                    valid_cnt = vc;
+                } else {
+                    s_mid[d]  = 0.0f;
+                    s_span[d] = 0.0f;
+                }
             }
         } else {
             s_mid[d]  = 0.0f;
@@ -816,7 +911,8 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
         uint32_t D,
         uint32_t D_alloc,
         uint32_t d_pad,
-        uint32_t n_blks) {
+        uint32_t n_blks,
+        uint8_t mgf_mode) {
     const flash_kv_sparse_pass_arg arg = *d_arg;
     const uint32_t write_row     = arg.write_row;
     const uint32_t compact_store = arg.compact_store;
@@ -877,6 +973,9 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
         const size_t vram_k_row_h_stride = k_row_bytes / sizeof(half);
 
         const uint32_t cur_page_rows = min(n_commit_rows, page_tokens - (write_row % page_tokens));
+        const uint32_t count_before  = reset ? 0u : (write_row % page_tokens);
+        const uint32_t count_after   = count_before + cur_page_rows;
+        const float    inv_cnt_after = 1.0f / (float) (count_after > 0u ? count_after : 1u);
         for (uint32_t hkv = 0u; hkv < n_head_kv; ++hkv) {
             const size_t open_base = (size_t) hkv * D;
             const size_t q_base    = ((size_t) cur_page * n_head_kv + hkv) * d_pad;
@@ -884,37 +983,73 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
 
             for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
                 if (d < D) {
-                    float r_mn = INFINITY;
-                    float r_mx = -INFINITY;
-                    for (uint32_t r = 0u; r < cur_page_rows; ++r) {
-                        float v = 0.0f;
-                        if (k_cur_f32 != nullptr) {
-                            v = k_cur_f32[((size_t) r * n_head_kv + hkv) * D_alloc + d];
-                        } else if (vram_k_row_f16 != nullptr) {
-                            v = __half2float(vram_k_row_f16[(size_t) r * vram_k_row_h_stride + (size_t) hkv * D_alloc + d]);
+                    if (mgf_mode != 0u) {
+                        float r_sum  = 0.0f;
+                        float r_sum2 = 0.0f;
+                        for (uint32_t r = 0u; r < cur_page_rows; ++r) {
+                            float v = 0.0f;
+                            if (k_cur_f32 != nullptr) {
+                                v = k_cur_f32[((size_t) r * n_head_kv + hkv) * D_alloc + d];
+                            } else if (vram_k_row_f16 != nullptr) {
+                                v = __half2float(vram_k_row_f16[(size_t) r * vram_k_row_h_stride + (size_t) hkv * D_alloc + d]);
+                            }
+                            r_sum  += v;
+                            r_sum2  = fmaf(v, v, r_sum2);
                         }
-                        if (v < r_mn) r_mn = v;
-                        if (v > r_mx) r_mx = v;
-                    }
-                    float mn, mx;
-                    if (reset) {
-                        mn = r_mn;
-                        mx = r_mx;
-                    } else if (is_open_resume) {
-                        mn = fminf(r_mn, d_open_k_min[open_base + d]);
-                        mx = fmaxf(r_mx, d_open_k_max[open_base + d]);
+                        float sum_v  = r_sum;
+                        float sum_v2 = r_sum2;
+                        if (!reset) {
+                            if (is_open_resume) {
+                                sum_v  += d_open_k_min[open_base + d];
+                                sum_v2 += d_open_k_max[open_base + d];
+                            } else {
+                                const uint32_t b = d / k_desc_blk;
+                                const half2 sc   = d_k_scales[s_base + b];
+                                const float mu0  = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
+                                const float var0 = __high2float(sc) * (float) d_k_span_q8[q_base + d];
+                                sum_v  += (float) count_before * mu0;
+                                sum_v2 += (float) count_before * (var0 + mu0 * mu0);
+                            }
+                        }
+                        d_open_k_min[open_base + d] = sum_v;
+                        d_open_k_max[open_base + d] = sum_v2;
+                        const float mean = sum_v * inv_cnt_after;
+                        const float var  = fmaxf(sum_v2 * inv_cnt_after - mean * mean, 0.0f);
+                        s_mid[d]  = mean;
+                        s_span[d] = var;
                     } else {
-                        const uint32_t b = d / k_desc_blk;
-                        const half2 sc   = d_k_scales[s_base + b];
-                        const float mid0 = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
-                        const float spn0 = __high2float(sc) * (float) d_k_span_q8[q_base + d];
-                        mn = fminf(r_mn, mid0 - 2.0f * spn0);
-                        mx = fmaxf(r_mx, mid0 + 2.0f * spn0);
+                        float r_mn = INFINITY;
+                        float r_mx = -INFINITY;
+                        for (uint32_t r = 0u; r < cur_page_rows; ++r) {
+                            float v = 0.0f;
+                            if (k_cur_f32 != nullptr) {
+                                v = k_cur_f32[((size_t) r * n_head_kv + hkv) * D_alloc + d];
+                            } else if (vram_k_row_f16 != nullptr) {
+                                v = __half2float(vram_k_row_f16[(size_t) r * vram_k_row_h_stride + (size_t) hkv * D_alloc + d]);
+                            }
+                            if (v < r_mn) r_mn = v;
+                            if (v > r_mx) r_mx = v;
+                        }
+                        float mn, mx;
+                        if (reset) {
+                            mn = r_mn;
+                            mx = r_mx;
+                        } else if (is_open_resume) {
+                            mn = fminf(r_mn, d_open_k_min[open_base + d]);
+                            mx = fmaxf(r_mx, d_open_k_max[open_base + d]);
+                        } else {
+                            const uint32_t b = d / k_desc_blk;
+                            const half2 sc   = d_k_scales[s_base + b];
+                            const float mid0 = __low2float(sc)  * (float) d_k_mid_q8[q_base + d];
+                            const float spn0 = __high2float(sc) * (float) d_k_span_q8[q_base + d];
+                            mn = fminf(r_mn, mid0 - 2.0f * spn0);
+                            mx = fmaxf(r_mx, mid0 + 2.0f * spn0);
+                        }
+                        d_open_k_min[open_base + d] = mn;
+                        d_open_k_max[open_base + d] = mx;
+                        s_mid[d]  = 0.5f * (mx + mn);
+                        s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
                     }
-                    d_open_k_min[open_base + d] = mn;
-                    d_open_k_max[open_base + d] = mx;
-                    s_mid[d]  = 0.5f * (mx + mn);
-                    s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
                 } else {
                     s_mid[d]  = 0.0f;
                     s_span[d] = 0.0f;
@@ -987,26 +1122,52 @@ __global__ void flash_kv_sparse_decode_commit_row_kernel(
                     for (uint32_t d = threadIdx.x; d < d_pad; d += blockDim.x) {
                         if (d < D) {
                             const uint32_t b = d / k_desc_blk;
-                            float mn = INFINITY;
-                            float mx = -INFINITY;
-                            uint32_t vc = 0u;
-                            for (uint32_t p = p_begin; p < p_end; ++p) {
-                                if (d_page_valid[p] == 0u) continue;
-                                const size_t qb = (size_t) p * page_q  + (size_t) hkv * d_pad;
-                                const size_t sb = (size_t) p * page_sc + (size_t) hkv * n_blks;
-                                const half2 sc  = d_k_scales[sb + b];
-                                const float mid = __low2float(sc)  * (float) d_k_mid_q8[qb + d];
-                                const float spn = __high2float(sc) * (float) d_k_span_q8[qb + d];
-                                mn = fminf(mn, mid - 2.0f * spn);
-                                mx = fmaxf(mx, mid + 2.0f * spn);
-                                ++vc;
-                            }
-                            if (vc > 0u) {
-                                s_mid[d]  = 0.5f * (mx + mn);
-                                s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+                            if (mgf_mode != 0u) {
+                                float sum_mu = 0.0f;
+                                float sum_e2 = 0.0f;
+                                uint32_t vc  = 0u;
+                                for (uint32_t p = p_begin; p < p_end; ++p) {
+                                    if (d_page_valid[p] == 0u) continue;
+                                    const size_t qb = (size_t) p * page_q  + (size_t) hkv * d_pad;
+                                    const size_t sb = (size_t) p * page_sc + (size_t) hkv * n_blks;
+                                    const half2 sc  = d_k_scales[sb + b];
+                                    const float mu  = __low2float(sc)  * (float) d_k_mid_q8[qb + d];
+                                    const float var = __high2float(sc) * (float) d_k_span_q8[qb + d];
+                                    sum_mu += mu;
+                                    sum_e2 += var + mu * mu;
+                                    ++vc;
+                                }
+                                if (vc > 0u) {
+                                    const float inv_vc = 1.0f / (float) vc;
+                                    const float mu_s   = sum_mu * inv_vc;
+                                    s_mid[d]  = mu_s;
+                                    s_span[d] = fmaxf(sum_e2 * inv_vc - mu_s * mu_s, 0.0f);
+                                } else {
+                                    s_mid[d]  = 0.0f;
+                                    s_span[d] = 0.0f;
+                                }
                             } else {
-                                s_mid[d]  = 0.0f;
-                                s_span[d] = 0.0f;
+                                float mn = INFINITY;
+                                float mx = -INFINITY;
+                                uint32_t vc = 0u;
+                                for (uint32_t p = p_begin; p < p_end; ++p) {
+                                    if (d_page_valid[p] == 0u) continue;
+                                    const size_t qb = (size_t) p * page_q  + (size_t) hkv * d_pad;
+                                    const size_t sb = (size_t) p * page_sc + (size_t) hkv * n_blks;
+                                    const half2 sc  = d_k_scales[sb + b];
+                                    const float mid = __low2float(sc)  * (float) d_k_mid_q8[qb + d];
+                                    const float spn = __high2float(sc) * (float) d_k_span_q8[qb + d];
+                                    mn = fminf(mn, mid - 2.0f * spn);
+                                    mx = fmaxf(mx, mid + 2.0f * spn);
+                                    ++vc;
+                                }
+                                if (vc > 0u) {
+                                    s_mid[d]  = 0.5f * (mx + mn);
+                                    s_span[d] = fmaxf(0.25f * (mx - mn), 0.0f);
+                                } else {
+                                    s_mid[d]  = 0.0f;
+                                    s_span[d] = 0.0f;
+                                }
                             }
                         } else {
                             s_mid[d]  = 0.0f;
@@ -1072,7 +1233,7 @@ __global__ void flash_kv_sparse_reset_head_max_kernel(
 // Grid: (n_head_kv, k_score_page_tiles), Block: 256 threads (8 warps).
 // Dynamic smem: GQA * (2 * d_pad + n_blks * 4) bytes (aligned).
 // -----------------------------------------------------------------------------
-template <int GQA>
+template <int GQA, bool MGF_MODE>
 __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
         const flash_kv_sparse_pass_arg * __restrict__ d_arg,
         const float * __restrict__ q_cur,
@@ -1185,8 +1346,12 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
 
         const int8_t q0 = clamp_i8_signed(v0 * inv_sq);
         const int8_t q1 = clamp_i8_signed(v1 * inv_sq);
-        const int8_t a0 = q0 < 0 ? (int8_t) (-q0) : q0;
-        const int8_t a1 = q1 < 0 ? (int8_t) (-q1) : q1;
+        const int8_t a0 = MGF_MODE
+            ? (int8_t) (((int32_t) q0 * (int32_t) q0 + 63) / 127)
+            : (q0 < 0 ? (int8_t) (-q0) : q0);
+        const int8_t a1 = MGF_MODE
+            ? (int8_t) (((int32_t) q1 * (int32_t) q1 + 63) / 127)
+            : (q1 < 0 ? (int8_t) (-q1) : q1);
 
         const uint16_t qp  = (uint16_t) ((uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8));
         const uint16_t aqp = (uint16_t) ((uint32_t) (uint8_t) a0 | ((uint32_t) (uint8_t) a1 << 8));
@@ -1263,7 +1428,9 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                     dm = ggml_cuda_dp4a(q4.w, m4.w, dm);
                     ds = ggml_cuda_dp4a(aq4.w, s4.w, ds);
                     const float sq = s_q_scale[(size_t) g * n_blks + blk_idx];
-                    acc[g] = sq * fmaf(sm, (float) dm, ss * (float) ds);
+                    acc[g] = MGF_MODE
+                        ? (sq * fmaf(sm, (float) dm, (sq * ss) * (float) ds))
+                        : (sq * fmaf(sm, (float) dm, ss * (float) ds));
                 }
             } else {
                 #pragma unroll
@@ -1278,6 +1445,9 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                     v += __shfl_down_sync(half_mask, v, offset, 16);
                 }
                 if (lane16 == 0u) {
+                    if (MGF_MODE) {
+                        v = fminf(fmaxf(v, -65000.0f), 65000.0f);
+                    }
                     d_scores[(size_t) (hq_begin + g) * score_stride + mi] = __float2half(v);
                     if (isfinite(v)) {
                         if (v > w_max[g]) w_max[g] = v;
@@ -1343,7 +1513,7 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                         dm = ggml_cuda_dp4a(q4.w, m4.w, dm);
                         ds = ggml_cuda_dp4a(aq4.w, s4.w, ds);
                         const float sq = s_q_scale[(size_t) g * n_blks + blk_idx];
-                        acc[g] = fmaf(sq, fmaf(sm, (float) dm, ss * (float) ds), acc[g]);
+                        acc[g] = fmaf(sq, fmaf(sm, (float) dm, (MGF_MODE ? (sq * ss) : ss) * (float) ds), acc[g]);
                     }
                 }
             }
@@ -1356,6 +1526,9 @@ __global__ void flash_kv_sparse_score_pages_gqa_q8_tpl_kernel(
                     v += __shfl_down_sync(0xffffffffu, v, offset);
                 }
                 if (lane == 0u) {
+                    if (MGF_MODE) {
+                        v = fminf(fmaxf(v, -65000.0f), 65000.0f);
+                    }
                     d_scores[(size_t) (hq_begin + g) * score_stride + mi] = __float2half(v);
                     if (isfinite(v)) {
                         if (v > w_max[g]) w_max[g] = v;
@@ -1412,7 +1585,8 @@ __global__ void flash_kv_sparse_score_pages_generic_q8_kernel(
         uint32_t n_head_kv,
         uint32_t D,
         uint32_t d_pad,
-        uint32_t n_blks) {
+        uint32_t n_blks,
+        uint8_t mgf_mode) {
     const uint32_t hkv     = blockIdx.x;
     const uint32_t tile_id = blockIdx.y;
     const uint32_t n_tiles = gridDim.y;
@@ -1492,13 +1666,20 @@ __global__ void flash_kv_sparse_score_pages_generic_q8_kernel(
                 const float mid  = __low2float(sc)  * (float) d_k_mid_q8[base_q + d];
                 const float span = __high2float(sc) * span_mult * (float) d_k_span_q8[base_q + d];
                 const float qv   = s_q[d];
-                acc = fmaf(qv, mid, fmaf(fabsf(qv), span, acc));
+                if (mgf_mode != 0u) {
+                    acc = fmaf(qv, mid, fmaf(qv * qv, span, acc));
+                } else {
+                    acc = fmaf(qv, mid, fmaf(fabsf(qv), span, acc));
+                }
             }
             #pragma unroll
             for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
                 acc += __shfl_down_sync(0xffffffffu, acc, offset);
             }
             if (lane == 0u) {
+                if (mgf_mode != 0u) {
+                    acc = fminf(fmaxf(acc, -65000.0f), 65000.0f);
+                }
                 d_scores[(size_t) hq * score_stride + mi] = __float2half(acc);
                 if (isfinite(acc)) {
                     if (acc > wm) wm = acc;
@@ -1548,58 +1729,38 @@ static void launch_score_desc_gqa(
     const uint32_t gqa   = exact_div ? (n_hq / n_hkv) : 0u;
     const size_t smem_gqa = (size_t) gqa * (2u * ly.d_pad + ly.n_blks * sizeof(float));
     const dim3 grid(n_hkv, k_score_page_tiles, 1u);
+    const bool mgf_on = (ly.desc.mgf_mode != 0u);
+    const float eff_generic_mult = mgf_on
+        ? (span_mult * flash_kv_mgf_beta() / (2.0f * sqrtf((float) std::max<uint32_t>(D, 1u))))
+        : span_mult;
+    const float eff_tpl_mult = mgf_on ? (127.0f * eff_generic_mult) : span_mult;
+
+    auto dispatch_tpl = [&](auto gqa_tag) {
+        constexpr int G = decltype(gqa_tag)::value;
+        if (mgf_on) {
+            flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<G, true><<<grid, k_block_threads, smem_gqa, stream>>>(
+                    d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
+                    d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
+                    score_stride_flat, score_stride_cand, super_threshold, eff_tpl_mult,
+                    n_hkv, D, ly.d_pad, ly.n_blks);
+        } else {
+            flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<G, false><<<grid, k_block_threads, smem_gqa, stream>>>(
+                    d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
+                    d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
+                    score_stride_flat, score_stride_cand, super_threshold, eff_tpl_mult,
+                    n_hkv, D, ly.d_pad, ly.n_blks);
+        }
+    };
 
     if (exact_div && smem_gqa <= 44u * 1024u) {
         switch (gqa) {
-            case 1u:
-                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<1><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
-                        d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-                        score_stride_flat, score_stride_cand, super_threshold, span_mult,
-                        n_hkv, D, ly.d_pad, ly.n_blks);
-                return;
-            case 2u:
-                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<2><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
-                        d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-                        score_stride_flat, score_stride_cand, super_threshold, span_mult,
-                        n_hkv, D, ly.d_pad, ly.n_blks);
-                return;
-            case 4u:
-                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<4><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
-                        d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-                        score_stride_flat, score_stride_cand, super_threshold, span_mult,
-                        n_hkv, D, ly.d_pad, ly.n_blks);
-                return;
-            case 6u:
-                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<6><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
-                        d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-                        score_stride_flat, score_stride_cand, super_threshold, span_mult,
-                        n_hkv, D, ly.d_pad, ly.n_blks);
-                return;
-            case 8u:
-                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<8><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
-                        d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-                        score_stride_flat, score_stride_cand, super_threshold, span_mult,
-                        n_hkv, D, ly.d_pad, ly.n_blks);
-                return;
-            case 12u:
-                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<12><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
-                        d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-                        score_stride_flat, score_stride_cand, super_threshold, span_mult,
-                        n_hkv, D, ly.d_pad, ly.n_blks);
-                return;
-            case 16u:
-                flash_kv_sparse_score_pages_gqa_q8_tpl_kernel<16><<<grid, k_block_threads, smem_gqa, stream>>>(
-                        d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
-                        d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-                        score_stride_flat, score_stride_cand, super_threshold, span_mult,
-                        n_hkv, D, ly.d_pad, ly.n_blks);
-                return;
+            case 1u:  dispatch_tpl(std::integral_constant<int, 1>{});  return;
+            case 2u:  dispatch_tpl(std::integral_constant<int, 2>{});  return;
+            case 4u:  dispatch_tpl(std::integral_constant<int, 4>{});  return;
+            case 6u:  dispatch_tpl(std::integral_constant<int, 6>{});  return;
+            case 8u:  dispatch_tpl(std::integral_constant<int, 8>{});  return;
+            case 12u: dispatch_tpl(std::integral_constant<int, 12>{}); return;
+            case 16u: dispatch_tpl(std::integral_constant<int, 16>{}); return;
             default:
                 break;
         }
@@ -1609,8 +1770,8 @@ static void launch_score_desc_gqa(
     flash_kv_sparse_score_pages_generic_q8_kernel<<<grid, k_block_threads, smem_fb, stream>>>(
             d_arg, q_cur, d_k_mid_q8, d_k_span_q8, d_k_scales, d_page_valid,
             d_cand_pages, d_n_cand, ds.d_scores, ds.d_head_max, ds.d_head_sum,
-            score_stride_flat, score_stride_cand, super_threshold, span_mult,
-            n_hq, n_hkv, D, ly.d_pad, ly.n_blks);
+            score_stride_flat, score_stride_cand, super_threshold, eff_generic_mult,
+            n_hq, n_hkv, D, ly.d_pad, ly.n_blks, ly.desc.mgf_mode);
 }
 
 static void launch_score_pages_gqa(
@@ -4148,7 +4309,8 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
         flash_kv_sparse_quantize_f16_desc_kernel<<<grid, k_block_threads, smem>>>(
                 d_tmp_min, d_tmp_max,
                 ly->d_k_mid_q8, ly->d_k_span_q8, ly->d_k_scales,
-                off, cur, ly->desc.n_head_kv, ly->desc.head_dim_k, ly->d_pad, ly->n_blks);
+                off, cur, ly->desc.n_head_kv, ly->desc.head_dim_k, ly->d_pad, ly->n_blks,
+                ly->desc.mgf_mode);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaFree(d_tmp_min));
@@ -4163,7 +4325,7 @@ GGML_CALL void ggml_backend_cuda_flash_kv_sparse_upload_descriptors(
                     ly->d_k_mid_q8, ly->d_k_span_q8, ly->d_k_scales, ly->d_page_valid,
                     ly->d_super_k_mid_q8, ly->d_super_k_span_q8, ly->d_super_k_scales, ly->d_super_valid,
                     0u, ly->n_super, ly->desc.n_pages, ly->desc.n_head_kv,
-                    ly->desc.head_dim_k, ly->d_pad, ly->n_blks);
+                    ly->desc.head_dim_k, ly->d_pad, ly->n_blks, ly->desc.mgf_mode);
             CUDA_CHECK(cudaDeviceSynchronize());
         }
     }
@@ -4396,7 +4558,8 @@ void ggml_cuda_flash_kv_sparse_update_desc_prefill(
             ly->desc.head_dim_k,
             ly->desc.head_dim_k_alloc,
             ly->d_pad,
-            ly->n_blks);
+            ly->n_blks,
+            ly->desc.mgf_mode);
     if (ly->d_super_k_mid_q8 != nullptr && ly->n_super > 0u) {
         const uint32_t first_sp = first_page / k_super_group;
         const uint32_t last_sp  = std::min<uint32_t>(ly->n_super - 1u, last_page / k_super_group);
@@ -4406,7 +4569,7 @@ void ggml_cuda_flash_kv_sparse_update_desc_prefill(
                     ly->d_k_mid_q8, ly->d_k_span_q8, ly->d_k_scales, ly->d_page_valid,
                     ly->d_super_k_mid_q8, ly->d_super_k_span_q8, ly->d_super_k_scales, ly->d_super_valid,
                     first_sp, ly->n_super, ly->desc.n_pages, ly->desc.n_head_kv,
-                    ly->desc.head_dim_k, ly->d_pad, ly->n_blks);
+                    ly->desc.head_dim_k, ly->d_pad, ly->n_blks, ly->desc.mgf_mode);
         }
     }
     if (ly->peer_n_pages > 0u && ly->peer_k != nullptr) {
@@ -4568,7 +4731,8 @@ void ggml_cuda_flash_kv_sparse_decode_prepare(
             ly->desc.head_dim_k,
             ly->desc.head_dim_k_alloc,
             ly->d_pad,
-            ly->n_blks);
+            ly->n_blks,
+            ly->desc.mgf_mode);
 
     const fkv_cond_capture cond_cap = fkv_try_create_stream_cond_handle(stream);
     launch_score_and_resolve(

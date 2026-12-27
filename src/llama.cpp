@@ -4175,6 +4175,7 @@ static bool llama_kv_cache_init(
                                 gd.host_v           = hv ? hv->data : nullptr;
                                 gd.vram_k           = sk->data;
                                 gd.vram_v           = sv ? sv->data : nullptr;
+                                gd.mgf_mode         = cparams.flash_kv_mgf ? 1u : 0u;
                                 gdescs.push_back(gd);
                             }
 
@@ -4195,11 +4196,12 @@ static bool llama_kv_cache_init(
                                 ggml_backend_cuda_flash_kv_sparse_get_stats(gcache, &gstat);
                                 cache.stream.gpu_sparse_vram_bytes = total_sparse_cache_bytes + gstat.descriptor_vram_bytes;
                                 stream_resident_kv_mib += cache.stream.gpu_sparse_vram_bytes / (1024.0 * 1024.0);
-                                LLAMA_LOG_INFO("%s: FlashKV GPU-resident sparse page cache active: %zu full-attn layers, select=%u / pool=%u pages x %u tok (%u VRAM tok/layer, cache=%.2f MiB VRAM, descriptors=%.2f MiB VRAM, True-LRU + UVA + CUDA Graphs)\n",
+                                LLAMA_LOG_INFO("%s: FlashKV GPU-resident sparse page cache active: %zu full-attn layers, select=%u / pool=%u pages x %u tok (%u VRAM tok/layer, cache=%.2f MiB VRAM, descriptors=%.2f MiB VRAM, scorer=%s, True-LRU + UVA + CUDA Graphs)\n",
                                         __func__, slayers.size(), cparams.flash_kv_top_k_pages, pool_pages, ptoks,
                                         pool_pages * ptoks,
                                         total_sparse_cache_bytes / (1024.0 * 1024.0),
-                                        gstat.descriptor_vram_bytes / (1024.0 * 1024.0));
+                                        gstat.descriptor_vram_bytes / (1024.0 * 1024.0),
+                                        cparams.flash_kv_mgf ? "MGF-variance" : "Quest-minmax");
                             } else {
                                 ggml_free(sparse_ctx);
                                 for (ggml_backend_buffer_t b : sparse_bufs) {
@@ -14847,6 +14849,7 @@ struct llama_context_params llama_context_default_params() {
         /*.flash_kv_swap_dir           =*/ nullptr,
         /*.flash_kv_top_k_pages        =*/ 0,
         /*.flash_kv_sparse_page_tokens =*/ 16,
+        /*.flash_kv_mgf                =*/ false,
         /*.expert_l2_ram_bytes         =*/ -1,
         /*.auto_vram                   =*/ false,
     };
@@ -15400,6 +15403,14 @@ static struct llama_context * llama_init_from_model(
     cparams.flash_kv_swap_dir = params.flash_kv_swap_dir ? std::string(params.flash_kv_swap_dir) : std::string();
     cparams.flash_kv_top_k_pages = params.flash_kv_top_k_pages;
     cparams.flash_kv_sparse_page_tokens = params.flash_kv_sparse_page_tokens > 0 ? params.flash_kv_sparse_page_tokens : 16u;
+    cparams.flash_kv_mgf = params.flash_kv_mgf;
+    if (!cparams.flash_kv_mgf) {
+        if (const char * env = std::getenv("ESE_FLASH_KV_MGF")) {
+            if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
+                cparams.flash_kv_mgf = true;
+            }
+        }
+    }
     cparams.mla_attn         = params.mla_attn;
     cparams.attn_max_batch   = params.attn_max_batch;
     cparams.fused_moe_up_gate= params.fused_moe_up_gate;

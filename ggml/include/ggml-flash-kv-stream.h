@@ -29,6 +29,7 @@ struct ggml_cuda_flash_kv_sparse_layer_desc {
     void *   host_v;           // authoritative pinned host V base
     void *   vram_k;           // compact per-layer VRAM sparse K cache [C * page_tokens rows]
     void *   vram_v;           // compact per-layer VRAM sparse V cache [C * page_tokens rows]
+    uint8_t  mgf_mode;         // Phase 6D: 0 = Quest min/max, 1 = Gaussian MGF variance-aware scoring
 };
 
 struct ggml_cuda_flash_kv_sparse_stats {

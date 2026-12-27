@@ -642,6 +642,9 @@ extern "C" {
         uint32_t flash_kv_top_k_pages;
         // Tokens per sparse KV page for Phase 5B (0 = default 32).
         uint32_t flash_kv_sparse_page_tokens;
+        // Phase 6D: Gaussian MGF variance-aware page scoring (q^T mu + (beta/(2*sqrt(D))) * sum(q^2 * var))
+        // in FlashKV GPU-resident sparse cache (zero extra VRAM/bandwidth vs Quest min/max).
+        bool flash_kv_mgf;
         // ESE v2.0.0: Bounded pinned RAM L2 budget in bytes for the 3-tier
         // VRAM L1 -> Pinned RAM L2 -> io_uring O_DIRECT NVMe L3 expert hierarchy.
         // -1 = auto (UVA when experts fit in RAM; bounded pinned L2 when over-RAM),

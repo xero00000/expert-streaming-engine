@@ -3749,6 +3749,10 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.flash_kv_top_k_pages = 128;
         return true;
     }
+    if (arg == "--flash-kv-mgf") {
+        params.flash_kv_mgf = true;
+        return true;
+    }
     if (arg == "--pos") {
         CHECK_ARG
         params.i_pos = std::stoi(argv[i]);
@@ -3963,6 +3967,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --flash-kv-host-mib N",    "ESE FlashKV live streaming host RAM budget in MiB (0 = RAM-only, 1 = spill all to NVMe in --flash-kv-dir)" });
     options.push_back({ "*",           "       --flash-kv-top-k-pages N", "opt-in ESE FlashKV sparse Top-K page budget per full-attn layer during decode (16 tok/page, 0 = dense)" });
     options.push_back({ "*",           "       --flash-kv-sparse",        "shorthand for --flash-kv-top-k-pages 128 (2,048 active tokens/layer during sparse live decode)" });
+    options.push_back({ "*",           "       --flash-kv-mgf",           "use Phase 6D Gaussian MGF variance-aware page scoring in FlashKV GPU sparse cache (env: ESE_FLASH_KV_MGF=1)" });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
     options.push_back({ "*",           "-ub,   --ubatch-size N",        "physical maximum batch size (default: %d)", params.n_ubatch });
@@ -5909,6 +5914,7 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.flash_kv_swap_dir = params.flash_kv_dir.empty() ? nullptr : params.flash_kv_dir.c_str();
     cparams.flash_kv_top_k_pages = params.flash_kv_top_k_pages;
     cparams.flash_kv_sparse_page_tokens = params.flash_kv_sparse_page_tokens;
+    cparams.flash_kv_mgf = params.flash_kv_mgf;
     cparams.expert_l2_ram_bytes = params.expert_l2_ram_mib >= 0
         ? (int64_t) (uint64_t(params.expert_l2_ram_mib) * expert_mib)
         : -1;
