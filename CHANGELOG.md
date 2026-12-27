@@ -6,6 +6,28 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.12.1] - 2026-12-27
+
+### Added
+
+- **End-to-End `KVBits` (`2,052 B/tok`) Runtime Integration (`--kvbits <codec.kvbits|auto>`)** (`src/llama-kvbits.{h,cpp}`, `include/llama.h`, `src/llama-cparams.h`, `src/llama-context.h`, `src/llama-model.h`, `src/llama.cpp`, `src/CMakeLists.txt`, `common/common.{h,cpp}`, `examples/server/server-context.cpp`, `tools/ese.py`, `ggml/include/ggml-kvbits.h`, `ggml/src/ggml-cuda/kvbits-attn.cu`, `tests/test-kvbits-runtime.cpp`, `tests/test-kvbits-attn.cpp`, `tests/CMakeLists.txt`):
+  - Adds the clean-room Apache-2.0 `KVBT` v1 binary `.kvbits` sidecar loader (FP32 and FP16 weights) and GPU-resident shared INT4 cyclic-ring KV cache manager (`2,052 B/tok` at `R=4096`) with zero overhead when disabled.
+  - Wires `--kvbits <codec.kvbits|auto>` CLI and ESE launcher option parsing (`tools/ese.py`), C API (`llama_kvbits_*`), context lifecycle sync, and live `/v1/ese/telemetry` `kvbits` reporting (`active`, `cuda_active`, `bytes_per_token`, `vram_bytes`, `fp16_equiv_bytes`, `compression_ratio`, `encode_calls`, `attn_calls`).
+  - Adds `test-kvbits-runtime` (FP32/FP16 sidecar round-trip and end-to-end CUDA parity) and expands `test-kvbits-attn` (`S_slice == 0` rejection and 4-stream concurrent Split-K stress test; verified leak-free under `compute-sanitizer`).
+
+### Fixed
+
+- **Split-Tensor FFN LoRA Guard, `build_hy_v4_flash` Graph Guard & Graph Reuse Fingerprinting** (`src/llama-build-context.cpp`, `src/graphs/build_hy_v4_flash.cpp`, `src/llama.cpp`):
+  - Guards split-tensor FFN `ggml_fused_up_gate` against active LoRA adapters and dispatches `type_op` (`SILU`, `RELU`, `GELU`, `SITU`, `SWIGLU_OAI`) accurately in the non-fused split fallback.
+  - Passes graph `gf` into both `llm_build_ffn` calls in `build_hy_v4_flash` and guards `ggml_build_forward_expand(graph, cur)` against a null `graph` pointer.
+  - Enforces `seq_fingerprint` equality inside `llama_context::can_reuse_graph()`.
+- **`KVBits` Stream-Ordered Split-K Scratch & `S_slice` Validation** (`ggml/src/ggml-cuda/kvbits-attn.cu`, `ggml/include/ggml-kvbits.h`, `tests/test-kvbits-attn.cpp`):
+  - Replaces global `g_kvbits_scratch` with stream-ordered `cudaMallocAsync`/`cudaFreeAsync` Split-K scratch (plus synchronized fallback) and requires `S_slice > 0`, eliminating multi-stream scratch races (0 leaks under `compute-sanitizer`).
+- **`CacheSpec-MoE` (`vram-draft`) Explicit `n_max_user_set` & Multi-Slot Checkpoint Sizing** (`common/common.{h,cpp}`, `common/speculative.cpp`, `common/speculative-vram-draft-impl.h`, `examples/server/server-context.cpp`):
+  - Tracks explicit `n_max_user_set` in `common_params_speculative` so user-specified `vram-draft:n_max=...` limits are preserved, and sizes recurrent checkpoints to `llama_n_seq_max` / `draft_seq_id + 1`.
+- **ESE Studio `SweepManager` Mode Iteration & Multi-Slot Overlap Barrier** (`studio/src-tauri/src/sweep.rs`):
+  - Aligns `SweepPlan` `flash_kv_modes` and `speculative_modes` iteration and adds a synchronized start barrier with 96-token bursts for multi-slot `/health` overlap trials.
+
 ## [2.12.0] - 2026-12-27
 
 ### Added
