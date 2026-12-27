@@ -3348,6 +3348,146 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_HY_V4_FLASH:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+
+                // NextN/MTP tail block is appended after the trunk; believe the tensors
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                if (hparams.nextn_predict_layers > 0 && hparams.nextn_predict_layers < hparams.n_layer) {
+                    const std::string probe = LLM_TN(LLM_ARCH_HY_V4_FLASH)(LLM_TENSOR_NEXTN_EH_PROJ, "weight",
+                            hparams.n_layer - hparams.nextn_predict_layers);
+                    if (ml.get_tensor_meta(probe.c_str()) == nullptr) {
+                        hparams.nextn_predict_layers = 0;
+                    }
+                }
+                hparams.n_layer_main = hparams.n_layer - hparams.nextn_predict_layers;
+                hparams.n_layer_kv_from_start = (int32_t) hparams.n_layer_main;
+
+                // MLA geometry (shared between full/sparse and SWA layers; only n_head differs)
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,      hparams.n_lora_q);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,     hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_mla_impl);
+
+                // LatentMoE + shared expert (clamped SwiGLU on routed experts only)
+                ml.get_key(LLM_KV_EXPERT_COUNT,                hparams.n_expert);
+                ml.get_key(LLM_KV_EXPERT_USED_COUNT,           hparams.n_expert_used);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared, false);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,  hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                if (hparams.n_ff_shexp == 0 && hparams.n_expert_shared > 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp * hparams.n_expert_shared;
+                }
+                ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,        hparams.moe_latent_size, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func, false);
+                if (hparams.expert_gating_func == LLM_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                }
+                hparams.swiglu_limits.fill(0.0f);
+                hparams.swiglu_limits_shared.fill(0.0f);
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_limits, hparams.n_layer, false);
+
+                // 4-stream iHC (no cross-stream comb)
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,     hparams.dsv4_hc_mult);
+                if (!ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps, false)) {
+                    hparams.dsv4_hc_eps = hparams.f_norm_rms_eps;
+                }
+                if (!ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE, hparams.hc_magnitude, false)) {
+                    hparams.hc_magnitude = 2.0f;
+                }
+                if (hparams.dsv4_hc_mult == 0) {
+                    throw std::runtime_error("hy_v4_flash: hyper_connection.count is required");
+                }
+
+                // Hybrid SWA + sparse pooled DSA
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,        hparams.indexer_n_head,            false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size,         false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,             hparams.indexer_top_k,             false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_block_size,        false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
+
+                hparams.indexer_is_full.fill(false);
+                {
+                    std::vector<uint32_t> idx_types;
+                    if (ml.get_arr(ml.llm_kv(LLM_KV_ATTENTION_INDEXER_TYPES), idx_types, false) && !idx_types.empty()) {
+                        for (uint32_t il = 0; il < hparams.n_layer_main && il < idx_types.size(); ++il) {
+                            hparams.indexer_is_full[il] = (idx_types[il] != 0);
+                        }
+                        for (uint32_t il = (uint32_t) idx_types.size(); il < hparams.n_layer_main; ++il) {
+                            hparams.indexer_is_full[il] = !hparams.swa_layers[il];
+                        }
+                    } else {
+                        for (uint32_t il = 0; il < hparams.n_layer_main; ++il) {
+                            hparams.indexer_is_full[il] = !hparams.swa_layers[il];
+                        }
+                    }
+                    for (uint32_t il = hparams.n_layer_main; il < hparams.n_layer; ++il) {
+                        hparams.indexer_is_full[il] = true;
+                    }
+                }
+
+                // Optional Engram lazy n-gram table (shared per_layer_token_embd.weight)
+                {
+                    std::vector<uint32_t> e_layers;
+                    const auto * w_eg_ple = ml.get_weight("per_layer_token_embd.weight");
+                    if (w_eg_ple != nullptr && ml.get_arr(ml.llm_kv(LLM_KV_PLE_LAYERS), e_layers, false) && !e_layers.empty()) {
+                        ml.get_key(LLM_KV_PLE_NGRAM_SIZE,             hparams.engram_max_ngram_size);
+                        ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.engram_n_head);
+                        ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.engram_key_length);
+                        ml.get_arr(ml.llm_kv(LLM_KV_PLE_LAYER_MULTIPLIERS), model.engram_multipliers);
+                        ml.get_arr(ml.llm_kv(LLM_KV_PLE_HEAD_OFFSETS),      model.engram_offsets);
+                        ml.get_arr(ml.llm_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES),  model.engram_primes);
+                        ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,              model.engram_pad_id);
+                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP),      model.engram_token_map);
+
+                        const size_t n_e    = e_layers.size();
+                        const size_t n_gram = hparams.engram_max_ngram_size;
+                        const size_t n_cols = n_gram >= 2 ? (n_gram - 1) * hparams.engram_n_head : 0;
+                        if (n_e > LLAMA_MAX_LAYERS || n_cols == 0 || hparams.engram_key_length == 0 ||
+                                model.engram_multipliers.size() != n_e * n_gram ||
+                                model.engram_primes.size() != n_e * n_cols ||
+                                model.engram_offsets.size() != n_e * n_cols ||
+                                model.engram_pad_id >= model.engram_token_map.size()) {
+                            throw std::runtime_error("hy_v4_flash: inconsistent Engram metadata");
+                        }
+                        hparams.engram_n_layer = (uint32_t) n_e;
+                        for (size_t e = 0; e < n_e; ++e) {
+                            if (e_layers[e] >= hparams.n_layer_main) {
+                                throw std::runtime_error(format("hy_v4_flash: engram layer %u out of range", e_layers[e]));
+                            }
+                            hparams.engram_layer_ids[e] = e_layers[e];
+                        }
+                        model.engram_pad_id = model.engram_token_map[model.engram_pad_id];
+                        uint64_t max_row_needed = 0;
+                        for (size_t c = 0; c < n_e * n_cols; ++c) {
+                            if (model.engram_primes[c] < 2) {
+                                throw std::runtime_error("hy_v4_flash: engram prime must be >= 2");
+                            }
+                            max_row_needed = std::max(max_row_needed, model.engram_offsets[c] + model.engram_primes[c]);
+                        }
+                        if ((int64_t) max_row_needed > w_eg_ple->tensor->ne[1]) {
+                            throw std::runtime_error(format("hy_v4_flash: per_layer_token_embd too small (need %llu, got %lld)",
+                                    (unsigned long long) max_row_needed, (long long) w_eg_ple->tensor->ne[1]));
+                        }
+                        LLAMA_LOG_INFO("%s: hy_v4_flash Engram attached: %u layers, %llu rows (%s), key_dim=%u, heads=%u, ngram=%u\n",
+                                __func__, hparams.engram_n_layer, (unsigned long long) max_row_needed,
+                                ggml_type_name(w_eg_ple->tensor->type),
+                                hparams.engram_key_length, hparams.engram_n_head, hparams.engram_max_ngram_size);
+                    }
+                }
+
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_RICURSIVE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);

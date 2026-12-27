@@ -186,6 +186,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     bool create_bailingmoe2_tensors(const LLM_TN & tn);
     bool create_bailingmoe3_tensors(const LLM_TN & tn);
     bool create_glm5next_tensors(const LLM_TN & tn);
+    bool create_hy_v4_flash_tensors(const LLM_TN & tn);
     bool create_raon1_tensors(const LLM_TN & tn);
     bool create_raon1nano_tensors(const LLM_TN & tn);
     bool create_xing4_tensors(const LLM_TN & tn);
@@ -5563,6 +5564,147 @@ bool create_tensors_helper::create_glm5next_tensors(const LLM_TN & tn) {
     return use_mmap_buffer;
 }
 
+bool create_tensors_helper::create_hy_v4_flash_tensors(const LLM_TN & tn) {
+    LOADING_PRELUDE
+
+    const int64_t n_embd_head_k_mla   = hparams.n_embd_head_k_mla();
+    const int64_t n_embd_head_v_mla   = hparams.n_embd_head_v_mla();
+    const int64_t n_embd_head_qk_rope = hparams.n_rot;
+    const int64_t n_embd_head_qk_nope = n_embd_head_k_mla - n_embd_head_qk_rope;
+    GGML_ASSERT(n_embd_head_qk_nope >= 1);
+
+    const int64_t q_lora_rank   = hparams.n_lora_q;
+    const int64_t kv_lora_rank  = hparams.n_lora_kv;
+    const int64_t n_ff_exp      = hparams.n_ff_exp;
+    const int64_t n_ff_shexp    = hparams.n_ff_shexp ? hparams.n_ff_shexp : (hparams.n_ff_exp * hparams.n_expert_shared);
+    const int64_t n_embd_latent = hparams.moe_latent_size ? hparams.moe_latent_size : n_embd;
+    const int64_t hc            = hparams.dsv4_hc_mult;
+    const int64_t idx_head_size = hparams.indexer_head_size;
+    const int64_t idx_n_head    = hparams.indexer_n_head;
+    const int64_t kpool         = hparams.indexer_block_size;
+
+    model.tok_embd    = create_tensor(ctx_input,  tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+    model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+    model.hc_head_fn    = create_tensor(ctx_output, tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc * n_embd, hc}, 0);
+    model.hc_head_base  = create_tensor(ctx_output, tn(LLM_TENSOR_HC_HEAD_BASE,  "weight"), {hc}, 0);
+    model.hc_head_scale = create_tensor(ctx_output, tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
+
+    // Keep the shared FP8 Engram table in ctx_input so it stays 100% lazy mmap on SSD.
+    if (const auto * ple_meta = ml.get_tensor_meta("per_layer_token_embd.weight")) {
+        if (hparams.engram_n_layer > 0) {
+            model.tok_embd_per_layer = create_tensor(ctx_input, "per_layer_token_embd.weight",
+                    {ple_meta->ne[0], ple_meta->ne[1]}, llama_model_loader::TENSOR_NOT_REQUIRED);
+        } else {
+            create_tensor(ctx_input, "per_layer_token_embd.weight",
+                    {ple_meta->ne[0], ple_meta->ne[1]},
+                    llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SKIP);
+        }
+    }
+
+    const int64_t engram_n_cols   = hparams.engram_max_ngram_size >= 2
+        ? (int64_t) (hparams.engram_max_ngram_size - 1) * hparams.engram_n_head : 0;
+    const int64_t engram_key_len  = hparams.engram_key_length;
+
+    for (uint32_t il = 0; il < (uint32_t) n_layer; ++il) {
+        auto & layer = model.layers[il];
+
+        ggml_context * ctx_layer = ctx_for_layer(il);
+        ggml_context * ctx_split = ctx_for_layer_split(il);
+        const bool graph_or_attn = model.split_mode == LLAMA_SPLIT_MODE_GRAPH;
+        ggml_context * norm_ctx  = graph_or_attn ? ctx_split : ctx_layer;
+        ggml_context * moe_ctx   = graph_or_attn ? ctx_split : ctx_layer;
+
+        const bool is_mtp_layer = (int) il >= hparams.n_layer_kv_from_start;
+        // MTP/NextN block is skipped cleanly for trunk inference
+        const int flags = is_mtp_layer
+            ? (llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED)
+            : 0;
+
+        const int64_t n_head_l = hparams.n_head(il);
+
+        layer.attn_norm      = create_tensor(norm_ctx,  tn(LLM_TENSOR_ATTN_NORM,      "weight", il), {n_embd}, flags);
+        layer.attn_sinks     = create_tensor(norm_ctx,  tn(LLM_TENSOR_ATTN_SINKS,     "weight", il), {n_head_l}, flags);
+        layer.wq_a           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q_A,       "weight", il), {n_embd, q_lora_rank}, flags);
+        layer.attn_q_a_norm  = create_tensor(norm_ctx,  tn(LLM_TENSOR_ATTN_Q_A_NORM,  "weight", il), {q_lora_rank}, flags);
+        layer.wq_b           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q_B,       "weight", il), {q_lora_rank, n_head_l * n_embd_head_k_mla}, flags);
+        layer.wkv_a_mqa      = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_KV_A_MQA,  "weight", il), {n_embd, kv_lora_rank + n_embd_head_qk_rope}, flags);
+        layer.attn_kv_a_norm = create_tensor(norm_ctx,  tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", il), {kv_lora_rank}, flags);
+        layer.wk_b           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_K_B,       "weight", il), {n_embd_head_qk_nope, kv_lora_rank, n_head_l}, flags);
+        layer.wv_b           = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_V_B,       "weight", il), {kv_lora_rank, n_embd_head_v_mla, n_head_l}, flags);
+        layer.wqkv_gate      = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_GATE,      "weight", il), {n_embd, n_head_l * n_embd_head_v_mla}, flags);
+        layer.wo             = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT,       "weight", il), {n_head_l * n_embd_head_v_mla, n_embd}, flags);
+        layer.attn_post_norm = create_tensor(norm_ctx,  tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), {n_embd}, flags);
+
+        if (!is_mtp_layer) {
+            layer.hc_attn_fn    = create_tensor(ctx_split, tn(LLM_TENSOR_HC_ATTN_FN,    "weight", il), {hc * n_embd, 2 * hc}, flags);
+            layer.hc_attn_base  = create_tensor(norm_ctx,  tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", il), {2 * hc}, flags);
+            layer.hc_attn_scale = create_tensor(norm_ctx,  tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", il), {2}, flags);
+            layer.hc_ffn_fn     = create_tensor(ctx_split, tn(LLM_TENSOR_HC_FFN_FN,     "weight", il), {hc * n_embd, 2 * hc}, flags);
+            layer.hc_ffn_base   = create_tensor(norm_ctx,  tn(LLM_TENSOR_HC_FFN_BASE,   "weight", il), {2 * hc}, flags);
+            layer.hc_ffn_scale  = create_tensor(norm_ctx,  tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", il), {2}, flags);
+        } else {
+            layer.nextn.eh_proj          = create_tensor(ctx_split, tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", il), {2 * n_embd, n_embd}, flags);
+            layer.nextn.enorm            = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_ENORM,            "weight", il), {n_embd}, flags);
+            layer.nextn.hnorm            = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_HNORM,            "weight", il), {n_embd}, flags);
+            layer.nextn.shared_head_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), {n_embd}, flags);
+        }
+
+        if ((is_mtp_layer || hparams.indexer_is_full[il]) && idx_head_size > 0) {
+            const int idx_flags = flags | llama_model_loader::TENSOR_NOT_REQUIRED;
+            layer.indexer_attn_k     = create_tensor(ctx_split, tn(LLM_TENSOR_INDEXER_ATTN_K,    "weight", il), {n_embd, idx_head_size}, idx_flags);
+            layer.indexer_k_norm     = create_tensor(norm_ctx,  tn(LLM_TENSOR_INDEXER_K_NORM,    "weight", il), {idx_head_size}, idx_flags);
+            layer.indexer_comp_wkv   = create_tensor(ctx_split, tn(LLM_TENSOR_INDEXER_COMP_KV,   "weight", il), {idx_head_size, idx_head_size}, idx_flags);
+            layer.indexer_comp_wgate = create_tensor(ctx_split, tn(LLM_TENSOR_INDEXER_COMP_GATE, "weight", il), {idx_head_size, idx_head_size}, idx_flags);
+            layer.indexer_comp_ape   = create_tensor(norm_ctx,  tn(LLM_TENSOR_INDEXER_COMP_APE,  "weight", il), {idx_head_size, kpool}, idx_flags);
+            layer.indexer_comp_norm  = create_tensor(norm_ctx,  tn(LLM_TENSOR_INDEXER_COMP_NORM, "weight", il), {idx_head_size}, idx_flags);
+            layer.indexer_attn_q_b   = create_tensor(ctx_split, tn(LLM_TENSOR_INDEXER_ATTN_Q_B,  "weight", il), {q_lora_rank, idx_n_head * idx_head_size}, idx_flags);
+            layer.indexer_proj       = create_tensor(ctx_split, tn(LLM_TENSOR_INDEXER_PROJ,      "weight", il), {n_embd, idx_n_head}, idx_flags);
+        }
+
+        if (!is_mtp_layer && hparams.engram_index(il) >= 0) {
+            layer.engram_embd = model.tok_embd_per_layer;
+            const int eg_flags = layer.engram_embd ? flags : (llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED);
+            layer.engram_wkv         = create_tensor(ctx_split, tn(LLM_TENSOR_ENGRAM_WKV,         "weight", il), {engram_n_cols * engram_key_len, n_embd * (hc + 1)}, eg_flags);
+            layer.engram_kv_b        = create_tensor(norm_ctx,  tn(LLM_TENSOR_ENGRAM_KV_B,        "weight", il), {n_embd, hc + 1}, eg_flags);
+            layer.engram_k           = create_tensor(norm_ctx,  tn(LLM_TENSOR_ENGRAM_GATE,        "weight", il), {n_embd, hc}, eg_flags);
+            layer.engram_lookup_norm = create_tensor(norm_ctx,  tn(LLM_TENSOR_ENGRAM_LOOKUP_NORM, "weight", il), {engram_key_len, engram_n_cols}, eg_flags);
+            layer.engram_pre_gamma   = create_tensor(norm_ctx,  tn(LLM_TENSOR_ENGRAM_PRE_GAMMA,   "weight", il), {n_embd}, eg_flags);
+            layer.engram_hc_scale    = create_tensor(norm_ctx,  tn(LLM_TENSOR_ENGRAM_HC_SCALE,    "weight", il), {n_embd, hc}, eg_flags);
+        }
+
+        layer.ffn_norm      = create_tensor(norm_ctx, tn(LLM_TENSOR_FFN_NORM,      "weight", il), {n_embd}, flags);
+        layer.ffn_post_norm = create_tensor(norm_ctx, tn(LLM_TENSOR_FFN_POST_NORM, "weight", il), {n_embd}, flags);
+
+        if (!is_mtp_layer && il < hparams.n_layer_dense_lead) {
+            layer.ffn_gate = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd, n_ff}, flags);
+            layer.ffn_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", il), {n_ff, n_embd}, flags);
+            layer.ffn_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd, n_ff}, flags);
+        } else {
+            GGML_ASSERT(n_expert > 0 && n_expert_used > 0);
+            layer.ffn_gate_inp    = create_tensor(moe_ctx,   tn(LLM_TENSOR_FFN_GATE_INP,    "weight", il), {n_embd, n_expert}, flags);
+            layer.ffn_exp_probs_b = create_tensor(moe_ctx,   tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   il), {n_expert}, flags | llama_model_loader::TENSOR_NOT_REQUIRED);
+            if (hparams.moe_latent_size > 0) {
+                layer.ffn_latent_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", il), {n_embd, n_embd_latent}, flags);
+                layer.ffn_latent_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", il), {n_embd_latent, n_embd}, flags);
+            }
+            if (is_mtp_layer) {
+                layer.ffn_gate_exps = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il), {n_embd_latent, n_ff_exp, n_expert}, flags);
+                layer.ffn_up_exps   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", il), {n_embd_latent, n_ff_exp, n_expert}, flags);
+                layer.ffn_down_exps = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), {n_ff_exp, n_embd_latent, n_expert}, flags);
+            } else {
+                use_mmap_buffer &= !create_std_ffn_exps(n_embd_latent, tn, il, flags, n_ff_exp, ctx_split);
+            }
+            layer.ffn_gate_shexp = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", il), {n_embd, n_ff_shexp}, flags);
+            layer.ffn_down_shexp = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", il), {n_ff_shexp, n_embd}, flags);
+            layer.ffn_up_shexp   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", il), {n_embd, n_ff_shexp}, flags);
+        }
+    }
+
+    return use_mmap_buffer;
+}
+
 bool create_tensors_helper::create_xing4_tensors(const LLM_TN & tn) {
     LOADING_PRELUDE
 
@@ -7270,6 +7412,8 @@ bool create_tensors_helper::create_tensors() {
             use_mmap_buffer = create_bailingmoe3_tensors(tn); break;
         case LLM_ARCH_GLM5NEXT:
             use_mmap_buffer = create_glm5next_tensors(tn); break;
+        case LLM_ARCH_HY_V4_FLASH:
+            use_mmap_buffer = create_hy_v4_flash_tensors(tn); break;
         case LLM_ARCH_RAON1:
             use_mmap_buffer = create_raon1_tensors(tn); break;
         case LLM_ARCH_RAON1_NANO:

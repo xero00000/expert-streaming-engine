@@ -536,6 +536,7 @@ struct llm_build_context {
     ggml_cgraph * build_bailingmoe2();
     ggml_cgraph * build_bailingmoe3();
     ggml_cgraph * build_glm5next();
+    ggml_cgraph * build_hy_v4_flash();
     ggml_cgraph * build_raon1();
     ggml_cgraph * build_raon1nano();
     ggml_cgraph * build_raon1nano_mtp();

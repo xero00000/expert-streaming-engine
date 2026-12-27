@@ -1573,15 +1573,23 @@ void llama_model_loader::read_scale(const llama_tensor_weight & scale, float * d
 }
 
 bool llama_model_loader::import_f8_e4m3() {
+    // Keep sparse lookup tables (per_layer_token_embd / engram_embd) in raw 1-byte F8_E4M3
+    // so they stay zero-copy lazy mmap on SSD and use CPU get_rows directly.
+    auto is_lazy_f8 = [](const ggml_tensor * t) {
+        if (!t) return false;
+        const std::string name(t->name);
+        return name == "per_layer_token_embd.weight" ||
+               name.find("engram_embd.weight") != std::string::npos;
+    };
     int n_import = 0;
-    for (const auto & w : weights) n_import += w.tensor->type == GGML_TYPE_F8_E4M3;
+    for (const auto & w : weights) n_import += (w.tensor->type == GGML_TYPE_F8_E4M3 && !is_lazy_f8(w.tensor));
     if (!n_import) return false;
     auto * ctx = ggml_init({ size_t(n_import)*ggml_tensor_overhead(), nullptr, true });
     contexts.push_back(ctx);
     std::set<const ggml_tensor *> consumed;
     int n_scale = 0;
     for (auto & w : weights) {
-        if (w.tensor->type != GGML_TYPE_F8_E4M3) continue;
+        if (w.tensor->type != GGML_TYPE_F8_E4M3 || is_lazy_f8(w.tensor)) continue;
         const std::string name(w.tensor->name);
         const std::string base = name.substr(0, name.rfind('.'));
         const auto * s = get_weight((base + ".scale").c_str());

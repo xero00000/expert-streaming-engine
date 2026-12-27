@@ -190,6 +190,7 @@ add_library(llama
             graphs/build_bailingmoe2.cpp
             graphs/build_bailingmoe3.cpp
             graphs/build_glm5next.cpp
+            graphs/build_hy_v4_flash.cpp
             graphs/build_raon1.cpp
             graphs/build_xing4.cpp
             graphs/build_minimaxm2.cpp

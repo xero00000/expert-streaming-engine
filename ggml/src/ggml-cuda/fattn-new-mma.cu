@@ -2388,7 +2388,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         return;
     }
 
-    if (Q->ne[1] <= 32/ncols2 || (DKQ == 512 && ncols2 == 16)) {
+    // Turing (sm_75) caps dynamic shared memory at 64 KiB; ncols=64 for DKQ=576/512
+    // needs ~95 KiB and fails cudaFuncSetAttribute(invalid argument), whereas ncols=32
+    // stays under 59 KiB.
+    const bool turing_cap_32 = (DKQ == 576 || DKQ == 512) &&
+            ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) == CC_TURING;
+
+    if (Q->ne[1] <= 32/ncols2 || (DKQ == 512 && ncols2 == 16) || turing_cap_32) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2>(ctx, dst);
         return;
     }

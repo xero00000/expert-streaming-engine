@@ -2227,7 +2227,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_HUNYUAN;
                 clean_spaces = false;
             } else if (
-                tokenizer_pre == "hunyuan-dense") {
+                tokenizer_pre == "hunyuan-dense" ||
+                tokenizer_pre == "hy_v4") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_HUNYUAN_DENSE;
                 clean_spaces = false;
             } else if (

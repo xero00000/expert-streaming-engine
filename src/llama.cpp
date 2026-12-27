@@ -1610,6 +1610,7 @@ bool llama_context::implicit_causal_mask_eligible(const llama_kv_cache & kv, con
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_GLM5NEXT:
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_GEMMA4_MTP:
         case LLM_ARCH_GEMMA4_ASSISTANT:
@@ -3455,7 +3456,7 @@ static bool llama_kv_cache_init(
     // Allocated below only when the model carries persistent DSA indexer tensors.
     // GLM-5.3-Flash (glm5next) uses the same DSA lightning k-pool indexer as GLM-5.2
     const bool has_glm_dsa_indexer =
-            (model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_GLM5NEXT) && hparams.indexer_head_size > 0;
+            (model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_GLM5NEXT || model.arch == LLM_ARCH_HY_V4_FLASH) && hparams.indexer_head_size > 0;
     const bool has_openpangu_dsa_indexer =
         model.arch == LLM_ARCH_OPENPANGU && hparams.indexer_head_size > 0 && hparams.n_swa > 0;
     // qwen4exp scores whole blocks of compress_ratio tokens, so its cached indexer keys are raw:
@@ -3540,7 +3541,7 @@ static bool llama_kv_cache_init(
             // state and cannot be recomputed from the cache), so its row is 2*indexer_head_size.
             if (has_glm_dsa_indexer && model.layers[i].indexer_attn_k && hparams.indexer_is_full[i] &&
                     (!is_mtp_tail_layer || (model.arch == LLM_ARCH_GLM5NEXT && cparams.dsa))) {
-                const uint32_t idx_row = (model.arch == LLM_ARCH_GLM5NEXT)
+                const uint32_t idx_row = (model.arch == LLM_ARCH_GLM5NEXT || model.arch == LLM_ARCH_HY_V4_FLASH)
                     ? 2 * hparams.indexer_head_size : hparams.indexer_head_size;
                 ggml_tensor * kr = ggml_new_tensor_2d(ctx, idx_type_k, idx_row, kv_size);
                 ggml_format_name(kr, "cache_kr_l%d", i);
@@ -4581,6 +4582,7 @@ static bool llama_kv_cache_find_slot(
             cell.qwen4exp_order = -1;
         }
         cell.pos = batch.pos[i];
+        cell.tok = batch.token ? batch.token[i] : -1;
         if (batch.pos[i] != (llama_pos) (cache.head + i)) all_pos_nonneg = false;
 
         for (int32_t j = 0; j < batch.n_seq_id[i]; j++) {
@@ -6217,6 +6219,21 @@ static void llm_load_print_meta(llama_model_loader & ml, llama_model & model) {
         LLAMA_LOG_INFO("%s: nextn_predict_layers   = %d\n", __func__, hparams.nextn_predict_layers);
     }
 
+    if (model.arch == LLM_ARCH_HY_V4_FLASH) {
+        LLAMA_LOG_INFO("%s: n_layer_main           = %u\n", __func__, hparams.n_layer_main);
+        LLAMA_LOG_INFO("%s: n_layer_dense_lead     = %u\n", __func__, hparams.n_layer_dense_lead);
+        LLAMA_LOG_INFO("%s: moe_latent_size        = %u\n", __func__, hparams.moe_latent_size);
+        LLAMA_LOG_INFO("%s: n_ff_exp               = %u\n", __func__, hparams.n_ff_exp);
+        LLAMA_LOG_INFO("%s: expert_weights_scale   = %.4f\n", __func__, hparams.expert_weights_scale);
+        LLAMA_LOG_INFO("%s: hyper_connection.count = %u (mag=%.1f)\n", __func__, hparams.dsv4_hc_mult, hparams.hc_magnitude);
+        LLAMA_LOG_INFO("%s: n_swa                  = %u (freq_base_swa=%.1f)\n", __func__, hparams.n_swa, hparams.rope_freq_base_train_swa);
+        LLAMA_LOG_INFO("%s: indexer                = heads=%u dim=%u top_k=%u kpool=%u tail=%d\n",
+                __func__, hparams.indexer_n_head, hparams.indexer_head_size, hparams.indexer_top_k,
+                hparams.indexer_block_size, (int) hparams.indexer_kpool_select_tail);
+        LLAMA_LOG_INFO("%s: engram_n_layer         = %u\n", __func__, hparams.engram_n_layer);
+        LLAMA_LOG_INFO("%s: nextn_predict_layers   = %u\n", __func__, hparams.nextn_predict_layers);
+    }
+
     vocab.print_info();
 
 }
@@ -6399,7 +6416,7 @@ static ggml_tensor * llm_compute_wkv_b(ggml_context * ctx, ggml_cgraph * graph,
 }
 
 static void llm_prepare_mla(llama_model & model, int mla) {
-    if (!model.is_mla_model()) return;
+    if (!model.is_mla_model() || model.arch == LLM_ARCH_HY_V4_FLASH) return;
     const auto& hparams = model.hparams;
     const int n_layer = model.layers.size();
     int n_to_compute = 0;
@@ -7486,6 +7503,10 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         }
         if (name.find("output_hc_") == 0 || name.find("hc_head_") == 0) {
             ow_size += size;
+            continue;
+        }
+        if (name == "per_layer_token_embd.weight" &&
+                (model.arch == LLM_ARCH_HY_V4_FLASH || model.arch == LLM_ARCH_DEEPSEEK41)) {
             continue;
         }
         if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_RAON1_NANO) {
@@ -9212,7 +9233,12 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             LLAMA_LOG_WARN("%s: deferred expert loading is only supported on Linux; ignoring defer_experts\n", __func__);
 #endif
         }
-        if (params.defer_ple) {
+        if (model.arch == LLM_ARCH_HY_V4_FLASH && params.use_mmap && !params.use_mlock &&
+                model.hparams.engram_n_layer > 0 && !ml.defer_ple) {
+            ml.defer_ple = true;
+            LLAMA_LOG_INFO("%s: hy_v4_flash: auto-enabling lazy mmap (--defer-ple) for per_layer_token_embd\n", __func__);
+        }
+        if (params.defer_ple || ml.defer_ple) {
 #if defined(__linux__) || defined(_WIN32)
             ml.build_ple_tensor_index();
             if (ml.ple_tensor_index.empty()) {
@@ -9608,14 +9634,21 @@ static void llama_set_engram_rows(llama_context & lctx, const llama_batch & batc
     };
     std::vector<int32_t> idx((size_t) n_cols * n_tokens);
     std::vector<uint64_t> ctx(n_gram);
+    const bool is_hy_v4_flash = (model.arch == LLM_ARCH_HY_V4_FLASH);
     for (int64_t i = 0; i < n_tokens; ++i) {
-        const bool cur_image = (batch.token == nullptr) || (batch.token[i] == DSV41_IMAGE_TOKEN_ID);
+        const bool cur_image = (batch.token == nullptr) ||
+                (!is_hy_v4_flash && batch.token[i] == DSV41_IMAGE_TOKEN_ID) ||
+                (is_hy_v4_flash && (batch.token[i] < 0 || (size_t) batch.token[i] >= model.engram_token_map.size()));
         ctx[0] = cur_image ? pad : map_of(batch.token[i]);
         bool blocked = false;
         for (int64_t s = 1; s < n_gram; ++s) {
             const llama_token t = blocked ? -1 : prev[(size_t) i*n_prev + (n_prev - s)];
-            blocked = blocked || t < 0 || t == DSV41_IMAGE_TOKEN_ID;
-            ctx[s] = blocked ? pad : map_of(t);
+            const bool t_bad = t < 0 || (!is_hy_v4_flash && t == DSV41_IMAGE_TOKEN_ID) ||
+                    (is_hy_v4_flash && (size_t) t >= model.engram_token_map.size());
+            if (!is_hy_v4_flash) {
+                blocked = blocked || t_bad;
+            }
+            ctx[s] = (blocked || t_bad) ? pad : map_of(t);
         }
         uint64_t rolling = ctx[0] * mult[0];
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -9886,6 +9919,13 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         // ape_slots = identity [0, 1, ..., r-1] (gathers the ape rows in member order)
         for (int64_t i = 0; i < r; ++i) {
             dst_ape_slots[i] = (int32_t) i;
+        }
+        if (lctx.inp_kpool_pos) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_kpool_pos->buffer));
+            int32_t * dst_pool_pos = (int32_t *) lctx.inp_kpool_pos->data;
+            for (int64_t b = 0; b < n_pool; ++b) {
+                dst_pool_pos[b] = (int32_t) (b * r);
+            }
         }
 
         // pool b covers token positions [b*r, (b+1)*r); cell j of pool b is the cache cell with
@@ -10160,7 +10200,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         if (lctx.inp_engram_gate_mask) {
             std::vector<float> m(n_tokens, 1.0f);
             for (int64_t i = 0; i < n_tokens; ++i) {
-                if (batch.token[i] == DSV41_IMAGE_TOKEN_ID) m[i] = 0.0f;
+                if (lctx.model.arch == LLM_ARCH_HY_V4_FLASH) {
+                    if (batch.token[i] < 0 || (size_t) batch.token[i] >= lctx.model.engram_token_map.size()) m[i] = 0.0f;
+                } else if (batch.token[i] == DSV41_IMAGE_TOKEN_ID) {
+                    m[i] = 0.0f;
+                }
             }
             ggml_backend_tensor_set(lctx.inp_engram_gate_mask, m.data(), 0, m.size()*sizeof(float));
         }
@@ -17930,6 +17974,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_CHATGLM:
         case LLM_ARCH_GRANITE:
         case LLM_ARCH_GRANITE_MOE:

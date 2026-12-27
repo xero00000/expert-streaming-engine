@@ -22089,6 +22089,7 @@ static void ggml_compute_forward_get_rows(
     }
 
     switch (src0->type) {
+        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_F8_E4M3_B128:
         case GGML_TYPE_F8_E4M3_KS:
         case GGML_TYPE_Q4_0:

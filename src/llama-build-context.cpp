@@ -155,6 +155,11 @@ void llm_build_context::init() {
         lctx.inp_embd_enc      = nullptr;
         lctx.inp_KQ_mask_cross = nullptr;
         lctx.inp_dsa_sink      = nullptr;
+        lctx.inp_kpool_cells     = nullptr;
+        lctx.inp_kpool_pos       = nullptr;
+        lctx.inp_kpool_bias      = nullptr;
+        lctx.inp_kpool_tail      = nullptr;
+        lctx.inp_kpool_ape_slots = nullptr;
         lctx.inp_qwen4exp_ple = nullptr;
         lctx.inp_qwen4exp_prefix_columns = nullptr;
         lctx.inp_qwen4exp_qsa_tail = nullptr;
@@ -2272,7 +2277,7 @@ llm_expert_gating_func_type   gating_op,
                 par = ggml_moe_up_gate(ctx, w_up_gate, nullptr, fmoe_cur, w_ids,
                         type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
             }
-            if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4) {
+            if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4 || lctx.model.arch == LLM_ARCH_HY_V4_FLASH) {
                 *((float *)(par->op_params + 1)) = lctx.model.hparams.swiglu_limits[il];
             }
             emit_gpu_expert_step(par);
@@ -2304,7 +2309,7 @@ llm_expert_gating_func_type   gating_op,
                     par = ggml_moe_up_gate(ctx, w_up, w_gate, fmoe_cur, w_ids,
                             type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
                 }
-                if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4) {
+                if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4 || lctx.model.arch == LLM_ARCH_HY_V4_FLASH) {
                     *(float *)(par->op_params + 1) = lctx.model.hparams.swiglu_limits[il];
                 }
                 emit_gpu_expert_step(par);
@@ -2368,7 +2373,7 @@ llm_expert_gating_func_type   gating_op,
 
                 if (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU) {
                     par = ggml_fused_mul_unary(ctx, gate, up, type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU : GGML_UNARY_OP_GELU);
-                    if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4) {
+                    if (lctx.model.arch == LLM_ARCH_STEP35 || lctx.model.arch == LLM_ARCH_DEEPSEEK4 || lctx.model.arch == LLM_ARCH_HY_V4_FLASH) {
                         *((float *)(par->op_params + 1)) = lctx.model.hparams.swiglu_limits[il];
                     }
                 } else if (type_op == LLM_FFN_SWIGLU_OAI) {
@@ -4950,6 +4955,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_GLM5NEXT:
             {
                 result = llm.build_glm5next();
+            } break;
+        case LLM_ARCH_HY_V4_FLASH:
+            {
+                result = llm.build_hy_v4_flash();
             } break;
         case LLM_ARCH_RAON1:
             {
