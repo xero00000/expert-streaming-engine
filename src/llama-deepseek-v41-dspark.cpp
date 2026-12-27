@@ -19,6 +19,7 @@
 #include <fstream>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace deepseek_v41 {
 namespace {
@@ -107,7 +108,8 @@ struct dspark::impl {
 #endif
         backends.emplace_back(ggml_backend_cpu_init(), ggml_backend_free);
         for (auto & backend : backends) check(bool(backend), "DSpark backend initialization failed");
-        ggml_backend_cpu_set_n_threads(backends.back().get(), 8);
+        const int dspark_cpu_threads = std::max(1, std::min(32, (int) std::thread::hardware_concurrency() / 2));
+        ggml_backend_cpu_set_n_threads(backends.back().get(), dspark_cpu_threads);
         for (int device = 0; device < 2; ++device) {
             weight_contexts.emplace_back(ggml_init({ggml_tensor_overhead() * 128, nullptr, true}), ggml_free);
             check(bool(weight_contexts.back()), "DSpark weight metadata allocation failed");

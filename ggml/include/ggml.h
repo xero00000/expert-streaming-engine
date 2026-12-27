@@ -446,6 +446,7 @@ extern "C" {
         GGML_TYPE_TURBO2_TCQ = 47, // internal Phase 1 TCQ reference; not a public KV-cache option
         GGML_TYPE_TURBO8_0 = 48,  // internal Phase 1 CPU reference; not a public KV-cache option
         GGML_TYPE_TURBO1_TCQ = 52, // internal Phase 1 TCQ reference; not a public KV-cache option
+        GGML_TYPE_MXFP8      = 63, // OCP MXFP8 (1-byte E8M0 scale + 32 FP8 E4M3fn values, 33 B/block)
         GGML_TYPE_Q8_0_X4 = 97,
         GGML_TYPE_Q8_1_X4 = 98,
         GGML_TYPE_Q8_2_X4 = 99,

@@ -1274,6 +1274,29 @@ static size_t query_os_page_size() {
 #endif
 }
 
+static void ese_advise_hugepage(void * ptr, size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    static const bool enabled = []() {
+        const char * e = std::getenv("ESE_NO_HUGEPAGE");
+        return !(e != nullptr && std::strcmp(e, "1") == 0);
+    }();
+    constexpr size_t k_thp_min_bytes = 2ULL << 20;
+    if (!enabled || ptr == nullptr || size < k_thp_min_bytes) {
+        return;
+    }
+    const size_t page_sz = query_os_page_size();
+    const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t a0 = (p0 + page_sz - 1u) & ~(uintptr_t) (page_sz - 1u);
+    const uintptr_t a1 = (p0 + size) & ~(uintptr_t) (page_sz - 1u);
+    if (a1 > a0 && (a1 - a0) >= k_thp_min_bytes) {
+        (void) ::madvise(reinterpret_cast<void *>(a0), (size_t) (a1 - a0), MADV_HUGEPAGE);
+    }
+#else
+    (void) ptr;
+    (void) size;
+#endif
+}
+
 static void query_host_ram_bytes(uint64_t * out_avail, uint64_t * out_total) {
     if (out_avail) *out_avail = 0;
     if (out_total) *out_total = 0;
@@ -7056,7 +7079,10 @@ struct hybrid_cpu_worker {
     std::atomic<uint64_t>               * p_l2_misses    = nullptr;
 
     // Lightweight persistent multi-thread AVX2+FMA+F16C pool for zero-repack GEMV
-    int                                   n_threads = 1;
+    int                                   n_threads      = 1;
+    double                                host_bw_gbps   = 30.0;
+    bool                                  host_bw_probed = false;
+    size_t                                n_decode_devs  = 0;
     std::vector<std::thread>              pool_threads;
     std::atomic<bool>                     stop{false};
     std::atomic<bool>                     master_ready{false};
@@ -7207,9 +7233,136 @@ struct hybrid_cpu_worker {
         }
     }
 
+    void probe_host_gather_bw_gbps() {
+        if (const char * env_skip = std::getenv("ESE_EXPERT_SKIP_HOST_BW_PROBE")) {
+            if (std::strcmp(env_skip, "1") == 0) {
+                host_bw_gbps   = 30.0;
+                host_bw_probed = false;
+                return;
+            }
+        }
+        if (const char * env_bw = std::getenv("ESE_EXPERT_HOST_BW_GBPS")) {
+            const double v = std::atof(env_bw);
+            if (v > 0.0) {
+                host_bw_gbps   = std::max(5.0, std::min(500.0, v));
+                host_bw_probed = true;
+                return;
+            }
+        }
+
+        static std::mutex probe_mu;
+        static bool       probe_cached    = false;
+        static int        probe_cached_nt = 0;
+        static double     probe_cached_bw = 30.0;
+        {
+            std::lock_guard<std::mutex> lk(probe_mu);
+            if (probe_cached && probe_cached_nt == n_threads) {
+                host_bw_gbps   = probe_cached_bw;
+                host_bw_probed = true;
+                return;
+            }
+        }
+
+        uint64_t avail_ram = 0, total_ram = 0;
+        query_host_ram_bytes(&avail_ram, &total_ram);
+        size_t buf_bytes = (n_threads > 8) ? (128ULL << 20) : (64ULL << 20);
+        if (n_threads > 24 && (avail_ram == 0 || avail_ram > (16ULL << 30))) {
+            // Exceed 256 MiB aggregate L3 on 64-core workstations while keeping probe < 20 ms.
+            buf_bytes = 320ULL << 20;
+        } else if (avail_ram > 0 && avail_ram < (2ULL << 30)) {
+            buf_bytes = 32ULL << 20;
+        }
+        buf_bytes &= ~(size_t) 4095u;
+
+        uint8_t * buf = nullptr;
+        bool used_mmap = false;
+#ifdef __linux__
+        void * mp = ::mmap(nullptr, buf_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mp != MAP_FAILED) {
+            buf = reinterpret_cast<uint8_t *>(mp);
+            used_mmap = true;
+            ese_advise_hugepage(buf, buf_bytes);
+        }
+#endif
+        if (buf == nullptr) {
+            buf = reinterpret_cast<uint8_t *>(std::malloc(buf_bytes));
+            if (buf == nullptr) {
+                host_bw_gbps   = 30.0;
+                host_bw_probed = false;
+                return;
+            }
+        }
+
+        const size_t n_u64 = buf_bytes / sizeof(uint64_t);
+        uint64_t * words = reinterpret_cast<uint64_t *>(buf);
+
+        // Parallel first-touch initialization across the pool so pages are populated non-zero across NUMA/CCDs.
+        run_parallel([&](int ith, int nth) {
+            const size_t per = (n_u64 + (size_t) nth - 1u) / (size_t) nth;
+            const size_t s0  = (size_t) ith * per;
+            const size_t s1  = std::min<size_t>(n_u64, s0 + per);
+            for (size_t i = s0; i < s1; i += 8u) {
+                words[i] = 0x9e3779b97f4a7c15ULL ^ (uint64_t) i;
+            }
+        });
+
+        constexpr int k_passes = 2;
+        std::atomic<uint64_t> sink_acc{0ULL};
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int pass = 0; pass < k_passes; ++pass) {
+            run_parallel([&](int ith, int nth) {
+                // Rotate slice ownership across passes to defeat core-local L1/L2/CCD-L3 hits.
+                const size_t slice_idx = (size_t) ((ith + pass + 1) % nth);
+                const size_t per = (n_u64 + (size_t) nth - 1u) / (size_t) nth;
+                const size_t s0  = slice_idx * per;
+                const size_t s1  = std::min<size_t>(n_u64, s0 + per);
+                uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                size_t i = s0;
+                for (; i + 4u <= s1; i += 4u) {
+                    a0 += words[i + 0u];
+                    a1 += words[i + 1u];
+                    a2 += words[i + 2u];
+                    a3 += words[i + 3u];
+                }
+                for (; i < s1; ++i) {
+                    a0 += words[i];
+                }
+                sink_acc.fetch_xor(a0 ^ a1 ^ a2 ^ a3, std::memory_order_relaxed);
+            });
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double elapsed_ns = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        (void) sink_acc.load(std::memory_order_relaxed);
+
+#ifdef __linux__
+        if (used_mmap) {
+            (void) ::munmap(buf, buf_bytes);
+        } else {
+            std::free(buf);
+        }
+#else
+        (void) used_mmap;
+        std::free(buf);
+#endif
+
+        double measured = 30.0;
+        if (elapsed_ns > 1.0) {
+            measured = ((double) k_passes * (double) buf_bytes) / elapsed_ns; // bytes / ns == GB/s
+        }
+        measured = std::max(5.0, std::min(500.0, measured));
+        host_bw_gbps   = measured;
+        host_bw_probed = true;
+        {
+            std::lock_guard<std::mutex> lk(probe_mu);
+            probe_cached    = true;
+            probe_cached_nt = n_threads;
+            probe_cached_bw = measured;
+        }
+    }
+
     bool init(
             const std::vector<int> & all_partial_devs,
-            const bool * decode_enable_mask,
+            int hybrid_mode,
             const double * dev_gbps,
             size_t max_expert_bytes,
             std::vector<gpu_expert_layer_state> * layers_ptr,
@@ -7233,20 +7386,30 @@ struct hybrid_cpu_worker {
         p_l2_hits      = l2_h;
         p_l2_hit_bytes = l2_hb;
         p_l2_misses    = l2_m;
+        n_decode_devs  = 0;
 
         phys_cpu_ids = discover_physical_cpus();
         const unsigned hw = std::thread::hardware_concurrency();
         const unsigned n_phys = !phys_cpu_ids.empty()
             ? (unsigned) phys_cpu_ids.size()
             : (hw > 2u ? hw / 2u : 4u);
-        // Pin 1 worker per physical core (reserve 1 core for CUDA/OS when >= 8 physical cores,
-        // avoiding SMT sibling contention on multi-CCD CPUs like Ryzen 9 5950X).
-        const unsigned default_nt = n_phys >= 8u ? std::min<unsigned>(15u, n_phys - 1u) : std::max<unsigned>(4u, n_phys);
+        // Pin 1 worker per physical core across all CCDs (reserve 1 core for CUDA/OS when >= 8 physical cores,
+        // scaling cleanly from 8-16 core desktops up to 64-core WRX80/EPYC workstations).
+        const unsigned default_nt = n_phys >= 8u ? std::min<unsigned>(63u, n_phys - 1u) : std::max<unsigned>(4u, n_phys);
         n_threads = (int) default_nt;
         if (const char * e = std::getenv("ESE_EXPERT_HYBRID_THREADS")) {
             const int v = std::atoi(e);
-            if (v >= 1 && v <= 32) n_threads = v;
+            if (v >= 1 && v <= 128) n_threads = v;
         }
+
+        // Launch pinned helper threads first so the startup host-gather bandwidth probe measures
+        // true sustained multi-CCD DRAM bandwidth on the exact worker topology.
+        stop.store(false, std::memory_order_release);
+        master_ready.store(false, std::memory_order_release);
+        for (int t = 1; t < n_threads; ++t) {
+            pool_threads.emplace_back(&hybrid_cpu_worker::helper_loop, this, t);
+        }
+        probe_host_gather_bw_gbps();
 
         for (int dev : all_partial_devs) {
             if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || devs[dev].prefill_active) continue;
@@ -7258,7 +7421,8 @@ struct hybrid_cpu_worker {
             CUDA_CHECK(cudaEventCreateWithFlags(&ds.ev_pf_h2d_done, cudaEventDisableTiming));
             ds.pf_h2d_recorded = false;
 
-            const bool dec_on = decode_enable_mask != nullptr ? decode_enable_mask[dev] : true;
+            const bool auto_bw_win = (max_expert_bytes >= 262144u && host_bw_gbps > ds.h2d_gbps * 1.15);
+            const bool dec_on = (hybrid_mode == 2) || (ds.h2d_gbps < 8.0) || auto_bw_win;
             if (dec_on) {
                 void * raw = nullptr;
                 if (cudaHostAlloc(&raw, sizeof(hybrid_cpu_slot), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
@@ -7285,6 +7449,7 @@ struct hybrid_cpu_worker {
                 CUDA_CHECK(cudaMemset(ds.d_req_seq, 0, sizeof(uint32_t)));
                 ds.active = true;
                 active_devs.push_back(dev);
+                n_decode_devs++;
             }
         }
 
@@ -7297,6 +7462,7 @@ struct hybrid_cpu_worker {
                 direct_io_on = false;
             }
             if (direct_io_on) {
+                ese_advise_hugepage(h_l3_buf, l3_buf_bytes);
                 worker_dio_fds = *dio_fds;
             }
         } else {
@@ -7307,11 +7473,6 @@ struct hybrid_cpu_worker {
         direct_io_on = false;
 #endif
 
-        stop.store(false, std::memory_order_release);
-        master_ready.store(false, std::memory_order_release);
-        for (int t = 1; t < n_threads; ++t) {
-            pool_threads.emplace_back(&hybrid_cpu_worker::helper_loop, this, t);
-        }
         master_thread = std::thread(&hybrid_cpu_worker::master_loop, this);
         while (!master_ready.load(std::memory_order_acquire)) {
             std::this_thread::yield();
@@ -7658,19 +7819,39 @@ struct hybrid_cpu_worker {
                 }
             }
 
-            // Partition threads into 2 CCD-local groups when >= 2 experts and >= 8 threads so each
-            // expert stays inside one CCD's L3 cache with zero Infinity Fabric snooping!
-            const bool split_2ccd = (n_jobs >= 2 && n_threads >= 8);
-            const int  g0_threads = split_2ccd ? (n_threads / 2) : n_threads;
-            const int  g1_threads = n_threads - g0_threads;
+            // Partition threads into CCD-local groups when >= 2 experts and >= 8 threads so each
+            // expert stays inside local L3 caches (2 groups on 8-24 threads; up to 8 CCD groups on 32-64+ cores).
+            const int n_groups = (n_jobs < 2 || n_threads < 8)
+                ? 1
+                : (n_threads <= 24 ? 2 : std::min<int>(n_jobs, std::min<int>(8, std::max<int>(2, n_threads / 8))));
+            const int grp_base = n_threads / n_groups;
+            const int grp_rem  = n_threads % n_groups;
+            auto map_group = [&](int ith, int & my_g, int & g_ith, int & g_nth) {
+                if (n_groups <= 1) {
+                    my_g  = 0;
+                    g_ith = ith;
+                    g_nth = n_threads;
+                    return;
+                }
+                const int big_cut = grp_rem * (grp_base + 1);
+                if (ith < big_cut) {
+                    my_g  = ith / (grp_base + 1);
+                    g_ith = ith % (grp_base + 1);
+                    g_nth = grp_base + 1;
+                } else {
+                    const int rem_i = ith - big_cut;
+                    my_g  = grp_rem + rem_i / grp_base;
+                    g_ith = rem_i % grp_base;
+                    g_nth = grp_base;
+                }
+            };
 
             // Barrier 1: All experts up (+ gate) GEMV/GEMM
-            run_parallel([&](int ith, int nth) {
-                const int my_g   = (split_2ccd && ith >= g0_threads) ? 1 : 0;
-                const int g_ith  = split_2ccd ? (my_g == 0 ? ith : (ith - g0_threads)) : ith;
-                const int g_nth  = split_2ccd ? (my_g == 0 ? g0_threads : g1_threads) : nth;
+            run_parallel([&](int ith, int /*nth*/) {
+                int my_g = 0, g_ith = 0, g_nth = 1;
+                map_group(ith, my_g, g_ith, g_nth);
                 for (int32_t ji = 0; ji < n_jobs; ++ji) {
-                    if (split_2ccd && (ji & 1) != my_g) continue;
+                    if (n_groups > 1 && (ji % n_groups) != my_g) continue;
                     const cpu_exp_job & jb = jobs[ji];
                     float * out_u = tmp_up.data() + jb.vec_off * (size_t) n_ff;
                     cpu_gemm_row_range(n_ff, jb.n_tu, n_embd, up_t, jb.ptr_up, up_stride,
@@ -7764,13 +7945,12 @@ struct hybrid_cpu_worker {
                 }
             });
 
-            // Barrier 3: All experts down GEMV/GEMM (matching the same 2-CCD group assignment!)
-            run_parallel([&](int ith, int nth) {
-                const int my_g   = (split_2ccd && ith >= g0_threads) ? 1 : 0;
-                const int g_ith  = split_2ccd ? (my_g == 0 ? ith : (ith - g0_threads)) : ith;
-                const int g_nth  = split_2ccd ? (my_g == 0 ? g0_threads : g1_threads) : nth;
+            // Barrier 3: All experts down GEMV/GEMM (matching the same CCD group assignment!)
+            run_parallel([&](int ith, int /*nth*/) {
+                int my_g = 0, g_ith = 0, g_nth = 1;
+                map_group(ith, my_g, g_ith, g_nth);
                 for (int32_t ji = 0; ji < n_jobs; ++ji) {
-                    if (split_2ccd && (ji & 1) != my_g) continue;
+                    if (n_groups > 1 && (ji % n_groups) != my_g) continue;
                     const cpu_exp_job & jb = jobs[ji];
                     const uint8_t * qp = q_par.data() + jb.vec_off * qpar_stride;
                     cpu_gemm_row_range(n_embd, jb.n_tu, n_ff, down_t, jb.ptr_down, down_stride,
@@ -10162,9 +10342,11 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
     }();
     const bool fast_pcie_pf = (cache->hybrid_worker != nullptr &&
                                cache->hybrid_worker->devs[st.desc.device].h2d_gbps >= 12.0);
+    const bool high_bw_host_pf = (cache->hybrid_worker != nullptr &&
+                                  cache->hybrid_worker->host_bw_gbps >= 80.0);
     const uint32_t hybrid_prefill_max_toks = hybrid_prefill_max_toks_env > 0u
         ? hybrid_prefill_max_toks_env
-        : (fast_pcie_pf ? 6u : 32u);
+        : (fast_pcie_pf ? (high_bw_host_pf ? 12u : 6u) : 32u);
     const bool can_hybrid_prefill =
         enable_hybrid_prefill &&
         cache->hybrid_worker != nullptr &&
@@ -10404,7 +10586,9 @@ void ggml_cuda_gpu_expert_prefill_stream_fused(
 
             const bool pf_unary_only = (w_gate == nullptr && unary_op_pre == GGML_UNARY_OP_RELU);
             const double t_gpu_per_exp_us = (double) st.expert_total_bytes / (std::max(hds.h2d_gbps, 1.0) * 1e3);
-            const double cpu_bw_gbps      = fast_pcie_pf ? 22.0 : 30.0;
+            const double cpu_bw_gbps      = hw->host_bw_probed
+                ? std::max(5.0, std::min(500.0, hw->host_bw_gbps * (fast_pcie_pf ? 0.70 : 0.85)))
+                : (fast_pcie_pf ? 22.0 : 30.0);
             const double cpu_gflops_th    = fast_pcie_pf ? 6.0e3 : 16.0e3;
             const double cpu_budget_frac  = fast_pcie_pf ? 0.55 : 0.72;
             const double t_cpu_base_us    = (double) st.expert_total_bytes / (cpu_bw_gbps * 1e3);
@@ -11441,7 +11625,8 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
     uint64_t ram_reserve_bytes = 4096ULL * 1024ULL * 1024ULL;
     if (total_ram > 0) {
         const uint64_t floor_res = std::min<uint64_t>(4096ULL * 1024ULL * 1024ULL, total_ram / 3ULL);
-        ram_reserve_bytes = std::max<uint64_t>(floor_res, total_ram / 4ULL);
+        const uint64_t cap_res   = 64ULL << 30; // Cap OS/page-cache reserve at 64 GiB on 512 GiB - 2 TiB hosts
+        ram_reserve_bytes = std::min<uint64_t>(std::max<uint64_t>(floor_res, total_ram / 4ULL), cap_res);
     }
     if (const char * env_res = std::getenv("ESE_EXPERT_GPU_CACHE_RAM_RESERVE_MIB")) {
         const long long mib = std::atoll(env_res);
@@ -11454,6 +11639,11 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
         return e != nullptr && std::strcmp(e, "1") == 0;
     }() || (l2_ram_budget_bytes > 0);
     const uint64_t additional_ram = estimate_additional_pin_ram_bytes(merged_spans);
+
+    // Best-effort Linux THP hint on large host expert arenas (>= 2 MiB) to cut dTLB pressure.
+    for (const auto & sp : merged_spans) {
+        ese_advise_hugepage(reinterpret_cast<void *>(sp.base), sp.size);
+    }
 
     bool use_uva = !force_bounce && (avail_ram == 0 || additional_ram + ram_reserve_bytes <= avail_ram);
     ggml_cuda_set_device(layers[0].device);
@@ -11577,7 +11767,29 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
             if (avail_ram > safety_margin) {
                 const uint64_t free_for_l2 = avail_ram - safety_margin;
                 const uint64_t capped_l2   = (avail_ram * 7ULL) / 10ULL;
-                l2_budget = std::min<uint64_t>(std::min<uint64_t>(free_for_l2, capped_l2), total_expert_bytes);
+                const uint64_t raw_auto_l2 = std::min<uint64_t>(std::min<uint64_t>(free_for_l2, capped_l2), total_expert_bytes);
+                uint64_t auto_l2_cap = 64ULL << 30; // 64 GiB default cap avoids multi-minute cudaHostAlloc stalls on 512 GiB - 2 TiB hosts
+                if (const char * env_cap = std::getenv("ESE_AUTO_L2_CAP_MIB")) {
+                    const long long cap_mib = std::atoll(env_cap);
+                    if (cap_mib == 0) {
+                        auto_l2_cap = UINT64_MAX;
+                    } else if (cap_mib > 0) {
+                        auto_l2_cap = (uint64_t) cap_mib * 1024ULL * 1024ULL;
+                    }
+                }
+                if (raw_auto_l2 > auto_l2_cap) {
+                    l2_budget = auto_l2_cap;
+                    fprintf(stderr,
+                            "ggml_cuda_gpu_expert_cache: auto L2 pinned RAM capped at %.1f GiB "
+                            "(uncapped would pin %.1f GiB for %.1f GiB experts); "
+                            "pass --expert-l2-ram-mib %llu (or set ESE_AUTO_L2_CAP_MIB) to pin more L2 RAM\n",
+                            (double) auto_l2_cap / (1024.0 * 1024.0 * 1024.0),
+                            (double) raw_auto_l2 / (1024.0 * 1024.0 * 1024.0),
+                            (double) total_expert_bytes / (1024.0 * 1024.0 * 1024.0),
+                            (unsigned long long) (raw_auto_l2 / (1024ULL * 1024ULL)));
+                } else {
+                    l2_budget = raw_auto_l2;
+                }
             }
         }
 
@@ -12146,16 +12358,8 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
             }
         }
         double dev_gbps[GGML_CUDA_MAX_DEVICES] = {};
-        bool decode_mask[GGML_CUDA_MAX_DEVICES] = {};
-        size_t n_decode_devs = 0;
-        const unsigned int hw_cpu_cores = std::thread::hardware_concurrency();
-        const bool fast_cpu_host = (hw_cpu_cores >= 16u && max_expert_bytes >= 262144u);
         for (int d : devs_partial) {
             dev_gbps[d] = measure_device_h2d_gbps(d);
-            if (hybrid_mode == 2 || dev_gbps[d] < 8.0 || (fast_cpu_host && dev_gbps[d] < 26.0)) {
-                decode_mask[d] = true;
-                n_decode_devs++;
-            }
         }
         if (!devs_partial.empty()) {
             const std::vector<int> * hybrid_fds = nullptr;
@@ -12165,17 +12369,18 @@ GGML_CALL struct ggml_cuda_gpu_expert_cache * ggml_backend_cuda_gpu_expert_cache
             }
 #endif
             auto hw = std::make_unique<hybrid_cpu_worker>();
-            if (hw->init(devs_partial, decode_mask, dev_gbps, max_expert_bytes, &cache->layers,
+            if (hw->init(devs_partial, hybrid_mode, dev_gbps, max_expert_bytes, &cache->layers,
                          cache->uva_mode, cache->direct_io_enabled, hybrid_fds,
                          &cache->direct_io_reads, &cache->direct_io_bytes,
                          &cache->l2_ram_hits, &cache->l2_ram_hit_bytes, &cache->l2_ram_misses)) {
                 cache->pinned_host_bytes += hw->pinned_bytes;
                 fprintf(stderr,
                         "ggml_cuda_gpu_expert_cache: R2 hybrid GPU+CPU active on %zu prefill / %zu decode device(s) "
-                        "(dev%d H2D=%.2f GB/s, threads=%d, promote_freq=%u, mode=%s)\n",
-                        devs_partial.size(), n_decode_devs, devs_partial[0], dev_gbps[devs_partial[0]],
+                        "(dev%d H2D=%.2f GB/s, host_bw=%.2f GB/s%s, threads=%d, promote_freq=%u, mode=%s)\n",
+                        devs_partial.size(), hw->n_decode_devs, devs_partial[0], dev_gbps[devs_partial[0]],
+                        hw->host_bw_gbps, hw->host_bw_probed ? "" : " [fallback]",
                         hw->n_threads, hw->promote_freq,
-                        hybrid_mode == 2 ? "forced" : (n_decode_devs > 0 ? "auto-pcie" : "auto-zipf-prefill"));
+                        hybrid_mode == 2 ? "forced" : (hw->n_decode_devs > 0 ? "auto-bw" : "auto-zipf-prefill"));
                 cache->hybrid_worker = std::move(hw);
                 ggml_cuda_set_device(layers[0].device);
             }

@@ -1054,6 +1054,30 @@ if (GGML_CUDA)
         # https://github.com/NVIDIA/cccl/pull/6827
         list(APPEND CUDA_CXX_FLAGS /Zc:preprocessor)
     endif()
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT GGML_MUSA AND
+        CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+        set(_ggml_cuda_gnu13 OFF)
+        if (DEFINED CUDA_CCID AND CUDA_CCID STREQUAL "GNU")
+            string(STRIP "${CUDA_CCVER}" _ggml_cuda_ccver)
+            if (_ggml_cuda_ccver VERSION_GREATER_EQUAL "13.0")
+                set(_ggml_cuda_gnu13 ON)
+            endif()
+        elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "13.0")
+            set(_ggml_cuda_gnu13 ON)
+        endif()
+        if (_ggml_cuda_gnu13)
+            # GCC 13+ x86intrin.h pulls in AMX tile/int8/bf16/fp16/complex headers whose
+            # target-attribute intrinsics fail to parse under NVCC < 13 on Linux.
+            message(STATUS "CUDA ${CMAKE_CUDA_COMPILER_VERSION} + GNU >= 13 on Linux: guarding AMX intrinsic headers for CUDA compilation")
+            list(APPEND CUDA_FLAGS
+                -D_AMXTILEINTRIN_H_INCLUDED
+                -D_AMXINT8INTRIN_H_INCLUDED
+                -D_AMXBF16INTRIN_H_INCLUDED
+                -D_AMXFP16INTRIN_H_INCLUDED
+                -D_AMXCOMPLEXINTRIN_H_INCLUDED)
+        endif()
+    endif()
 endif()
 
 if (GGML_LTO)

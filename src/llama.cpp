@@ -9241,6 +9241,15 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             ml.defer_ple = true;
             LLAMA_LOG_INFO("%s: hy_v4_flash: auto-enabling lazy mmap (--defer-ple) for per_layer_token_embd\n", __func__);
         }
+        if (model.arch == LLM_ARCH_DEEPSEEK41 && params.use_mmap && !params.use_mlock &&
+                model.hparams.engram_n_layer > 0 && !ml.defer_ple) {
+            const auto * w_ple = ml.get_weight("per_layer_token_embd.weight");
+            if (w_ple != nullptr && ggml_nbytes(w_ple->tensor) > (16ULL << 30)) {
+                ml.defer_ple = true;
+                LLAMA_LOG_INFO("%s: deepseek41: auto-enabling lazy mmap (--defer-ple) for large per_layer_token_embd (%.1f GiB)\n",
+                        __func__, ggml_nbytes(w_ple->tensor) / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
         if (params.defer_ple || ml.defer_ple) {
 #if defined(__linux__) || defined(_WIN32)
             ml.build_ple_tensor_index();

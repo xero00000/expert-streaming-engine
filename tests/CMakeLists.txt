@@ -592,3 +592,12 @@ target_include_directories(test-mhc-loop PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-mhc-loop COMMAND $<TARGET_FILE:test-mhc-loop>)
+
+add_executable(test-mxfp8-engram test-mxfp8-engram.cpp)
+target_link_libraries(test-mxfp8-engram PRIVATE llama)
+target_include_directories(test-mxfp8-engram PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+add_test(NAME test-mxfp8-engram COMMAND $<TARGET_FILE:test-mxfp8-engram>)

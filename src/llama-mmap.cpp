@@ -346,11 +346,26 @@ struct llama_mmap::impl {
         // MAP_HUGETLB needs a pre-reserved huge-page pool and commonly fails on
         // desktop systems. Keep the normal file mapping in that case, but still
         // ask the kernel's transparent-huge-page policy to promote eligible
-        // ranges as they become resident.
-        if (use_thp && madvise(addr, file->size(), MADV_HUGEPAGE) != 0) {
-            LLAMA_LOG_WARN("warning: madvise(.., MADV_HUGEPAGE) failed: %s\n",
-                    strerror(errno));
+        // ranges as they become resident. On Linux, also apply best-effort THP
+        // on large mappings (>= 2 MiB) so host expert/weight arenas reduce dTLB
+        // misses (sparse PLE/Engram ranges opt out via MADV_NOHUGEPAGE).
+        if (use_thp) {
+            if (madvise(addr, file->size(), MADV_HUGEPAGE) != 0) {
+                LLAMA_LOG_WARN("warning: madvise(.., MADV_HUGEPAGE) failed: %s\n",
+                        strerror(errno));
+            }
         }
+#if defined(__linux__)
+        else if (!android_large_random && file->size() >= (2ULL << 20)) {
+            static const bool no_thp_env = []() {
+                const char * e = std::getenv("ESE_MMAP_NO_HUGEPAGE");
+                return e != nullptr && std::strcmp(e, "1") == 0;
+            }();
+            if (!no_thp_env) {
+                (void) madvise(addr, file->size(), MADV_HUGEPAGE);
+            }
+        }
+#endif
 #endif
 
         if (prefetch > 0) {
@@ -440,6 +455,23 @@ struct llama_mmap::impl {
         if (int err = posix_madvise((uint8_t *) addr + first, len, POSIX_MADV_RANDOM)) {
             LLAMA_LOG_WARN("warning: posix_madvise(..., POSIX_MADV_RANDOM) failed: %s\n", strerror(err));
         }
+    }
+
+    void nohugepage_fragment(size_t first, size_t last) {
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+        int page_size = mapped_page_size > 0 ? mapped_page_size : sysconf(_SC_PAGESIZE);
+        align_range(&first, &last, page_size);
+        size_t len = last - first;
+
+        if (len == 0) {
+            return;
+        }
+
+        (void) madvise((uint8_t *) addr + first, len, MADV_NOHUGEPAGE);
+#else
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+#endif
     }
 
     void prefetch_fragment(size_t first, size_t last) {
@@ -611,6 +643,11 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    void nohugepage_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
     ~impl() {
         if (!UnmapViewOfFile(addr)) {
             LLAMA_LOG_WARN("warning: UnmapViewOfFile failed: %s\n",
@@ -634,6 +671,13 @@ struct llama_mmap::impl {
     }
 
     void random_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+
+        throw std::runtime_error("mmap not supported");
+    }
+
+    void nohugepage_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
 
@@ -675,6 +719,7 @@ const std::string & llama_mmap::path() const { return pimpl->file_path; }
 
 void llama_mmap::dontneed_fragment(size_t first, size_t last) { pimpl->dontneed_fragment(first, last); }
 void llama_mmap::random_fragment(size_t first, size_t last) { pimpl->random_fragment(first, last); }
+void llama_mmap::nohugepage_fragment(size_t first, size_t last) { pimpl->nohugepage_fragment(first, last); }
 void llama_mmap::prefetch_fragment(size_t first, size_t last) { pimpl->prefetch_fragment(first, last); }
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 

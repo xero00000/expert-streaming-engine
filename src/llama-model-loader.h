@@ -83,12 +83,36 @@ struct llama_model_loader {
 
             if (tensor->type == GGML_TYPE_F8_E4M3) {
                 const size_t end = tensor_ends[tensor_idx];
-                const size_t size = ggml_nbytes(tensor);
-                const size_t alignment = gguf_get_alignment(gguf_ctx);
-                const size_t padded = GGML_PAD(size, alignment);
-                if (end < offs || end - offs < size || end - offs > padded) {
-                    throw std::runtime_error(format("tensor '%s': type 43 is not one-byte F8_E4M3 (expected %zu bytes, at most %zu with padding, stored extent %zu); block-scaled MXFP8 is not supported",
-                                name, size, padded, end >= offs ? end - offs : 0));
+                const size_t size_f8 = ggml_nbytes(tensor);
+                const size_t padded_f8 = GGML_PAD(size_f8, alignment);
+                const bool matches_f8 = (end >= offs && (end - offs) >= size_f8 && (end - offs) <= padded_f8);
+                if (!matches_f8) {
+                    bool upgraded_mxfp8 = false;
+                    const int64_t mxfp8_blck = ggml_blck_size(GGML_TYPE_MXFP8);
+                    const size_t  mxfp8_ts   = ggml_type_size(GGML_TYPE_MXFP8);
+                    const int64_t nrows      = ggml_nrows(tensor);
+                    if (tensor->ne[0] > 0 && nrows > 0 && (tensor->ne[0] % mxfp8_blck) == 0) {
+                        const size_t row_bytes_mxfp8 = ggml_row_size(GGML_TYPE_MXFP8, tensor->ne[0]);
+                        if (row_bytes_mxfp8 <= SIZE_MAX / (size_t) nrows) {
+                            const size_t size_mxfp8   = (size_t) nrows * row_bytes_mxfp8;
+                            const size_t padded_mxfp8 = GGML_PAD(size_mxfp8, alignment);
+                            if (size_mxfp8 > size_f8 && end >= offs &&
+                                (end - offs) >= size_mxfp8 && (end - offs) <= padded_mxfp8) {
+                                tensor->type  = GGML_TYPE_MXFP8;
+                                tensor->nb[0] = mxfp8_ts;
+                                tensor->nb[1] = row_bytes_mxfp8;
+                                tensor->nb[2] = tensor->nb[1] * (size_t) tensor->ne[1];
+                                tensor->nb[3] = tensor->nb[2] * (size_t) tensor->ne[2];
+                                LLAMA_LOG_INFO("llama_model_loader: tensor '%s': detected block-scaled MXFP8 (33 B / 32 values, %zu bytes) stored under legacy type 43 -> loading as mxfp8\n",
+                                        name, size_mxfp8);
+                                upgraded_mxfp8 = true;
+                            }
+                        }
+                    }
+                    if (!upgraded_mxfp8) {
+                        throw std::runtime_error(format("tensor '%s': type 43 is neither one-byte F8_E4M3 (expected %zu bytes, at most %zu with padding) nor block-scaled MXFP8 (stored extent %zu)",
+                                    name, size_f8, padded_f8, end >= offs ? end - offs : 0));
+                    }
                 }
             }
 

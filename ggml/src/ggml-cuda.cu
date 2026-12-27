@@ -11866,6 +11866,7 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                     case GGML_TYPE_NVFP4_KS:
                     case GGML_TYPE_F8_E4M3_KS:
                     case GGML_TYPE_F8_E4M3_B128:
+                    case GGML_TYPE_MXFP8:
                         return true;
                     case GGML_TYPE_I32:
                         return op->src[0]->type == op->type;

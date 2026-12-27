@@ -2188,7 +2188,7 @@ static void ggml_backend_sched_evaluate_expert_hybrid_guard(ggml_backend_sched_t
 
 bool ggml_backend_prefetch_init(int n_threads) {
     if (n_threads <= 0) {
-        n_threads = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+        n_threads = std::min(32, std::max(1, (int) std::thread::hardware_concurrency() / 2));
     }
     ggml_moe_prefetch_set_n_threads(n_threads);
     return ggml_moe_prefetch_enabled();

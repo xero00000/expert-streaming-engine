@@ -15916,6 +15916,22 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_MXFP4: break;
         case GGML_TYPE_MXFP4_R8: break;
+        case GGML_TYPE_MXFP8:
+            {
+                const block_mxfp8 * q = (const block_mxfp8 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (q[i].e == 0xFF) {
+                        fprintf(stderr, "ggml_validate_row_data: found nan E8M0 scale at mxfp8 block %zu\n", i);
+                        return false;
+                    }
+                    for (int j = 0; j < QK_MXFP8; ++j) {
+                        if ((q[i].qs[j] & 0x7F) == 0x7F) {
+                            fprintf(stderr, "ggml_validate_row_data: found nan E4M3 value at mxfp8 block %zu\n", i);
+                            return false;
+                        }
+                    }
+                }
+            } break;
         case GGML_TYPE_NVFP4: break;
         case GGML_TYPE_NVFP4_KS: break;
         case GGML_TYPE_F8_E4M3_KS: break;
@@ -16974,4 +16990,126 @@ void ggml_vec_dot_tqp7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     UNUSED(bx);
     UNUSED(by);
     ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 7);
+}
+
+//
+// OCP MXFP8 (1-byte E8M0 scale + 32 OCP FP8 E4M3fn values, 33 B/block)
+//
+
+static const float k_mxfp8_e4m3fn_table[256] = {
+    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
+    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
+    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, NAN,
+    -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
+    -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
+    -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
+    -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
+    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
+    -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
+    -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
+    -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
+    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
+    -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
+    -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
+    -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
+    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
+    -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
+    -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
+    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, NAN,
+};
+
+static inline float ggml_mxfp8_e8m0_to_fp32(uint8_t e) {
+    if (e == 0xFF) {
+        return NAN;
+    }
+    union { float f; uint32_t u; } helper;
+    helper.u = e ? ((uint32_t) e << 23u) : 0x00400000u;
+    return helper.f;
+}
+
+static inline uint8_t ggml_fp32_to_e4m3fn(float x) {
+    if (isnan(x)) {
+        return 0x7Fu;
+    }
+    const uint8_t sign = signbit(x) ? 0x80u : 0x00u;
+    const float ax = fabsf(x);
+    if (ax >= 448.0f) {
+        return (uint8_t) (sign | 0x7Eu);
+    }
+    if (ax < 0.015625f) {
+        return (uint8_t) (sign | (uint8_t) nearbyintf(ax * 512.0f));
+    }
+    union { float f; uint32_t u; } helper;
+    helper.f = ax;
+    return (uint8_t) (sign | (uint8_t) (((helper.u + 0x7FFFFu + ((helper.u >> 20) & 1u)) >> 20) - 960u));
+}
+
+void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MXFP8 == 0);
+    const int64_t nb = k / QK_MXFP8;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float scale = ggml_mxfp8_e8m0_to_fp32(x[i].e);
+        const uint8_t * qs = x[i].qs;
+        float * dst = y + i * QK_MXFP8;
+        for (int j = 0; j < QK_MXFP8; ++j) {
+            dst[j] = k_mxfp8_e4m3fn_table[qs[j]] * scale;
+        }
+    }
+}
+
+void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MXFP8 == 0);
+    const int64_t nb = k / QK_MXFP8;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * QK_MXFP8;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_MXFP8; ++j) {
+            if (isnan(xb[j])) {
+                continue;
+            }
+            const float ax = fabsf(xb[j]);
+            if (isfinite(ax) && ax > amax) {
+                amax = ax;
+            }
+        }
+        int e_biased = 127;
+        if (amax > 0.0f) {
+            int e_frexp = 0;
+            const float m = frexpf(amax, &e_frexp);
+            // 448.0f = 0.875f * 2^9: pick smallest power-of-two scale 2^s with amax <= 448 * 2^s.
+            const int s = (m <= 0.875f) ? (e_frexp - 9) : (e_frexp - 8);
+            e_biased = s + 127;
+            if (e_biased < 0) {
+                e_biased = 0;
+            } else if (e_biased > 254) {
+                e_biased = 254;
+            }
+        }
+        y[i].e = (uint8_t) e_biased;
+        const int inv_exp = 127 - e_biased;
+        for (int j = 0; j < QK_MXFP8; ++j) {
+            if (isnan(xb[j])) {
+                y[i].qs[j] = 0x7Fu;
+            } else {
+                y[i].qs[j] = ggml_fp32_to_e4m3fn(ldexpf(xb[j], inv_exp));
+            }
+        }
+    }
+}
+
+void quantize_row_mxfp8(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_mxfp8_ref(x, (block_mxfp8 *) y, k);
 }

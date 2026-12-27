@@ -46,6 +46,25 @@ struct ggml_cuda_f8_block {
     static __host__ __device__ size_t row_size(int n) { return size_t(n/128)*132; }
 };
 
+struct ggml_cuda_mxfp8_block {
+    static __device__ __forceinline__ float scale(const void * row, int col) {
+        const block_mxfp8 * b = (const block_mxfp8 *)row + (col / QK_MXFP8);
+        if (b->e == 0xFFu) {
+            return __uint_as_float(0x7fc00000u);
+        }
+        return __uint_as_float(b->e ? ((uint32_t)b->e << 23u) : 0x00400000u);
+    }
+    static __device__ __forceinline__ ggml_fp8_e4m3_t code(const void * row, int col) {
+        const block_mxfp8 * b = (const block_mxfp8 *)row + (col / QK_MXFP8);
+        ggml_fp8_e4m3_t v;
+        v.bits = b->qs[col % QK_MXFP8];
+        return v;
+    }
+    static __host__ __device__ size_t row_size(int n) {
+        return size_t(n / QK_MXFP8) * sizeof(block_mxfp8);
+    }
+};
+
 template <typename layout>
 static __device__ __forceinline__ float ggml_cuda_f8_value(const void * row, int col) {
     return ggml_cuda_f8_e4m3_to_float(layout::code(row, col)) * layout::scale(row, col);
