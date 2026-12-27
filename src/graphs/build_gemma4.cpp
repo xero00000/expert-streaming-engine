@@ -1062,7 +1062,7 @@ ggml_cgraph * llm_build_context::build_gemma4() {
 
         // ESE v0.9.0: Pre-attention lookahead router for GPU-resident expert prefetch.
         if (n_tokens == 1 && n_rows == 1 && lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
-            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            !llm_lora_touches_any(lctx, {model.layers[il].ffn_gate_inp, model.layers[il].ffn_up_exps, model.layers[il].ffn_gate_exps, model.layers[il].ffn_down_exps, model.layers[il].ffn_up_gate_exps}) && !lctx.moe_cache &&
             il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
             lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
             lctx.gpu_expert_cache.layers[(size_t) il].n_slots >= (uint32_t) n_expert_used &&

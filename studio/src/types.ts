@@ -187,7 +187,7 @@ export interface ChatStatus {
 export type ModelCapabilityState = "supported" | "experimental" | "validation-pending" | "unsupported";
 
 export interface RuntimeSupport {
-  tier: "stable" | "experimental" | "unsupported";
+  tier: "stable" | "supported" | "experimental" | "unsupported";
   launchable: boolean;
   text: ModelCapabilityState;
   vision: ModelCapabilityState;

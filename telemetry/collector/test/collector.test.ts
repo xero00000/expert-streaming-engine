@@ -91,10 +91,46 @@ describe("benchmark collector", () => {
     expect(row?.private_payload_json).not.toContain("installationId");
   });
 
-  it("keeps exports private and publishes only groups with three samples", async () => {
-    for (const id of ["group-one", "group-two", "group-three"]) {
-      expect((await submit(benchmark(id))).status).toBe(202);
-    }
+  it("accepts Rust serde null optional fields and normalizes GPU driver strings", async () => {
+    const rustLikeA = benchmark("rust-null-a", {
+      cpuModel: null,
+      ramGib: null,
+      quantization: null,
+      gpus: ["NVIDIA GeForce RTX 3080, 10240, 8.6, 570.124.04"],
+      trials: [
+        { phase: "capacity", context: 65_536, kvType: "q8_0", batchSize: 256, stable: false, tokensPerSecond: null, elapsedSeconds: 3.1, errorClass: "memory" },
+        { phase: "speed", context: 58_368, kvType: "q8_0", batchSize: 256, stable: true, tokensPerSecond: 48.2, elapsedSeconds: 10.5, errorClass: null },
+      ],
+    });
+    const rustLikeB = benchmark("rust-null-b", {
+      cpuModel: null,
+      ramGib: null,
+      quantization: null,
+      gpus: ["NVIDIA GeForce RTX 3080, 10240, 8.6, 575.51.02"],
+      bestTokensPerSecond: 50.0,
+      trials: [
+        { phase: "speed", context: 58_368, kvType: "q8_0", batchSize: 256, stable: true, tokensPerSecond: 50.0, elapsedSeconds: 9.8, errorClass: null },
+      ],
+    });
+    expect((await submit(rustLikeA)).status).toBe(202);
+    expect((await submit(rustLikeB)).status).toBe(202);
+
+    const exported = await exports.default.fetch("https://collector.example/v1/export", {
+      headers: { authorization: "Bearer test-export-token" },
+    });
+    expect(exported.status).toBe(200);
+    const payload = await exported.json<{
+      minimumGroupSize: number;
+      benchmarks: Array<Record<string, unknown>>;
+    }>();
+    expect(payload.minimumGroupSize).toBe(1);
+    expect(payload.benchmarks).toHaveLength(1);
+    expect(payload.benchmarks[0].samples).toBe(2);
+    expect(payload.benchmarks[0].gpus).toEqual(["NVIDIA GeForce RTX 3080 (10 GB)"]);
+  });
+
+  it("keeps exports private and publishes verified sweeps with minimumGroupSize=1", async () => {
+    expect((await submit(benchmark("group-one"))).status).toBe(202);
 
     const unauthorized = await exports.default.fetch("https://collector.example/v1/export", {
       headers: { authorization: "Bearer wrong-token" },
@@ -109,9 +145,9 @@ describe("benchmark collector", () => {
       minimumGroupSize: number;
       benchmarks: Array<Record<string, unknown>>;
     }>();
-    expect(payload.minimumGroupSize).toBe(3);
+    expect(payload.minimumGroupSize).toBe(1);
     expect(payload.benchmarks).toHaveLength(1);
-    expect(payload.benchmarks[0].samples).toBe(3);
+    expect(payload.benchmarks[0].samples).toBe(1);
     expect(JSON.stringify(payload)).not.toContain("installation");
     expect(JSON.stringify(payload)).not.toContain("eventId");
   });

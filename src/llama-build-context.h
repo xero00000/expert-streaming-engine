@@ -574,6 +574,9 @@ struct llm_build_context {
             ggml_tensor ** hidden_out = nullptr);
 
     //
+    static bool llm_lora_touches_any(const llama_context & lctx,
+            std::initializer_list<const ggml_tensor *> tensors);
+
     static ggml_tensor * llm_build_lora_mm(llama_context & lctx, ggml_context * ctx0,
             ggml_tensor * w, ggml_tensor * cur, enum ggml_prec precision = GGML_PREC_DEFAULT);
 

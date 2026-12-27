@@ -1480,6 +1480,26 @@ static inline uint64_t model_state_hash(const llama_context & lctx) {
         mix(lctx.mhc_loop.pass.emit_gate_probe ? 1ull : 0ull);
         mix(lctx.mhc_loop.adapter != nullptr ? 1ull : 0ull);
     }
+    if (!lctx.lora_adapters.empty()) {
+        mix(0x10CA5CA1ull);
+        mix((uint64_t) lctx.lora_adapters.size());
+        uint64_t acc_xor = 0ull;
+        uint64_t acc_sum = 0ull;
+        for (const auto & kv : lctx.lora_adapters) {
+            uint32_t scale_bits = 0;
+            std::memcpy(&scale_bits, &kv.second, sizeof(uint32_t));
+            uint64_t x = (uint64_t)(uintptr_t) kv.first ^ ((uint64_t) scale_bits << 32);
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ull;
+            x ^= x >> 27;
+            x *= 0x94d049bb133111ebull;
+            x ^= x >> 31;
+            acc_xor ^= x;
+            acc_sum += x;
+        }
+        mix(acc_xor);
+        mix(acc_sum);
+    }
     if (!llm_arch_is_dsv4(lctx.model.arch)) {
         return h;
     }
@@ -1790,11 +1810,11 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
            mtp_n_heads == the_prev->mtp_n_heads &&
            mtp_argmax_only == the_prev->mtp_argmax_only &&
            target_argmax_only == the_prev->target_argmax_only &&
+           the_prev->model_state_hash == model_state_hash &&
            ggml_backend_sched_get_expert_hybrid_guard_status(sched) ==
                    the_prev->expert_hybrid_guard_status &&
            update_cache_copies();
     GGML_UNUSED(seq_fingerprint);
-    GGML_UNUSED(model_state_hash);
     return result;
 }
 
@@ -11379,11 +11399,18 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
     }
 
     if (lctx.inp_pos_f32) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_pos_f32->buffer));
         GGML_ASSERT(lctx.inp_pos_f32->ne[0] == batch.n_tokens);
-        float * data = (float *) lctx.inp_pos_f32->data;
-        for (int64_t j = 0; j < batch.n_tokens; ++j) {
-            data[j] = (float) batch.pos[j];
+        if (ggml_backend_buffer_is_host(lctx.inp_pos_f32->buffer)) {
+            float * data = (float *) lctx.inp_pos_f32->data;
+            for (int64_t j = 0; j < batch.n_tokens; ++j) {
+                data[j] = batch.pos ? (float) batch.pos[j] : 0.0f;
+            }
+        } else {
+            std::vector<float> tmp(batch.n_tokens);
+            for (int64_t j = 0; j < batch.n_tokens; ++j) {
+                tmp[j] = batch.pos ? (float) batch.pos[j] : 0.0f;
+            }
+            ggml_backend_tensor_set(lctx.inp_pos_f32, tmp.data(), 0, tmp.size() * sizeof(float));
         }
     }
 
@@ -14612,6 +14639,8 @@ int32_t llama_lora_adapter_set(
             struct llama_lora_adapter * adapter,
             float scale) {
     ctx->lora_adapters[adapter] = scale;
+    ctx->prev.reset();
+    ctx->prev_mtp.reset();
     return 0;
 }
 
@@ -14621,6 +14650,8 @@ int32_t llama_lora_adapter_remove(
     auto pos = ctx->lora_adapters.find(adapter);
     if (pos != ctx->lora_adapters.end()) {
         ctx->lora_adapters.erase(pos);
+        ctx->prev.reset();
+        ctx->prev_mtp.reset();
         return 0;
     }
     return -1;
@@ -14628,6 +14659,8 @@ int32_t llama_lora_adapter_remove(
 
 void llama_lora_adapter_clear(struct llama_context * ctx) {
     ctx->lora_adapters.clear();
+    ctx->prev.reset();
+    ctx->prev_mtp.reset();
 }
 
 void llama_lora_adapter_free(struct llama_lora_adapter * adapter) {

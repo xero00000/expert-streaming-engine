@@ -2173,12 +2173,31 @@ fn start_sweep(
         .lock()
         .map_err(|_| "model state is poisoned")?
         .clone();
+    let restore_terminal = restore.as_ref().and_then(|model| {
+        if model.session_id == "hotspot" {
+            None
+        } else {
+            Some(model.clone())
+        }
+    });
     if let Some(model) = &restore {
-        stop_session(&model.session_id, state.inner())?;
+        if model.session_id == "hotspot" {
+            let _ = state.hotspot.stop();
+            if let Ok(mut active) = state.active_model.lock() {
+                if active
+                    .as_ref()
+                    .is_some_and(|m| m.session_id == "hotspot")
+                {
+                    *active = None;
+                }
+            }
+        } else {
+            stop_session(&model.session_id, state.inner())?;
+        }
         thread::sleep(Duration::from_millis(500));
     }
     if let Some(pid) = llama_server_pids().first() {
-        if let Some(model) = restore.clone() {
+        if let Some(model) = restore_terminal.clone() {
             let _ = spawn_terminal(model.request, app.clone(), state.inner());
         }
         return Err(format!(
@@ -2186,7 +2205,7 @@ fn start_sweep(
         ));
     }
     if let Some(blocker_message) = gpu_blocker_message() {
-        if let Some(model) = restore.clone() {
+        if let Some(model) = restore_terminal.clone() {
             let _ = spawn_terminal(model.request, app.clone(), state.inner());
         }
         return Err(blocker_message);
@@ -2201,19 +2220,24 @@ fn start_sweep(
     {
         Ok(status) => status,
         Err(error) => {
-            if let Some(model) = restore {
+            if let Some(model) = restore_terminal {
                 let _ = spawn_terminal(model.request, app, state.inner());
             }
             return Err(error);
         }
     };
 
+    let expected_sweep_id = status.id.clone();
     let telemetry_manager = state.sweep.clone();
+    let telemetry_sweep_id = expected_sweep_id.clone();
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(500));
         let Ok(Some(completed)) = telemetry_manager.current() else {
             break;
         };
+        if completed.id != telemetry_sweep_id {
+            break;
+        }
         match completed.state.as_str() {
             "complete" => {
                 if load_config().is_ok_and(|config| config.help_improve_ese) {
@@ -2226,14 +2250,18 @@ fn start_sweep(
         }
     });
 
-    if let Some(model) = restore {
+    if let Some(model) = restore_terminal {
         let watcher_app = app.clone();
         let manager = state.sweep.clone();
+        let restore_sweep_id = expected_sweep_id;
         thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(500));
             let Ok(Some(status)) = manager.current() else {
                 break;
             };
+            if status.id != restore_sweep_id {
+                break;
+            }
             if matches!(status.state.as_str(), "complete" | "failed" | "cancelled") {
                 let managed_state = watcher_app.state::<StudioState>();
                 if let Ok(session_id) = spawn_terminal(
@@ -2522,8 +2550,23 @@ pub fn run() {
             save_hotspot_profile,
             delete_hotspot_profile
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ESE Studio");
+        .build(tauri::generate_context!())
+        .expect("error while building ESE Studio")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<StudioState>();
+                state.sweep.cancel();
+                let _ = state.hotspot.stop();
+                let ids: Vec<String> = state
+                    .terminals
+                    .lock()
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                for id in ids {
+                    let _ = stop_session(&id, state.inner());
+                }
+            }
+        });
 }
 
 #[cfg(test)]

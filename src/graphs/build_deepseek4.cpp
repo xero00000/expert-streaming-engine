@@ -3017,7 +3017,7 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         // async io_uring O_DIRECT NVMe + L2 Pinned RAM loads with MLA + DSA + FlashAttention).
         // Supports single-token decode (n_tokens_seg == 1) and speculative verify (e.g. DSpark block_size = 5).
         if (n_tokens_seg >= 1 && n_tokens_seg <= 8 && lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
-            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            !llm_lora_touches_any(lctx, {layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, layer.ffn_up_gate_exps}) && !lctx.moe_cache &&
             il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
             lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
             (int64_t) n_tokens_seg * n_expert_used <= (int64_t) lctx.gpu_expert_cache.layers[(size_t) il].n_slots &&

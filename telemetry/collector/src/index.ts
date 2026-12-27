@@ -44,8 +44,27 @@ function validString(value: unknown, max = 160): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= max;
 }
 
-function validOptionalString(value: unknown, max = 160): value is string | undefined {
-  return value === undefined || validString(value, max);
+function validOptionalString(value: unknown, max = 160): value is string | null | undefined {
+  return value === undefined || value === null || validString(value, max);
+}
+
+function validOptionalFiniteNumber(value: unknown): value is number | null | undefined {
+  return value === undefined || value === null || Number.isFinite(value);
+}
+
+function validOptionalPositiveInt(value: unknown): value is number | null | undefined {
+  return value === undefined || value === null || (Number.isInteger(value) && (value as number) > 0);
+}
+
+function normalizeGpuLabel(raw: string): string {
+  // Strip driver version from nvidia-smi CSV ("Name, 10240, 8.6, 570.124") so identical GPUs group cleanly
+  const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 2 && /^\d+(\.\d+)?$/.test(parts[1])) {
+    const mib = Number(parts[1]);
+    const gib = mib >= 512 ? Math.round(mib / 1024) : mib;
+    return `${parts[0]} (${gib} GB)`;
+  }
+  return parts[0] ?? raw.trim();
 }
 
 function validTrial(value: unknown): value is BenchmarkTrial {
@@ -56,7 +75,7 @@ function validTrial(value: unknown): value is BenchmarkTrial {
     && validString(trial.kvType, 32)
     && Number.isInteger(trial.batchSize) && trial.batchSize! > 0
     && typeof trial.stable === "boolean"
-    && (trial.tokensPerSecond === undefined || Number.isFinite(trial.tokensPerSecond))
+    && validOptionalFiniteNumber(trial.tokensPerSecond)
     && Number.isFinite(trial.elapsedSeconds) && trial.elapsedSeconds! >= 0
     && validOptionalString(trial.errorClass, 32);
 }
@@ -84,8 +103,8 @@ function isValid(value: unknown): value is Benchmark {
     && Number.isInteger(item.bestBatchSize) && item.bestBatchSize! > 0
     && Number.isFinite(item.bestTokensPerSecond) && item.bestTokensPerSecond! > 0 && item.bestTokensPerSecond! < 1_000_000
     && Array.isArray(item.gpus) && item.gpus.length <= 16 && item.gpus.every((gpu) => validString(gpu, 200))
-    && (item.ramGib === undefined || (Number.isInteger(item.ramGib) && item.ramGib! > 0))
-    && (item.modelSizeBytes === undefined || (Number.isInteger(item.modelSizeBytes) && item.modelSizeBytes! > 0))
+    && validOptionalPositiveInt(item.ramGib)
+    && validOptionalPositiveInt(item.modelSizeBytes)
     && Array.isArray(item.trials) && item.trials.length <= 200 && item.trials.every(validTrial);
 }
 
@@ -142,6 +161,7 @@ async function ingest(request: Request, env: Env) {
     bestTokensPerSecond: payload.bestTokensPerSecond,
     trials: payload.trials,
   };
+  const normalizedGpus = payload.gpus.map(normalizeGpuLabel);
   const result = await env.DB.prepare(`INSERT OR IGNORE INTO benchmark_submissions (
     event_id, installation_hash, recorded_at_epoch, ese_version, platform, cpu_model,
     logical_cpus, ram_gib, gpus_json, model_signature, model_size_bytes, architecture,
@@ -150,7 +170,7 @@ async function ingest(request: Request, env: Env) {
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .bind(
       payload.eventId, installationHash, payload.recordedAtEpoch, payload.eseVersion, payload.platform,
-      payload.cpuModel ?? null, payload.logicalCpus, payload.ramGib ?? null, JSON.stringify(payload.gpus),
+      payload.cpuModel ?? null, payload.logicalCpus, payload.ramGib ?? null, JSON.stringify(normalizedGpus),
       payload.modelSignature, payload.modelSizeBytes ?? null, payload.architecture ?? null,
       payload.quantization ?? null, payload.preset, payload.objective, payload.safeMargin,
       payload.verifiedMaxContext, payload.promotedContext, payload.bestKvType, payload.bestBatchSize,
@@ -173,13 +193,78 @@ async function exportAggregates(request: Request, env: Env) {
     FROM benchmark_submissions
     GROUP BY architecture, quantization, gpus_json, model_size_bytes, promoted_context,
       best_kv_type, best_batch_size
-    HAVING COUNT(*) >= 3
+    HAVING COUNT(*) >= 1
     ORDER BY architecture, quantization, averageTokensPerSecond DESC`).all();
+  // Re-aggregate after GPU label normalization so legacy rows (with driver version) merge cleanly
+  const merged = new Map<string, {
+    architecture: unknown;
+    quantization: unknown;
+    gpus: string[];
+    modelSizeBytes: unknown;
+    context: unknown;
+    kvType: unknown;
+    batchSize: unknown;
+    samples: number;
+    sumTps: number;
+    minimumTokensPerSecond: number;
+    maximumTokensPerSecond: number;
+  }>();
+  for (const row of result.results) {
+    const normGpus = JSON.parse(String(row.gpus)).map((g: string) => normalizeGpuLabel(String(g)));
+    const key = JSON.stringify([
+      row.architecture, row.quantization, normGpus,
+      row.modelSizeBytes, row.context, row.kvType, row.batchSize,
+    ]);
+    const s = Number(row.samples) || 0;
+    const avg = Number(row.averageTokensPerSecond) || 0;
+    const mn = Number(row.minimumTokensPerSecond) || 0;
+    const mx = Number(row.maximumTokensPerSecond) || 0;
+    const cur = merged.get(key);
+    if (!cur) {
+      merged.set(key, {
+        architecture: row.architecture,
+        quantization: row.quantization,
+        gpus: normGpus,
+        modelSizeBytes: row.modelSizeBytes,
+        context: row.context,
+        kvType: row.kvType,
+        batchSize: row.batchSize,
+        samples: s,
+        sumTps: avg * s,
+        minimumTokensPerSecond: mn,
+        maximumTokensPerSecond: mx,
+      });
+    } else {
+      cur.samples += s;
+      cur.sumTps += avg * s;
+      cur.minimumTokensPerSecond = Math.min(cur.minimumTokensPerSecond, mn);
+      cur.maximumTokensPerSecond = Math.max(cur.maximumTokensPerSecond, mx);
+    }
+  }
+  const benchmarks = Array.from(merged.values())
+    .map((m) => ({
+      architecture: m.architecture,
+      quantization: m.quantization,
+      gpus: m.gpus,
+      modelSizeBytes: m.modelSizeBytes,
+      context: m.context,
+      kvType: m.kvType,
+      batchSize: m.batchSize,
+      samples: m.samples,
+      averageTokensPerSecond: Number((m.sumTps / Math.max(1, m.samples)).toFixed(2)),
+      minimumTokensPerSecond: Number(m.minimumTokensPerSecond.toFixed(2)),
+      maximumTokensPerSecond: Number(m.maximumTokensPerSecond.toFixed(2)),
+    }))
+    .sort((a, b) =>
+      String(a.architecture).localeCompare(String(b.architecture))
+      || String(a.quantization ?? "").localeCompare(String(b.quantization ?? ""))
+      || b.averageTokensPerSecond - a.averageTokensPerSecond,
+    );
   return json({
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
-    minimumGroupSize: 3,
-    benchmarks: result.results.map((row) => ({ ...row, gpus: JSON.parse(String(row.gpus)) })),
+    minimumGroupSize: 1,
+    benchmarks,
   });
 }
 

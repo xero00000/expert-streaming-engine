@@ -53,6 +53,8 @@ pub struct TrialResult {
     pub phase: String,
     pub context: u64,
     pub kv_type: String,
+    #[serde(default)]
+    pub requested_kv_type: Option<String>,
     pub batch_size: u32,
     #[serde(default)]
     pub tensor_split: Option<String>,
@@ -119,19 +121,57 @@ impl SweepManager {
         checkpoint_root: PathBuf,
         app: AppHandle,
     ) -> Result<SweepStatus, String> {
-        if self.current()?.is_some_and(|status| {
-            matches!(
-                status.state.as_str(),
-                "preparing" | "running" | "cancelling"
-            )
-        }) {
-            return Err("a sweep is already running".into());
+        // Atomically check-and-reserve "preparing" under the mutex to prevent TOCTOU concurrent sweeps.
+        let placeholder_id = Uuid::new_v4().to_string();
+        {
+            let mut guard = self.status.lock().map_err(|_| "sweep state is poisoned")?;
+            if guard.as_ref().is_some_and(|status| {
+                matches!(
+                    status.state.as_str(),
+                    "preparing" | "running" | "cancelling"
+                )
+            }) {
+                return Err("a sweep is already running".into());
+            }
+            *guard = Some(SweepStatus {
+                checkpoint_path: checkpoint_root.join(format!("{placeholder_id}.json")),
+                id: placeholder_id.clone(),
+                state: "preparing".into(),
+                phase: "capacity".into(),
+                request: request.clone(),
+                completed_trials: 0,
+                total_trials: 0,
+                current_label: "Preparing exclusive benchmark run".into(),
+                verified_max_context: None,
+                promoted_context: None,
+                best_kv_type: None,
+                best_batch_size: None,
+                best_slots: None,
+                best_tokens_per_second: None,
+                results: Vec::new(),
+                error: None,
+            });
         }
-        let plan = plan(&request)?;
-        fs::create_dir_all(&checkpoint_root)
-            .map_err(|error| format!("failed to create {}: {error}", checkpoint_root.display()))?;
+        let release_placeholder = || {
+            if let Ok(mut guard) = self.status.lock() {
+                if guard.as_ref().is_some_and(|s| s.id == placeholder_id) {
+                    *guard = None;
+                }
+            }
+        };
+        let plan = match plan(&request) {
+            Ok(plan) => plan,
+            Err(error) => {
+                release_placeholder();
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::create_dir_all(&checkpoint_root) {
+            release_placeholder();
+            return Err(format!("failed to create {}: {error}", checkpoint_root.display()));
+        }
         let mut status = resumable_status(&checkpoint_root, &request).unwrap_or_else(|| {
-            let id = Uuid::new_v4().to_string();
+            let id = placeholder_id.clone();
             SweepStatus {
                 checkpoint_path: checkpoint_root.join(format!("{id}.json")),
                 id,
@@ -276,9 +316,13 @@ impl SweepManager {
                 for slots in &plan.slot_counts {
                     if existing.as_ref().is_some_and(|status| {
                         status.results.iter().any(|result| {
+                            let matched_kv = result
+                                .requested_kv_type
+                                .as_deref()
+                                .unwrap_or(result.kv_type.as_str());
                             result.phase == "tuning"
                                 && result.context == promoted
-                                && result.kv_type == *kv_type
+                                && matched_kv == kv_type.as_str()
                                 && result.batch_size == *batch_size
                                 && result.slots == *slots
                         })
@@ -344,6 +388,35 @@ impl SweepManager {
                     });
                 }
             }
+        }
+
+        let has_valid_winner = self
+            .current()
+            .ok()
+            .flatten()
+            .is_some_and(|status| {
+                status.best_kv_type.is_some()
+                    && status
+                        .best_tokens_per_second
+                        .is_some_and(|tps| tps.is_finite() && tps > 0.0)
+            });
+        if !has_valid_winner {
+            let detail = self
+                .current()
+                .ok()
+                .flatten()
+                .and_then(|status| {
+                    status
+                        .results
+                        .iter()
+                        .rev()
+                        .find(|r| r.phase == "tuning")
+                        .and_then(|r| r.error.as_deref())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "no tuning trial completed with valid throughput".into());
+            self.fail(&app, format!("all tuning trials failed: {detail}"));
+            return;
         }
 
         self.update(&app, |status| {
@@ -628,7 +701,10 @@ fn resumable_status(root: &Path, request: &SweepRequest) -> Option<SweepStatus> 
             Some((modified, status))
         })
         .filter(|(_, status)| {
-            matches!(status.state.as_str(), "cancelled" | "failed")
+            matches!(
+                status.state.as_str(),
+                "cancelled" | "failed" | "running" | "preparing"
+            )
                 && status.request.model_path == request.model_path
                 && status.request.preset == request.preset
                 && status.request.objective == request.objective
@@ -664,6 +740,7 @@ fn run_trial(
         phase: phase.into(),
         context,
         kv_type: kv_type.into(),
+        requested_kv_type: Some(kv_type.into()),
         batch_size,
         tensor_split: None,
         slots,
@@ -1091,6 +1168,7 @@ mod tests {
             phase: phase.into(),
             context,
             kv_type: kv_type.into(),
+            requested_kv_type: Some(kv_type.into()),
             batch_size,
             tensor_split: None,
             slots: 1,

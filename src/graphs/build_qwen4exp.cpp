@@ -464,7 +464,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         // Computes predicted routing logits from the pre-attention residual stream so predicted
         // cache misses can stream over PCIe concurrently with DeltaNet / FlashKV Attention!
         if (!is_mtp && n_tokens == 1 && lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
-            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            !llm_lora_touches_any(lctx, {layer.ffn_gate_inp, layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, layer.ffn_up_gate_exps}) && !lctx.moe_cache &&
             il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
             lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
             lctx.gpu_expert_cache.layers[(size_t) il].n_slots >= (uint32_t) n_expert_used &&

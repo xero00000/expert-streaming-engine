@@ -21,8 +21,10 @@ struct CommunityTrial {
     batch_size: u32,
     slots: u32,
     stable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tokens_per_second: Option<f64>,
     elapsed_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error_class: Option<String>,
 }
 
@@ -35,13 +37,18 @@ struct CommunityBenchmark {
     recorded_at_epoch: u64,
     ese_version: String,
     platform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cpu_model: Option<String>,
     logical_cpus: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ram_gib: Option<u64>,
     gpus: Vec<String>,
     model_signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model_size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     quantization: Option<String>,
     preset: String,
     objective: String,
@@ -99,7 +106,7 @@ fn gpus() -> Vec<String> {
     crate::sanitize_process_command(&mut command);
     let Ok(output) = command
         .args([
-            "--query-gpu=name,memory.total,compute_cap,driver_version",
+            "--query-gpu=name,memory.total",
             "--format=csv,noheader,nounits",
         ])
         .output()
@@ -145,8 +152,11 @@ fn model_metadata(path: &Path) -> (Option<u64>, Option<String>, Option<String>) 
         .unwrap_or_default()
         .to_ascii_uppercase();
     let quantization = [
-        "IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K",
-        "Q8_0", "F16",
+        "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_S", "UD-IQ2_XXS", "UD-IQ2_XS",
+        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_XS", "IQ3_S",
+        "IQ4_XS", "IQ4_NL", "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L",
+        "Q4_0", "Q4_1", "Q4_K_S", "Q4_K_M", "Q5_0", "Q5_K_S", "Q5_K_M",
+        "Q6_K", "Q8_0", "MXFP4", "BF16", "F16",
     ]
     .into_iter()
     .find(|quant| upper.contains(quant))
@@ -162,6 +172,18 @@ fn build_payload(
         return Err("only completed verified sweeps can be shared".into());
     }
     let (model_size_bytes, architecture, quantization) = model_metadata(&status.request.model_path);
+    if let (Some(arch), Ok(excluded)) = (
+        architecture.as_deref(),
+        std::env::var("ESE_TELEMETRY_EXCLUDE_ARCHES"),
+    ) {
+        if excluded
+            .split(',')
+            .map(str::trim)
+            .any(|item| !item.is_empty() && item.eq_ignore_ascii_case(arch))
+        {
+            return Err("architecture excluded from community telemetry by ESE_TELEMETRY_EXCLUDE_ARCHES".into());
+        }
+    }
     let mut signature = Sha256::new();
     signature.update(architecture.as_deref().unwrap_or("unknown"));
     signature.update([0]);
@@ -253,8 +275,19 @@ fn upload_outbox(outbox: &Path) -> Result<(), String> {
             .body(bytes)
             .send()
             .map_err(|error| error.to_string())?;
-        if response.status().is_success() || response.status().as_u16() == 409 {
+        let status_code = response.status().as_u16();
+        if response.status().is_success() || status_code == 409 {
             fs::remove_file(path).map_err(|error| error.to_string())?;
+        } else if matches!(status_code, 400 | 413 | 422) {
+            // Quarantine permanent 4xx rejections so a single poison-pill file never wedges newer sweeps
+            let rejected_dir = outbox.join("rejected");
+            let _ = fs::create_dir_all(&rejected_dir);
+            if let Some(name) = path.file_name() {
+                if fs::rename(&path, rejected_dir.join(name)).is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            continue;
         } else {
             return Err(format!(
                 "collector rejected benchmark with {}",
@@ -300,6 +333,7 @@ mod tests {
             phase: "capacity".into(),
             context: 4096,
             kv_type: "q8_0".into(),
+            requested_kv_type: Some("q8_0".into()),
             batch_size: 256,
             tensor_split: Some("50,50".into()),
             slots: 1,
@@ -341,6 +375,7 @@ mod tests {
                 phase: "tuning".into(),
                 context: 29440,
                 kv_type: "q8_0".into(),
+                requested_kv_type: Some("q8_0".into()),
                 batch_size: 256,
                 tensor_split: Some("50,50".into()),
                 slots: 1,

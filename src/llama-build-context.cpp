@@ -1171,6 +1171,25 @@ static bool qwen4exp_explicit_arithmetic(const llama_context & lctx) {
     return lctx.model.arch == LLM_ARCH_QWEN4EXP && value && std::strcmp(value, "1") == 0;
 }
 
+bool llm_build_context::llm_lora_touches_any(
+        const llama_context & lctx,
+        std::initializer_list<const ggml_tensor *> tensors) {
+    if (lctx.lora_adapters.empty()) {
+        return false;
+    }
+    for (const auto & it : lctx.lora_adapters) {
+        if (it.first == nullptr || it.second == 0.0f) {
+            continue;
+        }
+        for (const ggml_tensor * t : tensors) {
+            if (t != nullptr && it.first->get_weight(const_cast<ggml_tensor *>(t)) != nullptr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 ggml_tensor * llm_build_context::llm_build_lora_mm(
         struct llama_context & lctx,
          struct ggml_context * ctx0,
@@ -1648,7 +1667,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     const bool pq2_gpu_fusable = up && gate && up->type == GGML_TYPE_PQ2_0 && gate->type == GGML_TYPE_PQ2_0 &&
         up->buffer && gate->buffer && !ggml_backend_buffer_is_host(up->buffer) && !ggml_backend_buffer_is_host(gate->buffer);
     if (!explicit_shared && lctx.cparams.fused_up_gate &&
-        up && gate && can_fuse_up_gate(up, gate) && ((up->type != GGML_TYPE_PQ2_0) || pq2_gpu_fusable) && up->type != GGML_TYPE_PQ2_0_R8 &&
+        up && gate && !llm_lora_touches_any(lctx, {up, gate}) &&
+        can_fuse_up_gate(up, gate) && ((up->type != GGML_TYPE_PQ2_0) || pq2_gpu_fusable) && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
         !up_b && !up_s && !gate_b && !gate_s && type_gate == LLM_FFN_PAR &&
         (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || type_op == LLM_FFN_SWIGLU_OAI || (type_op == LLM_FFN_SITU && lctx.model.n_gpu_layers == 0) || (type_op == LLM_FFN_GELU && !act_scales))) {
@@ -2799,7 +2819,7 @@ llm_expert_gating_func_type   gating_op,
         const llama_context::gpu_expert_layer_tensors * ge_prefill_cand = nullptr;
         bool use_gpu_prefill_stream = false;
         if (lctx.gpu_expert_cache.active && graph != nullptr && !lctx.cparams.warmup &&
-            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            !llm_lora_touches_any(lctx, {up_gate_exps, up_exps, gate_exps, down_exps}) && !lctx.moe_cache &&
             il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size()) {
             const auto & cand = lctx.gpu_expert_cache.layers[(size_t) il];
             const bool weights_match =
@@ -3053,7 +3073,7 @@ llm_expert_gating_func_type   gating_op,
         ggml_tensor * pre_shared_out = nullptr;
         if (!split_up_shexp && up_shexp && gate_shexp && down_shexp &&
             lctx.gpu_expert_cache.active && !lctx.cparams.warmup &&
-            lctx.lora_adapters.empty() && !lctx.moe_cache &&
+            !llm_lora_touches_any(lctx, {up_gate_exps, up_exps, gate_exps, down_exps}) && !lctx.moe_cache &&
             il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size() &&
             lctx.gpu_expert_cache.layers[(size_t) il].device >= 0 &&
             cur->ne[1] <= GGML_GPU_EXPERT_MAX_BATCH &&
