@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "ese-studio"
-version = "2.12.1"
+version = "2.12.2"
 dependencies = [
  "directories",
  "fs2",

@@ -6,6 +6,27 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.12.2] - 2026-12-27
+
+### Added
+
+- **Native Block-Scaled `GGML_TYPE_MXFP8` (Type 63 + Legacy Type-43 Auto-Detection)** (`ggml/include/ggml.h`, `ggml/src/ggml-common.h`, `ggml/src/ggml-quants.{h,c}`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/{f8.cuh,getrows.cu,convert.cu}`, `ggml/src/ggml-cuda.cu`, `src/llama-model-loader.h`, `src/llama.cpp`, `tests/test-mxfp8-engram.cpp`, `tests/CMakeLists.txt`):
+  - Adds native OCP interleaved `block_mxfp8` (`GGML_TYPE_MXFP8 = 63`, 33 B per 32 values: 1 E8M0 scale + 32 E4M3fn values) with exact CPU/CUDA `get_rows` and dequantization/quantization (`0.0` ULP parity).
+  - Auto-detects block-scaled MXFP8 tensors stored under legacy GGUF type `43` (including `DeepSeek-V4.1-Flash-1214` `per_layer_token_embd.weight`) via stored byte-extent validation while keeping genuine 1-byte `GGML_TYPE_F8_E4M3` intact and rejecting corrupted extents.
+  - Auto-enables `--defer-ple` on `deepseek41` models with >16 GiB `per_layer_token_embd.weight` when `mmap` is active and `mlock` is disabled.
+
+### Changed
+
+- **64-Core / 512 GiB–2 TiB Workstation Scaling & HugePages** (`ggml/src/ggml-cuda/expert-cache-gpu.cu`, `ggml/src/ggml-backend.cpp`, `src/llama-deepseek-v41-dspark.cpp`, `src/llama-mmap.{h,cpp}`, `src/llama-model-loader.cpp`):
+  - Scales hybrid worker pool defaults up to `min(63, n_phys - 1)` (env clamp `1..128`), generalizes CCD-local partitioning up to 8 CCD groups, and adds a cached startup host-gather bandwidth probe driving both Zipf prefill splits and the hybrid decode auto-gate (logged clearly at startup).
+  - Caps `ram_reserve_bytes` and `--expert-l2-ram-mib auto` `cudaHostAlloc` pinning at `64 GiB` (overrideable via explicit `--expert-l2-ram-mib <N>` or `ESE_AUTO_L2_CAP_MIB`) so 512 GiB–2 TiB hosts retain UVA headroom and avoid multi-minute auto-pinning stalls.
+  - Lifts 8-thread clamps in `ggml_backend_prefetch_init` and DSpark CPU backend (`min(32, hw_threads / 2)`), and enables best-effort Linux `MADV_HUGEPAGE` on large expert/mmap arenas while applying `MADV_NOHUGEPAGE` to sparse deferred PLE/Engram spans.
+
+### Fixed
+
+- **Linux GCC >= 13 + NVCC < 13 AMX Header Build Guard** (`ggml/src/CMakeLists.txt`):
+  - Automatically defines `_AMX*INTRIN_H_INCLUDED` for CUDA compiles when Linux GCC `>= 13.0` is paired with NVCC `< 13.0`.
+
 ## [2.12.1] - 2026-12-27
 
 ### Added
