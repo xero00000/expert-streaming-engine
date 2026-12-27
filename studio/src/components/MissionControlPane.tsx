@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, Cpu, Database, Gauge, HardDrive, Layers, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { Activity, Cpu, Database, DollarSign, Gauge, HardDrive, Layers, RefreshCw, ShieldCheck, Zap } from "lucide-react";
 import type { EseTelemetrySnapshot } from "../types";
 
 interface MissionControlPaneProps {
@@ -33,6 +33,16 @@ function fmtClock(ms: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(centis).padStart(2, "0")}`;
 }
 
+function fmtUsd(amount: number, decimals = 2): string {
+  if (!Number.isFinite(amount)) return "—";
+  const sign = amount < 0 ? "-" : "";
+  const abs = Math.abs(amount);
+  if (abs >= 1000) {
+    return `${sign}$${abs.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+  }
+  return `${sign}$${abs.toFixed(decimals)}`;
+}
+
 export function MissionControlPane({ native, initialUrl, modelLabel }: MissionControlPaneProps) {
   const [endpointUrl, setEndpointUrl] = useState<string>(initialUrl || "http://127.0.0.1:8080/v1/ese/telemetry");
   const [telemetry, setTelemetry] = useState<EseTelemetrySnapshot | null>(null);
@@ -42,6 +52,9 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
   const startRef = useRef<number>(performance.now());
   const [liveTps, setLiveTps] = useState<number>(0);
   const lastSampleRef = useRef<{ t: number; toks: number } | null>(null);
+  const [rigWattsInput, setRigWattsInput] = useState<string>("320");
+  const [kwhRateInput, setKwhRateInput] = useState<string>("0.16");
+  const [apiRateInput, setApiRateInput] = useState<string>("15.00");
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -107,6 +120,23 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
   const aggSlotTps = (telemetry?.slots ?? []).reduce((acc, s) => acc + (s.state > 0 ? s.tps : 0), 0);
   const shownTps = aggSlotTps > 0 ? aggSlotTps : liveTps > 0 ? liveTps : (telemetry?.throughput.decode_tps ?? 0);
 
+  const parsedWatts = Number(rigWattsInput);
+  const parsedKwhRate = Number(kwhRateInput);
+  const parsedApiRate = Number(apiRateInput);
+  const safeWatts = Number.isFinite(parsedWatts) && parsedWatts > 0 ? parsedWatts : 0;
+  const safeKwhRate = Number.isFinite(parsedKwhRate) && parsedKwhRate >= 0 ? parsedKwhRate : 0;
+  const safeApiRate = Number.isFinite(parsedApiRate) && parsedApiRate >= 0 ? parsedApiRate : 0;
+  const localCostPerHr = (safeWatts / 1000) * safeKwhRate;
+  const hasLiveTps = Number.isFinite(shownTps) && shownTps > 0;
+  const localCostPer1M = hasLiveTps
+    ? (safeWatts / 1000 / 3600) * (1_000_000 / shownTps) * safeKwhRate
+    : null;
+  const savingsPer1M = localCostPer1M !== null ? safeApiRate - localCostPer1M : null;
+  const savingsPct = savingsPer1M !== null && safeApiRate > 0 ? (savingsPer1M / safeApiRate) * 100 : null;
+  const tokensPerMo8h = hasLiveTps ? shownTps * 3600 * 8 * 30 : 0;
+  const monthlySavings8h = savingsPer1M !== null ? (tokensPerMo8h / 1_000_000) * savingsPer1M : null;
+  const monthlySavings24x7 = monthlySavings8h !== null ? monthlySavings8h * 3 : null;
+
   return (
     <div className="mc-layout">
       <div className="mc-header-bar">
@@ -115,7 +145,7 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
             <i />
             {connected ? "LIVE TELEMETRY" : "STANDBY"}
           </span>
-          <strong>{modelLabel || "ESE v2.0.0 Mission Control"}</strong>
+          <strong>{modelLabel || "ESE Mission Control"}</strong>
           {fits16GbPc && (
             <span className="mc-diet-badge">
               <ShieldCheck size={13} />
@@ -174,6 +204,96 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
             {(telemetry?.radix.shared_cells ?? 0).toLocaleString()} shared cells
           </p>
         </article>
+      </section>
+
+      <section className="panel mc-cost-panel" aria-label="Local Power vs. API Cost Estimator">
+        <div className="mc-cost-header">
+          <div className="mc-cost-title">
+            <h2><DollarSign size={14} /> Local Power vs. API Cost Estimator</h2>
+            <p>
+              {hasLiveTps
+                ? `Live at ${shownTps.toFixed(1)} tok/s · comparing local wall power against hosted API output pricing`
+                : "Standby · start generation to compute live per-1M token & monthly API savings"}
+            </p>
+          </div>
+          <div className="mc-cost-inputs">
+            <label className="mc-cost-input">
+              <span>Rig Watts</span>
+              <div>
+                <input
+                  type="number"
+                  min="0"
+                  max="5000"
+                  step="10"
+                  value={rigWattsInput}
+                  onChange={(e) => setRigWattsInput(e.target.value)}
+                  aria-label="Rig power draw in Watts"
+                />
+                <em>W</em>
+              </div>
+            </label>
+            <label className="mc-cost-input">
+              <span>Electricity ($/kWh)</span>
+              <div>
+                <input
+                  type="number"
+                  min="0"
+                  max="10"
+                  step="0.01"
+                  value={kwhRateInput}
+                  onChange={(e) => setKwhRateInput(e.target.value)}
+                  aria-label="Electricity rate in dollars per kWh"
+                />
+                <em>$/kWh</em>
+              </div>
+            </label>
+            <label className="mc-cost-input">
+              <span>Ref. API Rate</span>
+              <div>
+                <input
+                  type="number"
+                  min="0"
+                  max="500"
+                  step="0.5"
+                  value={apiRateInput}
+                  onChange={(e) => setApiRateInput(e.target.value)}
+                  aria-label="Reference API rate in dollars per 1M output tokens"
+                />
+                <em>$/1M</em>
+              </div>
+            </label>
+          </div>
+        </div>
+        <div className="mc-cost-metrics">
+          <div className="mc-cost-metric">
+            <span>Local Power / hr</span>
+            <strong>{fmtUsd(localCostPerHr, 3)}<span>/hr</span></strong>
+            <small>{safeWatts.toFixed(0)} W @ ${safeKwhRate.toFixed(2)}/kWh</small>
+          </div>
+          <div className="mc-cost-metric">
+            <span>Local Cost / 1M tok</span>
+            <strong>{localCostPer1M !== null ? fmtUsd(localCostPer1M, localCostPer1M < 1 ? 3 : 2) : "—"}</strong>
+            <small>{hasLiveTps ? `at ${shownTps.toFixed(1)} tok/s live` : "Waiting for live tok/s"}</small>
+          </div>
+          <div className="mc-cost-metric accent-emerald">
+            <span>Savings vs. API / 1M</span>
+            <strong>{savingsPer1M !== null ? fmtUsd(savingsPer1M, 2) : "—"}</strong>
+            <small>
+              {savingsPct !== null
+                ? `${savingsPct.toFixed(1)}% cheaper than $${safeApiRate.toFixed(2)}/1M`
+                : `vs. $${safeApiRate.toFixed(2)}/1M API`}
+            </small>
+          </div>
+          <div className="mc-cost-metric accent-sky">
+            <span>Est. Monthly Savings (8h/day)</span>
+            <strong>{monthlySavings8h !== null ? fmtUsd(monthlySavings8h, 0) : "—"}<span>{monthlySavings8h !== null ? "/mo" : ""}</span></strong>
+            <small>
+              {monthlySavings24x7 !== null
+                ? `${(tokensPerMo8h / 1_000_000).toFixed(1)}M tok · ${fmtUsd(monthlySavings24x7, 0)}/mo @ 24/7`
+                : "8h/day active duty · 24/7 shown live"}
+            </small>
+          </div>
+        </div>
       </section>
 
       <div className="mc-two-col">

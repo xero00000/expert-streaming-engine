@@ -103,3 +103,39 @@ test("custom raw flags override is honored verbatim and extracts -c accurately",
   assert.match(doc, /-c 131072/);
   assert.match(doc, /--kv f16/);
 });
+
+test("v2.12 FlashKV MGF scorer and CacheSpec-MoE vram-draft emit native flags while preserving defaults", () => {
+  assert.equal(DEFAULT_MODEL_LAUNCH_CONFIG.flashKvMgf, false);
+  assert.equal(DEFAULT_MODEL_LAUNCH_CONFIG.specMode, "off");
+  assert.deepEqual(buildModelFlagsArgv(DEFAULT_MODEL_LAUNCH_CONFIG), ["--slots", "1"]);
+
+  const mgfCfg = sanitizeModelLaunchConfig({ flashKvMgf: true });
+  assert.equal(mgfCfg.flashKvMgf, true);
+  assert.deepEqual(buildModelFlagsArgv(mgfCfg), ["--slots", "1", "--", "--flash-kv-mgf"]);
+
+  const vramDraftCfg = sanitizeModelLaunchConfig({ specMode: "vram-draft" });
+  assert.equal(vramDraftCfg.specMode, "vram-draft");
+  assert.deepEqual(buildModelFlagsArgv(vramDraftCfg), [
+    "--slots", "1",
+    "--",
+    "--spec-type", "vram-draft:n_max=3,p_min=0.0",
+  ]);
+
+  const combined = sanitizeModelLaunchConfig({
+    flashKvStreamMode: "all",
+    flashKvTopKPages: 256,
+    flashKvMgf: true,
+    specMode: "vram-draft",
+  });
+  const argv = buildModelFlagsArgv(combined);
+  const sep = argv.indexOf("--");
+  assert.ok(sep > 0);
+  const esePart = argv.slice(0, sep);
+  const nativePart = argv.slice(sep + 1);
+  assert.ok(esePart.includes("--flash-kv-stream"));
+  assert.ok(esePart.includes("--flash-kv-top-k-pages") && esePart.includes("256"));
+  assert.deepEqual(nativePart, [
+    "--flash-kv-mgf",
+    "--spec-type", "vram-draft:n_max=3,p_min=0.0",
+  ]);
+});

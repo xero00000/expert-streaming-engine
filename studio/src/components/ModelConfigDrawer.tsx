@@ -380,6 +380,26 @@ export function ModelConfigDrawer({
             </select>
           </label>
 
+          <div
+            className={`config-toggle-card ${config.flashKvMgf ? "active" : ""}`}
+            title="Phase 6D MGF-variance page scorer for long-context FlashKV"
+          >
+            <div>
+              <strong>FlashKV MGF Scorer <code>--flash-kv-mgf</code></strong>
+              <small>Phase 6D MGF-variance page scorer for long-context FlashKV</small>
+            </div>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={config.flashKvMgf}
+                onChange={(e) => patch({ flashKvMgf: e.target.checked })}
+                aria-label="FlashKV MGF Scorer (--flash-kv-mgf)"
+              />
+              <span />
+              {config.flashKvMgf ? "On" : "Off"}
+            </label>
+          </div>
+
           <label className="field">
             <span>Radix CoW prefix sharing</span>
             <select value={config.radixPrefixSharing ? "on" : "off"} onChange={(e) => patch({ radixPrefixSharing: e.target.value === "on" })}>
@@ -587,6 +607,7 @@ export function ModelConfigDrawer({
               <option value="off">Off</option>
               <option value="sam">SAM Suffix Automaton (0 VRAM)</option>
               <option value="ngram-mod">N-gram Mod</option>
+              <option value="vram-draft">CacheSpec-MoE (vram-draft)</option>
             </select>
           </label>
           <label className="field">

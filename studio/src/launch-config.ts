@@ -13,7 +13,7 @@ export type SplitMode = "auto" | "none" | "layer" | "graph" | "attn";
 export type FlashAttnMode = "auto" | "on" | "off";
 export type PleMode = "auto" | "mmap" | "cache" | "gpu";
 export type PleCartridgeRouter = "off" | "auto";
-export type SpeculativeMode = "off" | "sam" | "ngram-mod";
+export type SpeculativeMode = "off" | "sam" | "ngram-mod" | "vram-draft";
 export type ReasoningFormat = "auto" | "deepseek" | "none";
 
 export interface ModelLaunchConfig {
@@ -41,6 +41,7 @@ export interface ModelLaunchConfig {
   flashKvVramMib: number;
   flashKvHostMib: number | null;
   flashKvTopKPages: number | null;
+  flashKvMgf: boolean;
   flashKvDir: string;
   flashKvRamMib: number | null;
   flashKvDiskMib: number | null;
@@ -102,6 +103,7 @@ export const DEFAULT_MODEL_LAUNCH_CONFIG: ModelLaunchConfig = {
   flashKvVramMib: 1024,
   flashKvHostMib: null,
   flashKvTopKPages: null,
+  flashKvMgf: false,
   flashKvDir: "",
   flashKvRamMib: 2048,
   flashKvDiskMib: 16384,
@@ -186,6 +188,7 @@ export function sanitizeModelLaunchConfig(
     flashKvVramMib: cleanInt(r.flashKvVramMib, 64) ?? 1024,
     flashKvHostMib: cleanInt(r.flashKvHostMib, 1),
     flashKvTopKPages: cleanInt(r.flashKvTopKPages, 4),
+    flashKvMgf: Boolean(r.flashKvMgf),
     flashKvDir: cleanStr(r.flashKvDir),
     flashKvRamMib: r.flashKvRamMib === undefined ? 2048 : cleanInt(r.flashKvRamMib, 0),
     flashKvDiskMib: r.flashKvDiskMib === undefined ? 16384 : cleanInt(r.flashKvDiskMib, 1),
@@ -215,7 +218,7 @@ export function sanitizeModelLaunchConfig(
     pleCartridges: typeof r.pleCartridges === "string" ? r.pleCartridges.trim() : "",
     pleCartridgeRouter: pick(r.pleCartridgeRouter, ["off", "auto"], "off"),
     loraPath: cleanStr(r.loraPath),
-    specMode: pick(r.specMode, ["off", "sam", "ngram-mod"], "off"),
+    specMode: pick(r.specMode, ["off", "sam", "ngram-mod", "vram-draft"], "off"),
     samWorkspaceDir: cleanStr(r.samWorkspaceDir),
     jinjaMode: pick(r.jinjaMode, ["auto", "on", "off"], "auto"),
     reasoningFormat: pick(r.reasoningFormat, ["auto", "deepseek", "none"], "auto"),
@@ -448,6 +451,9 @@ export function buildModelFlagParts(config: ModelLaunchConfig): {
   if (clean.flashAttn !== "auto") {
     nativeArgs.push("--flash-attn", clean.flashAttn);
   }
+  if (clean.flashKvMgf) {
+    nativeArgs.push("--flash-kv-mgf");
+  }
   if (clean.swaCompress && clean.slots === 1) {
     nativeArgs.push("--swa-compress");
   }
@@ -500,6 +506,8 @@ export function buildModelFlagParts(config: ModelLaunchConfig): {
     nativeArgs.push("--spec-type", samSpec);
   } else if (clean.specMode === "ngram-mod") {
     nativeArgs.push("--spec-type", "ngram-mod:n_max=6,n_min=2,ngram_size_n=4");
+  } else if (clean.specMode === "vram-draft") {
+    nativeArgs.push("--spec-type", "vram-draft:n_max=3,p_min=0.0");
   }
   if (clean.reasoningFormat !== "auto") {
     nativeArgs.push("--reasoning-format", clean.reasoningFormat);
