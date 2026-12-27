@@ -152,11 +152,39 @@ fn model_metadata(path: &Path) -> (Option<u64>, Option<String>, Option<String>) 
         .unwrap_or_default()
         .to_ascii_uppercase();
     let quantization = [
-        "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_S", "UD-IQ2_XXS", "UD-IQ2_XS",
-        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_XS", "IQ3_S",
-        "IQ4_XS", "IQ4_NL", "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L",
-        "Q4_0", "Q4_1", "Q4_K_S", "Q4_K_M", "Q5_0", "Q5_K_S", "Q5_K_M",
-        "Q6_K", "Q8_0", "MXFP4", "BF16", "F16",
+        "UD-IQ4_XS",
+        "UD-IQ3_XXS",
+        "UD-IQ3_XS",
+        "UD-IQ3_S",
+        "UD-IQ2_XXS",
+        "UD-IQ2_XS",
+        "IQ1_S",
+        "IQ1_M",
+        "IQ2_XXS",
+        "IQ2_XS",
+        "IQ2_S",
+        "IQ3_XXS",
+        "IQ3_XS",
+        "IQ3_S",
+        "IQ4_XS",
+        "IQ4_NL",
+        "Q2_K_S",
+        "Q2_K",
+        "Q3_K_S",
+        "Q3_K_M",
+        "Q3_K_L",
+        "Q4_0",
+        "Q4_1",
+        "Q4_K_S",
+        "Q4_K_M",
+        "Q5_0",
+        "Q5_K_S",
+        "Q5_K_M",
+        "Q6_K",
+        "Q8_0",
+        "MXFP4",
+        "BF16",
+        "F16",
     ]
     .into_iter()
     .find(|quant| upper.contains(quant))
@@ -181,7 +209,10 @@ fn build_payload(
             .map(str::trim)
             .any(|item| !item.is_empty() && item.eq_ignore_ascii_case(arch))
         {
-            return Err("architecture excluded from community telemetry by ESE_TELEMETRY_EXCLUDE_ARCHES".into());
+            return Err(
+                "architecture excluded from community telemetry by ESE_TELEMETRY_EXCLUDE_ARCHES"
+                    .into(),
+            );
         }
     }
     let mut signature = Sha256::new();

@@ -168,7 +168,10 @@ impl SweepManager {
         };
         if let Err(error) = fs::create_dir_all(&checkpoint_root) {
             release_placeholder();
-            return Err(format!("failed to create {}: {error}", checkpoint_root.display()));
+            return Err(format!(
+                "failed to create {}: {error}",
+                checkpoint_root.display()
+            ));
         }
         let mut status = resumable_status(&checkpoint_root, &request).unwrap_or_else(|| {
             let id = placeholder_id.clone();
@@ -390,16 +393,12 @@ impl SweepManager {
             }
         }
 
-        let has_valid_winner = self
-            .current()
-            .ok()
-            .flatten()
-            .is_some_and(|status| {
-                status.best_kv_type.is_some()
-                    && status
-                        .best_tokens_per_second
-                        .is_some_and(|tps| tps.is_finite() && tps > 0.0)
-            });
+        let has_valid_winner = self.current().ok().flatten().is_some_and(|status| {
+            status.best_kv_type.is_some()
+                && status
+                    .best_tokens_per_second
+                    .is_some_and(|tps| tps.is_finite() && tps > 0.0)
+        });
         if !has_valid_winner {
             let detail = self
                 .current()
@@ -704,8 +703,7 @@ fn resumable_status(root: &Path, request: &SweepRequest) -> Option<SweepStatus> 
             matches!(
                 status.state.as_str(),
                 "cancelled" | "failed" | "running" | "preparing"
-            )
-                && status.request.model_path == request.model_path
+            ) && status.request.model_path == request.model_path
                 && status.request.preset == request.preset
                 && status.request.objective == request.objective
                 && status.request.max_context == request.max_context

@@ -2184,10 +2184,7 @@ fn start_sweep(
         if model.session_id == "hotspot" {
             let _ = state.hotspot.stop();
             if let Ok(mut active) = state.active_model.lock() {
-                if active
-                    .as_ref()
-                    .is_some_and(|m| m.session_id == "hotspot")
-                {
+                if active.as_ref().is_some_and(|m| m.session_id == "hotspot") {
                     *active = None;
                 }
             }
