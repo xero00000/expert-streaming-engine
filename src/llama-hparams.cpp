@@ -931,7 +931,13 @@ void llm_load_hparams(
                 }
 
                 const auto * table = ml.get_tensor_meta("per_layer_token_embd.weight");
-                if (table == nullptr || table->ne[0] != hparams.qwen4exp_embd_per_layer_input ||
+                if (table == nullptr) {
+                    throw std::runtime_error(
+                        "Qwen4Exp model is missing required 'per_layer_token_embd.weight' (Engram/PLE table): "
+                        "ensure all split shards (e.g. 00002-of-00002.gguf) are in the same directory or pass "
+                        "--ngram-file <engram-table.gguf_file> --defer-ple");
+                }
+                if (table->ne[0] != hparams.qwen4exp_embd_per_layer_input ||
                         table->ne[1] < 0 || uint64_t(table->ne[1]) < populated_rows) {
                     throw std::runtime_error("Qwen4Exp PLE table shape does not cover configured head ranges");
                 }

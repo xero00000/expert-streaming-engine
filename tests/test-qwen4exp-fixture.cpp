@@ -61,6 +61,7 @@ struct fixture_options {
     uint64_t              table_rows        = kPleRows;   // PLE table ne[1]
     bool                  contiguous_offsets = true;
     bool                  valid_ple_layer    = true;       // false => ple.layers out of range
+    bool                  include_ple_table  = true;       // false => omit per_layer_token_embd.weight
     std::vector<std::pair<std::string, uint32_t>> overrides;
     std::vector<std::pair<std::string, float>> float_overrides;
 };
@@ -96,9 +97,12 @@ std::string write_fixture(const std::filesystem::path & dir, const fixture_optio
     ggml_init_params tensor_params{ggml_tensor_overhead() * 8, nullptr, /*no_alloc=*/true};
     ggml_context * tensors = ggml_init(tensor_params);
     check(tensors != nullptr, "ggml context for fixture tensors");
-    ggml_tensor * ple_table = ggml_new_tensor_2d(tensors, GGML_TYPE_F32, kNEmbdPerLayer,
-            (int64_t) opt.table_rows);
-    ggml_set_name(ple_table, "per_layer_token_embd.weight");
+    ggml_tensor * ple_table = nullptr;
+    if (opt.include_ple_table) {
+        ple_table = ggml_new_tensor_2d(tensors, GGML_TYPE_F32, kNEmbdPerLayer,
+                (int64_t) opt.table_rows);
+        ggml_set_name(ple_table, "per_layer_token_embd.weight");
+    }
 
     gguf_context * meta = gguf_init_empty();
     check(meta != nullptr, "gguf context for fixture");
@@ -171,13 +175,16 @@ std::string write_fixture(const std::filesystem::path & dir, const fixture_optio
     gguf_set_val_u32(meta, "tokenizer.ggml.eos_token_id", 248046);
     gguf_set_val_u32(meta, "tokenizer.ggml.bos_token_id", 248044);
 
-    gguf_add_tensor(meta, ple_table);
-    std::vector<float> table_data((size_t) kNEmbdPerLayer * opt.table_rows, 0.0f);
-    for (size_t i = 0; i < table_data.size(); ++i) {
-        table_data[i] = 0.001f * float(i % 97);
+    std::vector<float> table_data;
+    if (opt.include_ple_table) {
+        gguf_add_tensor(meta, ple_table);
+        table_data.assign((size_t) kNEmbdPerLayer * opt.table_rows, 0.0f);
+        for (size_t i = 0; i < table_data.size(); ++i) {
+            table_data[i] = 0.001f * float(i % 97);
+        }
+        gguf_set_tensor_data(meta, "per_layer_token_embd.weight",
+                table_data.data(), table_data.size() * sizeof(float));
     }
-    gguf_set_tensor_data(meta, "per_layer_token_embd.weight",
-            table_data.data(), table_data.size() * sizeof(float));
     for (const auto & item : opt.overrides) gguf_set_val_u32(meta, item.first.c_str(), item.second);
     for (const auto & item : opt.float_overrides) gguf_set_val_f32(meta, item.first.c_str(), item.second);
 
@@ -189,8 +196,28 @@ std::string write_fixture(const std::filesystem::path & dir, const fixture_optio
     return path;
 }
 
-void load_metadata(const std::string & path, llama_model & model) {
-    llama_model_loader loader(path, 0, false, false, false, false, false, false, false, nullptr, nullptr);
+std::string write_companion_ple_gguf(const std::filesystem::path & path, uint64_t table_rows = kPleRows) {
+    ggml_init_params tensor_params{ggml_tensor_overhead() * 4, nullptr, /*no_alloc=*/true};
+    ggml_context * tensors = ggml_init(tensor_params);
+    check(tensors != nullptr, "ggml context for companion PLE");
+    ggml_tensor * ple_table = ggml_new_tensor_2d(tensors, GGML_TYPE_F32, kNEmbdPerLayer,
+            (int64_t) table_rows);
+    ggml_set_name(ple_table, "per_layer_token_embd.weight");
+
+    gguf_context * meta = gguf_init_empty();
+    check(meta != nullptr, "gguf context for companion PLE");
+    gguf_add_tensor(meta, ple_table);
+    std::vector<float> table_data((size_t) kNEmbdPerLayer * table_rows, 0.0f);
+    gguf_set_tensor_data(meta, "per_layer_token_embd.weight",
+            table_data.data(), table_data.size() * sizeof(float));
+    gguf_write_to_file(meta, path.string().c_str(), /*only_meta=*/false);
+    gguf_free(meta);
+    ggml_free(tensors);
+    return path.string();
+}
+
+void load_metadata(const std::string & path, llama_model & model, const std::string & ngram_path = {}) {
+    llama_model_loader loader(path, 0, false, false, false, false, false, false, false, nullptr, nullptr, ngram_path);
     // The production rejection lives inside llm_load_arch, so a fixture test that
     // called it could only run in a probe-gate build. Set the architecture
     // directly and exercise the metadata/schema path, which is what a tiny
@@ -288,8 +315,11 @@ int main(int argc, char ** argv) {
                             rejected = message.find(family.second) != std::string::npos &&
                                 message.find(dimension < 0 ? "not found" : "wrong shape") != std::string::npos;
                             if (family.first == "per_layer_token_embd.weight") {
-                                rejected = message.find("qwen4exp PLE tensor") != std::string::npos ||
-                                    message.find("Qwen4Exp PLE table shape") != std::string::npos;
+                                rejected = dimension < 0
+                                    ? (message.find("missing required 'per_layer_token_embd.weight'") != std::string::npos &&
+                                       message.find("--ngram-file") != std::string::npos)
+                                    : (message.find("qwen4exp PLE tensor") != std::string::npos ||
+                                       message.find("Qwen4Exp PLE table shape") != std::string::npos);
                             }
                             check(rejected, "unexpected tensor fault rejection: " + message);
                         }
@@ -417,6 +447,48 @@ int main(int argc, char ** argv) {
                     std::string("malformed fixture accepted: ") + test.name);
         }
         std::printf("negative cases rejected: %zu\n", bad.size());
+
+        // ---- missing PLE table vs invalid PLE table shape error diagnostics ----
+        {
+            fixture_options missing_opt;
+            missing_opt.include_ple_table = false;
+            const std::string missing_path = write_fixture(dir.path, missing_opt);
+            std::string missing_err;
+            try {
+                llama_model rejected;
+                load_metadata(missing_path, rejected);
+            } catch (const std::exception & error) {
+                missing_err = error.what();
+            }
+            check(missing_err.find("missing required 'per_layer_token_embd.weight'") != std::string::npos &&
+                    missing_err.find("--ngram-file") != std::string::npos,
+                    "missing PLE error did not report actionable guidance: " + missing_err);
+            check(missing_err.find("PLE table shape does not cover") == std::string::npos,
+                    "missing PLE error wrongly reported shape mismatch: " + missing_err);
+
+            // Supplying the PLE table via companion .gguf_file (--ngram-file) succeeds.
+            const std::string companion_path = write_companion_ple_gguf(
+                    dir.path / "qwen4exp-fixture-engram-IQ4_NL.gguf_file");
+            llama_model with_companion;
+            load_metadata(missing_path, with_companion, companion_path);
+            check(with_companion.hparams.qwen4exp_ple_layers[1],
+                    "companion --ngram-file failed to satisfy Qwen4Exp PLE validation");
+
+            // Bad PLE table shape still throws the exact shape-mismatch diagnostic.
+            fixture_options bad_shape_opt;
+            bad_shape_opt.table_rows = 40;
+            const std::string bad_shape_path = write_fixture(dir.path, bad_shape_opt);
+            std::string shape_err;
+            try {
+                llama_model rejected;
+                load_metadata(bad_shape_path, rejected);
+            } catch (const std::exception & error) {
+                shape_err = error.what();
+            }
+            check(shape_err.find("Qwen4Exp PLE table shape does not cover configured head ranges") != std::string::npos,
+                    "bad PLE shape error mismatch: " + shape_err);
+            std::puts("missing PLE vs bad-shape diagnostics and companion --ngram-file verified");
+        }
         const std::vector<std::pair<const char *, uint32_t>> invalid_metadata = {
             {"qwen4exp.expert_count", 513}, {"qwen4exp.expert_used_count", 5},
             {"qwen4exp.expert_count", 0}, {"qwen4exp.expert_used_count", 0},

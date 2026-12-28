@@ -99,6 +99,17 @@ class ModelInfo:
     total_bytes: int
     metadata: dict[str, Any]
     non_expert_bytes: int | None = None
+    has_ple_tensor: bool | None = None
+
+    @property
+    def split_count(self) -> int:
+        raw = self.metadata.get("split.count")
+        if isinstance(raw, bool):
+            return 0
+        try:
+            return int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            return 0
 
     @property
     def architecture(self) -> str:
@@ -1188,11 +1199,64 @@ def _calibrated_expert_cost_bounds(
     return max(predicted_cpu), max(predicted_upload)
 
 
+def _common_prefix_len(left: str, right: str) -> int:
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[index] == right[index]:
+        index += 1
+    return index
+
+
+def discover_sibling_engram_file(model_path: Path) -> Path | None:
+    """Locate a sibling companion Engram/PLE .gguf_file next to a model file."""
+    parent = model_path.parent
+    if not parent.is_dir():
+        return None
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return None
+    try:
+        model_resolved = model_path.resolve()
+    except OSError:
+        model_resolved = model_path
+    model_stem = model_path.stem.lower()
+    candidates: list[Path] = []
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            resolved = entry.resolve()
+        except OSError:
+            continue
+        if resolved == model_resolved:
+            continue
+        lower = entry.name.lower()
+        if (
+            lower.endswith(".gguf_file")
+            and ("engram" in lower or "ple" in lower)
+            and "imatrix" not in lower
+        ):
+            candidates.append(resolved)
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda cand: (
+            -_common_prefix_len(model_stem, cand.stem.lower()),
+            cand.name.lower(),
+            cand.name,
+        )
+    )
+    return candidates[0]
+
+
 def inspect_model(path: Path) -> ModelInfo:
     shards = discover_model_shards(path)
     non_expert_bytes: int | None = None
+    has_ple_tensor: bool | None = None
     try:
         metadata, first_tensors = read_gguf_index(shards[0])
+        has_ple_tensor = any(t["name"] == "per_layer_token_embd.weight" for t in first_tensors)
         total_non_expert = sum(
             int(t["span_bytes"])
             for t in first_tensors
@@ -1200,6 +1264,10 @@ def inspect_model(path: Path) -> ModelInfo:
         )
         for shard in shards[1:]:
             _, shard_tensors = read_gguf_index(shard)
+            if not has_ple_tensor:
+                has_ple_tensor = any(
+                    t["name"] == "per_layer_token_embd.weight" for t in shard_tensors
+                )
             total_non_expert += sum(
                 int(t["span_bytes"])
                 for t in shard_tensors
@@ -1215,6 +1283,7 @@ def inspect_model(path: Path) -> ModelInfo:
         total_bytes=sum(item.stat().st_size for item in shards),
         metadata=metadata,
         non_expert_bytes=non_expert_bytes,
+        has_ple_tensor=has_ple_tensor,
     )
 
 
@@ -1669,6 +1738,24 @@ def build_launch_plan(
         kv,
     ])
     extra_set = set(placement.extra_args)
+    has_explicit_ngram = any(
+        arg in ("--ngram-file", "--ple")
+        or arg.startswith("--ngram-file=")
+        or arg.startswith("--ple=")
+        for arg in placement.extra_args
+    )
+    if (
+        not has_explicit_ngram
+        and model.architecture == "qwen4exp"
+        and len(model.shards) <= 1
+        and model.split_count <= 1
+        and model.has_ple_tensor is False
+    ):
+        sibling_engram = discover_sibling_engram_file(model.requested_path)
+        if sibling_engram is not None:
+            args.extend(("--ngram-file", str(sibling_engram)))
+            if "--defer-ple" not in extra_set:
+                args.append("--defer-ple")
     if "--jinja" not in extra_set and "--no-jinja" not in extra_set:
         if jinja is True:
             args.append("--jinja")
@@ -3064,7 +3151,7 @@ def _make_parser() -> argparse.ArgumentParser:
         prog="ese",
         description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
     )
-    parser.add_argument("--version", action="version", version="ese 2.13.0")
+    parser.add_argument("--version", action="version", version="ese 2.13.1")
     commands = parser.add_subparsers(dest="command", required=True)
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")

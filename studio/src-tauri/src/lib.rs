@@ -291,6 +291,324 @@ fn home_dir() -> Option<PathBuf> {
     BaseDirs::new().map(|directories| directories.home_dir().to_path_buf())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_python_command_name(command: &str) -> bool {
+    matches!(
+        command.trim().to_ascii_lowercase().as_str(),
+        "python" | "python3" | "python.exe" | "python3.exe"
+    )
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_windows_store_python_stub(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|segment| segment.eq_ignore_ascii_case("windowsapps"))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_python_version_rank(dir_name: &str) -> Option<(u32, u32)> {
+    let lower = dir_name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("python")?;
+    let version = rest.split('-').next()?;
+    if let Some((major_str, minor_str)) = version.split_once('.') {
+        let major = major_str.parse::<u32>().ok()?;
+        let minor = minor_str.parse::<u32>().ok()?;
+        return (major >= 3).then_some((major, minor));
+    }
+    if version.len() >= 2 && version.starts_with('3') {
+        let minor = version[1..].parse::<u32>().ok()?;
+        return Some((3, minor));
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn expand_windows_env_vars(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Some(value) = lookup(var_name) {
+                    out.push_str(&value);
+                } else {
+                    out.push('%');
+                    out.push_str(var_name);
+                    out.push('%');
+                }
+            } else {
+                out.push('%');
+            }
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_reg_query_path_output(
+    stdout: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let value = if let Some(idx) = lower.find("reg_expand_sz") {
+            &trimmed[idx + "reg_expand_sz".len()..]
+        } else if let Some(idx) = lower.find("reg_sz") {
+            &trimmed[idx + "reg_sz".len()..]
+        } else {
+            continue;
+        };
+        for raw_entry in value.trim().split(';') {
+            let entry = raw_entry.trim().trim_matches('"');
+            if entry.is_empty() {
+                continue;
+            }
+            let expanded = expand_windows_env_vars(entry, lookup);
+            if !expanded.trim().is_empty() {
+                let path = PathBuf::from(expanded);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn select_windows_python_candidate<F>(
+    path_entries: &[PathBuf],
+    py_launcher_resolved: Option<PathBuf>,
+    install_roots: &[PathBuf],
+    conda_roots: &[PathBuf],
+    is_valid_file: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    let is_usable =
+        |candidate: &Path| !is_windows_store_python_stub(candidate) && is_valid_file(candidate);
+
+    for dir in path_entries {
+        for exe in ["python.exe", "python3.exe"] {
+            let candidate = dir.join(exe);
+            if is_usable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(resolved) = py_launcher_resolved {
+        if is_usable(&resolved) {
+            return Some(resolved);
+        }
+    }
+
+    let mut versioned_candidates: Vec<((u32, u32), usize, PathBuf)> = Vec::new();
+    for (root_idx, root) in install_roots.iter().enumerate() {
+        let mut dir_names: Vec<String> = [
+            "Python314",
+            "Python313",
+            "Python312",
+            "Python311",
+            "Python310",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if windows_python_version_rank(name).is_some()
+                            && !dir_names
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(name))
+                        {
+                            dir_names.push(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        for name in dir_names {
+            if let Some(rank) = windows_python_version_rank(&name) {
+                versioned_candidates.push((rank, root_idx, root.join(name).join("python.exe")));
+            }
+        }
+    }
+    versioned_candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    for (_, _, candidate) in versioned_candidates {
+        if is_usable(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    for conda_root in conda_roots {
+        let candidate = conda_root.join("python.exe");
+        if is_usable(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_registry_path_entries() -> Vec<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let lookup = |name: &str| {
+        std::env::var(name).ok().or_else(|| {
+            std::env::vars()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        })
+    };
+    let mut entries = Vec::new();
+    for key in [
+        r"HKCU\Environment",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    ] {
+        let mut cmd = ProcessCommand::new("reg.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(output) = cmd.args(["query", key, "/v", "Path"]).output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for path in parse_reg_query_path_output(&stdout, &lookup) {
+                    if !entries.contains(&path) {
+                        entries.push(path);
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_py_launcher(path_entries: &[PathBuf]) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut py_candidates = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+        py_candidates.push(PathBuf::from(windir).join("py.exe"));
+    }
+    let default_py = PathBuf::from(r"C:\Windows\py.exe");
+    if !py_candidates.contains(&default_py) {
+        py_candidates.push(default_py);
+    }
+    for dir in path_entries {
+        let candidate = dir.join("py.exe");
+        if !py_candidates.contains(&candidate) {
+            py_candidates.push(candidate);
+        }
+    }
+    let py_exe = py_candidates.into_iter().find(|path| path.is_file())?;
+    let mut cmd = ProcessCommand::new(py_exe);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
+        .args(["-3", "-c", "import sys; print(sys.executable)"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .to_owned();
+    let resolved = PathBuf::from(line);
+    (!is_windows_store_python_stub(&resolved) && resolved.is_file()).then_some(resolved)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_python_command() -> Option<PathBuf> {
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = std::env::var_os("PATH") {
+        for path in std::env::split_paths(&paths) {
+            if !path_entries.contains(&path) {
+                path_entries.push(path);
+            }
+        }
+    }
+    for reg_path in read_windows_registry_path_entries() {
+        if !path_entries.contains(&reg_path) {
+            path_entries.push(reg_path);
+        }
+    }
+
+    let py_resolved = probe_windows_py_launcher(&path_entries);
+
+    let mut install_roots: Vec<PathBuf> = Vec::new();
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        install_roots.push(
+            PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("Python"),
+        );
+    }
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        install_roots.push(PathBuf::from(program_files));
+    }
+    install_roots.push(PathBuf::from(r"C:\"));
+
+    let mut conda_roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(home_dir)
+    {
+        conda_roots.push(home.join("miniconda3"));
+        conda_roots.push(home.join("anaconda3"));
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data);
+        conda_roots.push(base.join("miniconda3"));
+        conda_roots.push(base.join("anaconda3"));
+    }
+    conda_roots.push(PathBuf::from(r"C:\ProgramData\miniconda3"));
+    conda_roots.push(PathBuf::from(r"C:\ProgramData\anaconda3"));
+
+    select_windows_python_candidate(
+        &path_entries,
+        py_resolved,
+        &install_roots,
+        &conda_roots,
+        |candidate| candidate.is_file(),
+    )
+}
+
+fn resolve_terminal_command(command: &str) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    if is_python_command_name(command) {
+        return resolve_python_command()
+            .map(|resolved| resolved.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                "Python 3 was not found on this PC (Microsoft Store WindowsApps aliases are skipped). Install Python 3.10+ from https://www.python.org/downloads/ (checking 'Add python.exe to PATH' or installing the Python Launcher py.exe) and retry — no reboot required.".into()
+            });
+    }
+    Ok(command.to_owned())
+}
+
 fn executable_names(command: &str) -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
@@ -1805,6 +2123,7 @@ fn spawn_terminal(
                 .ok_or_else(|| "Hermes requires an active model endpoint".to_string())?,
         )?;
     }
+    let resolved_command = resolve_terminal_command(&request.command)?;
     let session_id = Uuid::new_v4().to_string();
     #[cfg(not(target_os = "android"))]
     let (mut reader, session_value) = {
@@ -1816,7 +2135,7 @@ fn spawn_terminal(
                 pixel_height: 0,
             })
             .map_err(|error| error.to_string())?;
-        let mut command = terminal_command(&request.command, &request.args);
+        let mut command = terminal_command(&resolved_command, &request.args);
         if let Some(endpoint) = &endpoint {
             apply_model_environment(&mut command, endpoint);
         }
@@ -1847,7 +2166,7 @@ fn spawn_terminal(
     };
     #[cfg(target_os = "android")]
     let (mut reader, session_value) = {
-        let mut command = ProcessCommand::new(&request.command);
+        let mut command = ProcessCommand::new(&resolved_command);
         command.args(&request.args);
         if let Some(directory) = &request.working_directory {
             command.current_dir(directory);
@@ -2954,5 +3273,105 @@ mod tests {
         ));
         assert!(!is_allowed_external_url("https://example.com/"));
         assert!(!is_allowed_external_url("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn windows_store_python_stub_detection_is_case_insensitive() {
+        assert!(is_windows_store_python_stub(Path::new(
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(is_windows_store_python_stub(Path::new(
+            r"c:\users\alice\appdata\local\microsoft\windowsapps\PYTHON3.EXE"
+        )));
+        assert!(is_windows_store_python_stub(Path::new(
+            "WindowsApps/python.exe"
+        )));
+        assert!(!is_windows_store_python_stub(Path::new(
+            r"C:\Users\alice\AppData\Local\Programs\Python\Python313\python.exe"
+        )));
+        assert!(!is_windows_store_python_stub(Path::new(
+            r"C:\Python312\python.exe"
+        )));
+        assert!(is_python_command_name("python"));
+        assert!(is_python_command_name("Python3.EXE"));
+        assert!(!is_python_command_name("ese"));
+    }
+
+    #[test]
+    fn windows_python_candidate_selection_skips_store_stub_and_prefers_newest() {
+        let root = std::env::temp_dir().join(format!("ese-win-py-test-{}", Uuid::new_v4()));
+        let store_dir = root.join("Microsoft").join("WindowsApps");
+        let programs_python = root.join("Programs").join("Python");
+        let py311 = programs_python.join("Python311");
+        let py313 = programs_python.join("Python313");
+        let custom_dir = root.join("custom-py");
+        let conda_dir = root.join("miniconda3");
+        for dir in [&store_dir, &py311, &py313, &custom_dir, &conda_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(store_dir.join("python.exe"), b"").unwrap();
+        fs::write(py311.join("python.exe"), b"").unwrap();
+        fs::write(py313.join("python.exe"), b"").unwrap();
+        fs::write(custom_dir.join("python.exe"), b"").unwrap();
+        fs::write(conda_dir.join("python.exe"), b"").unwrap();
+
+        // 1. WindowsApps stub on PATH is skipped; falls through to newest Python313 > Python311.
+        let picked = select_windows_python_candidate(
+            std::slice::from_ref(&store_dir),
+            None,
+            std::slice::from_ref(&programs_python),
+            std::slice::from_ref(&conda_dir),
+            |p| p.is_file(),
+        );
+        assert_eq!(picked, Some(py313.join("python.exe")));
+
+        // 2. Real custom PATH entry beats py launcher and install-root scan.
+        let picked_custom = select_windows_python_candidate(
+            &[store_dir.clone(), custom_dir.clone()],
+            Some(py311.join("python.exe")),
+            std::slice::from_ref(&programs_python),
+            std::slice::from_ref(&conda_dir),
+            |p| p.is_file(),
+        );
+        assert_eq!(picked_custom, Some(custom_dir.join("python.exe")));
+
+        // 3. py.exe launcher result is used when PATH only contains the Store stub.
+        let picked_launcher = select_windows_python_candidate(
+            std::slice::from_ref(&store_dir),
+            Some(py311.join("python.exe")),
+            std::slice::from_ref(&programs_python),
+            std::slice::from_ref(&conda_dir),
+            |p| p.is_file(),
+        );
+        assert_eq!(picked_launcher, Some(py311.join("python.exe")));
+
+        // 4. py.exe pointing at WindowsApps stub is rejected; falls back to conda when no standard installs exist.
+        let picked_conda = select_windows_python_candidate(
+            std::slice::from_ref(&store_dir),
+            Some(store_dir.join("python.exe")),
+            &[],
+            std::slice::from_ref(&conda_dir),
+            |p| p.is_file(),
+        );
+        assert_eq!(picked_conda, Some(conda_dir.join("python.exe")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_windows_registry_path_output_with_env_expansion() {
+        let sample = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %LOCALAPPDATA%\\Microsoft\\WindowsApps;%LOCALAPPDATA%\\Programs\\Python\\Python313\\;\"C:\\Custom Py\"\r\n";
+        let env = HashMap::from([("LOCALAPPDATA", r"C:\Users\alice\AppData\Local")]);
+        let parsed = parse_reg_query_path_output(sample, &|key| {
+            env.get(key).map(|value| (*value).to_owned())
+        });
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from(r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps"),
+                PathBuf::from(r"C:\Users\alice\AppData\Local\Programs\Python\Python313\"),
+                PathBuf::from(r"C:\Custom Py"),
+            ]
+        );
     }
 }

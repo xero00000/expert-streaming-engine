@@ -6,6 +6,17 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.13.1] - 2026-12-28
+
+### Fixed
+
+- **Qwen4Exp Missing-PLE Error Diagnostics & Companion `.gguf_file` Auto-Discovery (Issue #32)** (`src/llama-hparams.cpp`, `common/common.cpp`, `tools/ese.py`, `studio/src-tauri/src/hub.rs`, `studio/src/App.tsx`, `tests/test-qwen4exp-fixture.cpp`, `tests/test_ese_launcher.py`):
+  - Splits `per_layer_token_embd.weight == nullptr` from the PLE shape check in `src/llama-hparams.cpp` to emit an actionable error message naming split shards and `--ngram-file <engram-table.gguf_file> --defer-ple`.
+  - Automatically bundles companion `*engram*.gguf_file` / `*ple*.gguf_file` tables into Hugging Face Hub download variants in ESE Studio (`hub.rs`) so `start_download` fetches them alongside the `.gguf`.
+  - Automatically discovers sibling `*engram*.gguf_file` / `*ple*.gguf_file` tables in `tools/ese.py` (fixing `ese plan`, `ese serve`, Studio launches, and Config Sweeper) and as a belt-and-suspenders fallback in `common/common.cpp` for direct `llama-cli` / `llama-server` invocations on single-file `qwen4exp` GGUFs missing inline `per_layer_token_embd.weight`, preserving `ngram_file` and `defer_ple` through the metadata-only resource probe.
+- **Windows Python Auto-Discovery for Studio Auto-Tuner** (`studio/src-tauri/src/lib.rs`):
+  - Adds a store-stub-safe Windows Python resolver for Studio terminal commands (`python` / `python3`) that skips `WindowsApps` App Execution Aliases, refreshes `PATH` from Windows Registry (`HKCU` / `HKLM`) without requiring a reboot, probes `py.exe -3`, and scans standard Python 3.10+ and Conda installation paths newest-first.
+
 ## [2.13.0] - 2026-12-28
 
 ### Added

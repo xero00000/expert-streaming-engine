@@ -19,6 +19,7 @@
 #include "resource-planner.h"
 #include <memory>
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cerrno>
 #include <cinttypes>
@@ -29,6 +30,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -5127,6 +5129,8 @@ static bool common_prepare_native_resource_plan(gpt_params & params, common_reso
         return false;
     }
 
+    // Preserve params.ngram_file and params.defer_ple on probe_params so split
+    // or companion Engram/PLE tables resolve cleanly during the dry-run probe.
     gpt_params probe_params = params;
     probe_params.dry_run = true;
     probe_params.fit = false;
@@ -5413,9 +5417,152 @@ void fp8_auto_warning(const llama_model * model, llama_fp8_precision precision) 
     }
 }
 
+static void common_maybe_autodiscover_sibling_engram(gpt_params & params) {
+    if (!params.ngram_file.empty() || params.model.empty() || !params.hf_repo.empty() || !params.model_url.empty()) {
+        return;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path model_path(params.model);
+    if (!std::filesystem::is_regular_file(model_path, ec) || ec) {
+        return;
+    }
+
+    gguf_init_params gparams = { /*no_alloc=*/true, /*ctx=*/nullptr };
+    gguf_context * raw_gctx = gguf_init_from_file(params.model.c_str(), gparams);
+    if (!raw_gctx) {
+        return;
+    }
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx(raw_gctx, gguf_free);
+
+    const int arch_id = gguf_find_key(gctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return;
+    }
+    if (std::strcmp(gguf_get_val_str(gctx.get(), arch_id), "qwen4exp") != 0) {
+        return;
+    }
+
+    const int split_id = gguf_find_key(gctx.get(), "split.count");
+    if (split_id >= 0) {
+        uint64_t split_count = 0;
+        const enum gguf_type st = gguf_get_kv_type(gctx.get(), split_id);
+        if (st == GGUF_TYPE_UINT16) {
+            split_count = gguf_get_val_u16(gctx.get(), split_id);
+        } else if (st == GGUF_TYPE_UINT32) {
+            split_count = gguf_get_val_u32(gctx.get(), split_id);
+        } else if (st == GGUF_TYPE_INT32) {
+            split_count = (uint64_t) std::max<int32_t>(0, gguf_get_val_i32(gctx.get(), split_id));
+        }
+        if (split_count > 1) {
+            return;
+        }
+    }
+
+    if (gguf_find_tensor(gctx.get(), "per_layer_token_embd.weight") >= 0) {
+        return;
+    }
+
+    const std::filesystem::path parent = model_path.parent_path();
+    if (parent.empty() || !std::filesystem::is_directory(parent, ec) || ec) {
+        return;
+    }
+
+    auto to_lower = [](std::string s) {
+        for (char & c : s) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return s;
+    };
+    auto ends_with = [](const std::string & s, const std::string & suffix) {
+        return s.size() >= suffix.size() &&
+               s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    auto common_prefix_len = [](const std::string & a, const std::string & b) {
+        const size_t limit = std::min(a.size(), b.size());
+        size_t n = 0;
+        while (n < limit && a[n] == b[n]) {
+            ++n;
+        }
+        return n;
+    };
+
+    const std::string model_stem_lower = to_lower(model_path.stem().string());
+    struct engram_candidate {
+        std::filesystem::path path;
+        std::string           lower_name;
+        size_t                prefix_len;
+    };
+    std::vector<engram_candidate> candidates;
+
+    for (const auto & entry : std::filesystem::directory_iterator(parent, ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code entry_ec;
+        if (!entry.is_regular_file(entry_ec) || entry_ec) {
+            continue;
+        }
+        const std::filesystem::path cand = entry.path();
+        if (cand == model_path) {
+            continue;
+        }
+        const std::string lower_name = to_lower(cand.filename().string());
+        if (!ends_with(lower_name, ".gguf_file")) {
+            continue;
+        }
+        if (lower_name.find("engram") == std::string::npos &&
+            lower_name.find("ple") == std::string::npos) {
+            continue;
+        }
+        if (lower_name.find("imatrix") != std::string::npos) {
+            continue;
+        }
+        gguf_init_params cparams = { /*no_alloc=*/true, /*ctx=*/nullptr };
+        gguf_context * cctx = gguf_init_from_file(cand.string().c_str(), cparams);
+        if (!cctx) {
+            continue;
+        }
+        const bool has_ple = gguf_find_tensor(cctx, "per_layer_token_embd.weight") >= 0;
+        gguf_free(cctx);
+        if (!has_ple) {
+            continue;
+        }
+        const std::string cand_stem_lower = to_lower(cand.stem().string());
+        candidates.push_back({cand, lower_name, common_prefix_len(model_stem_lower, cand_stem_lower)});
+    }
+
+    if (candidates.empty()) {
+        return;
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const engram_candidate & a, const engram_candidate & b) {
+        if (a.prefix_len != b.prefix_len) {
+            return a.prefix_len > b.prefix_len;
+        }
+        if (a.lower_name != b.lower_name) {
+            return a.lower_name < b.lower_name;
+        }
+        return a.path.string() < b.path.string();
+    });
+
+    if (candidates.size() > 1 && candidates[0].prefix_len == candidates[1].prefix_len) {
+        fprintf(stderr, "%s: note: multiple sibling Engram/PLE tables found for '%s'; pass --ngram-file <path> --defer-ple explicitly\n",
+                __func__, params.model.c_str());
+        return;
+    }
+
+    params.ngram_file = candidates.front().path.string();
+    params.defer_ple = true;
+    fprintf(stderr, "%s: auto-discovered sibling Engram/PLE table '%s' (enabling --defer-ple)\n",
+            __func__, params.ngram_file.c_str());
+}
+
 struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     llama_init_result iparams;
     common_resource_plan resource_plan;
+
+    common_maybe_autodiscover_sibling_engram(params);
 
     if (!params.memory_policy.empty()) {
         std::string error;

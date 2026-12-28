@@ -323,24 +323,21 @@ fn hardware(ese_binary: &Path) -> Result<HardwareSummary, String> {
     })
 }
 
-pub async fn model_details(repo_id: &str, ese_binary: &Path) -> Result<HubModelDetails, String> {
-    if repo_id.split('/').count() != 2 || repo_id.contains("..") {
-        return Err("invalid Hugging Face repository id".into());
-    }
-    let url = format!("https://huggingface.co/api/models/{repo_id}");
-    let response = authenticated(client()?.get(url).query(&[("blobs", "true")]))
-        .send()
-        .await
-        .map_err(|error| format!("could not load repository details: {error}"))?;
-    let model = response
-        .error_for_status()
-        .map_err(|error| format!("could not load repository details: {error}"))?
-        .json::<HubApiModel>()
-        .await
-        .map_err(|error| format!("invalid repository response: {error}"))?;
-    let hardware = hardware(ese_binary)?;
+fn is_companion_ple_file(rfilename: &str) -> bool {
+    let lower = rfilename.to_ascii_lowercase();
+    lower.ends_with(".gguf_file")
+        && (lower.contains("engram") || lower.contains("ple"))
+        && !lower.contains("mmproj")
+        && !lower.contains("imatrix")
+}
+
+fn rfilename_dir(rfilename: &str) -> &str {
+    rfilename.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn build_variants(siblings: &[HubFile], hardware: &HardwareSummary) -> Vec<QuantVariant> {
     let mut grouped: BTreeMap<String, Vec<HubFile>> = BTreeMap::new();
-    for file in model.siblings.iter().filter(|file| {
+    for file in siblings.iter().filter(|file| {
         let lower = file.rfilename.to_ascii_lowercase();
         lower.ends_with(".gguf") && !lower.contains("mmproj") && !lower.contains("imatrix")
     }) {
@@ -348,9 +345,48 @@ pub async fn model_details(repo_id: &str, ese_binary: &Path) -> Result<HubModelD
             grouped.entry(quant).or_default().push(file.clone());
         }
     }
+
+    let mut companions: Vec<HubFile> = siblings
+        .iter()
+        .filter(|file| is_companion_ple_file(&file.rfilename))
+        .cloned()
+        .collect();
+    companions.sort_by(|left, right| left.rfilename.cmp(&right.rfilename));
+
     let mut variants = grouped
         .into_iter()
         .map(|(quantization, mut files)| {
+            if !companions.is_empty() {
+                let variant_dirs: Vec<&str> = files
+                    .iter()
+                    .map(|file| rfilename_dir(&file.rfilename))
+                    .collect();
+                let same_dir: Vec<&HubFile> = companions
+                    .iter()
+                    .filter(|companion| variant_dirs.contains(&rfilename_dir(&companion.rfilename)))
+                    .collect();
+                let to_attach: Vec<&HubFile> = if !same_dir.is_empty() {
+                    same_dir
+                } else {
+                    let root_companions: Vec<&HubFile> = companions
+                        .iter()
+                        .filter(|companion| rfilename_dir(&companion.rfilename).is_empty())
+                        .collect();
+                    if !root_companions.is_empty() {
+                        root_companions
+                    } else {
+                        companions.iter().collect()
+                    }
+                };
+                for companion in to_attach {
+                    if !files
+                        .iter()
+                        .any(|existing| existing.rfilename == companion.rfilename)
+                    {
+                        files.push(companion.clone());
+                    }
+                }
+            }
             files.sort_by(|left, right| left.rfilename.cmp(&right.rfilename));
             let total_size = files.iter().map(|file| file.size).sum::<u64>();
             let (fit, reason) = if total_size <= hardware.resident_budget_bytes {
@@ -402,6 +438,26 @@ pub async fn model_details(repo_id: &str, ese_binary: &Path) -> Result<HubModelD
     if let Some(index) = recommendation {
         variants[index].recommended = true;
     }
+    variants
+}
+
+pub async fn model_details(repo_id: &str, ese_binary: &Path) -> Result<HubModelDetails, String> {
+    if repo_id.split('/').count() != 2 || repo_id.contains("..") {
+        return Err("invalid Hugging Face repository id".into());
+    }
+    let url = format!("https://huggingface.co/api/models/{repo_id}");
+    let response = authenticated(client()?.get(url).query(&[("blobs", "true")]))
+        .send()
+        .await
+        .map_err(|error| format!("could not load repository details: {error}"))?;
+    let model = response
+        .error_for_status()
+        .map_err(|error| format!("could not load repository details: {error}"))?
+        .json::<HubApiModel>()
+        .await
+        .map_err(|error| format!("invalid repository response: {error}"))?;
+    let hardware = hardware(ese_binary)?;
+    let variants = build_variants(&model.siblings, &hardware);
     if variants.is_empty() {
         return Err("this repository has no recognized downloadable GGUF quantizations".into());
     }
@@ -721,5 +777,141 @@ mod tests {
         assert!(quality_rank("F16") > quality_rank("Q8_0"));
         assert!(quality_rank("Q5_K_M") > quality_rank("Q4_K_M"));
         assert!(quality_rank("Q4_K_M") > quality_rank("Q2_K"));
+    }
+
+    #[test]
+    fn bundles_companion_engram_gguf_file_and_ignores_junk() {
+        let hardware = HardwareSummary {
+            ram_available_bytes: 64 * GIB,
+            ram_total_bytes: 64 * GIB,
+            vram_free_bytes: 24 * GIB,
+            vram_total_bytes: 24 * GIB,
+            gpu_names: vec!["GPU 0".into()],
+            resident_budget_bytes: 20 * GIB,
+            hybrid_budget_bytes: 55 * GIB,
+        };
+        let siblings = vec![
+            HubFile {
+                rfilename: "Qwen4-35B-A3B-IQ4_XS.gguf".into(),
+                size: 12 * GIB,
+            },
+            HubFile {
+                rfilename: "Qwen4-35B-A3B-Q4_K_M.gguf".into(),
+                size: 15 * GIB,
+            },
+            HubFile {
+                rfilename: "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file".into(),
+                size: 28 * GIB,
+            },
+            HubFile {
+                rfilename: "notes-backup.gguf_file".into(),
+                size: 1024,
+            },
+            HubFile {
+                rfilename: "engram-imatrix.gguf_file".into(),
+                size: 2048,
+            },
+            HubFile {
+                rfilename: "mmproj-F16.gguf".into(),
+                size: 512 * 1024 * 1024,
+            },
+            HubFile {
+                rfilename: "README.md".into(),
+                size: 4096,
+            },
+        ];
+
+        assert!(is_companion_ple_file(
+            "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+        ));
+        assert!(is_companion_ple_file("subdir/model-PLE-table.GGUF_FILE"));
+        assert!(!is_companion_ple_file("notes-backup.gguf_file"));
+        assert!(!is_companion_ple_file("engram-imatrix.gguf_file"));
+        assert!(!is_companion_ple_file("README.md"));
+
+        let variants = build_variants(&siblings, &hardware);
+        assert_eq!(variants.len(), 2);
+
+        let q4 = variants
+            .iter()
+            .find(|v| v.quantization == "Q4_K_M")
+            .expect("Q4_K_M variant should exist");
+        assert_eq!(
+            q4.files,
+            vec![
+                "Qwen4-35B-A3B-Q4_K_M.gguf",
+                "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+            ]
+        );
+        assert_eq!(
+            q4.file_sizes.get("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"),
+            Some(&(28 * GIB))
+        );
+        assert_eq!(q4.total_size_bytes, 43 * GIB);
+
+        let iq4 = variants
+            .iter()
+            .find(|v| v.quantization == "IQ4_XS")
+            .expect("IQ4_XS variant should exist");
+        assert_eq!(
+            iq4.files,
+            vec![
+                "Qwen4-35B-A3B-IQ4_XS.gguf",
+                "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+            ]
+        );
+        assert_eq!(iq4.total_size_bytes, 40 * GIB);
+    }
+
+    #[test]
+    fn matches_companion_ple_file_by_subdirectory_when_present() {
+        let hardware = HardwareSummary {
+            ram_available_bytes: 64 * GIB,
+            ram_total_bytes: 64 * GIB,
+            vram_free_bytes: 24 * GIB,
+            vram_total_bytes: 24 * GIB,
+            gpu_names: vec!["GPU 0".into()],
+            resident_budget_bytes: 20 * GIB,
+            hybrid_budget_bytes: 55 * GIB,
+        };
+        let siblings = vec![
+            HubFile {
+                rfilename: "Q4_K_M/model-Q4_K_M.gguf".into(),
+                size: 10 * GIB,
+            },
+            HubFile {
+                rfilename: "Q4_K_M/model-ple.gguf_file".into(),
+                size: 5 * GIB,
+            },
+            HubFile {
+                rfilename: "IQ4_XS/model-IQ4_XS.gguf".into(),
+                size: 8 * GIB,
+            },
+            HubFile {
+                rfilename: "IQ4_XS/model-ple.gguf_file".into(),
+                size: 4 * GIB,
+            },
+        ];
+
+        let variants = build_variants(&siblings, &hardware);
+        let q4 = variants
+            .iter()
+            .find(|v| v.quantization == "Q4_K_M")
+            .unwrap();
+        assert_eq!(
+            q4.files,
+            vec!["Q4_K_M/model-Q4_K_M.gguf", "Q4_K_M/model-ple.gguf_file"]
+        );
+        assert_eq!(q4.total_size_bytes, 15 * GIB);
+
+        let iq4 = variants
+            .iter()
+            .find(|v| v.quantization == "IQ4_XS")
+            .unwrap();
+        assert_eq!(
+            iq4.files,
+            vec!["IQ4_XS/model-IQ4_XS.gguf", "IQ4_XS/model-ple.gguf_file"]
+        );
+        assert_eq!(iq4.total_size_bytes, 12 * GIB);
     }
 }

@@ -26,6 +26,7 @@ from tools.ese import (
     detect_nvidia_gpus,
     build_launch_plan,
     discover_model_shards,
+    discover_sibling_engram_file,
     estimate_kv_bytes,
     flash_kv_stream_eligible,
     inspect_expert_geometry,
@@ -1756,6 +1757,109 @@ class LauncherTests(unittest.TestCase):
                         plan = _plan_from_args(parsed)
                     self.assertIn(expected_flag, plan.arguments)
                     self.assertNotIn(forbidden_flag, plan.arguments)
+
+    def test_qwen4exp_sibling_engram_auto_discovery(self) -> None:
+        def write_qwen4exp_gguf(
+            path: Path,
+            *,
+            include_ple: bool,
+            split_count: int | None = None,
+        ) -> None:
+            kvs = [
+                _gguf_string("general.architecture") + struct.pack("<I", 8) + _gguf_string("qwen4exp"),
+                _gguf_string("general.alignment") + struct.pack("<II", 4, 32),
+                _gguf_string("qwen4exp.block_count") + struct.pack("<II", 4, 48),
+                _gguf_string("qwen4exp.expert_count") + struct.pack("<II", 4, 256),
+                _gguf_string("qwen4exp.expert_used_count") + struct.pack("<II", 4, 10),
+            ]
+            if split_count is not None:
+                kvs.append(_gguf_string("split.count") + struct.pack("<IH", 2, split_count))
+            tensor_records = [
+                _gguf_string("blk.0.ffn_gate_exps.weight")
+                + struct.pack("<IQQQIQ", 3, 16, 32, 2, 1, 0),
+            ]
+            if include_ple:
+                tensor_records.append(
+                    _gguf_string("per_layer_token_embd.weight")
+                    + struct.pack("<IQQIQ", 2, 16, 16, 1, 1024)
+                )
+            header = (
+                b"GGUF"
+                + struct.pack("<IQQ", 3, len(tensor_records), len(kvs))
+                + b"".join(kvs)
+                + b"".join(tensor_records)
+            )
+            data_offset = (len(header) + 31) // 32 * 32
+            path.write_bytes(header + bytes(data_offset - len(header)) + bytes(2048))
+
+        hw = hardware(10, ram_available=64)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model_missing_ple = root / "Qwen4-35B-A3B-IQ4_XS.gguf"
+            write_qwen4exp_gguf(model_missing_ple, include_ple=False)
+
+            # Non-engram junk files are ignored.
+            (root / "notes.gguf_file").write_bytes(b"junk")
+            (root / "engram-imatrix.gguf_file").write_bytes(b"junk")
+            self.assertIsNone(discover_sibling_engram_file(model_missing_ple))
+
+            # Multiple sibling engram tables -> prefers prefix-matched model stem.
+            other_engram = root / "Alpha-Other-engram-IQ4_NL.gguf_file"
+            matched_engram = root / "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+            other_engram.write_bytes(b"GGUF")
+            matched_engram.write_bytes(b"GGUF")
+
+            info_missing = inspect_model(model_missing_ple)
+            self.assertFalse(info_missing.has_ple_tensor)
+            self.assertEqual(discover_sibling_engram_file(model_missing_ple), matched_engram.resolve())
+
+            plan_auto = build_launch_plan(
+                model=info_missing, hardware=hw, binary=Path("/server"), policy="hybrid",
+            )
+            self.assertIn("--ngram-file", plan_auto.arguments)
+            self.assertEqual(
+                plan_auto.arguments[plan_auto.arguments.index("--ngram-file") + 1],
+                str(matched_engram.resolve()),
+            )
+            self.assertIn("--defer-ple", plan_auto.arguments)
+
+            # Explicit --ngram-file or --ple suppresses automatic sibling injection.
+            for explicit_flag in ("--ngram-file", "--ple"):
+                with self.subTest(explicit_flag=explicit_flag):
+                    plan_explicit = build_launch_plan(
+                        model=info_missing,
+                        hardware=hw,
+                        binary=Path("/server"),
+                        policy="hybrid",
+                        extra_args=(explicit_flag, str(other_engram)),
+                    )
+                    self.assertEqual(
+                        plan_explicit.arguments.count("--ngram-file")
+                        + plan_explicit.arguments.count("--ple"),
+                        1,
+                    )
+                    self.assertNotIn(str(matched_engram.resolve()), plan_explicit.arguments)
+
+            # Inline per_layer_token_embd.weight suppresses automatic injection.
+            model_inline_ple = root / "Qwen4-35B-A3B-inline.gguf"
+            write_qwen4exp_gguf(model_inline_ple, include_ple=True)
+            info_inline = inspect_model(model_inline_ple)
+            self.assertTrue(info_inline.has_ple_tensor)
+            plan_inline = build_launch_plan(
+                model=info_inline, hardware=hw, binary=Path("/server"), policy="hybrid",
+            )
+            self.assertNotIn("--ngram-file", plan_inline.arguments)
+            self.assertNotIn("--defer-ple", plan_inline.arguments)
+
+            # Multi-shard split.count > 1 suppresses single-file sibling injection.
+            model_split_meta = root / "Qwen4-35B-A3B-splitflag.gguf"
+            write_qwen4exp_gguf(model_split_meta, include_ple=False, split_count=2)
+            info_split = inspect_model(model_split_meta)
+            plan_split = build_launch_plan(
+                model=info_split, hardware=hw, binary=Path("/server"), policy="hybrid",
+            )
+            self.assertNotIn("--ngram-file", plan_split.arguments)
+            self.assertNotIn("--defer-ple", plan_split.arguments)
 
 
 if __name__ == "__main__":
