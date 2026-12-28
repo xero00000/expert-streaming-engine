@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ese-agent"
+version = "2.13.0"
+description = "ESE-native autonomous coding and single-task swarm CLI agent"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "httpx>=0.25.0",
+    "rich>=13.0.0",
+    "prompt_toolkit>=3.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+ese = "ese_agent.cli:main_or_engine"
+ese-agent = "ese_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ese_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

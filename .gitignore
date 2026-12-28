@@ -187,3 +187,6 @@ wrangler.toml
 !/.github/
 !/.github/workflows/
 !/.github/workflows/*.yml
+
+# ESE Agent local runtime state
+.ese-agent/

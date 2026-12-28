@@ -3149,10 +3149,19 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
 def _make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ese",
-        description="One front door for resident, hybrid, cached, and disk-streamed ESE inference.",
+        description=(
+            "One front door for ESE Agent and resident, hybrid, cached, and disk-streamed ESE inference. "
+            "Run bare `ese` (no subcommand) to launch the interactive ESE Agent TUI."
+        ),
     )
     parser.add_argument("--version", action="version", version="ese 2.13.1")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    commands.add_parser(
+        "agent",
+        help="launch the ESE-native autonomous coding and swarm agent (default when no subcommand is given)",
+        add_help=False,
+    )
 
     doctor = commands.add_parser("doctor", help="inspect build tools, RAM, and GPUs")
     doctor.add_argument("--json", action="store_true")
@@ -3349,9 +3358,91 @@ def _plan_from_args(
     return plan
 
 
+_ENGINE_SUBCOMMANDS = frozenset(
+    {
+        "doctor",
+        "build",
+        "calibrate",
+        "hardware-profile",
+        "profile",
+        "validate-hybrid",
+        "plan",
+        "serve",
+    }
+)
+
+_AGENT_TRIGGER_FLAGS = frozenset(
+    {
+        "-p",
+        "--print",
+        "--prompt",
+        "--swarm",
+        "--race",
+        "--think",
+        "--evolve",
+        "--evolve-mode",
+        "--demo-boot",
+        "--no-boot",
+        "--theme",
+        "--resume",
+        "--yolo",
+        "--safe",
+        "--auto",
+        "--auto-edit",
+        "--endpoint",
+        "--model",
+        "--api-key",
+        "--slots",
+        "--workers",
+        "--worktrees",
+        "--no-worktrees",
+        "--verify-cmd",
+        "--offline",
+    }
+)
+
+
+def _should_dispatch_agent(raw: Sequence[str]) -> tuple[bool, list[str]]:
+    """Return `(True, agent_args)` when CLI invocation targets the ESE Agent runtime."""
+    if not raw:
+        return True, []
+    first = raw[0]
+    if first == "agent":
+        return True, list(raw[1:])
+    if first in _ENGINE_SUBCOMMANDS or first in ("-h", "--help", "--version"):
+        return False, list(raw)
+    flag_head = first.split("=", 1)[0]
+    if flag_head in _AGENT_TRIGGER_FLAGS or not first.startswith("-"):
+        return True, list(raw)
+    return False, list(raw)
+
+
+def _run_ese_agent(agent_args: Sequence[str]) -> int:
+    """Delegate directly to `ese_agent.cli:main`, locating `agent/` next to `tools/ese.py`."""
+    agent_root = _repo_root() / "agent"
+    if agent_root.is_dir():
+        agent_str = str(agent_root)
+        if agent_str not in sys.path:
+            sys.path.insert(0, agent_str)
+    try:
+        from ese_agent.cli import main as agent_main
+    except ImportError as exc:
+        print(
+            f"ESE Agent package could not be imported ({exc}). "
+            f"Ensure {agent_root} exists or install `ese-agent`.",
+            file=sys.stderr,
+        )
+        return 1
+    return int(agent_main(list(agent_args)))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = _make_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
+    dispatch_agent, agent_args = _should_dispatch_agent(raw)
+    if dispatch_agent:
+        return _run_ese_agent(agent_args)
+
+    parser = _make_parser()
     native_args: list[str] = []
     if "--" in raw:
         separator = raw.index("--")

@@ -693,38 +693,137 @@ fn resolve_executable(command: &str) -> Option<PathBuf> {
         .and_then(|candidate| candidate.canonicalize().ok().or(Some(candidate)))
 }
 
-fn detected_apps() -> Vec<AppProfile> {
-    [
-        ("codex", "Codex", "codex", &[][..]),
-        ("claude", "Claude Code", "claude", &[][..]),
-        ("opencode", "OpenCode", "opencode", &[][..]),
-        ("hermes", "Hermes", "hermes", &["chat"][..]),
-        ("gemini", "Gemini CLI", "gemini", &[][..]),
-        ("aider", "Aider", "aider", &[][..]),
-        ("goose", "Goose", "goose", &[][..]),
-        ("amp", "Amp", "amp", &[][..]),
-        ("crush", "Crush", "crush", &[][..]),
-        ("qwen-code", "Qwen Code", "qwen", &[][..]),
-    ]
-    .into_iter()
-    .filter_map(|(id, name, command, args)| {
-        resolve_executable(command).map(|executable| AppProfile {
-            id: id.into(),
-            name: name.into(),
+fn locate_ese_agent_package_dir() -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(explicit) = std::env::var_os("ESE_BIN") {
+        let p = PathBuf::from(explicit);
+        if let Some(parent) = p.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Some(ese_bin) = locate_ese(None) {
+        if let Some(parent) = ese_bin.parent() {
+            roots.push(parent.to_path_buf());
+            if let Some(grandparent) = parent.parent() {
+                roots.push(grandparent.to_path_buf());
+            }
+        }
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        for ancestor in executable.ancestors().take(6) {
+            roots.push(ancestor.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(4) {
+            roots.push(ancestor.to_path_buf());
+        }
+    }
+    for root in roots {
+        let agent_dir = root.join("agent");
+        if agent_dir.join("ese_agent").join("__main__.py").is_file()
+            && root.join("tools").join("ese.py").is_file()
+        {
+            return Some(agent_dir);
+        }
+    }
+    None
+}
+
+fn resolve_python_for_ese_agent() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        resolve_python_command()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        resolve_executable("python3").or_else(|| resolve_executable("python"))
+    }
+}
+
+fn build_ese_agent_profile(
+    ese_bin: Option<PathBuf>,
+    ese_agent_bin: Option<PathBuf>,
+    python_bin: Option<PathBuf>,
+    agent_pkg_dir: Option<PathBuf>,
+) -> Option<AppProfile> {
+    if let Some(executable) = ese_bin.or(ese_agent_bin) {
+        return Some(AppProfile {
+            id: "ese-agent".into(),
+            name: "ESE Agent".into(),
             command: executable.to_string_lossy().into_owned(),
-            args: args.iter().map(|argument| (*argument).into()).collect(),
+            args: Vec::new(),
             working_directory: None,
             endpoint_aware: true,
-        })
-    })
-    .collect()
+        });
+    }
+    if let (Some(python), Some(_pkg_dir)) = (python_bin, agent_pkg_dir) {
+        return Some(AppProfile {
+            id: "ese-agent".into(),
+            name: "ESE Agent".into(),
+            command: python.to_string_lossy().into_owned(),
+            args: vec!["-m".into(), "ese_agent".into()],
+            working_directory: None,
+            endpoint_aware: true,
+        });
+    }
+    None
+}
+
+fn detect_ese_agent_app() -> Option<AppProfile> {
+    let ese_bin = resolve_executable("ese").or_else(|| locate_ese(None));
+    let ese_agent_bin = resolve_executable("ese-agent");
+    let agent_pkg_dir = locate_ese_agent_package_dir();
+    let python_bin = if ese_bin.is_none() && ese_agent_bin.is_none() && agent_pkg_dir.is_some() {
+        resolve_python_for_ese_agent()
+    } else {
+        None
+    };
+    build_ese_agent_profile(ese_bin, ese_agent_bin, python_bin, agent_pkg_dir)
+}
+
+fn detected_apps() -> Vec<AppProfile> {
+    let mut apps = Vec::new();
+    if let Some(ese_agent) = detect_ese_agent_app() {
+        apps.push(ese_agent);
+    }
+    apps.extend(
+        [
+            ("codex", "Codex", "codex", &[][..]),
+            ("claude", "Claude Code", "claude", &[][..]),
+            ("opencode", "OpenCode", "opencode", &[][..]),
+            ("hermes", "Hermes", "hermes", &["chat"][..]),
+            ("gemini", "Gemini CLI", "gemini", &[][..]),
+            ("aider", "Aider", "aider", &[][..]),
+            ("goose", "Goose", "goose", &[][..]),
+            ("amp", "Amp", "amp", &[][..]),
+            ("crush", "Crush", "crush", &[][..]),
+            ("qwen-code", "Qwen Code", "qwen", &[][..]),
+        ]
+        .into_iter()
+        .filter_map(|(id, name, command, args)| {
+            resolve_executable(command).map(|executable| AppProfile {
+                id: id.into(),
+                name: name.into(),
+                command: executable.to_string_lossy().into_owned(),
+                args: args.iter().map(|argument| (*argument).into()).collect(),
+                working_directory: None,
+                endpoint_aware: true,
+            })
+        }),
+    );
+    apps
 }
 
 fn merge_detected_apps(configured: &mut Vec<AppProfile>, detected: Vec<AppProfile>) -> bool {
     let mut changed = false;
     for profile in detected {
         if configured.iter().all(|app| app.id != profile.id) {
-            configured.push(profile);
+            if profile.id == "ese-agent" {
+                configured.insert(0, profile);
+            } else {
+                configured.push(profile);
+            }
             changed = true;
         }
     }
@@ -2136,6 +2235,17 @@ fn spawn_terminal(
             })
             .map_err(|error| error.to_string())?;
         let mut command = terminal_command(&resolved_command, &request.args);
+        if request.app_id.as_deref() == Some("ese-agent") {
+            if let Some(agent_dir) = locate_ese_agent_package_dir() {
+                let mut paths = vec![agent_dir];
+                if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    command.env("PYTHONPATH", joined.to_string_lossy().into_owned());
+                }
+            }
+        }
         if let Some(endpoint) = &endpoint {
             apply_model_environment(&mut command, endpoint);
         }
@@ -3356,6 +3466,44 @@ mod tests {
         assert_eq!(picked_conda, Some(conda_dir.join("python.exe")));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ese_agent_profile_prefers_ese_and_falls_back_to_python_module() {
+        let primary = build_ese_agent_profile(
+            Some(PathBuf::from("/usr/local/bin/ese")),
+            Some(PathBuf::from("/usr/local/bin/ese-agent")),
+            Some(PathBuf::from("/usr/bin/python3")),
+            Some(PathBuf::from("/repo/agent")),
+        )
+        .expect("primary profile");
+        assert_eq!(primary.id, "ese-agent");
+        assert_eq!(primary.name, "ESE Agent");
+        assert_eq!(primary.command, "/usr/local/bin/ese");
+        assert!(primary.args.is_empty());
+        assert!(primary.endpoint_aware);
+
+        let fallback = build_ese_agent_profile(
+            None,
+            None,
+            Some(PathBuf::from("/usr/bin/python3")),
+            Some(PathBuf::from("/repo/agent")),
+        )
+        .expect("python fallback profile");
+        assert_eq!(fallback.command, "/usr/bin/python3");
+        assert_eq!(fallback.args, vec!["-m", "ese_agent"]);
+
+        let mut configured = vec![AppProfile {
+            id: "codex".into(),
+            name: "Codex".into(),
+            command: "/usr/bin/codex".into(),
+            args: vec![],
+            working_directory: None,
+            endpoint_aware: true,
+        }];
+        assert!(merge_detected_apps(&mut configured, vec![primary.clone()]));
+        assert_eq!(configured[0].id, "ese-agent");
+        assert!(!merge_detected_apps(&mut configured, vec![primary]));
     }
 
     #[test]
