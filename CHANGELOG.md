@@ -6,6 +6,23 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-28
+
+### Added
+
+- **High-Concurrency MoE Scaling (`-np 8 / 16 / 32 / 64`)** (`ggml/src/ggml-cuda/expert-cache-gpu.{cu,cuh}`, `ggml/include/ggml-gpu-expert-cache.h`, `ggml/src/ggml-cuda.cu`, `src/llama-build-context.cpp`, `src/llama-delta-net.cpp`, `src/llama-model.h`, `src/llama.cpp`, `src/graphs/build_qwen4exp.cpp`, `include/llama.h`, `common/common.{h,cpp}`, `examples/server/server-context.cpp`):
+  - Adds Split Hot-Pinned L1 + Transient Miss-Stream scratchpad caching (`n_tokens = 2..64`, `ESE_EXPERT_TRANSIENT_SPLIT`), 100%-resident `ge_static_resident` static-VRAM bypass + identity remap, slot-0 alias fixes, an `8 MiB` bounce-graph threshold, safe L2 floor clamping, and an R2 speculative-verify / multi-slot PCIe gate.
+  - Extends `--expert-vram-cache-mib N[,N...]` to accept comma-separated per-GPU caps (`0` = auto-fit per device) with exact slow-PCIe packing and no-op decode reclaim/restore guards.
+  - Extends `MMQ_ID` CUDA Graphs up to `64` concurrent tokens with a bounded per-GPU LRU CUDA Graph cache (`ESE_CUDA_MAX_CACHED_GRAPHS`, default `8/GPU`) and graceful `cudaGraphInstantiate` OOM eviction / eager fallback.
+  - Lifts on-GPU `target_argmax` from `<= 8` to `<= 128` outputs, eliminating `67.1 MiB/step` of 262K-vocab FP32 logit PCIe readback (`+31%` sustained / `+36%` peak throughput at `-np 64`).
+  - Adds a deterministic parallel multi-slot sampling/logprobs worker pool (`ESE_SAMPLING_THREADS`), starvation-free prefix + 64-bit recent-token bitmask Expert-Cohort scheduling (`ESE_MAX_DECODE_COHORT`), direct async D2D Radix CoW recurrent state copy, fast rollback skip in `llama_state_seq_set_data` (`ESE_STATE_SET_ROLLBACK`), batched projection hoisting in `build_nemochonk_gdp`, and scaled `max_nodes()` for high-concurrency hybrid recurrent MoEs.
+  - Verified live on 64 simultaneous `Gemma-4-26B-A4B` (`IQ4_XS`) streams across 3 consumer GPUs (`RTX 3080 10G + RTX 3060 Ti 8G + RTX 2080 SUPER 8G`, `26 GB` total VRAM, `--threads-http 80`): **`674.2 tok/s` sustained** / **`960 tok/s` peak** (1s), **`326 W`** avg GPU power, **`19.4 GiB`** VRAM, and **`13.8 GiB`** peak host RAM (`16 GB PC FIT`).
+
+### Fixed
+
+- **Mid-Generation `--ctx-checkpoints 1` Storm & Hybrid Prefill/Decode Separation** (`examples/server/server-context.cpp`):
+  - Prevents redundant mid-generation state checkpoints under single prompt-end checkpoint mode (`--ctx-checkpoints 1`) and cleanly separates hybrid prefill and decode batches under high concurrent slot counts.
+
 ## [2.12.3] - 2026-12-27
 
 ### Fixed
