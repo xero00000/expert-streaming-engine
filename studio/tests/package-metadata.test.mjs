@@ -155,7 +155,7 @@ test("repository forms use ESE links, branding, and available labels", () => {
   const templates = files.join("\n");
 
   assert.doesNotMatch(templates, /ikawrakow\/ik_llama|llama\.cpp|\/discussions|\/wiki\//i);
-  const availableLabels = new Set(["bug", "documentation", "duplicate", "enhancement", "good first issue", "help wanted", "invalid", "question", "wontfix"]);
+  const availableLabels = new Set(["benchmark-submission", "benchmark-verified", "bug", "documentation", "duplicate", "enhancement", "good first issue", "help wanted", "invalid", "question", "wontfix"]);
   for (const match of templates.matchAll(/^labels:\s*(\[[^\n]*\])/gm)) {
     for (const label of JSON.parse(match[1])) assert.ok(availableLabels.has(label), `Unavailable label: ${label}`);
   }
