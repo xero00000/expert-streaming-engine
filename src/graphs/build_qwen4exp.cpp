@@ -750,8 +750,10 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                                 tail_cache->ne[0], n_tokens, tail_cache->nb[1],
                                 size_t(pending) * tail_cache->nb[1]);
                         ggml_tensor * write = ggml_cpy(ctx0, raw_key, dst_tail);
-                        lctx.dsa_cache_copies[il].cpy  = write;
-                        lctx.dsa_cache_copies[il].step = tail_cache->nb[1];
+                        if ((size_t) il < lctx.dsa_cache_copies.size()) {
+                            lctx.dsa_cache_copies[il].cpy  = write;
+                            lctx.dsa_cache_copies[il].step = tail_cache->nb[1];
+                        }
                         ggml_build_forward_expand(gf, write);
                     } else {
                         GGML_ASSERT(!lctx.qwen4exp_attention_inputs.empty());
@@ -816,8 +818,10 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                     GGML_ASSERT((size_t) il < kv_self.kr_l.size() && kv_self.kr_l[il]);
                     cached = qwen4exp_build_qsa_cached_keys(
                             ctx0, raw_key, kv_self.kr_l[il], kv_head, n_kv);
-                    lctx.dsa_cache_copies[il].cpy = cached.write;
-                    lctx.dsa_cache_copies[il].step = kv_self.kr_l[il]->nb[1];
+                    if ((size_t) il < lctx.dsa_cache_copies.size()) {
+                        lctx.dsa_cache_copies[il].cpy = cached.write;
+                        lctx.dsa_cache_copies[il].step = kv_self.kr_l[il]->nb[1];
+                    }
                     ggml_build_forward_expand(gf, cached.write);
                 }
             } else if (!layer_kp_only) {

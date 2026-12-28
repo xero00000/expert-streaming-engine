@@ -12997,6 +12997,8 @@ static bool llama_mhc_loop_ensure_split_sched(
     }
     const size_t max_nodes = (size_t) std::max(4096, lctx.max_nodes(1, lctx.cparams.n_ctx));
     slot.buf_compute_meta.resize(ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false));
+    slot.cache_copies.assign(lctx.cache_copies.size(), {});
+    slot.dsa_cache_copies.assign(lctx.dsa_cache_copies.size(), {});
     slot.sched = ggml_backend_sched_new(
             lctx.backends.data(), backend_buft.data(), lctx.backends.size(), max_nodes, false);
     if (slot.sched == nullptr) {
