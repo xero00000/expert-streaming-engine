@@ -129,7 +129,13 @@ export function BenchmarksSection({
                 </div>
                 <div className="bench-card-meta mono">
                   <span>Ctx: {item.context_label}</span>
-                  <span>RAM: {item.ram_gib} GiB</span>
+                  {item.ram_gib > 0 ? (
+                    <span>RAM: {item.ram_gib} GiB</span>
+                  ) : item.vram_gib > 0 ? (
+                    <span>VRAM: {item.vram_gib} GiB</span>
+                  ) : item.kv_size_label ? (
+                    <span>KV: {item.kv_size_label}</span>
+                  ) : null}
                   {item.power_w ? <span>{item.power_w} W</span> : <span>-np {item.slots}</span>}
                 </div>
                 <div className="bench-card-verify">{item.verification}</div>
@@ -277,9 +283,19 @@ export function BenchmarksSection({
                     )}
                   </td>
                   <td className="num mono">
-                    <div>{row.ram_gib > 0 ? `${row.ram_gib}G RAM` : '—'}</div>
+                    <div>
+                      {row.ram_gib > 0
+                        ? `${row.ram_gib}G RAM`
+                        : row.kv_size_label
+                          ? row.kv_size_label
+                          : '—'}
+                    </div>
                     <div className="cell-sub">
-                      {row.vram_gib > 0 ? `${row.vram_gib}G VRAM` : 'ARM64/UFS'}
+                      {row.vram_gib > 0
+                        ? `${row.vram_gib}G VRAM`
+                        : row.os.includes('Android')
+                          ? 'ARM64/UFS'
+                          : '0 MiB dup'}
                     </div>
                   </td>
                   <td>

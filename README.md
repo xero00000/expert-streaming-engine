@@ -5,11 +5,13 @@
 
 # Expert Streaming Engine (ESE)
 
-**Stream 145 GiB MoE models and 1M-token contexts across consumer GPU VRAM, system RAM, and NVMe SSD — on Linux, Windows, and Android flagships.**
+**Run datacenter-sized AI models and 64 simultaneous streams on normal gaming GPUs — faster, longer context, zero cloud rent.**
 
-Built on `ik_llama.cpp` and `llama.cpp`, ESE turns heterogeneous consumer hardware into a unified CUDA-Graph-native 3-tier memory hierarchy with million-token KV compression, zero-DMA self-speculation, and the ESE Studio Mission Control app.
+Built on `ik_llama.cpp` and `llama.cpp`, ESE turns mismatched consumer GPUs, regular PC RAM, NVMe storage, and Android flagships into one fast local AI engine — complete with hardware-compressed texture KV cache, million-token context, a built-in coding agent (`ese`), and the one-click **ESE Studio** desktop & mobile app.
 
+**[Website & Rig Planner →](https://xero00000.github.io/expert-streaming-engine/)** ·
 **[Start here →](docs/START_HERE.md)** ·
+[Why ESE?](#why-ese-what-it-does-for-your-pc) ·
 [Core Capabilities](#core-capabilities) ·
 [Live 1× Demos](#live-1-real-time-demos) ·
 [Headline Benchmarks](#headline-benchmarks) ·
@@ -32,14 +34,34 @@ Built on `ik_llama.cpp` and `llama.cpp`, ESE turns heterogeneous consumer hardwa
 
 ---
 
+## Why ESE? What It Does for Your PC
+
+Most local inference engines hit a hard wall as soon as a model or conversation outgrows a single card's VRAM. ESE removes that wall on normal consumer hardware:
+
+- **Put idle gaming silicon to work (`--kv bc5_tmu`, new in v2.14.0):** Every NVIDIA GPU has hundreds of dedicated hardware texture units (TMUs) that sit 100% idle during AI inference. ESE wires them to compress and decode your KV cache on the fly (`3.88×` smaller than FP16, `0 MiB` duplicate VRAM) — matching FP16 quality (`1.3728` vs `1.3755` PPL), passing 26.3K & 34.5K needle recall, and decoding **faster than `q4_0`** at 26K (`71.83` vs `70.10 tok/s`).
+- **Serve 64 simultaneous streams on consumer GPUs (new in v2.14.0):** Run **64 concurrent streams of `Qwen4-35B-Alembic-v5` (`128K` total context) at `788.4 tok/s`** (`12.3 tok/s/stream`, `24.2 GiB` VRAM) or **64 streams of `Gemma-4-26B` at `674.2` sustained / `960` peak tok/s** (`19.4 GiB` VRAM, `13.8 GiB` RAM) on three mismatched sub-$400 cards.
+- **Fit giant MoEs & 1M-token contexts on 8–10 GB cards:** Run `Gemma-4-26B` at **`128.49 tok/s`** (`4.84×` faster than stock) or `Qwen4-35B` at **1,044,368 tokens** (`4.06 GiB` KV) on a single 10 GB RTX 3080 — and stream `145 GiB` `Hy4.1-flash` cleanly in `27.33 GiB` Peak RAM.
+- **Ship with batteries included (`v2.14.0`):** One-click **ESE Studio** desktop & Android app, native **Nemotron 3 / 3.5 MTP** self-speculation (with lossless Mamba-2 rollback), **`mHC-Loop-v2`** dynamic looping & 3-graph split decode, and the built-in **`ese` coding agent, single-task swarm & Harness² evolver** (`agent/`).
+
+### Honest Economics: ~$950 Used Consumer Rig vs. Cloud A100 80 GB
+
+| What You Actually Care About | ~$950 Used 3-GPU Rig + ESE | 1× NVIDIA A100 80 GB (Cloud / Stock) |
+| --- | --- | --- |
+| **Cost** | **~$950** one-time (`RTX 3060 Ti 8G + RTX 2080S 8G + RTX 3080 10G`) | **~$12K–$15K** hardware · **~$2/hr** (~$1,450/mo 24/7 cloud) |
+| **Memory & Bandwidth** | **26 GiB** VRAM (**1,704 GB/s** combined) + 3-tier RAM/NVMe streaming | 80 GiB HBM2e (1,935 GB/s) |
+| **Verified Serving Throughput** | **788.4 tok/s** (`Qwen4-35B`, 64 streams, 128K) · **674.2 / 960 peak** (`Gemma-4-26B`, 64 streams) | Comparable local inference capacity & decode bandwidth |
+| **Honest Caveat** | Best for local inference, long context & multi-agent serving | **Real A100/H100s still win ~2.5×+ on raw compute-bound training FLOPS** |
+
+---
+
 ## Core Capabilities
 
 | Pillar | Architecture & Runtime Stack | Measured Highlights |
 | --- | --- | --- |
-| **1. 3-Tier MoE Streaming, `Hy4.1-flash` (`145 GiB`) & 64-Stream Serving** | L1 GPU VRAM SLRU (`--auto-vram`, per-GPU `--expert-vram-cache-mib N[,N...]`, Split Hot-L1 + Transient Miss-Stream `n_tokens = 2..64`, 64-slot LRU CUDA Graphs, on-GPU `target_argmax <= 128`, Expert-Cohort scheduling) + L2 Bounded Pinned RAM + L3 `io_uring O_DIRECT` NVMe + Zero-RAM Lazy FP8 Engram (`--defer-ple`). | **64 concurrent `Gemma-4-26B` (`IQ4_XS`) streams** on 3 consumer GPUs (`26 GB` VRAM): **`674.2 tok/s` sustained / `960 tok/s` peak**, **`326 W`**, **`19.4 GiB` VRAM**, **`13.8 GiB` RAM** (`16 GB PC FIT`). **`145 GiB Hy4.1-flash-Q3_K`**: **`1.88 tok/s`** TG, **`83.7%`** L1 hit, **`27.33 GiB`** Peak RSS, **`100%`** Pooled DSA NIAH. **`Gemma-4-26B` 1-GPU**: **`128.49 tok/s`** (`4.84×` vs stock). |
-| **2. Million-Token KV Compression & Retrieval** | `TurboKV 3.0` (`turbo3_tcq`), **Hardware TMU Texture KV (`--kv bc5_tmu`, ~4.1-bit BC5_SNORM; `--kv bc6h` experimental)**, **FlashKV Phase 6D MGF-Variance Scorer (`--flash-kv-mgf`)**, clean-room Apache-2.0 **`KVBits` (`2 KB/tok` Split-K CUDA kernel)**, `DoSA++` folded-query sparse indexer (`--dosa-pp`), and Role-Tiered Radix CoW prefix sharing + interleaved chunked prefill. | **`1,044,368` tokens (1M)** in **`4.06 GiB` KV** at **`719.74 PP / 53.65 TG`** on a 10 GB RTX 3080 (**100% NIAH**). **BC5 TMU (`--kv bc5_tmu`)**: **`3.88×`** smaller than `f16` with dedicated GPU texture hardware decode and zero DRAM duplication. **FlashKV MGF**: **`100%`** page hit rate, **`7,040×`** PCIe reduction, **`+6.9%`** TG. **`KVBits`**: **`32 MiB`** @ 16K, **`0 B`** spills, **`14.8×`** decode speedup. **Radix CoW**: **`3.74×`** faster 8K burst. |
-| **3. Zero-Cost & Neural Speculation** | **`CacheSpec-MoE` (`--spec-type vram-draft`)** VRAM-resident zero-DMA self-drafting, `DFlash-2` neural drafting, single-pass `FuseSpec`, and `SAM -> MTP` cascades with single-pass GPU `FutureRelay` argmax and cumulative-survival stopping. | **`CacheSpec-MoE`**: **`67.7%–73.4%`** acceptance with lossless greedy parity (`60.6%` across 41 MoE layers on `Hy4.1-flash`). **`DFlash-2`**: **`2.00×`** speedup (`71.36 tok/s` on `Muse Glimmer 1.5`). **`SAM -> MTP`**: **`149.85 tok/s`** on 10 GB RTX 3080 (`190.46 tok/s` 3-GPU 64K MTP4). |
-| **4. Desktop Studio, Android Mobile & Companion Ecosystem** | **ESE Studio** (Linux, Windows, Android Tauri v2 with Mission Control HUD, editable `.launch.txt` profiles, Auto-Tuner & 1-Tap Hermes Mobile Connect), **[Vane (`.vane` / `vanec`)](https://github.com/xero00000/vane)** Halide-style compiler (ESE C++, Zero-TIM CUDA+Triton, MUSA/Metal/AVX2, Lean 4 proofs), **[`ese-moe-trainer`](https://github.com/xero00000/ese-moe-trainer)**, and **[`ZeroDrift-IntRL`](https://github.com/xero00000/zerodrift-intrl)**. | **Android Galaxy S25 Ultra**: **`49.46 PP / 14.46 TG`** burst (`4.94×` faster TTFT via `FlashKV` UFS 4.0) on `Gemma-4-26B`; **`17.48 TG`** warm / **`12.91 TG`** UFS-streamed on `Qwen4-35B`. Full local train-compile-serve loop on consumer hardware. |
+| **1. 3-Tier MoE Streaming, `Hy4.1-flash` (`145 GiB`) & 64-Stream Serving** | L1 GPU VRAM SLRU (`--auto-vram`, per-GPU `--expert-vram-cache-mib N[,N...]`, Split Hot-L1 + Transient Miss-Stream `n_tokens = 2..64`, 64-slot LRU CUDA Graphs, batched GatedDeltaNet + direct physical-`kv_idx` QSA, `--ssm-state-bf16`, grouped MoE MMVQ to `N <= 64`, on-GPU `target_argmax <= 128`, Expert-Cohort scheduling) + L2 Bounded Pinned RAM + L3 `io_uring O_DIRECT` NVMe + Lazy FP8/MXFP8 Engram (`--defer-ple`). | **64 concurrent `Qwen4-35B-Alembic-v5` streams (`128K` ctx)**: **`788.4 tok/s`** (`12.3 tok/s/stream`, `24.2 GiB` VRAM, up from OOM @ 32). **64 concurrent `Gemma-4-26B` (`IQ4_XS`) streams**: **`674.2 tok/s` sustained / `960 tok/s` peak**, **`326 W`**, **`19.4 GiB` VRAM**, **`13.8 GiB` RAM** (`16 GB PC FIT`). **`145 GiB Hy4.1-flash-Q3_K`**: **`1.88 tok/s`** TG, **`83.7%`** L1 hit, **`27.33 GiB`** Peak RSS. **`Gemma-4-26B` 1-GPU**: **`128.49 tok/s`** (`4.84×` vs stock). |
+| **2. Hardware TMU & Million-Token KV Compression** | **Hardware TMU Texture KV (`--kv bc5_tmu`, `4.125 b/e` BC5_SNORM single-copy VMM; `--kv bc6h` experimental)**, `TurboKV 3.0` (`turbo3_tcq`), **FlashKV Phase 6D MGF-Variance Scorer (`--flash-kv-mgf`)**, clean-room Apache-2.0 **`KVBits` (`2 KB/tok` Split-K CUDA kernel)**, `DoSA++` folded-query sparse indexer (`--dosa-pp`), and Role-Tiered Radix CoW prefix sharing + interleaved chunked prefill. | **BC5 TMU (`--kv bc5_tmu`)**: **`3.88×`** smaller than FP16, **`0 MiB`** duplicate VRAM, PPL **`1.3728`** (< FP16 `1.3755` & `q4_0` `1.3792`), **100% NIAH @ 26.3K & 34.5K**, **`71.83 tok/s`** @ 26K (faster than `q4_0` `70.10` & `+3–5.4%` vs `turbo4_0`). **`1,044,368` tokens (1M)** in **`4.06 GiB` KV** at **`719.74 PP / 53.65 TG`** on RTX 3080 (**100% NIAH**). **FlashKV MGF**: **`100%`** hit, **`7,040×`** PCIe cut. **`KVBits`**: **`32 MiB`** @ 16K, **`14.8×`** decode. |
+| **3. Self-Speculation, Nemotron MTP & `mHC-Loop-v2`** | **Native Nemotron 3 / 3.5 NextN/MTP** with lossless Mamba-2 rollback, **`mHC-Loop-v2`** dynamic looping + 3-graph split decode (`103.5 tok/s` consecutive requests), **`CacheSpec-MoE` (`--spec-type vram-draft`)** zero-DMA self-drafting, `DFlash-2` neural drafting, single-pass `FuseSpec`, and `SAM -> MTP` cascades. | **`CacheSpec-MoE`**: **`67.7%–73.4%`** acceptance with lossless greedy parity (`60.6%` across 41 MoE layers on `Hy4.1-flash`). **`DFlash-2`**: **`2.00×`** speedup (`71.36 tok/s` on `Muse Glimmer 1.5`). **`SAM -> MTP`**: **`149.85 tok/s`** on 10 GB RTX 3080 (`190.46 tok/s` 3-GPU 64K MTP4). |
+| **4. Studio, `ese` Swarm Agent, Android & Ecosystem** | **ESE Studio** (Linux, Windows, Android Tauri v2 with Mission Control HUD, editable `.launch.txt` profiles, Auto-Tuner & 1-Tap Hermes Mobile Connect), **`ese` CLI + Single-Task Swarm + Continuous Learning + Harness² Agent (`agent/`)**, **[Vane (`.vane` / `vanec`)](https://github.com/xero00000/vane)**, **[`ese-moe-trainer`](https://github.com/xero00000/ese-moe-trainer)**, and **[`ZeroDrift-IntRL`](https://github.com/xero00000/zerodrift-intrl)**. | **Android Galaxy S25 Ultra**: **`49.46 PP / 14.46 TG`** burst (`4.94×` faster TTFT via `FlashKV` UFS 4.0) on `Gemma-4-26B`; **`17.48 TG`** warm / **`12.91 TG`** UFS-streamed on `Qwen4-35B`. Full local train-compile-serve-agent loop on consumer hardware. |
 
 ---
 
@@ -73,7 +95,9 @@ Desktop runs used greedy decoding (`-fa on --temp 0 --seed 42 --ignore-eos`) on 
 
 | Model & Footprint | Hardware & Context | Mode / Key Feature | Throughput (`PP / TG`) | Memory & Verification |
 | --- | --- | --- | ---: | --- |
+| **`Qwen4-35B-Alembic-v5`** (`UD-IQ4_XS`, **64 streams**) | 3-GPU (26 GB VRAM: `3060 Ti + 2080S + 3080`) · `-np 64`, `128K` total ctx | `--kv bc5_tmu -ictk q8_0 --ssm-state-bf16` + Batched DeltaNet / physical-`kv_idx` QSA | **`788.4 TG`** (`12.3 tok/s/stream`) | **`24.2 GiB`** VRAM · up from OOM @ 32 · `+1.70×` @ `-np 8/16` (`456.6` @ `32×4K`, `617.6` @ `-np 48`) |
 | **`Gemma-4-26B-A4B`** (`13.3 GiB IQ4_XS`, **64 streams**) | 3-GPU (26 GB VRAM: `3080 + 3060 Ti + 2080S`) · `-np 64` | Split Hot-L1 + 64-slot LRU CUDA Graphs + on-GPU `target_argmax <= 128` + Cohort scheduling | **`674.2 TG` sust. / `960 TG` peak** | **`326 W`** avg · **`19.4 GiB`** VRAM · **`13.8 GiB`** Peak RAM (**`16 GB PC FIT`**) · `max_abs_diff = 0.0` |
+| **`Qwen4-35B-Alembic-v5`** (`bc5_tmu` Hardware TMU KV) | 3-GPU (26 GB VRAM) · `32K` (`6.6K / 26K` decode) | `--kv bc5_tmu` (`4.125 b/e`, `3.88×` vs FP16, `0 MiB` dup VMM) | **`91.94 TG` @ 6.6K · `71.83 TG` @ 26K** | **`165 MiB`** KV @ 32K · PPL **`1.3728`** (< FP16 `1.3755` & `q4_0` `1.3792`) · **100% NIAH @ 26.3K & 34.5K** · beats `q4_0` (`70.10`) & `turbo4_0` (`69.73`) |
 | **`Hy4.1-flash-Q3_K`** (`145 GiB`, 512E/16A, 59 GiB FP8 Engram) | 3-GPU (26 GB VRAM, USB4 SSD) · `2,725` tok | 3-Tier L1/L2/L3 + `--defer-ple` + `CacheSpec-MoE` | **`14.19 / 1.88 tok/s`** | **`83.7%`** L1 hit · **`27.33 GiB`** Peak RSS · **`100%`** Pooled DSA NIAH (`60.6%` vram-draft acc) |
 | **`Gemma-4-26B-A4B`** (`13.3 GiB IQ4_XS`) | Single RTX 3080 (10 GB) · `4K f16` | Single-flag `--auto-vram` | **`128.49 TG`** | **`4.84×`** vs stock (`26.53`) · **`96.0%`** L1 hit · **`13.25 GiB`** Peak RSS (`16 GB PC FIT`) |
 | **`Qwen4-35B-A3B`** (`25.5 GiB IQ3_XXS` + Engram) | Single RTX 3080 (10 GB) · `4K → 1M` (`1,044,368` tok) | `TurboKV 3.0` (`turbo3_tcq`) + `FlashKV` | **`719.74 / 53.65 tok/s`** @ 1M · **`115.39 TG`** @ 4K | **`4.06 GiB`** KV @ 1M (`4.92×` < `f16`) · `8.31 GiB` VRAM · **`100%` NIAH** (`149.85 TG` `SAM->MTP`) |
@@ -187,16 +211,16 @@ Native Android app (Tauri v2) featuring **Saved Per-Model Profiles**, **AI Hotsp
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.13.1 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.13.1) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.14.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.14.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.13.1 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.13.1). Always verify checksums for the exact version you download.
+**Release:** the v2.14.0 desktop installers include ESE Studio, the launcher and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.14.0). Always verify checksums for the exact version you download.
 
-| Your system | v2.13.1 package |
+| Your system | v2.14.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.13.1_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
-| Linux x86_64, CPU | `ESE-Studio_2.13.1_linux-x86_64_cpu.AppImage`, DEB or RPM |
+| Windows x64 | `ESE-Studio_2.14.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes |
+| Linux x86_64, CPU | `ESE-Studio_2.14.0_linux-x86_64_cpu.AppImage`, DEB or RPM |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -245,7 +269,11 @@ llama-server -m gemma-4-26B-A4B.gguf -c 40960 -np 4 -ngl 999 -cmoe -fa on \
   --expert-vram-cache-mib 4096 --flash-kv-stream -ctk q4_0 -ctv q4_0 \
   --radix-prefix-sharing --chunked-prefill-tokens 256 --metrics
 
-# 8) Hardware TMU Texture KV Cache (--kv bc5_tmu, ~4.1-bit, 3.88x smaller than f16 on NVIDIA CUDA)
+# 8) 64-Stream Qwen4-35B Serving (788.4 tok/s, 128K total ctx, 24.2 GiB VRAM on 3 Consumer GPUs)
+llama-server -m Qwen4-35B-Alembic-v5-UD-IQ4_XS.gguf -ngl 999 -fa on -np 64 -c 131072 \
+  --kv bc5_tmu -ictk q8_0 --ssm-state-bf16 -ts 32,32,36 -ub 256
+
+# 9) Hardware TMU Texture KV Cache (--kv bc5_tmu, 4.125 b/e, 3.88x smaller than f16 on NVIDIA CUDA)
 llama-server -m model.gguf -ngl 999 -fa on -c 65536 --kv bc5_tmu
 ```
 
@@ -267,7 +295,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.13.1 release notes](docs/releases/v2.13.1.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.14.0 release notes](docs/releases/v2.14.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
@@ -277,6 +305,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 [Local MoE Trainer (`ese-moe-trainer`)](https://github.com/xero00000/ese-moe-trainer) ·
 [Bit-Exact INT4 RL (`ZeroDrift-IntRL`)](https://github.com/xero00000/zerodrift-intrl) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.14.0 Release Notes](docs/releases/v2.14.0.md) ·
 [v2.13.1 Release Notes](docs/releases/v2.13.1.md) ·
 [v2.13.0 Release Notes](docs/releases/v2.13.0.md) ·
 [v2.12.3 Release Notes](docs/releases/v2.12.3.md) ·

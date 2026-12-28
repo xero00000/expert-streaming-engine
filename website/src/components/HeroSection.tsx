@@ -32,24 +32,24 @@ const HERO_TELEMETRY = [
 
 const VERIFIED_PILLARS = [
   {
-    metric: '128.49 tok/s',
-    sub: '4.84x vs stock (26.53)',
+    metric: '788.4 tok/s · 64 Streams',
+    sub: '12.3 tok/s/stream · 128K total ctx · 24.2 GiB VRAM',
+    label: 'v2.14.0 Qwen4-35B-Alembic-v5 (bc5_tmu + BF16 SSM)',
+  },
+  {
+    metric: 'bc5_tmu · 3.88x Smaller KV',
+    sub: 'PPL 1.3728 < FP16 · 71.83 tok/s @ 26K (beats Q4_0)',
+    label: 'Idle GPU Texture Units · 0 MiB Dup · 100% NIAH',
+  },
+  {
+    metric: '128.49 tok/s (4.84x)',
+    sub: '4.84x vs stock (26.53) · 13.25 GiB Peak RAM',
     label: 'Single 10 GB RTX 3080 · Gemma-4-26B',
   },
   {
     metric: '1M Ctx · 4.06 GiB KV',
     sub: '719.74 PP / 53.65 TG · 100% NIAH @ 500K+',
     label: 'Qwen4-35B TurboKV 3.0 on RTX 3080',
-  },
-  {
-    metric: '2,052 B/tok · 14.8x',
-    sub: '6.19x-6.45x DoSA++ @ 128K (99.99% recall)',
-    label: 'KVBits Split-K + Sparse Indexing',
-  },
-  {
-    metric: '100% Hit · 7,040x',
-    sub: 'Less PCIe KV · 67.7%-73.4% CacheSpec-MoE',
-    label: 'FlashKV MGF + Zero-DMA Speculation',
   },
   {
     metric: '145 GiB in 27.33 GiB',
@@ -60,6 +60,29 @@ const VERIFIED_PILLARS = [
     metric: '14.22x UFS 4.0 TTFT',
     sub: '4.92x TurboKV · +71.6% SER · 14.46-17.48 tok/s',
     label: 'Galaxy S25 Ultra (Android 12 GB)',
+  },
+];
+
+const ECON_COMPARISON_ROWS = [
+  {
+    metric: 'Hardware / Cloud Cost',
+    consumer: '~$950 used (3060 Ti 8G + 2080S 8G + 3080 10G)',
+    cloud: '~$12K-$15K hardware · ~$2/hr (~$1,450/mo 24/7)',
+  },
+  {
+    metric: 'Memory & Bandwidth',
+    consumer: '26 GiB VRAM (1,704 GB/s combined) + 3-Tier RAM/NVMe',
+    cloud: '80 GiB HBM2e (1,935 GB/s)',
+  },
+  {
+    metric: 'Verified 64-Stream Serving',
+    consumer: '788.4 tok/s Qwen4-35B (128K) · 674.2 / 960 peak Gemma-4',
+    cloud: 'Comparable local inference capacity & decode bandwidth',
+  },
+  {
+    metric: 'Long-Context KV Efficiency',
+    consumer: 'bc5_tmu 3.88x smaller (0 MiB dup, PPL 1.3728 < FP16)',
+    cloud: 'Standard FP16 / software quantized KV',
   },
 ];
 
@@ -113,24 +136,24 @@ export function HeroSection({ release, detectedOS }: HeroSectionProps) {
         <div className="hero-header">
           <div className="eyebrow-row">
             <span className="eyebrow-badge mono">
-              CUDA-GRAPH 3-TIER MoE ENGINE · MIT LICENSE
+              {release.tag} · HARDWARE TMU KV + 64-STREAM MoE · MIT LICENSE
             </span>
             <span className="eyebrow-sep">·</span>
             <span className="eyebrow-note mono">
-              VRAM L1 -&gt; PINNED RAM L2 -&gt; io_uring NVMe L3
+              788.4 TOK/S QWEN4-35B · 674.2/960 GEMMA-4 · 1M CONTEXT
             </span>
           </div>
 
           <h1 className="hero-title">
-            Stream 145 GiB MoE models and 1M-token contexts on consumer hardware.
+            Datacenter-class AI on everyday gaming GPUs — faster, longer context, zero cloud rent.
           </h1>
 
           <p className="hero-subtitle">
             Built on <code className="inline-code">ik_llama.cpp</code> and{' '}
-            <code className="inline-code">llama.cpp</code>, Expert Streaming Engine turns
-            mismatched GPUs, bounded host RAM, NVMe storage, and Android flagships into a
-            unified low-latency inference stack with zero-sync expert caching, TurboKV 3.0,
-            and ESE Studio.
+            <code className="inline-code">llama.cpp</code>, ESE puts your GPU&apos;s idle texture
+            units to work compressing KV cache (<code className="inline-code">--kv bc5_tmu</code>),
+            serves <strong>64 simultaneous streams</strong> across mismatched consumer cards, and
+            streams 145 GiB MoEs + 1M-token contexts across VRAM, RAM, NVMe, and Android flagships.
           </p>
         </div>
 
@@ -417,6 +440,57 @@ export function HeroSection({ release, detectedOS }: HeroSectionProps) {
               locally (physical Windows NVIDIA unqualified).
             </span>
           </div>
+        </div>
+
+        {/* v2.14.0 Economics Card: ~$950 Consumer Rig vs Stock Cloud A100 80 GB */}
+        <div className="econ-card">
+          <div className="econ-card-header">
+            <div>
+              <span className="section-kicker mono">
+                V2.14.0 REAL-WORLD ECONOMICS · HONEST HARDWARE COMPARISON
+              </span>
+              <h2 className="econ-card-title">
+                ~$950 GeForce Rig vs. Stock Cloud A100 80 GB
+              </h2>
+              <p className="econ-card-subtitle">
+                Three used consumer GPUs (RTX 3060 Ti 8G + RTX 2080S 8G + RTX 3080 10G) running
+                ESE match a single NVIDIA A100 80 GB for local inference capacity and decode
+                bandwidth — for less than three weeks of 24/7 cloud rent.
+              </p>
+            </div>
+            <div className="econ-hero-badge mono">
+              <span className="econ-hero-num text-emerald">788.4 tok/s</span>
+              <span className="econ-hero-cap">64-stream Qwen4-35B · 24.2 GiB VRAM</span>
+            </div>
+          </div>
+
+          <div className="econ-table-wrap">
+            <table className="econ-table">
+              <thead>
+                <tr>
+                  <th>Dimension</th>
+                  <th className="econ-col-highlight">~$950 Consumer 3-GPU Rig + ESE</th>
+                  <th>1x NVIDIA A100 80 GB (Cloud / Stock)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ECON_COMPARISON_ROWS.map((row) => (
+                  <tr key={row.metric}>
+                    <td className="econ-metric-cell">{row.metric}</td>
+                    <td className="econ-consumer-cell mono">{row.consumer}</td>
+                    <td className="econ-cloud-cell mono">{row.cloud}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <p className="econ-caveat">
+            <strong>Honest caveat:</strong> Real A100/H100 accelerators still lead by{' '}
+            <span className="mono">~2.5x+</span> on raw compute-bound training FLOPS and massive
+            dense prefill. ESE specifically closes the gap where local AI is bottlenecked: VRAM
+            capacity, KV cache compression, and multi-stream decode bandwidth.
+          </p>
         </div>
 
         {/* Measured Highlights Grid */}

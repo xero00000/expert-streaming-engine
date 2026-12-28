@@ -3,26 +3,39 @@ import { Copy, Check, ArrowRight, ExternalLink, Terminal } from 'lucide-react';
 
 const QUICKSTART_RECIPES = [
   {
-    id: 'cli-basic',
-    title: 'Source Build & Hardware Plan',
-    code: `./ese doctor
-./ese build
-./ese plan /models/gemma-4-26B-A4B-IQ4_XS.gguf --context 65536
-./ese serve /models/gemma-4-26B-A4B-IQ4_XS.gguf`,
+    id: 'cli-bc5',
+    title: 'Hardware TMU KV (--kv bc5_tmu · 3.88x Smaller)',
+    code: `llama-server -m Qwen4-35B-Alembic-v5-UD-IQ4_XS.gguf -ngl 999 -fa on \\
+  -c 32768 --kv bc5_tmu`,
+  },
+  {
+    id: 'cli-64stream-qwen4',
+    title: '64-Stream Qwen4-35B (788.4 tok/s · 128K Ctx)',
+    code: `llama-server -m Qwen4-35B-Alembic-v5-UD-IQ4_XS.gguf -ngl 999 -fa on \\
+  -np 64 -c 131072 --kv bc5_tmu -ictk q8_0 --ssm-state-bf16 \\
+  -ts 32,32,36 -ub 256`,
   },
   {
     id: 'cli-64stream',
-    title: '64-Stream Multi-GPU Serving (674.2 sust. / 960 peak tok/s)',
+    title: '64-Stream Gemma-4-26B (674.2 sust. / 960 peak)',
     code: `llama-server -m gemma-4-26B-A4B-IQ4_XS.gguf -ngl 999 -cmoe -fa on \\
   -np 64 -c 32768 --expert-vram-cache-mib 5120,4096,4096 \\
   --ctx-checkpoints 1 --threads-http 80 --metrics`,
   },
   {
     id: 'cli-1m',
-    title: '1M Context (4.06 GiB TurboKV 3.0) on Single 10 GB GPU',
+    title: '1M Context (4.06 GiB TurboKV 3.0) on RTX 3080',
     code: `llama-cli -m Qwen4-35B-A3B.gguf -c 1048576 -ngl 999 -cmoe -fa on \\
   --expert-vram-cache-mib 8192 --flash-kv-stream --flash-kv-sparse \\
   --flash-kv-mgf -ctk turbo3_tcq -ctv turbo3_tcq -b 512 -ub 512`,
+  },
+  {
+    id: 'cli-basic',
+    title: 'Source Build & Hardware Plan',
+    code: `./ese doctor
+./ese build
+./ese plan /models/gemma-4-26B-A4B-IQ4_XS.gguf --context 65536
+./ese serve /models/gemma-4-26B-A4B-IQ4_XS.gguf`,
   },
 ];
 
@@ -62,10 +75,10 @@ export function ArchitectureFooter() {
             <div className="arch-tier-badge mono">TIER 1 · HOT L1</div>
             <h3>GPU VRAM SLRU Cache</h3>
             <ul className="arch-list mono">
-              <li>Dense backbone + hot routed experts</li>
-              <li>Split Hot-L1 + Transient Miss-Stream (-np 2..64)</li>
-              <li>64-slot LRU CUDA Graphs · on-GPU argmax &lt;= 128</li>
-              <li>KVBits (2,052 B/tok · 14.8x) &amp; CacheSpec-MoE</li>
+              <li>Hardware TMU KV (--kv bc5_tmu · 3.88x vs FP16 · 0 MiB dup)</li>
+              <li>Split Hot-L1 + Batched DeltaNet/QSA (-np 2..64 · 788.4 tok/s)</li>
+              <li>64-slot LRU CUDA Graphs · BF16 SSM · on-GPU argmax &lt;= 128</li>
+              <li>KVBits (2,052 B/tok · 14.8x) &amp; CacheSpec-MoE / Nemotron MTP</li>
             </ul>
           </div>
 

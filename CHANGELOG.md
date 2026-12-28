@@ -6,6 +6,36 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-28
+
+### Added
+
+- **Hardware TMU Block-Compressed KV Caches (`--kv bc5_tmu`, `--kv bc6h` Experimental)** (`ggml/include/ggml-tmu-kv.h`, `ggml/src/ggml-tmu-kv.cpp`, `ggml/src/ggml-cuda/tmu-kv.{cu,cuh}`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/{fattn,cpy,getrows,set-rows}.cu`, `tools/ese.py`, `scripts/ese_auto_tuner.py`, `studio/`, `tests/test-tmu-kv-cuda.cpp`):
+  - Adds `GGML_TYPE_BC5_TMU` (`4.125 bits/element`, `3.88×` smaller than FP16) backed by persistent `cudaArray` + `surf2Dwrite` + `tex2D<float2>` hardware TMU decoding with single-copy CUDA VMM reservation (`0.00 MiB` duplicate linear DRAM), `FWHT-128` pre-rotation, and bit-exact NVIDIA Turing/Ampere `36/72/144` palette matching.
+  - Verified on `Qwen4-35B-Alembic-v5` (32K context, 3 consumer GPUs): perplexity **`1.3728`** vs. FP16 `1.3755` and `q4_0` `1.3792`, **100% NIAH recall at 26.3K & 34.5K**, and **`71.83 tok/s`** at 26K decode (faster than `q4_0` `70.10` and `+3–5.4%` faster than `turbo4_0` `69.73`).
+  - Exposes `bc5_tmu` as a first-class KV option across CLI (`--kv bc5_tmu`), `ese_auto_tuner.py`, ESE Studio Settings / Model Config Drawer / Config Sweeper, and marks `bc6h` (`5.33×` padded) explicitly experimental.
+- **Qwen4-35B High-Concurrency Serving Overhaul (`64 Streams @ 788.4 tok/s`, `128K` Total Context)** (`ggml/src/ggml-cuda/{delta-net.cu,ssm-conv.cu,indexer_topk.cu,mmvq.cu,mmvq-templates.cuh,mmvq-args.h}`, `src/graphs/build_qwen4exp.cpp`, `src/llama-delta-net.{h,cpp}`, `src/llama.cpp`):
+  - Hoists DeltaNet dense projections outside per-sequence loops with 1-launch CUDA-Graph-safe indexed multi-seq `ssm_conv` and `delta_net` kernels, adds direct batched physical-`kv_idx` QSA attention on `bc5_tmu`/quantized KV, upgrades pinned H2D staging to auto-grow up to `8 MiB`, replaces `O(N*kv.n)` scans with `O(1)` incremental row tracking, widens grouped MoE MMVQ (`mmvq_moe_group`) up to `N <= 64`, and adds opt-in `--ssm-state-bf16` (`-47.5%` recurrent slot VRAM).
+  - Verified on 3 consumer GPUs (`RTX 3060 Ti 8G + RTX 2080S 8G + RTX 3080 10G`, `24.2 GiB` VRAM): **`788.4 tok/s`** across **64 concurrent streams** (`12.3 tok/s/stream`, up from OOM at 32 streams; `+1.70×` at `-np 8/16`, `456.6 tok/s` at `-np 32 × 4K`, `617.6 tok/s` at `-np 48`).
+- **Native Nemotron 3 / 3.5 MTP Self-Speculation & Lossless Mamba-2 Rollback** (`src/llama-hparams.cpp`, `src/graphs/`, `common/speculative.cpp`, `convert_hf_to_gguf.py`, `gguf-py/`, `tests/test-nemotron-mtp.cpp`):
+  - Preserves and runs native NextN/MTP blocks on `NEMOTRON_H` / `NEMOTRON_H_MOE` models with bit-exact Mamba-2 conv + SSM state checkpointing and rollback.
+- **`mHC-Loop-v2` Dynamic Looping & 3-Graph Split Decode** (`src/llama.cpp`, `src/graphs/`, `src/llama-context.h`):
+  - Adds delta routing, adaptive per-token halting, and 3-graph split decode.
+- **Unified `ese` Coding Agent, Single-Task Swarm, Continuous Learning & Harness² (`agent/`)**:
+  - Adds the ESE-native autonomous coding agent, single-task swarm runner, continuous learning memory, and Harness² verification evolver.
+- **Flagship ESE Product Website (`website/`)**:
+  - Launches the interactive 3-tier Rig Planner (`bc5_tmu`, `turbo3_tcq`, `kvbits`, `q4_0`), verified Benchmarks Leaderboard, Hugging Face Model Hub, and consumer-rig vs. cloud A100 economics comparison.
+
+### Changed
+
+- **Verified P0 `"cutlass"` `ptxas` Kernel Wins** (`ggml/src/ggml-cuda/{mmq.cuh,mmq_id_common.cuh,mmvq-templates.cuh,tmu-kv.cu}`):
+  - Applies 3 verified P0 `sm_86` `ptxas` kernel wins (`mul_mat_q_id<Q4_K>` `0 B` spills / `145 -> 126` regs; `mul_mat_q<Q4_K>` `300 -> 8 B` spills; `fused_mul_mat_vec_q<IQ4_XS, 1>` `71 -> 64` regs / `+14.3%` occupancy) plus `BC5+BC5` decode spill elimination (`16 -> 0 B`, `+2.1–4.2%`).
+
+### Fixed
+
+- **`mhc_loop_split_v2` Multi-Request Crash** (`src/llama.cpp`):
+  - Preserves and resizes split-slot `cache_copies` and `dsa_cache_copies` across slot invalidation and reuse (verified at `103.5 tok/s` across consecutive server requests).
+
 ## [2.13.1] - 2026-12-28
 
 ### Fixed

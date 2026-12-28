@@ -50,7 +50,7 @@ export const RIG_PRESETS: RigPreset[] = [
     gpuCount: 3,
     wattsLoad: 326,
     perGpuCacheList: '5120,4096,4096',
-    notes: '3080 10G + 3060 Ti 8G + 2080S 8G (verified 64-stream 674.2 tok/s @ 326W)',
+    notes: '3060 Ti 8G + 2080S 8G + 3080 10G (~$950 used · 788.4 tok/s 64-stream Qwen4-35B · 674.2 Gemma-4 @ 326W)',
   },
   {
     id: 'workstation-3995wx',
@@ -108,7 +108,7 @@ export const PLANNER_MODELS: PlannerModel[] = [
     maxContext: 1048576,
     estimatedSingleGpuTps: 115.39,
     estimatedMultiGpuTps: 174.3,
-    notes: '14 GiB weights + 11.5 GiB lazy Engram · 1M context in 4.06 GiB TurboKV 3.0',
+    notes: '788.4 tok/s @ 64 streams (128K ctx, bc5_tmu + BF16 SSM) · 1M ctx in 4.06 GiB TurboKV 3.0',
   },
   {
     id: 'qwen4-35b-mobile',
@@ -196,6 +196,13 @@ export const KV_MODES: {
   desc: string;
 }[] = [
   {
+    id: 'bc5_tmu',
+    label: 'BC5 Texture (TMU)',
+    tag: '3.88x vs FP16 · 0 MiB dup',
+    ratioVsFp16: 1 / 3.88,
+    desc: 'v2.14.0 hardware GPU texture KV · PPL 1.3728 < FP16 · 71.83 tok/s @ 26K',
+  },
+  {
     id: 'turbo3_tcq',
     label: 'TurboKV 3.0',
     tag: '4.92x vs FP16',
@@ -256,7 +263,11 @@ export function computeRigPlan(params: {
   let kvTotalGiB = 0;
   let kvReductionLabel = '1.00x';
 
-  if (kvMode === 'kvbits') {
+  if (kvMode === 'bc5_tmu') {
+    // Verified 4.125 bits/elem (3.88x vs FP16, 0 MiB linear DRAM dup)
+    kvTotalGiB = (ctxK * model.fp16KvMiBPer1K) / 1024 / 3.88;
+    kvReductionLabel = '3.88x vs FP16 (TMU)';
+  } else if (kvMode === 'kvbits') {
     // Verified 2,052 B/tok (32 MiB @ 16K)
     kvTotalGiB = (contextTokens * 2052) / (1024 ** 3);
     const fp16GiB = (ctxK * model.fp16KvMiBPer1K) / 1024;
@@ -306,7 +317,7 @@ export function computeRigPlan(params: {
     const kvFlags =
       kvMode === 'turbo3_tcq'
         ? '-ctk turbo3_tcq -ctv turbo3_tcq'
-        : kvMode === 'q4_0'
+        : kvMode === 'q4_0' || kvMode === 'bc5_tmu'
           ? '-ctk q4_0 -ctv q4_0'
           : '';
     const cmd = [
@@ -453,7 +464,9 @@ export function computeRigPlan(params: {
     flags.push('--flash-kv-stream --flash-kv-sparse --flash-kv-mgf');
   }
 
-  if (kvMode === 'turbo3_tcq') {
+  if (kvMode === 'bc5_tmu') {
+    flags.push('--kv bc5_tmu');
+  } else if (kvMode === 'turbo3_tcq') {
     flags.push('-ctk turbo3_tcq -ctv turbo3_tcq');
   } else if (kvMode === 'kvbits') {
     flags.push('--kvbits');

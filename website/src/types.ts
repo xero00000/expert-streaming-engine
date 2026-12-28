@@ -54,6 +54,7 @@ export interface BenchmarkEntry {
   power_w: number | null;
   verification: string;
   release: string;
+  kv_size_label?: string;
   issue_url?: string;
   author?: string;
 }
@@ -94,7 +95,7 @@ export interface RigPreset {
   perGpuCacheList?: string;
 }
 
-export type KvModeId = 'turbo3_tcq' | 'kvbits' | 'q4_0' | 'f16';
+export type KvModeId = 'bc5_tmu' | 'turbo3_tcq' | 'kvbits' | 'q4_0' | 'f16';
 
 export interface PlannerModel {
   id: string;

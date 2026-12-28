@@ -693,6 +693,126 @@ textarea:focus-visible {
   color: var(--text-muted);
 }
 
+/* v2.14.0 Consumer Rig vs Cloud A100 Economics Card */
+.econ-card {
+  background: linear-gradient(180deg, rgba(18, 28, 24, 0.96), var(--surface));
+  border: 1px solid var(--emerald-border);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  margin-bottom: 20px;
+}
+
+.econ-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.econ-card-title {
+  margin: 0 0 6px;
+  font-size: clamp(1.25rem, 2vw, 1.55rem);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text);
+}
+
+.econ-card-subtitle {
+  margin: 0;
+  max-width: 720px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+
+.econ-hero-badge {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--emerald-dim);
+  border: 1px solid var(--emerald-border);
+  flex-shrink: 0;
+}
+
+.econ-hero-num {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.econ-hero-cap {
+  font-size: 0.72rem;
+  color: var(--mint);
+}
+
+.econ-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+  margin-bottom: 12px;
+}
+
+.econ-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.econ-table th,
+.econ-table td {
+  padding: 10px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.econ-table tr:last-child td {
+  border-bottom: none;
+}
+
+.econ-table th {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  background: rgba(14, 20, 18, 0.9);
+}
+
+.econ-col-highlight {
+  color: var(--emerald) !important;
+}
+
+.econ-metric-cell {
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.econ-consumer-cell {
+  color: var(--emerald);
+  font-size: 0.79rem;
+}
+
+.econ-cloud-cell {
+  color: var(--text-secondary);
+  font-size: 0.79rem;
+}
+
+.econ-caveat {
+  margin: 0;
+  font-size: 0.79rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.econ-caveat strong {
+  color: var(--amber);
+}
+
 /* Verified Pillars Grid */
 .pillars-grid {
   display: grid;
