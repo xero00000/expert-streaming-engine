@@ -787,8 +787,19 @@ struct llama_model {
     size_t max_nodes(int n_tokens) const {
         auto n_tensors = tensors_by_name.size();
         if (split_mode == LLAMA_SPLIT_MODE_GRAPH && !devices.empty()) n_tensors *= devices.size();
-        if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_KIMI_LINEAR) {
-            return std::max<size_t>(n_tokens * 40, 32u * n_tensors);
+        if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35 ||
+            arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_QWEN4EXP ||
+            arch == LLM_ARCH_NEMOCHONK) {
+            // Hybrid recurrent MoEs emit per-sequence recurrent nodes in mixed-sequence decode
+            // (-np 32/64/128, with or without LoRA); scale monotonically with min(n_tokens, 128)
+            // so high-concurrency decode never hits GGML_ASSERT(n_nodes < max_nodes) while keeping
+            // large-ubatch prefill metadata bounded.
+            const size_t n_tok = (size_t) std::max<int>(n_tokens, 1);
+            const size_t mixed_seq_tokens = std::min<size_t>(n_tok, 128u);
+            const size_t recurrent_budget = 16384u + mixed_seq_tokens * 48u * std::max<size_t>(1u, hparams.n_layer);
+            return std::max<size_t>(
+                    std::max<size_t>(65536u, n_tok * 64u),
+                    std::max<size_t>(32u * n_tensors, recurrent_budget));
         }
         if (arch == LLM_ARCH_XING4_0 || arch == LLM_ARCH_RAON1 || arch == LLM_ARCH_RAON1_NANO) {
             // heavy 4-stream mHC + PLE graph

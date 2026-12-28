@@ -1732,10 +1732,11 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
         }
     }
     if (gpu_expert_cache.active && !gpu_expert_steps.empty()) {
-        const uint32_t mode0 = gpu_expert_steps[0].mode;
-        if (mode0 == GGML_GPU_EXPERT_STEP_PREFILL_SEED ||
-            mode0 == GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED) {
-            return false;
+        for (const auto & st : gpu_expert_steps) {
+            if (st.mode == GGML_GPU_EXPERT_STEP_PREFILL_SEED ||
+                st.mode == GGML_GPU_EXPERT_STEP_PREFILL_STREAM_SEED) {
+                return false;
+            }
         }
         auto the_prev_ge = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
         if (!the_prev_ge || the_prev_ge->graph != gpu_expert_graph) {
@@ -2243,7 +2244,89 @@ void llama_context::set_mtp_n_heads(int32_t value) {
     mtp_n_heads = std::max<int32_t>(0, value);
 }
 
+struct llama_expert_vram_per_dev_caps {
+    uint64_t bytes[LLAMA_EXPERT_CACHE_MAX_DEVICES] = {};
+    uint32_t count = 0;
+};
+
+static std::mutex & llama_expert_vram_caps_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+static std::unordered_map<const llama_context *, llama_expert_vram_per_dev_caps> & llama_expert_vram_caps_map() {
+    static std::unordered_map<const llama_context *, llama_expert_vram_per_dev_caps> m;
+    return m;
+}
+
+static void llama_set_expert_vram_per_dev_caps(
+        const llama_context * ctx,
+        const uint64_t * per_dev,
+        uint32_t count) {
+    if (!ctx) return;
+    bool any_nonzero = false;
+    if (per_dev != nullptr) {
+        for (uint32_t d = 0; d < LLAMA_EXPERT_CACHE_MAX_DEVICES; ++d) {
+            if (per_dev[d] > 0) {
+                any_nonzero = true;
+                break;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(llama_expert_vram_caps_mutex());
+    if ((count > 0 || any_nonzero) && per_dev != nullptr) {
+        llama_expert_vram_per_dev_caps caps = {};
+        caps.count = std::min<uint32_t>(count, LLAMA_EXPERT_CACHE_MAX_DEVICES);
+        for (uint32_t d = 0; d < LLAMA_EXPERT_CACHE_MAX_DEVICES; ++d) {
+            caps.bytes[d] = per_dev[d];
+        }
+        llama_expert_vram_caps_map()[ctx] = caps;
+    } else {
+        llama_expert_vram_caps_map().erase(ctx);
+    }
+}
+
+static void llama_clear_expert_vram_per_dev_caps(const llama_context * ctx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(llama_expert_vram_caps_mutex());
+    llama_expert_vram_caps_map().erase(ctx);
+}
+
+static bool llama_has_expert_vram_per_dev_caps(const llama_context & lctx) {
+    std::lock_guard<std::mutex> lk(llama_expert_vram_caps_mutex());
+    return llama_expert_vram_caps_map().find(&lctx) != llama_expert_vram_caps_map().end();
+}
+
+static uint64_t llama_get_dev_expert_vram_cache_bytes(const llama_context & lctx, int dev) {
+    constexpr uint64_t k_auto_vram_cap = 256ULL * 1024ULL * 1024ULL * 1024ULL;
+    {
+        std::lock_guard<std::mutex> lk(llama_expert_vram_caps_mutex());
+        auto & m = llama_expert_vram_caps_map();
+        auto it = m.find(&lctx);
+        if (it != m.end()) {
+            const auto & caps = it->second;
+            if (dev >= 0 && dev < LLAMA_EXPERT_CACHE_MAX_DEVICES) {
+                if (caps.bytes[dev] > 0) {
+                    return caps.bytes[dev];
+                }
+                if ((uint32_t) dev < caps.count) {
+                    // Explicit 0 in per-device list means auto-fit that device uncapped.
+                    return k_auto_vram_cap;
+                }
+            }
+            if (lctx.cparams.auto_vram) {
+                return k_auto_vram_cap;
+            }
+        }
+    }
+    if (lctx.cparams.expert_vram_cache_bytes > 0) {
+        return lctx.cparams.expert_vram_cache_bytes;
+    }
+    return lctx.cparams.auto_vram ? k_auto_vram_cap : 0ULL;
+}
+
 llama_context::~llama_context() {
+    llama_clear_expert_vram_per_dev_caps(this);
     kvbits.reset();
     if (flash_kv) {
         llama_flash_kv_free(this);
@@ -7733,10 +7816,14 @@ static bool llm_load_tensors(
         bool fit,
         bool dry_run,
         uint64_t expert_vram_cache_bytes,
+        const uint64_t * expert_vram_cache_bytes_per_dev,
+        uint32_t n_expert_vram_cache_bytes_per_dev,
         llama_progress_callback progress_callback,
         void * progress_callback_user_data) {
     model.t_start_us = ggml_time_us();
     GGML_UNUSED(expert_vram_cache_bytes);
+    GGML_UNUSED(expert_vram_cache_bytes_per_dev);
+    GGML_UNUSED(n_expert_vram_cache_bytes_per_dev);
 
     constexpr size_t k_default_mem_margin = 1024 * 1024 * 1024;
 
@@ -7868,12 +7955,15 @@ static bool llm_load_tensors(
         model.buft_layer[i] = llama_default_buffer_type_cpu(true);
     }
 
+    const bool has_explicit_fit_margin = (fit_margin > 0 || fit_margin_array != nullptr);
     std::vector<size_t> device_mem(model.devices.size());
+    std::vector<size_t> device_mem_free(model.devices.size(), 0);
     for (int i = 0; i < int(device_mem.size()); ++i) {
         // cudaMemGetInfo creates a primary context on the queried device.
         // Single-device execution only needs the requested main device.
         if (split_mode == LLAMA_SPLIT_MODE_NONE && i != main_gpu) continue;
         device_mem[i] = llama_get_device_memory(model, model.devices[i]);
+        device_mem_free[i] = device_mem[i];
         auto this_margin = get_mem_margin(i);
         if (device_mem[i] > this_margin) {
             device_mem[i] -= this_margin;
@@ -8081,25 +8171,66 @@ static bool llm_load_tensors(
                             total_exp  += exp_b[(size_t) il];
                         }
 
+                        auto get_dev_exp_cap = [&](int id) -> uint64_t {
+                            const int dev_ord = (id >= 0 && id < (int) model.devices.size()) ? model.devices[(size_t) id] : id;
+                            if (expert_vram_cache_bytes_per_dev != nullptr) {
+                                bool has_any_pd = (n_expert_vram_cache_bytes_per_dev > 0);
+                                if (!has_any_pd) {
+                                    for (uint32_t d = 0; d < LLAMA_EXPERT_CACHE_MAX_DEVICES; ++d) {
+                                        if (expert_vram_cache_bytes_per_dev[d] > 0) { has_any_pd = true; break; }
+                                    }
+                                }
+                                if (has_any_pd && dev_ord >= 0 && dev_ord < LLAMA_EXPERT_CACHE_MAX_DEVICES) {
+                                    if (expert_vram_cache_bytes_per_dev[dev_ord] > 0) {
+                                        return expert_vram_cache_bytes_per_dev[dev_ord];
+                                    }
+                                    if ((uint32_t) dev_ord < n_expert_vram_cache_bytes_per_dev) {
+                                        // Explicit 0 in per-device list means auto-fit that device (uncapped by MiB).
+                                        return 0ULL;
+                                    }
+                                }
+                            }
+                            return expert_vram_cache_bytes;
+                        };
+
                         std::vector<double> usable_d((size_t) device_count, 0.0);
                         std::vector<bool>   is_slow((size_t) device_count, false);
                         std::vector<double> slow_margin((size_t) device_count, 0.85);
+                        std::vector<uint64_t> dev_exp_cap((size_t) device_count, 0ULL);
+                        bool any_dev_exp_cap = false;
                         double total_usable = 0.0;
                         double total_exp_cap = 0.0;
                         double w_sum = 0.0;
                         std::vector<double> weights((size_t) device_count, 0.0);
+                        const double init_safety_res = (n_ubatch >= 512)
+                            ? (768.0 * 1024.0 * 1024.0)
+                            : (576.0 * 1024.0 * 1024.0);
                         for (int id = 0; id < device_count; ++id) {
+                            is_slow[(size_t) id] = (bw[(size_t) id] < 0.50f * max_bw);
                             const double cres = (id == default_device)
                                 ? std::min<double>(max_compute, 640.0 * 1024.0 * 1024.0)
                                 : std::min<double>(max_compute, 256.0 * 1024.0 * 1024.0);
-                            usable_d[(size_t) id] = (double) device_mem_raw[(size_t) id] > cres
-                                ? ((double) device_mem_raw[(size_t) id] - cres) : 0.0;
+                            if (!has_explicit_fit_margin && is_slow[(size_t) id] && device_mem_free[(size_t) id] > 0) {
+                                // Use exact runtime headroom (compute + base_safety_floor + dynamic_pool_headroom)
+                                // instead of double-subtracting 1 GiB fit_margin + 256 MiB + 20% slow_margin,
+                                // allowing slow-PCIe GPUs to pack maximum 100%-resident MoE layers cleanly.
+                                const double exact_res = cres + init_safety_res;
+                                usable_d[(size_t) id] = (double) device_mem_free[(size_t) id] > exact_res
+                                    ? ((double) device_mem_free[(size_t) id] - exact_res) : 0.0;
+                                slow_margin[(size_t) id] = 0.94;
+                            } else {
+                                usable_d[(size_t) id] = (double) device_mem_raw[(size_t) id] > cres
+                                    ? ((double) device_mem_raw[(size_t) id] - cres) : 0.0;
+                                slow_margin[(size_t) id] = (bw[(size_t) id] < 0.15f * max_bw) ? 0.80 : 0.85;
+                            }
                             total_usable += usable_d[(size_t) id];
-                            is_slow[(size_t) id] = (bw[(size_t) id] < 0.50f * max_bw);
-                            slow_margin[(size_t) id] = (bw[(size_t) id] < 0.15f * max_bw) ? 0.80 : 0.85;
-                            const double dev_exp_lim = (expert_vram_cache_bytes > 0)
+                            dev_exp_cap[(size_t) id] = get_dev_exp_cap(id);
+                            if (dev_exp_cap[(size_t) id] > 0) {
+                                any_dev_exp_cap = true;
+                            }
+                            const double dev_exp_lim = (dev_exp_cap[(size_t) id] > 0)
                                 ? std::min(usable_d[(size_t) id] * (is_slow[(size_t) id] ? slow_margin[(size_t) id] : 0.85),
-                                           (double) expert_vram_cache_bytes)
+                                           (double) dev_exp_cap[(size_t) id])
                                 : (usable_d[(size_t) id] * (is_slow[(size_t) id] ? slow_margin[(size_t) id] : 0.85));
                             total_exp_cap += dev_exp_lim;
                             weights[(size_t) id] = usable_d[(size_t) id] * std::sqrt((double) bw[(size_t) id] / (double) max_bw);
@@ -8108,17 +8239,39 @@ static bool llm_load_tensors(
 
                         const double avg_full = total_full / (double) std::max(1, n_total);
                         const double avg_exp  = total_exp  / (double) std::max(1, n_total);
-                        const bool cap_constrained = (expert_vram_cache_bytes > 0 && total_exp > total_exp_cap * 0.92);
+                        const bool cap_constrained = (any_dev_exp_cap && total_exp > total_exp_cap * 0.92);
                         const bool exceeds_vram = (total_full > total_usable * 0.88) || cap_constrained;
                         std::vector<int> n_assign((size_t) device_count, 0);
                         int slow_assigned = 0;
+                        int cur_pack_il = i_gpu_start;
                         for (int id = 0; id < device_count; ++id) {
                             if (!is_slow[(size_t) id]) continue;
-                            const int max_res_vram = (int) std::floor((usable_d[(size_t) id] * slow_margin[(size_t) id]) / std::max(1.0, avg_full));
-                            const int max_res_exp  = (expert_vram_cache_bytes > 0 && avg_exp > 1.0)
-                                ? (int) std::floor(((double) expert_vram_cache_bytes * 0.96) / avg_exp)
-                                : n_total;
-                            const int max_res = std::min(max_res_vram, max_res_exp);
+                            const uint64_t cap_d = dev_exp_cap[(size_t) id];
+                            const double vram_lim_d = usable_d[(size_t) id] * slow_margin[(size_t) id];
+                            const double exp_lim_d  = (cap_d > 0) ? ((double) cap_d * 0.98) : 1e30;
+                            int max_res = 0;
+                            if (exceeds_vram) {
+                                // Pack exact contiguous layers onto slow-PCIe GPUs (accounting for dense layers with exp_b == 0).
+                                double sum_full = 0.0;
+                                double sum_exp  = 0.0;
+                                while (cur_pack_il + max_res < n_last) {
+                                    const int il = cur_pack_il + max_res;
+                                    if (sum_full + full_b[(size_t) il] <= vram_lim_d &&
+                                        sum_exp  + exp_b[(size_t) il]  <= exp_lim_d) {
+                                        sum_full += full_b[(size_t) il];
+                                        sum_exp  += exp_b[(size_t) il];
+                                        max_res++;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                const int max_res_vram = (int) std::floor(vram_lim_d / std::max(1.0, avg_full));
+                                const int max_res_exp  = (cap_d > 0 && avg_exp > 1.0)
+                                    ? (int) std::floor(((double) cap_d * 0.96) / avg_exp)
+                                    : n_total;
+                                max_res = std::min(max_res_vram, max_res_exp);
+                            }
                             int want = max_res;
                             if (!exceeds_vram && w_sum > 0.0) {
                                 const int bw_share = (int) std::round((total_full * (weights[(size_t) id] / w_sum)) / std::max(1.0, avg_full));
@@ -8127,6 +8280,7 @@ static bool llm_load_tensors(
                             want = std::max(0, std::min(want, n_total - slow_assigned));
                             n_assign[(size_t) id] = want;
                             slow_assigned += want;
+                            cur_pack_il += want;
                         }
 
                         int rem = n_total - slow_assigned;
@@ -8215,8 +8369,9 @@ static bool llm_load_tensors(
                                         actual_exp  += exp_b[(size_t) il];
                                     }
                                 }
+                                const uint64_t cap_d = dev_exp_cap[(size_t) id];
                                 const bool over_vram = (actual_full > usable_d[(size_t) id] * slow_margin[(size_t) id]);
-                                const bool over_cap  = (expert_vram_cache_bytes > 0 && actual_exp > (double) expert_vram_cache_bytes * 0.98);
+                                const bool over_cap  = (cap_d > 0 && actual_exp > (double) cap_d * 0.98);
                                 if (over_vram || over_cap) {
                                     double fast_min = 0.0;
                                     for (int il = i_gpu_start; il < n_last; ++il) {
@@ -8250,8 +8405,9 @@ static bool llm_load_tensors(
                                         fast_exp  += exp_b[(size_t) il];
                                     }
                                 }
+                                const uint64_t fast_cap = dev_exp_cap[(size_t) id];
                                 const bool fast_over_vram = (fast_full > usable_d[(size_t) id] * 0.85);
-                                const bool fast_over_cap  = (expert_vram_cache_bytes > 0 && fast_exp > (double) expert_vram_cache_bytes * 0.98);
+                                const bool fast_over_cap  = (fast_cap > 0 && fast_exp > (double) fast_cap * 0.98);
                                 if (!fast_over_vram && !fast_over_cap) continue;
                                 for (int dst : bw_desc) {
                                     if (dst == id) continue;
@@ -8263,9 +8419,10 @@ static bool llm_load_tensors(
                                             dst_exp  += exp_b[(size_t) il];
                                         }
                                     }
+                                    const uint64_t dst_cap = dev_exp_cap[(size_t) dst];
                                     const double dst_lim = usable_d[(size_t) dst] * (is_slow[(size_t) dst] ? slow_margin[(size_t) dst] : 0.85);
                                     const bool fits_vram = (dst_full + avg_full <= dst_lim);
-                                    const bool fits_cap  = (expert_vram_cache_bytes == 0 || dst_exp + avg_exp <= (double) expert_vram_cache_bytes * 0.98);
+                                    const bool fits_cap  = (dst_cap == 0 || dst_exp + avg_exp <= (double) dst_cap * 0.98);
                                     if (fits_vram && fits_cap) {
                                         n_assign[(size_t) id]--;
                                         n_assign[(size_t) dst]++;
@@ -9290,6 +9447,8 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             params.worst_graph_tokens, params.flash_attn, params.swa_compress,
             params.use_mlock, params.validate_quants, params.mtp, params.fit, params.dry_run,
             params.expert_vram_cache_bytes,
+            params.expert_vram_cache_bytes_per_dev,
+            params.n_expert_vram_cache_bytes_per_dev,
             params.progress_callback, params.progress_callback_user_data
         )) {
             return -2;
@@ -12074,6 +12233,35 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
         return;
     }
 
+    // Pre-check whether at least one partial device actually has cap headroom to grow
+    // (>= 32 MiB) or FlashKV dense staging will be reclaimed; avoid releasing compute
+    // buffers / trimming CUDA pools (which invalidates CUDA Graphs) on guaranteed no-ops!
+    bool any_dev_has_cap_headroom = false;
+    for (const auto & kv : exp_by_dev) {
+        const int dev = kv.first;
+        size_t cur_w = 0;
+        for (const auto & lt : gec.layers) {
+            if (lt.device != dev) continue;
+            if (lt.vmm_slabs[0] != nullptr) {
+                for (int c = 0; c < 3; ++c) {
+                    if (lt.vmm_slabs[c]) {
+                        cur_w += ggml_backend_cuda_vmm_slab_mapped_bytes(lt.vmm_slabs[c]);
+                    }
+                }
+            } else if (lt.weight_buf) {
+                cur_w += ggml_backend_buffer_get_size(lt.weight_buf);
+            }
+        }
+        const uint64_t dev_cap = llama_get_dev_expert_vram_cache_bytes(lctx, dev);
+        if (dev_cap > cur_w + (32ULL * 1024ULL * 1024ULL)) {
+            any_dev_has_cap_headroom = true;
+            break;
+        }
+    }
+    if (!will_sparse && !any_dev_has_cap_headroom) {
+        return;
+    }
+
     const int64_t t0_us = ggml_time_us();
     lctx.prev.reset();
     lctx.prev_mtp.reset();
@@ -12138,8 +12326,9 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
                 max_layer_base_bytes + 512ULL * 1024ULL * 1024ULL)
             : (base_floor + 256ULL * 1024ULL * 1024ULL)) + mtp_decode_extra + spec_verify_extra;
         const size_t extra_vram = free_b > decode_reserve ? (free_b - decode_reserve) : 0u;
-        const size_t cap_rem = (size_t) lctx.cparams.expert_vram_cache_bytes > cur_dev_weight_bytes
-                ? ((size_t) lctx.cparams.expert_vram_cache_bytes - cur_dev_weight_bytes) : 0u;
+        const uint64_t dev_cap = llama_get_dev_expert_vram_cache_bytes(lctx, dev);
+        const size_t cap_rem = (size_t) dev_cap > cur_dev_weight_bytes
+                ? ((size_t) dev_cap - cur_dev_weight_bytes) : 0u;
         const size_t usable_extra = std::min<size_t>(extra_vram, cap_rem);
         if (usable_extra < 32ULL * 1024ULL * 1024ULL) {
             continue;
@@ -12275,17 +12464,21 @@ static void llama_gpu_expert_cache_reclaim_for_decode(llama_context & lctx, cons
         }
     }
 
-    gec.decode_reclaimed = true;
-    gec.vmm_grow_count++;
-    if (gec.vram_weight_bytes > old_weight_bytes) {
-        gec.vmm_reclaimed_bytes += (gec.vram_weight_bytes - old_weight_bytes);
+    const uint32_t total_added_slots = gec.total_slots > old_total_slots
+            ? (gec.total_slots - old_total_slots) : 0u;
+    if (total_added_slots > 0u || stage_freed > 0u) {
+        gec.decode_reclaimed = true;
+        gec.vmm_grow_count++;
+        if (gec.vram_weight_bytes > old_weight_bytes) {
+            gec.vmm_reclaimed_bytes += (gec.vram_weight_bytes - old_weight_bytes);
+        }
     }
     (void) llama_refresh_compute_budgets(lctx);
 
     const double elapsed_ms = (double) (ggml_time_us() - t0_us) / 1000.0;
     const double added_mib  = gec.vram_weight_bytes > old_weight_bytes
             ? (double) (gec.vram_weight_bytes - old_weight_bytes) / (1024.0 * 1024.0) : 0.0;
-    if (gec.total_slots > old_total_slots || stage_freed > 0) {
+    if (total_added_slots > 0u || stage_freed > 0u) {
         LLAMA_LOG_INFO("%s: reclaimed idle prefill VRAM (compute=%.1f + pool=%.1f + flashkv_stage=%.1f MiB) "
                 "-> expanded GPU expert cache %u -> %u slots [%u-%u/layer] (+%.1f MiB VRAM, 0 PCIe) in %.1f ms\n",
                 __func__,
@@ -12301,6 +12494,18 @@ static bool llama_gpu_expert_cache_restore_for_prefill(llama_context & lctx) {
     if (!gec.decode_reclaimed) {
         return true;
     }
+    std::vector<int> shrink_devs;
+    for (const auto & lt : gec.layers) {
+        if (lt.device >= 0 && lt.n_slots != lt.base_n_slots &&
+            std::find(shrink_devs.begin(), shrink_devs.end(), lt.device) == shrink_devs.end()) {
+            shrink_devs.push_back(lt.device);
+        }
+    }
+    if (shrink_devs.empty() && !lctx.kv_self.stream.stage_reclaimed) {
+        // Nothing actually grew or reclaimed FlashKV staging: O(1) no-op, keep CUDA Graphs intact!
+        gec.decode_reclaimed = false;
+        return true;
+    }
     const int64_t t0_us = ggml_time_us();
     lctx.prev.reset();
     lctx.prev_mtp.reset();
@@ -12308,14 +12513,6 @@ static bool llama_gpu_expert_cache_restore_for_prefill(llama_context & lctx) {
     for (ggml_backend_t b : lctx.backends) {
         if (ggml_backend_is_cuda(b)) {
             (void) ggml_backend_cuda_trim_pool(b);
-        }
-    }
-
-    std::vector<int> shrink_devs;
-    for (const auto & lt : gec.layers) {
-        if (lt.device >= 0 && lt.n_slots != lt.base_n_slots &&
-            std::find(shrink_devs.begin(), shrink_devs.end(), lt.device) == shrink_devs.end()) {
-            shrink_devs.push_back(lt.device);
         }
     }
     for (int dev : shrink_devs) {
@@ -12362,7 +12559,8 @@ static ggml_status llama_graph_compute(
           ggml_cgraph * gf,
                   int   n_threads,
                  bool   single_token_decode = false,
-                 bool   refresh_budgets = true) {
+                 bool   refresh_budgets = true,
+                 bool   is_spec_verify = false) {
 #ifdef GGML_USE_METAL
     if (ggml_backend_is_metal(lctx.backend_metal)) {
         ggml_backend_metal_set_n_cb(lctx.backend_metal, n_threads);
@@ -12485,7 +12683,13 @@ static ggml_status llama_graph_compute(
 #ifdef GGML_USE_CUDA
     if (gf != nullptr && gf == lctx.gpu_expert_graph && !lctx.gpu_expert_steps.empty()) {
         std::map<int32_t, std::vector<ggml_gpu_expert_step>> by_dev;
-        for (const auto & st : lctx.gpu_expert_steps) {
+        for (const auto & st_orig : lctx.gpu_expert_steps) {
+            auto st = st_orig;
+            if (is_spec_verify) {
+                st.flags |= GGML_GPU_EXPERT_STEP_FLAG_SPEC_VERIFY;
+            } else {
+                st.flags &= ~GGML_GPU_EXPERT_STEP_FLAG_SPEC_VERIFY;
+            }
             by_dev[st.device].push_back(st);
         }
         for (ggml_backend_t b : lctx.backends) {
@@ -13012,6 +13216,7 @@ static int llama_decode_internal(
         }();
         const bool is_decode_batch = (n_tokens_all == 1) || is_multi_seq_decode;
         const bool is_spec_verify_batch =
+            !is_multi_seq_decode &&
             n_tokens_all > 1 && n_tokens_all <= GGML_GPU_EXPERT_MAX_BATCH &&
             u_batch.n_tokens == (int32_t) n_tokens_all &&
             lctx.n_outputs == (int32_t) n_tokens_all;
@@ -13281,7 +13486,7 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
-        const auto graph_status = llama_graph_compute(lctx, gf, n_threads, false, lctx.moe_cache != nullptr);
+        const auto graph_status = llama_graph_compute(lctx, gf, n_threads, false, lctx.moe_cache != nullptr, is_spec_verify_batch);
         if (graph_status != GGML_STATUS_SUCCESS) {
             // An aborted/failed graph has no completed outputs or PLE history
             // to commit. The caller must restore its checkpoint before replay.
@@ -13428,7 +13633,7 @@ static int llama_decode_internal(
         if (lctx.future_relay_buf == nullptr && (lctx.mtp_argmax_only || lctx.target_argmax_only)) {
             ggml_backend_buffer_type_t hbuft = ggml_backend_cuda_host_buffer_type();
             if (hbuft != nullptr) {
-                lctx.future_relay_buf = ggml_backend_buft_alloc_buffer(hbuft, 16u * sizeof(int32_t));
+                lctx.future_relay_buf = ggml_backend_buft_alloc_buffer(hbuft, 136u * sizeof(int32_t));
                 if (lctx.future_relay_buf != nullptr) {
                     lctx.future_relay_ptr = reinterpret_cast<int32_t *>(ggml_backend_buffer_get_base(lctx.future_relay_buf));
                 }
@@ -13453,7 +13658,7 @@ static int llama_decode_internal(
         }
         if (cparams.mtp_op_type == MTP_OP_NONE &&
             lctx.target_argmax_only && lctx.target_argmax_tensor != nullptr &&
-            n_outputs_prev == 0 && lctx.n_outputs >= 1 && lctx.n_outputs <= 8 &&
+            n_outputs_prev == 0 && lctx.n_outputs >= 1 && lctx.n_outputs <= 128 &&
             lctx.target_argmax_tensor->ne[0] == lctx.n_outputs) {
             ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
                 lctx.sched, lctx.target_argmax_tensor);
@@ -14394,6 +14599,173 @@ static bool get_can_shift(const struct llama_context & lctx) {
     return !no_shift;
 }
 
+static bool llama_kv_cache_try_direct_s_copy(struct llama_context & lctx) {
+    auto & kv_self = lctx.kv_self;
+    const auto & hparams = lctx.model.hparams;
+    const uint32_t qnext_state_slots = llama_kv_qnext_state_slots(kv_self);
+    const bool has_qnext_state = qnext_state_slots > 0;
+    if (!kv_self.recurrent && !has_qnext_state) {
+        return true;
+    }
+
+    const uint32_t n_slots = kv_self.recurrent
+        ? kv_self.size
+        : std::min<uint32_t>(kv_self.size, qnext_state_slots);
+
+    struct copy_pair {
+        uint32_t dst;
+        uint32_t src;
+    };
+    std::vector<copy_pair> pending;
+    for (uint32_t dst = 0; dst < n_slots; ++dst) {
+        const llama_seq_id src = kv_self.cells[dst].src;
+        if (src < 0 || (uint32_t) src >= n_slots) {
+            return false;
+        }
+        if ((uint32_t) src != dst) {
+            pending.push_back({ dst, (uint32_t) src });
+        }
+    }
+    if (pending.empty()) {
+        return true;
+    }
+
+    // Order copy pairs so no row is overwritten while still needed as a source.
+    // Cycles (e.g. swap 0 <-> 1) fall back cleanly to llama_build_graph_s_copy.
+    std::vector<copy_pair> ordered;
+    ordered.reserve(pending.size());
+    std::vector<uint8_t> done(pending.size(), 0);
+    while (ordered.size() < pending.size()) {
+        bool progressed = false;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (done[i]) continue;
+            const uint32_t d = pending[i].dst;
+            bool dst_is_needed_as_src = false;
+            for (size_t j = 0; j < pending.size(); ++j) {
+                if (!done[j] && j != i && pending[j].src == d) {
+                    dst_is_needed_as_src = true;
+                    break;
+                }
+            }
+            if (!dst_is_needed_as_src) {
+                ordered.push_back(pending[i]);
+                done[i] = 1;
+                progressed = true;
+            }
+        }
+        if (!progressed) {
+            return false;
+        }
+    }
+
+    auto resolve_backend = [&](ggml_tensor * t) -> ggml_backend_t {
+        if (!t || !t->buffer) return nullptr;
+        ggml_backend_t b = lctx.sched ? ggml_backend_sched_get_tensor_backend(lctx.sched, t) : nullptr;
+        if (b != nullptr) return b;
+        ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(t->buffer);
+        for (ggml_backend_t cand : lctx.backends) {
+            if (ggml_backend_get_default_buffer_type(cand) == bt) {
+                return cand;
+            }
+        }
+        if (ggml_backend_buft_is_host(bt)) {
+            for (ggml_backend_t cand : lctx.backends) {
+                if (ggml_backend_is_cpu(cand)) {
+                    return cand;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    struct tensor_copy_target {
+        ggml_tensor *  tensor;
+        ggml_backend_t backend;
+        int64_t        row_ne0;
+        size_t         row_bytes;
+    };
+    std::vector<tensor_copy_target> targets;
+
+    auto add_target = [&](ggml_tensor * t, int64_t expected_row_ne0, uint32_t expected_slots) -> bool {
+        if (!t) return true;
+        if (t->extra != nullptr) {
+            const auto * split = (const ggml_split_tensor_t *) t->extra;
+            for (int d = 0; d < split->n_device; ++d) {
+                ggml_tensor * st = split->splits[d];
+                if (!st) continue;
+                if (!st->data || !st->buffer || !ggml_is_contiguous(st) ||
+                    st->ne[1] != (int64_t) expected_slots || st->ne[2] != 1 || st->ne[3] != 1) {
+                    return false;
+                }
+                const size_t rb = ggml_row_size(st->type, st->ne[0]);
+                if (st->nb[1] != rb) return false;
+                ggml_backend_t b = resolve_backend(st);
+                if (!b) return false;
+                targets.push_back({ st, b, st->ne[0], rb });
+            }
+            return true;
+        }
+        if (!t->data || !t->buffer || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        const int64_t r_ne0 = expected_row_ne0 > 0 ? expected_row_ne0 : t->ne[0];
+        const size_t  rb    = ggml_row_size(t->type, r_ne0);
+        if (rb == 0 || ggml_nbytes(t) != rb * (size_t) expected_slots) {
+            return false;
+        }
+        if (expected_row_ne0 <= 0 && (t->ne[1] != (int64_t) expected_slots || t->nb[1] != rb)) {
+            return false;
+        }
+        ggml_backend_t b = resolve_backend(t);
+        if (!b) return false;
+        targets.push_back({ t, b, r_ne0, rb });
+        return true;
+    };
+
+    const int n_layer = (int) hparams.n_layer;
+    for (int il = 0; il < n_layer; ++il) {
+        if (kv_self.recurrent) {
+            if ((size_t) il < kv_self.k_l.size() && kv_self.k_l[il] != nullptr) {
+                if (!add_target(kv_self.k_l[il], hparams.n_embd_k_s(), kv_self.size)) return false;
+            }
+            if ((size_t) il < kv_self.v_l.size() && kv_self.v_l[il] != nullptr) {
+                if (!add_target(kv_self.v_l[il], hparams.n_embd_v_s(), kv_self.size)) return false;
+            }
+        }
+        if ((size_t) il < kv_self.s_l.size() && kv_self.s_l[il] != nullptr) {
+            if (!add_target(kv_self.s_l[il], 0, qnext_state_slots)) return false;
+        }
+    }
+
+    std::unordered_set<ggml_backend_t> touched_backends;
+    for (const auto & cp : ordered) {
+        for (const auto & tgt : targets) {
+            ggml_tensor src_row = *tgt.tensor;
+            src_row.ne[0]     = tgt.row_ne0;
+            src_row.ne[1]     = 1;
+            src_row.ne[2]     = 1;
+            src_row.ne[3]     = 1;
+            src_row.nb[0]     = ggml_type_size(tgt.tensor->type);
+            src_row.nb[1]     = tgt.row_bytes;
+            src_row.nb[2]     = tgt.row_bytes;
+            src_row.nb[3]     = tgt.row_bytes;
+            src_row.view_src  = nullptr;
+            src_row.view_offs = 0;
+
+            ggml_tensor dst_row = src_row;
+            src_row.data = (char *) tgt.tensor->data + (size_t) cp.src * tgt.row_bytes;
+            dst_row.data = (char *) tgt.tensor->data + (size_t) cp.dst * tgt.row_bytes;
+
+            ggml_backend_tensor_copy_async(tgt.backend, tgt.backend, &src_row, &dst_row);
+            touched_backends.insert(tgt.backend);
+        }
+    }
+    for (ggml_backend_t b : touched_backends) {
+        ggml_backend_synchronize(b);
+    }
+    return true;
+}
+
 static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
     bool need_reserve = false;
 
@@ -14437,7 +14809,7 @@ static int32_t llama_kv_cache_update_internal(struct llama_context & lctx) {
     }
 
     if ((lctx.kv_self.recurrent || llama_kv_has_qnext_state_storage(lctx.kv_self)) && lctx.kv_self.do_copy) {
-        {
+        if (!llama_kv_cache_try_direct_s_copy(lctx)) {
             lctx.reset_scheduler();
 
             ggml_cgraph * gf = llm_build_context::llama_build_graph_s_copy(lctx);
@@ -14793,6 +15165,8 @@ struct llama_model_params llama_model_default_params() {
         /*.qwen4exp_ple_queue_depth    =*/ 32,
         /*.qwen4exp_ple_mode           =*/ LLAMA_QWEN4EXP_PLE_AUTO,
         /*.expert_vram_cache_bytes     =*/ 0,
+        /*.expert_vram_cache_bytes_per_dev   =*/ { 0 },
+        /*.n_expert_vram_cache_bytes_per_dev =*/ 0,
     };
 
 #ifdef GGML_USE_METAL
@@ -14910,6 +15284,8 @@ struct llama_context_params llama_context_default_params() {
         /*.auto_vram                   =*/ false,
         /*.kvbits_path                 =*/ nullptr,
         /*.kvbits_enabled              =*/ false,
+        /*.expert_vram_cache_bytes_per_dev   =*/ { 0 },
+        /*.n_expert_vram_cache_bytes_per_dev =*/ 0,
     };
 
     return result;
@@ -15548,6 +15924,23 @@ static struct llama_context * llama_init_from_model(
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.worst_graph_tokens = params.worst_case_tokens;
     cparams.expert_vram_cache_bytes = params.expert_vram_cache_bytes;
+    llama_set_expert_vram_per_dev_caps(ctx, params.expert_vram_cache_bytes_per_dev, params.n_expert_vram_cache_bytes_per_dev);
+    if (llama_has_expert_vram_per_dev_caps(*ctx) && cparams.expert_vram_cache_bytes == 0) {
+        uint64_t max_pd = 0;
+        bool has_zero_autofit = false;
+        const uint32_t pd_cnt = std::min<uint32_t>(params.n_expert_vram_cache_bytes_per_dev, LLAMA_EXPERT_CACHE_MAX_DEVICES);
+        for (uint32_t d = 0; d < LLAMA_EXPERT_CACHE_MAX_DEVICES; ++d) {
+            if (params.expert_vram_cache_bytes_per_dev[d] > max_pd) {
+                max_pd = params.expert_vram_cache_bytes_per_dev[d];
+            }
+            if (d < pd_cnt && params.expert_vram_cache_bytes_per_dev[d] == 0) {
+                has_zero_autofit = true;
+            }
+        }
+        cparams.expert_vram_cache_bytes = has_zero_autofit
+            ? (256ULL * 1024ULL * 1024ULL * 1024ULL)
+            : max_pd;
+    }
     cparams.expert_vram_reserve_bytes = params.expert_vram_reserve_bytes;
     cparams.expert_l2_ram_bytes = params.expert_l2_ram_bytes;
     cparams.auto_vram = params.auto_vram;
@@ -16110,9 +16503,13 @@ static struct llama_context * llama_init_from_model(
                                 cparams.flash_kv_top_k_pages > 0 ? " + Phase 6B Sparse (top_k=256)" : "");
                     }
                 }
-                if (has_host_moe && cparams.expert_vram_cache_bytes == 0) {
-                    cparams.expert_vram_cache_bytes = 256ULL * 1024ULL * 1024ULL * 1024ULL;
-                    LLAMA_LOG_INFO("%s: auto-vram: Elastic Unified CUDA VMM Fabric active (uncapped per-GPU expert cache + live VMM grow/shrink)\n", __func__);
+                if (has_host_moe) {
+                    if (cparams.expert_vram_cache_bytes == 0) {
+                        cparams.expert_vram_cache_bytes = 256ULL * 1024ULL * 1024ULL * 1024ULL;
+                        LLAMA_LOG_INFO("%s: auto-vram: Elastic Unified CUDA VMM Fabric active (uncapped per-GPU expert cache + live VMM grow/shrink)\n", __func__);
+                    } else if (llama_has_expert_vram_per_dev_caps(*ctx)) {
+                        LLAMA_LOG_INFO("%s: auto-vram: Elastic Unified CUDA VMM Fabric active with per-GPU expert VRAM caps (0=auto-fit uncapped)\n", __func__);
+                    }
                 }
             }
         }
@@ -16776,7 +17173,8 @@ static struct llama_context * llama_init_from_model(
                                     + fattn_dequant_bytes
                                     + (size_t) cparams.expert_prefill_staging_bytes;
                             const size_t avail_vram = free_b > min_reserve ? (free_b - min_reserve) : 0u;
-                            const size_t budget_d   = std::min<size_t>((size_t) cparams.expert_vram_cache_bytes, avail_vram);
+                            const uint64_t dev_cap  = llama_get_dev_expert_vram_cache_bytes(*ctx, dev);
+                            const size_t budget_d   = dev_cap > 0 ? std::min<size_t>((size_t) dev_cap, avail_vram) : 0u;
 
                             // Reserve ~8 MiB per device for tensor alignment padding + metadata tables.
                             const size_t overhead_d = dcands.size() * 65536u + 4ULL * 1024ULL * 1024ULL;
@@ -21725,6 +22123,7 @@ static bool llama_expert_cache_transaction_publish_impl(
 
     transaction->ctx->cparams.expert_vram_cache_bytes =
             transaction->target_bytes_per_device;
+    llama_clear_expert_vram_per_dev_caps(transaction->ctx);
     if (transaction->target_bytes_per_device > 0) {
         // One-way safety guard: the CPU-expert -> CUDA fused MMAD boundary is
         // not correct with a live adaptive cache. Disabling the cache later
@@ -24558,23 +24957,54 @@ static size_t llama_state_seq_set_data_internal(struct llama_context * ctx, llam
 }
 
 size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id dest_seq_id, llama_state_seq_flags flags) {
-    // Retain cache bytes for recoverable parse/layout errors. Output and
-    // checkpoint ownership commit only after the candidate has loaded; replay
-    // of these rollback bytes is recovery, not a new successful user restore.
-    std::vector<uint8_t> rollback_state;
-    try {
-        const size_t rollback_size = llama_state_seq_get_size(ctx, dest_seq_id, flags);
-        if (rollback_size > 0 && rollback_size != SIZE_MAX) {
-            rollback_state.resize(rollback_size);
-            llama_data_write_buffer rollback_writer(rollback_state.data(), rollback_state.size(), ctx->model);
-            if (llama_state_seq_get_data_internal(ctx, rollback_writer, dest_seq_id, flags) != rollback_state.size()) {
-                LLAMA_LOG_ERROR("%s: failed to capture rollback state\n", __func__);
-                return 0;
+    // Retain cache bytes for recoverable parse/layout errors when overwriting small live
+    // sequence states. Skip the synchronous D2H rollback backup when overwriting a cleared
+    // slot, a pending seq_cp/Radix-CoW slot, a PARTIAL_ONLY recurrent snapshot, or a huge
+    // (>16 MiB) state (opt-in via ESE_STATE_SET_ROLLBACK=1).
+    static const bool force_rollback = []() {
+        const char * e = std::getenv("ESE_STATE_SET_ROLLBACK");
+        return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0);
+    }();
+    bool dest_has_live_cells = (dest_seq_id < 0);
+    bool pending_overwrite = false;
+    if (dest_seq_id >= 0) {
+        if (ctx->kv_self.recurrent) {
+            dest_has_live_cells = (uint32_t) dest_seq_id < ctx->kv_self.cells.size() &&
+                                  ctx->kv_self.cells[(size_t) dest_seq_id].has_seq_id(dest_seq_id);
+        } else {
+            for (const auto & cell : ctx->kv_self.cells) {
+                if (cell.has_seq_id(dest_seq_id)) {
+                    dest_has_live_cells = true;
+                    break;
+                }
             }
         }
-    } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: error capturing rollback state: %s\n", __func__, err.what());
-        return 0;
+        if (ctx->kv_self.do_copy && (uint32_t) dest_seq_id < ctx->kv_self.cells.size() &&
+            ctx->kv_self.cells[(size_t) dest_seq_id].src != dest_seq_id) {
+            pending_overwrite = true;
+        }
+    }
+    const bool is_partial_only = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+    const bool capture_rollback = force_rollback ||
+        (dest_has_live_cells && !pending_overwrite && !is_partial_only);
+
+    std::vector<uint8_t> rollback_state;
+    if (capture_rollback) {
+        try {
+            const size_t rollback_size = llama_state_seq_get_size(ctx, dest_seq_id, flags);
+            if (rollback_size > 0 && rollback_size != SIZE_MAX &&
+                (force_rollback || rollback_size <= (16ULL << 20))) {
+                rollback_state.resize(rollback_size);
+                llama_data_write_buffer rollback_writer(rollback_state.data(), rollback_state.size(), ctx->model);
+                if (llama_state_seq_get_data_internal(ctx, rollback_writer, dest_seq_id, flags) != rollback_state.size()) {
+                    LLAMA_LOG_ERROR("%s: failed to capture rollback state\n", __func__);
+                    return 0;
+                }
+            }
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: error capturing rollback state: %s\n", __func__, err.what());
+            return 0;
+        }
     }
 
     llama_data_read_buffer data_ctx(src, size);
@@ -24875,7 +25305,7 @@ bool llama_get_target_argmax_token(llama_context * ctx, int32_t i, llama_token *
     if (!ctx->target_argmax_synced) {
         llama_synchronize(ctx);
         if (ctx->future_relay_ptr != nullptr) {
-            const size_t n_cpy = std::min<size_t>(ctx->target_argmax_tokens.size(), 8u);
+            const size_t n_cpy = std::min<size_t>(ctx->target_argmax_tokens.size(), 128u);
             std::memcpy(ctx->target_argmax_tokens.data(), &ctx->future_relay_ptr[2], n_cpy * sizeof(int32_t));
         }
         ctx->target_argmax_synced = true;

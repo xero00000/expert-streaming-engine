@@ -2109,15 +2109,16 @@ llm_expert_gating_func_type   gating_op,
     auto build_expert_branch = [&](ggml_tensor * branch_ids, bool branch_add_input,
             ggml_tensor * branch_input = nullptr, ggml_tensor * route_weights = nullptr,
             const llama_context::gpu_expert_layer_tensors * ge_layer = nullptr,
-            bool ge_prefill_stream = false) {
+            bool ge_prefill_stream = false,
+            bool ge_static_resident = false) {
         ggml_tensor * branch_cur = ggml_reshape_3d(ctx, branch_input ? branch_input : cur, n_embd, 1, n_tokens);
         ggml_tensor * branch_weights = route_weights ? route_weights : weights;
 
         const bool use_gpu_expert = (ge_layer != nullptr);
-        const bool use_gpu_decode = (use_gpu_expert && !ge_prefill_stream);
+        const bool use_gpu_decode = (use_gpu_expert && !ge_prefill_stream && !ge_static_resident);
         ggml_tensor * ge_ids = nullptr;
         ggml_tensor * ge_route_prod = nullptr;
-        if (use_gpu_expert) {
+        if (use_gpu_expert && !ge_static_resident) {
             const bool strided_i32_ok =
                 branch_ids->type == GGML_TYPE_I32 &&
                 branch_ids->nb[0] == sizeof(int32_t) &&
@@ -2321,7 +2322,7 @@ llm_expert_gating_func_type   gating_op,
             // would index the logical bias table with physical cache slots.
             ggml_backend_sched_expert_cache_policy cache_policy = {};
             const bool cache_bias_lookup =
-                    (use_gpu_expert && (up_exps_b || gate_exps_b)) ||
+                    (use_gpu_expert && !ge_static_resident && (up_exps_b || gate_exps_b)) ||
                     (lctx.active_expert_decode && (up_exps_b || gate_exps_b) &&
                     ggml_backend_sched_expert_cache_get_policy(lctx.sched, &cache_policy) && cache_policy.slots > 0 &&
                     ((up_exps->buffer && ggml_backend_buffer_is_host(up_exps->buffer)) ||
@@ -2855,6 +2856,7 @@ llm_expert_gating_func_type   gating_op,
         const llama_context::gpu_expert_layer_tensors * ge_layer = nullptr;
         const llama_context::gpu_expert_layer_tensors * ge_prefill_cand = nullptr;
         bool use_gpu_prefill_stream = false;
+        bool use_gpu_static_resident = false;
         if (lctx.gpu_expert_cache.active && graph != nullptr && !lctx.cparams.warmup &&
             !llm_lora_touches_any(lctx, {up_gate_exps, up_exps, gate_exps, down_exps}) && !lctx.moe_cache &&
             il >= 0 && (size_t) il < lctx.gpu_expert_cache.layers.size()) {
@@ -2871,59 +2873,101 @@ llm_expert_gating_func_type   gating_op,
                         : (cand.orig_up == up_exps && cand.orig_gate == gate_exps &&
                            cand.vram_up != nullptr && cand.vram_gate != nullptr)));
             if (weights_match) {
-                const bool can_micro_pass =
-                    n_tokens > 1 && n_tokens <= 8 &&
-                    cand.n_slots >= (uint32_t) n_expert_used &&
-                    (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
-                    !expert_f32 && !weight_before_ffn &&
-                    !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
-                    (up_gate_exps != nullptr || gate_exps != nullptr ||
-                     (up_exps != nullptr && type_op == LLM_FFN_RELU_SQR)) &&
-                    lctx.model.arch != LLM_ARCH_DEEPSEEK41 &&
-                    lctx.model.hadamard_rotation(up_exps) == nullptr &&
-                    lctx.model.hadamard_rotation(gate_exps) == nullptr &&
-                    lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
-                    lctx.model.hadamard_rotation(down_exps) == nullptr;
-                const bool can_gpu_decode =
-                    n_tokens >= 1 &&
-                    n_tokens <= GGML_GPU_EXPERT_MAX_BATCH &&
-                    (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
-                    ((int64_t) n_tokens * n_expert_used <= (int64_t) cand.n_slots || can_micro_pass);
-                if (can_gpu_decode) {
+                const bool is_static_full_resident =
+                    cand.base_n_slots >= (uint32_t) n_expert &&
+                    cand.n_slots >= (uint32_t) n_expert &&
+                    cand.vram_down->ne[2] >= n_expert &&
+                    (up_gate_exps != nullptr
+                        ? (cand.vram_up_gate != nullptr && cand.vram_up_gate->ne[2] >= n_expert)
+                        : (cand.vram_up != nullptr && cand.vram_up->ne[2] >= n_expert &&
+                           (gate_exps == nullptr || (cand.vram_gate != nullptr && cand.vram_gate->ne[2] >= n_expert))));
+                if (is_static_full_resident) {
+                    // 100%-resident layers preload experts [0..n_expert-1] at identity slot indices in
+                    // VRAM and never evict, so route directly into static VRAM weights at any batch size
+                    // (no GGML_GPU_EXPERT_MAX_BATCH clamp, no remap kernel, no PREFILL_STREAM_SEED fallback).
                     ge_layer = &cand;
-                } else if (n_tokens > 1) {
-#ifdef GGML_USE_CUDA
-                    const bool prefill_graph_ok =
-                        cand.n_slots >= 2u &&
+                    use_gpu_static_resident = true;
+                } else {
+                    const bool can_micro_pass =
+                        n_tokens > 1 && n_tokens <= 8 &&
+                        cand.n_slots >= (uint32_t) n_expert_used &&
+                        (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
+                        !expert_f32 && !weight_before_ffn &&
+                        !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
                         (up_gate_exps != nullptr || gate_exps != nullptr ||
                          (up_exps != nullptr && type_op == LLM_FFN_RELU_SQR)) &&
-                        !expert_f32 &&
-                        !weight_before_ffn &&
-                        (lctx.model.arch != LLM_ARCH_DEEPSEEK41 ||
-                         (up_exps != nullptr && gate_exps != nullptr && up_gate_exps == nullptr &&
-                          up_exps->type == gate_exps->type && ggml_is_quantized(up_exps->type) &&
-                          !down_exps_b && !down_exps_s && type_op == LLM_FFN_SILU &&
-                          (up_exps->ne[1] % 32) == 0)) &&
-                        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || type_op == LLM_FFN_SWIGLU_OAI ||
-                         (type_op == LLM_FFN_RELU_SQR && up_gate_exps == nullptr && gate_exps == nullptr && up_exps != nullptr)) &&
-                        !up_gate_exps_b && !up_exps_b && !gate_exps_b &&
+                        lctx.model.arch != LLM_ARCH_DEEPSEEK41 &&
                         lctx.model.hadamard_rotation(up_exps) == nullptr &&
                         lctx.model.hadamard_rotation(gate_exps) == nullptr &&
                         lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
-                        lctx.model.hadamard_rotation(down_exps) == nullptr &&
-                        ggml_backend_cuda_gpu_expert_prefill_supported(
-                                cand.device,
-                                up_gate_exps ? up_gate_exps->type : up_exps->type,
-                                up_gate_exps ? GGML_TYPE_COUNT : (gate_exps ? gate_exps->type : GGML_TYPE_COUNT),
-                                down_exps->type,
-                                n_tokens);
-                    if (prefill_graph_ok) {
+                        lctx.model.hadamard_rotation(down_exps) == nullptr;
+                    static const bool enable_transient_split = []() {
+                        const char * e = std::getenv("ESE_EXPERT_TRANSIENT_SPLIT");
+                        return e == nullptr || std::strcmp(e, "0") != 0;
+                    }();
+                    const ggml_tensor * ts_first_w = up_gate_exps ? up_gate_exps : (gate_exps ? gate_exps : up_exps);
+                    const bool can_transient_split =
+                        enable_transient_split &&
+                        n_tokens > 8 && n_tokens <= GGML_GPU_EXPERT_MAX_BATCH &&
+                        cand.n_slots >= 20u &&
+                        (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
+                        ts_first_w != nullptr && down_exps != nullptr &&
+                        ggml_is_quantized(ts_first_w->type) &&
+                        ggml_is_quantized(down_exps->type) &&
+                        (!up_exps || !gate_exps || up_exps->type == gate_exps->type) &&
+                        !expert_f32 && !weight_before_ffn &&
+                        !up_gate_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
+                        (up_gate_exps != nullptr || gate_exps != nullptr ||
+                         (up_exps != nullptr && type_op == LLM_FFN_RELU_SQR)) &&
+                        lctx.model.arch != LLM_ARCH_DEEPSEEK41 &&
+                        lctx.model.hadamard_rotation(up_exps) == nullptr &&
+                        lctx.model.hadamard_rotation(gate_exps) == nullptr &&
+                        lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
+                        lctx.model.hadamard_rotation(down_exps) == nullptr;
+                    const bool can_gpu_decode =
+                        n_tokens >= 1 &&
+                        n_tokens <= GGML_GPU_EXPERT_MAX_BATCH &&
+                        (int64_t) n_tokens * n_expert_used <= GGML_GPU_EXPERT_MAX_TOPK &&
+                        (cand.n_slots >= (uint32_t) n_expert ||
+                         (int64_t) n_tokens * n_expert_used <= (int64_t) cand.n_slots ||
+                         can_micro_pass ||
+                         can_transient_split);
+                    if (can_gpu_decode) {
                         ge_layer = &cand;
-                        use_gpu_prefill_stream = true;
-                    } else
+                    } else if (n_tokens > 1) {
+#ifdef GGML_USE_CUDA
+                        const bool prefill_graph_ok =
+                            cand.n_slots >= 2u &&
+                            (up_gate_exps != nullptr || gate_exps != nullptr ||
+                             (up_exps != nullptr && type_op == LLM_FFN_RELU_SQR)) &&
+                            !expert_f32 &&
+                            !weight_before_ffn &&
+                            (lctx.model.arch != LLM_ARCH_DEEPSEEK41 ||
+                             (up_exps != nullptr && gate_exps != nullptr && up_gate_exps == nullptr &&
+                              up_exps->type == gate_exps->type && ggml_is_quantized(up_exps->type) &&
+                              !down_exps_b && !down_exps_s && type_op == LLM_FFN_SILU &&
+                              (up_exps->ne[1] % 32) == 0)) &&
+                            (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || type_op == LLM_FFN_SWIGLU_OAI ||
+                             (type_op == LLM_FFN_RELU_SQR && up_gate_exps == nullptr && gate_exps == nullptr && up_exps != nullptr)) &&
+                            !up_gate_exps_b && !up_exps_b && !gate_exps_b &&
+                            lctx.model.hadamard_rotation(up_exps) == nullptr &&
+                            lctx.model.hadamard_rotation(gate_exps) == nullptr &&
+                            lctx.model.hadamard_rotation(up_gate_exps) == nullptr &&
+                            lctx.model.hadamard_rotation(down_exps) == nullptr &&
+                            ggml_backend_cuda_gpu_expert_prefill_supported(
+                                    cand.device,
+                                    up_gate_exps ? up_gate_exps->type : up_exps->type,
+                                    up_gate_exps ? GGML_TYPE_COUNT : (gate_exps ? gate_exps->type : GGML_TYPE_COUNT),
+                                    down_exps->type,
+                                    n_tokens);
+                        if (prefill_graph_ok) {
+                            ge_layer = &cand;
+                            use_gpu_prefill_stream = true;
+                        } else
 #endif
-                    {
-                        ge_prefill_cand = &cand;
+                        {
+                            ge_prefill_cand = &cand;
+                        }
                     }
                 }
             }
@@ -2967,7 +3011,7 @@ llm_expert_gating_func_type   gating_op,
                 }
             }
         }
-        return build_expert_branch(selected_experts, add_input, nullptr, nullptr, ge_layer, use_gpu_prefill_stream);
+        return build_expert_branch(selected_experts, add_input, nullptr, nullptr, ge_layer, use_gpu_prefill_stream, use_gpu_static_resident);
     }
 
     const char * residency = std::getenv("ESE_EXPERT_RESIDENT_PARTITION");
@@ -5108,7 +5152,7 @@ ggml_cgraph * llm_build_context::llama_build_graph(
                 } else if (lctx.cparams.mtp_op_type == MTP_OP_NONE &&
                            lctx.target_argmax_only &&
                            lctx.target_argmax_tensor == nullptr &&
-                           llm.n_outputs >= 1 && llm.n_outputs <= 8 &&
+                           llm.n_outputs >= 1 && llm.n_outputs <= 128 &&
                            out->ne[1] == llm.n_outputs) {
                     ggml_tensor * argmax = ggml_argmax(llm.ctx0, out);
                     cb(argmax, "result_target_argmax", -1);

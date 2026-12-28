@@ -2814,14 +2814,66 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
-    if (arg == "--expert-vram-cache-mib" || arg == "--expert-vram-reserve-mib") {
+    if (arg == "--expert-vram-cache-mib") {
+        CHECK_ARG;
+        const std::string raw = argv[i];
+        if (raw.find(',') != std::string::npos) {
+            std::vector<int64_t> per_dev;
+            size_t pos = 0;
+            bool parse_ok = true;
+            while (pos <= raw.size()) {
+                const size_t comma = raw.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+                const size_t s = tok.find_first_not_of(" \t");
+                const size_t e = tok.find_last_not_of(" \t");
+                if (s == std::string::npos) {
+                    parse_ok = false;
+                    break;
+                }
+                tok = tok.substr(s, e - s + 1);
+                try {
+                    size_t idx = 0;
+                    const int64_t val = std::stoll(tok, &idx, 10);
+                    if (idx != tok.size() || val < 0) {
+                        parse_ok = false;
+                        break;
+                    }
+                    per_dev.push_back(val);
+                } catch (...) {
+                    parse_ok = false;
+                    break;
+                }
+                if (comma == std::string::npos) {
+                    break;
+                }
+                pos = comma + 1;
+            }
+            if (!parse_ok || per_dev.empty() || per_dev.size() > LLAMA_EXPERT_CACHE_MAX_DEVICES) {
+                fprintf(stderr, "error: --expert-vram-cache-mib list must contain 1..%d non-negative integers (0=auto-fit per device)\n",
+                        LLAMA_EXPERT_CACHE_MAX_DEVICES);
+                invalid_param = true;
+            } else {
+                params.expert_vram_cache_mib = 0;
+                params.expert_vram_cache_mib_per_dev = std::move(per_dev);
+            }
+        } else {
+            const int64_t value = std::stoll(raw);
+            if (value < 0) {
+                fprintf(stderr, "error: --expert-vram-cache-mib must be >= 0\n");
+                invalid_param = true;
+            } else {
+                params.expert_vram_cache_mib = value;
+                params.expert_vram_cache_mib_per_dev.clear();
+            }
+        }
+        return true;
+    }
+    if (arg == "--expert-vram-reserve-mib") {
         CHECK_ARG;
         const int64_t value = std::stoll(argv[i]);
         if (value < 0) {
             fprintf(stderr, "error: %s must be >= 0\n", arg.c_str());
             invalid_param = true;
-        } else if (arg == "--expert-vram-cache-mib") {
-            params.expert_vram_cache_mib = value;
         } else {
             params.expert_vram_reserve_mib = value;
         }
@@ -4253,7 +4305,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --ple-cartridge-router M", "PLE cartridge O(1) router mode: auto (default), always, or off"});
     options.push_back({ "*",           "       --ple-cartridge-topk K", "max simultaneous cartridges blended in auto-router mode (default: 1)"});
     options.push_back({ "*",           "       --ple-cartridge-temp T", "softmax blending temperature when --ple-cartridge-topk > 1 (default: 0.15)"});
-    options.push_back({ "*",           "       --expert-vram-cache-mib N", "per-device adaptive GPU expert-cache bound in MiB (default: disabled)"});
+    options.push_back({ "*",           "       --expert-vram-cache-mib N[,N...]", "per-device adaptive GPU expert-cache bound in MiB; scalar or comma-separated per-GPU list with 0=auto-fit (default: disabled)"});
     options.push_back({ "*",           "       --expert-vram-reserve-mib N", "VRAM that the expert cache must leave unallocated per device"});
     options.push_back({ "*",           "       --expert-l2-ram-mib N", "3-tier expert hierarchy bounded pinned RAM L2 budget in MiB (-1=auto, 0=off, >0=strict L2 cap + O_DIRECT NVMe L3)"});
     options.push_back({ "*",           "       --auto-vram", "Elastic Unified CUDA VMM Fabric: auto-arbitrate VRAM across Expert Cache, FlashKV, and Prefill Scratch"});
@@ -5089,6 +5141,7 @@ static bool common_prepare_native_resource_plan(gpt_params & params, common_reso
     probe_params.expert_sidecar_only = false;
     probe_params.expert_load_workers = 0;
     probe_params.expert_vram_cache_mib = 0;
+    probe_params.expert_vram_cache_mib_per_dev.clear();
     probe_params.expert_prefill_staging_mib = 0;
     llama_model_params probe_mparams = common_model_params_to_llama(probe_params);
     llama_model * probe = common_load_model_for_params(probe_params, probe_mparams);
@@ -5764,6 +5817,19 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.expert_vram_cache_bytes = params.expert_vram_cache_mib > 0
         ? uint64_t(params.expert_vram_cache_mib)*mib
         : 0ULL;
+    mparams.n_expert_vram_cache_bytes_per_dev = 0;
+    std::memset(mparams.expert_vram_cache_bytes_per_dev, 0, sizeof(mparams.expert_vram_cache_bytes_per_dev));
+    if (!params.expert_vram_cache_mib_per_dev.empty()) {
+        const size_t n_dev = std::min<size_t>(params.expert_vram_cache_mib_per_dev.size(), LLAMA_EXPERT_CACHE_MAX_DEVICES);
+        mparams.n_expert_vram_cache_bytes_per_dev = (uint32_t) n_dev;
+        for (size_t d = 0; d < n_dev; ++d) {
+            const int64_t v = params.expert_vram_cache_mib_per_dev[d];
+            if (v < 0 || uint64_t(v) > UINT64_MAX/mib) {
+                throw std::runtime_error("per-device expert VRAM cache capacity overflows 64-bit bytes");
+            }
+            mparams.expert_vram_cache_bytes_per_dev[d] = uint64_t(v)*mib;
+        }
+    }
     mparams.expert_load_workers = params.expert_load_workers;
     if (params.expert_storage_backend == "mmap") {
         mparams.expert_storage_backend = LLAMA_EXPERT_STORAGE_MMAP;
@@ -5909,6 +5975,19 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
         throw std::runtime_error("expert VRAM capacity overflows 64-bit bytes");
     }
     cparams.expert_vram_cache_bytes = uint64_t(params.expert_vram_cache_mib)*expert_mib;
+    cparams.n_expert_vram_cache_bytes_per_dev = 0;
+    std::memset(cparams.expert_vram_cache_bytes_per_dev, 0, sizeof(cparams.expert_vram_cache_bytes_per_dev));
+    if (!params.expert_vram_cache_mib_per_dev.empty()) {
+        const size_t n_dev = std::min<size_t>(params.expert_vram_cache_mib_per_dev.size(), LLAMA_EXPERT_CACHE_MAX_DEVICES);
+        cparams.n_expert_vram_cache_bytes_per_dev = (uint32_t) n_dev;
+        for (size_t d = 0; d < n_dev; ++d) {
+            const int64_t v = params.expert_vram_cache_mib_per_dev[d];
+            if (v < 0 || uint64_t(v) > UINT64_MAX/expert_mib) {
+                throw std::runtime_error("per-device expert VRAM cache capacity overflows 64-bit bytes");
+            }
+            cparams.expert_vram_cache_bytes_per_dev[d] = uint64_t(v)*expert_mib;
+        }
+    }
     cparams.expert_vram_reserve_bytes = uint64_t(params.expert_vram_reserve_mib)*expert_mib;
     cparams.expert_prefill_staging_bytes = expert_prefill_staging_mib*expert_mib;
     cparams.expert_cache_min_observations = uint32_t(params.expert_cache_min_observations);
@@ -6983,7 +7062,15 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "expert_ram_staging_mib: %lld # default: 0 (bounded auto)\n", (long long) params.expert_ram_staging_mib);
     fprintf(stream, "expert_storage_backend: %s # default: pread\n", params.expert_storage_backend.c_str());
     fprintf(stream, "expert_sidecar_only: %s # default: false\n", params.expert_sidecar_only ? "true" : "false");
-    fprintf(stream, "expert_vram_cache_mib: %lld # default: 0 (disabled)\n", (long long) params.expert_vram_cache_mib);
+    if (!params.expert_vram_cache_mib_per_dev.empty()) {
+        fprintf(stream, "expert_vram_cache_mib: ");
+        for (size_t d = 0; d < params.expert_vram_cache_mib_per_dev.size(); ++d) {
+            fprintf(stream, "%s%lld", d > 0 ? "," : "", (long long) params.expert_vram_cache_mib_per_dev[d]);
+        }
+        fprintf(stream, " # per-device (0=auto-fit)\n");
+    } else {
+        fprintf(stream, "expert_vram_cache_mib: %lld # default: 0 (disabled)\n", (long long) params.expert_vram_cache_mib);
+    }
     fprintf(stream, "expert_vram_reserve_mib: %lld # default: 0\n", (long long) params.expert_vram_reserve_mib);
     fprintf(stream, "expert_l2_ram_mib: %lld # default: -1 (auto)\n", (long long) params.expert_l2_ram_mib);
     fprintf(stream, "auto_vram: %s # default: false\n", params.auto_vram ? "true" : "false");

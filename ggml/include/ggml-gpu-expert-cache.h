@@ -13,8 +13,8 @@ extern "C" {
 
 #define GGML_GPU_EXPERT_MAX_COMPONENTS 3
 #define GGML_GPU_EXPERT_MAX_EXPERTS    1024
-#define GGML_GPU_EXPERT_MAX_BATCH      32
-#define GGML_GPU_EXPERT_MAX_TOPK       256
+#define GGML_GPU_EXPERT_MAX_BATCH      64
+#define GGML_GPU_EXPERT_MAX_TOPK       512
 
 enum ggml_gpu_expert_policy {
     GGML_GPU_EXPERT_POLICY_LRU  = 0,
@@ -53,7 +53,8 @@ struct ggml_gpu_expert_layer_desc {
     uint64_t     host_file_offset[GGML_GPU_EXPERT_MAX_COMPONENTS]; // byte offset of expert 0 in host_file_path
 };
 
-#define GGML_GPU_EXPERT_STEP_FLAG_DSV41_QAT (1u << 0)
+#define GGML_GPU_EXPERT_STEP_FLAG_DSV41_QAT   (1u << 0)
+#define GGML_GPU_EXPERT_STEP_FLAG_SPEC_VERIFY (1u << 1)
 
 // One execution step armed per graph pass on the layer's CUDA backend.
 // Triggered right before `first_moe_node` on compute_stream (100% CUDA Graph capturable).
@@ -62,7 +63,7 @@ struct ggml_gpu_expert_step {
     int32_t                             layer_idx;
     int32_t                             device;
     uint32_t                            n_expert_used;
-    uint32_t                            n_tokens;             // 1..16 for DECODE, arbitrary ubatch for PREFILL_*
+    uint32_t                            n_tokens;             // 1..64 for DECODE, arbitrary ubatch for PREFILL_*
     uint32_t                            ids_row_stride_elems; // ids_tensor->nb[1] / sizeof(int32_t); 0 => contiguous
     uint32_t                            mode;                 // enum ggml_gpu_expert_step_mode
     const struct ggml_tensor *          first_moe_node;

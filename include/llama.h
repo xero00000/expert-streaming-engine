@@ -407,6 +407,8 @@ extern "C" {
         LLAMA_FP8_PRECISION_W8A8 = 2,
     };
 
+#define LLAMA_EXPERT_CACHE_MAX_DEVICES 16
+
     struct llama_model_params {
         // comma separated list of devices to use for offloading
         const char* devices;
@@ -498,6 +500,8 @@ extern "C" {
         uint32_t qwen4exp_ple_queue_depth; // maximum PLE source batch width; 0 selects 32
         enum llama_qwen4exp_ple_mode qwen4exp_ple_mode;
         uint64_t expert_vram_cache_bytes;  // per-GPU expert VRAM cache cap for heterogeneous split planning; 0 = uncapped
+        uint64_t expert_vram_cache_bytes_per_dev[LLAMA_EXPERT_CACHE_MAX_DEVICES]; // optional per-device caps (0 = auto-fit when count > 0)
+        uint32_t n_expert_vram_cache_bytes_per_dev; // number of explicit per-device entries (0 = use scalar expert_vram_cache_bytes)
     };
 
     enum llama_moe_cache_policy {
@@ -658,6 +662,10 @@ extern "C" {
         // NULL / false disables KVBits completely with zero memory or latency overhead.
         const char * kvbits_path;
         bool kvbits_enabled;
+        // Optional per-device expert VRAM cache caps in bytes (index = CUDA device ordinal).
+        // When n_expert_vram_cache_bytes_per_dev > 0: non-zero entry caps that device; 0 auto-fits that device.
+        uint64_t expert_vram_cache_bytes_per_dev[LLAMA_EXPERT_CACHE_MAX_DEVICES];
+        uint32_t n_expert_vram_cache_bytes_per_dev;
     };
 
     enum llama_expert_hybrid_guard_status {

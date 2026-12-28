@@ -533,6 +533,7 @@ struct gpt_params {
     bool        loop_prefill        = false;
     std::string loop_adapter;
     int64_t expert_vram_cache_mib = 0; // explicit per-device capacity; 0 disables
+    std::vector<int64_t> expert_vram_cache_mib_per_dev; // optional comma-separated per-GPU caps (0 = auto-fit that device)
     int64_t expert_vram_reserve_mib = 0;
     int64_t expert_l2_ram_mib = -1; // -1 = auto, 0 = disable L2 RAM tier, >0 = strict bounded pinned L2 MiB
     std::string expert_store_dir = ""; // optional directory for 4 KiB slot-packed .ese-expert-store NVMe cache

@@ -10,6 +10,10 @@
 bool ggml_cuda_gpu_expert_cache_is_graph_safe(
         const struct ggml_cuda_gpu_expert_cache * cache);
 
+// Per-step graph-safety check (100%-resident preloaded layers are always CUDA Graph safe).
+bool ggml_cuda_gpu_expert_step_is_graph_safe(
+        const ggml_gpu_expert_step & step);
+
 // Execute GPU-resident expert cache lookup, LRU/SLRU eviction, ID remapping,
 // and vectorized 128-bit UVA miss gather (or pinned bounce-buffer H2D gather
 // in over-RAM mode) on compute_stream right before the layer's first MoE matmul node.
@@ -42,6 +46,23 @@ bool ggml_cuda_gpu_expert_is_matrix_pipelined(
 // Waits for Stage 0 (Up+Gate) H2D enqueue on the 3-tier bounce prefetch worker.
 void ggml_cuda_gpu_expert_wait_ug_host(
         struct ggml_cuda_gpu_expert_cache * cache);
+
+// Split Hot-Pinned L1 [0..s_hot-1] + Transient Miss-Stream Scratchpad [s_hot..n_slots-1]
+// for high-concurrency multi-slot decode (n_tokens = 2..64).
+int32_t ggml_cuda_gpu_expert_transient_wave_count(
+        const ggml_gpu_expert_step & step);
+
+void ggml_cuda_gpu_expert_prepare_transient_async(
+        const ggml_gpu_expert_step & step,
+        cudaStream_t compute_stream,
+        cudaStream_t aux_stream,
+        cudaEvent_t  route_event,
+        cudaEvent_t  done_event);
+
+void ggml_cuda_gpu_expert_prepare_transient_wave(
+        const ggml_gpu_expert_step & step,
+        int32_t      wave_idx,
+        cudaStream_t compute_stream);
 
 // ESE v2.3.0 R4: Micro-pass overflow decode when speculative/batch `n_tokens * k_used > n_slots`.
 // Returns 1 when all routed slots fit in a single pass, or the number of micro-passes (2..8)

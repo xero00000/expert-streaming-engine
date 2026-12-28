@@ -1061,7 +1061,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         lctx.mtp_argmax_tensor = argmax;
         return gf;
     }
-    if (!is_mtp && lctx.target_argmax_only && n_outputs >= 1 && n_outputs <= 8 && output->type == GGML_TYPE_F32) {
+    if (!is_mtp && lctx.target_argmax_only && n_outputs >= 1 && n_outputs <= 128 && output->type == GGML_TYPE_F32) {
         ggml_tensor * argmax = ggml_argmax(ctx0, output);
         cb(argmax, "result_target_argmax", -1);
         ggml_set_output(argmax);

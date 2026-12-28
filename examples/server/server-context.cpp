@@ -14,7 +14,11 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#include <algorithm>
+#include <cmath>
+#include <condition_variable>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <regex>
 #include <exception>
@@ -22,6 +26,7 @@
 #include <map>
 #include <set>
 #include <string_view>
+#include <thread>
 
 static bool server_resource_rebalance_fail_at(std::string_view boundary) noexcept {
     const char * requested = std::getenv("ESE_RESOURCE_REBALANCE_FAIL_STAGE");
@@ -162,6 +167,427 @@ static void server_send_transient_rpc_error(
     responses.send(std::move(result));
 }
 #include <unordered_map>
+
+// Lightweight persistent C++17 worker pool for parallel multi-slot sampling and logprobs.
+// Eliminates the O(B * V log V) single-threaded CPU sampling bottleneck at -np 8..64 while
+// keeping every slot's RNG/seed state 100% private and bit-exact deterministic.
+class server_sampling_pool {
+public:
+    explicit server_sampling_pool(size_t n_workers) {
+        workers_.reserve(n_workers);
+        for (size_t i = 0; i < n_workers; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~server_sampling_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto & th : workers_) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+    }
+
+    void parallel_for(size_t n_items, const std::function<void(size_t)> & fn) {
+        if (n_items <= 1 || workers_.empty()) {
+            for (size_t idx = 0; idx < n_items; ++idx) {
+                fn(idx);
+            }
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            fn_               = &fn;
+            n_items_          = n_items;
+            workers_finished_ = 0;
+            next_idx_.store(0, std::memory_order_relaxed);
+            ++generation_;
+        }
+        cv_work_.notify_all();
+
+        // Owner thread participates as a worker so there is zero idle-wait latency.
+        run_tasks(fn, n_items);
+
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_done_.wait(lock, [this]() {
+            return workers_finished_ == workers_.size();
+        });
+        fn_ = nullptr;
+    }
+
+private:
+    void run_tasks(const std::function<void(size_t)> & fn, size_t n_items) {
+        while (true) {
+            const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n_items) {
+                break;
+            }
+            fn(idx);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t my_gen = 0;
+        while (true) {
+            const std::function<void(size_t)> * fn = nullptr;
+            size_t n_items = 0;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_work_.wait(lock, [this, my_gen]() {
+                    return stop_ || generation_ != my_gen;
+                });
+                if (stop_) {
+                    return;
+                }
+                my_gen  = generation_;
+                fn      = fn_;
+                n_items = n_items_;
+            }
+            if (fn != nullptr) {
+                run_tasks(*fn, n_items);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                ++workers_finished_;
+                if (workers_finished_ == workers_.size()) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::vector<std::thread>            workers_;
+    std::mutex                          mu_;
+    std::condition_variable             cv_work_;
+    std::condition_variable             cv_done_;
+    bool                                stop_             = false;
+    uint64_t                            generation_       = 0;
+    size_t                              workers_finished_ = 0;
+    size_t                              n_items_          = 0;
+    std::atomic<size_t>                 next_idx_{0};
+    const std::function<void(size_t)> * fn_               = nullptr;
+};
+
+static server_sampling_pool & server_get_sampling_pool() {
+    static server_sampling_pool pool([]() -> size_t {
+        size_t n = 0;
+        if (const char * ev = std::getenv("ESE_SAMPLING_THREADS"); ev != nullptr && ev[0] != '\0') {
+            char * end = nullptr;
+            const long v = std::strtol(ev, &end, 10);
+            if (end != ev && *end == '\0' && v >= 1) {
+                n = (size_t) v;
+            }
+        }
+        if (n == 0) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            n = hw > 0 ? (size_t) hw : 4u;
+            n = std::min<size_t>(n, 16u);
+        }
+        return n > 1 ? (n - 1) : 0u;
+    }());
+    return pool;
+}
+
+static bool server_slot_can_parallel_sample(const server_slot & slot) {
+    if (slot.ctx_sampling == nullptr) {
+        return false;
+    }
+    const common_sampler * smpl = slot.ctx_sampling;
+    const common_params_sampling & sp = smpl->params;
+    if (smpl->grammar != nullptr ||
+        smpl->rbudget != nullptr ||
+        smpl->adapt_p_ctx != nullptr ||
+        (int64_t) smpl->elb_states.size() > (int64_t) smpl->elb_idx ||
+        sp.mirostat != 0 ||
+        sp.dry_multiplier != 0.0f) {
+        return false;
+    }
+    for (auto st : sp.samplers_sequence) {
+        // XTC uses shared ctx->sampling.rng; keep sequential for bit-exact determinism.
+        if (st == llama_sampler_type::XTC && sp.xtc_probability > 0.0f && sp.xtc_threshold <= 0.5f) {
+            return false;
+        }
+        if (st == llama_sampler_type::DRY && smpl->smpl != nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Thread-safe per-slot sampling + optional pre-sampling top-K/sampled probability extraction.
+// Matches common_sampler_sample() + get_token_probabilities() bit-for-bit using only private
+// per-slot state (ctx_sampling->cur/cur_p/rng) and this slot's disjoint logits slice.
+static void server_sample_slot_parallel(
+        common_sampler * ctx_sampling,
+        float * logits,
+        int n_vocab,
+        llama_token nl_token,
+        size_t slot_n_probs,
+        bool do_pre_probs,
+        bool do_post_sort,
+        llama_token & out_tok,
+        float & out_sampled_prob,
+        std::vector<llama_token_data> & out_pre_probs) {
+    const common_params_sampling & params = ctx_sampling->params;
+    const float temp = params.temp;
+
+    for (const auto & kv : params.logit_bias) {
+        logits[kv.first] += kv.second;
+    }
+
+    const int32_t penalty_last_n = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
+    const auto & penalty_tokens  = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : ctx_sampling->prev;
+    const int penalty_tokens_used_size = std::min((int) penalty_tokens.size(), penalty_last_n);
+    const bool has_penalties = penalty_tokens_used_size > 0 &&
+        (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f);
+    const bool has_server_biases = ctx_sampling->server_biases != nullptr &&
+        (int) ctx_sampling->server_biases->size() == n_vocab;
+
+    llama_token id = 0;
+    if (temp == 0.0f && params.n_probs == 0 && !do_post_sort && !has_penalties && !has_server_biases) {
+        int best_id = 0;
+        float max_val = logits[0];
+        for (int k = 1; k < n_vocab; ++k) {
+            if (logits[k] > max_val) {
+                max_val = logits[k];
+                best_id = k;
+            }
+        }
+        id = best_id;
+        ctx_sampling->n_valid = 0;
+    } else {
+        auto & cur = ctx_sampling->cur;
+        cur.resize(n_vocab);
+        if (has_server_biases) {
+            const auto & sb = *ctx_sampling->server_biases;
+            for (llama_token token_id = 0; token_id < n_vocab; ++token_id) {
+                cur[token_id] = llama_token_data{ token_id, logits[token_id] + sb[token_id], 0.0f };
+            }
+        } else {
+            for (llama_token token_id = 0; token_id < n_vocab; ++token_id) {
+                cur[token_id] = llama_token_data{ token_id, logits[token_id], 0.0f };
+            }
+        }
+        ctx_sampling->cur_p = { cur.data(), cur.size(), 0, false };
+        llama_token_data_array & cur_p = ctx_sampling->cur_p;
+
+        if (has_penalties) {
+            const float nl_logit = nl_token != LLAMA_TOKEN_NULL ? logits[nl_token] : 0.0f;
+            llama_sample_repetition_penalties(nullptr, &cur_p,
+                    penalty_tokens.data() + penalty_tokens.size() - penalty_tokens_used_size,
+                    penalty_tokens_used_size,
+                    params.penalty_repeat, params.penalty_freq, params.penalty_present);
+            if (!params.penalize_nl && nl_token != LLAMA_TOKEN_NULL) {
+                for (size_t k = 0; k < cur_p.size; ++k) {
+                    if (cur_p.data[k].id == nl_token) {
+                        cur_p.data[k].logit = nl_logit;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (temp < 0.0f) {
+            llama_sample_softmax(nullptr, &cur_p);
+            id = cur_p.data[0].id;
+            cur_p.selected = 0;
+        } else if (temp == 0.0f) {
+            id = llama_sample_token_greedy(nullptr, &cur_p);
+        } else {
+            const size_t min_keep = std::max(1, params.min_keep);
+            for (auto sampler_type : params.samplers_sequence) {
+                switch (sampler_type) {
+                    case llama_sampler_type::TOP_K       : llama_sample_top_k    (nullptr, &cur_p, params.top_k,       min_keep); break;
+                    case llama_sampler_type::TFS_Z       : llama_sample_tail_free(nullptr, &cur_p, params.tfs_z,       min_keep); break;
+                    case llama_sampler_type::TYPICAL_P   : llama_sample_typical  (nullptr, &cur_p, params.typical_p,   min_keep); break;
+                    case llama_sampler_type::TOP_P       : llama_sample_top_p    (nullptr, &cur_p, params.top_p,       min_keep); break;
+                    case llama_sampler_type::MIN_P       : llama_sample_min_p    (nullptr, &cur_p, params.min_p,       min_keep); break;
+                    case llama_sampler_type::TOP_N_SIGMA : llama_sample_top_n_sigma(nullptr, &cur_p, params.top_n_sigma); break;
+                    case llama_sampler_type::DIST        : llama_sample_dist     (nullptr, &cur_p); break;
+                    case llama_sampler_type::TEMPERATURE :
+                        if (params.dynatemp_range > 0) {
+                            const float dynatemp_min = std::max(0.0f, temp - params.dynatemp_range);
+                            const float dynatemp_max = std::max(0.0f, temp + params.dynatemp_range);
+                            llama_sample_entropy(nullptr, &cur_p, dynatemp_min, dynatemp_max, params.dynatemp_exponent);
+                        } else {
+                            llama_sample_temp(nullptr, &cur_p, temp);
+                        }
+                        break;
+                    default: break;
+                }
+            }
+
+            if (cur_p.size < 2) {
+                id = cur_p.data[0].id;
+                cur_p.selected = 0;
+            } else {
+                std::vector<float> probs(cur_p.size);
+                probs[0] = cur_p.data[0].logit;
+                float max_l = probs[0];
+                for (size_t j = 1; j < cur_p.size; ++j) {
+                    probs[j] = cur_p.data[j].logit;
+                    max_l = std::max(max_l, probs[j]);
+                }
+                float sump = 0.0f;
+                for (size_t j = 0; j < cur_p.size; ++j) {
+                    const float p = std::exp(probs[j] - max_l);
+                    sump += p;
+                    probs[j] = sump;
+                }
+                probs.back() += sump;
+
+                auto & rng = ctx_sampling->rng;
+                const auto r = rng();
+                const auto p = sump * r / rng.max();
+                const auto iter = std::upper_bound(probs.begin(), probs.end(), p);
+                if (iter == probs.end()) {
+                    throw std::runtime_error("failed to sample token from non-finite logits");
+                }
+                const auto chosen_idx = std::distance(probs.begin(), iter);
+                id = cur_p.data[chosen_idx].id;
+                cur_p.selected = (int64_t) chosen_idx;
+            }
+        }
+        ctx_sampling->n_valid = temp == 0.0f ? 0 : cur_p.size;
+        if (do_post_sort && cur_p.size > 0) {
+            (void) common_sampler_get_candidates(ctx_sampling);
+        }
+    }
+
+    out_tok = id;
+
+    if (do_pre_probs && slot_n_probs > 0) {
+        const int n_sorted = std::min<int>((int) slot_n_probs, n_vocab);
+        std::vector<std::pair<float, llama_token>> sorted(n_vocab);
+        for (llama_token token_id = 0; token_id < n_vocab; ++token_id) {
+            sorted[token_id] = { logits[token_id], token_id };
+        }
+        std::partial_sort(sorted.begin(), sorted.begin() + n_sorted, sorted.end(),
+                std::greater<std::pair<float, llama_token>>{});
+
+        const float max_l = sorted.front().first;
+        float cum_sum = 0.0f;
+        float sampled_token_p = 0.0f;
+        bool sampled_token_found = false;
+        out_pre_probs.resize(n_sorted);
+        for (int k = 0; k < n_vocab; ++k) {
+            const float p = std::exp(sorted[k].first - max_l);
+            cum_sum += p;
+            if (k < n_sorted) {
+                out_pre_probs[k] = { sorted[k].second, sorted[k].first, p };
+            }
+            if (!sampled_token_found && sorted[k].second == id) {
+                sampled_token_p = p;
+                sampled_token_found = true;
+            }
+        }
+        const float inv_cum_sum = 1.0f / cum_sum;
+        for (int k = 0; k < n_sorted; ++k) {
+            out_pre_probs[k].p *= inv_cum_sum;
+        }
+        out_sampled_prob = sampled_token_p * inv_cum_sum;
+    }
+}
+
+// Lightweight per-server_context cohort scheduling state (cleaned up in ~server_context).
+struct server_cohort_state {
+    std::vector<uint32_t> slot_wait_ticks;
+};
+
+static std::mutex g_server_cohort_mutex;
+static std::unordered_map<const server_context *, server_cohort_state> g_server_cohort_states;
+
+static server_cohort_state & server_get_cohort_state(const server_context * sctx, size_t n_slots) {
+    std::lock_guard<std::mutex> lock(g_server_cohort_mutex);
+    auto & st = g_server_cohort_states[sctx];
+    if (st.slot_wait_ticks.size() < n_slots) {
+        st.slot_wait_ticks.resize(n_slots, 0u);
+    }
+    return st;
+}
+
+static void server_erase_cohort_state(const server_context * sctx) {
+    std::lock_guard<std::mutex> lock(g_server_cohort_mutex);
+    g_server_cohort_states.erase(sctx);
+}
+
+static inline uint64_t server_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline int server_popcount64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    int c = 0;
+    while (x) {
+        x &= (x - 1);
+        ++c;
+    }
+    return c;
+#endif
+}
+
+// 64-bit hash over the leading prompt/cache tokens (up to 64) for prefix-cohort grouping.
+static uint64_t server_slot_prefix_hash(const server_slot & slot) {
+    const server_tokens & src = !slot.prompt_tokens.empty() ? slot.prompt_tokens : slot.cache_tokens;
+    const size_t n = std::min<size_t>(src.size(), 64u);
+    if (n == 0) {
+        return 0ULL;
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < n; ++i) {
+        const llama_token tok = src[i];
+        const uint64_t v = server_splitmix64((uint64_t) (uint32_t) tok ^ ((uint64_t) i << 32));
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    return h == 0ULL ? 1ULL : h;
+}
+
+// 64-bit recent-token neighborhood bitmask (last 32 tokens) for expert-locality cohort clustering.
+static uint64_t server_slot_recent_mask(const server_slot & slot) {
+    const server_tokens & src = !slot.cache_tokens.empty() ? slot.cache_tokens : slot.prompt_tokens;
+    const size_t n = src.size();
+    if (n == 0) {
+        return 0ULL;
+    }
+    const size_t start = n > 32u ? (n - 32u) : 0u;
+    uint64_t mask = 0ULL;
+    for (size_t i = start; i < n; ++i) {
+        const llama_token tok = src[i];
+        if (tok == LLAMA_TOKEN_NULL) {
+            continue;
+        }
+        const uint64_t h = server_splitmix64((uint64_t) (uint32_t) tok);
+        mask |= (1ULL << (h & 63u));
+        mask |= (1ULL << ((h >> 8) & 63u));
+    }
+    return mask;
+}
+
+static int32_t server_max_decode_cohort() {
+    static const int32_t cap = []() -> int32_t {
+        const char * ev = std::getenv("ESE_MAX_DECODE_COHORT");
+        if (ev == nullptr || ev[0] == '\0') {
+            return 0;
+        }
+        char * end = nullptr;
+        const long val = std::strtol(ev, &end, 10);
+        if (end == ev || *end != '\0' || val <= 0) {
+            return 0;
+        }
+        return (int32_t) val;
+    }();
+    return cap;
+}
 
 // DFlash/DSpark (draft model family) and MTP stages work with multimodal
 static bool server_speculative_multimodal_supported(const common_params_speculative & params) {
@@ -360,6 +786,7 @@ static common_speculative_stage_params server_parse_speculative_stage_json(const
 }
 
 server_context::~server_context() {
+    server_erase_cohort_state(this);
     // Exact transient transactions hold MTP/mmproj owners that reference slot
     // speculative state and the live projector pointer. Destroy those handles
     // while every referenced server owner is still valid.
@@ -5398,11 +5825,122 @@ void server_context::context_shift() {
 }
 
 void server_context::add_sampled_tokens() {
-    for (auto& slot : slots) {
+    struct active_decode_cand {
+        size_t   slot_idx;
+        uint64_t prefix_hash;
+        uint64_t recent_mask;
+        uint32_t wait_ticks;
+    };
+    std::vector<active_decode_cand> active;
+    active.reserve(slots.size());
+    auto & cohort_st = server_get_cohort_state(this, slots.size());
+
+    for (size_t si = 0; si < slots.size(); ++si) {
+        auto & slot = slots[si];
         slot.released = false;
+        slot.i_batch = -1;
         if (slot.state == SLOT_STATE_IDLE) {
+            cohort_st.slot_wait_ticks[si] = 0u;
             continue;
         }
+        active.push_back({
+            si,
+            server_slot_prefix_hash(slot),
+            server_slot_recent_mask(slot),
+            cohort_st.slot_wait_ticks[si],
+        });
+    }
+
+    if (active.empty()) {
+        return;
+    }
+
+    const int32_t max_decode_cohort = server_max_decode_cohort();
+    const size_t target_count = (max_decode_cohort > 0 && (size_t) max_decode_cohort < active.size())
+        ? (size_t) max_decode_cohort
+        : active.size();
+
+    // Cluster active decode slots into high-locality cohorts (shared prompt prefix hash +
+    // recent-token bitmask overlap) with starvation-free wait-tick aging when micro-batched.
+    std::vector<size_t> ordered_slots;
+    ordered_slots.reserve(target_count);
+    std::vector<uint8_t> selected(active.size(), 0);
+
+    if (active.size() <= 2u && target_count == active.size()) {
+        for (size_t k = 0; k < active.size(); ++k) {
+            ordered_slots.push_back(active[k].slot_idx);
+            selected[k] = 1;
+        }
+    } else {
+        size_t seed_k = 0;
+        for (size_t k = 1; k < active.size(); ++k) {
+            if (active[k].wait_ticks > active[seed_k].wait_ticks) {
+                seed_k = k;
+            }
+        }
+        const uint32_t max_wait_bound = target_count < active.size()
+            ? (uint32_t) ((active.size() + target_count - 1u) / target_count)
+            : UINT32_MAX;
+
+        selected[seed_k] = 1;
+        ordered_slots.push_back(active[seed_k].slot_idx);
+        uint64_t cur_prefix     = active[seed_k].prefix_hash;
+        uint64_t cohort_mask    = active[seed_k].recent_mask;
+        size_t   cur_group_size = 1;
+
+        while (ordered_slots.size() < target_count) {
+            size_t  best_k       = active.size();
+            int64_t best_score   = INT64_MIN;
+            bool    best_overdue = false;
+            for (size_t k = 0; k < active.size(); ++k) {
+                if (selected[k]) {
+                    continue;
+                }
+                const bool overdue = active[k].wait_ticks >= max_wait_bound;
+                if (best_overdue && !overdue) {
+                    continue;
+                }
+                const bool same_prefix = (cur_prefix != 0ULL && active[k].prefix_hash == cur_prefix);
+                const int  overlap     = server_popcount64(cohort_mask & active[k].recent_mask);
+                const int64_t score    = (same_prefix ? 128LL : 0LL) + (int64_t) overlap +
+                                         (int64_t) active[k].wait_ticks * 4LL;
+                if (best_k == active.size() ||
+                    (overdue && !best_overdue) ||
+                    score > best_score) {
+                    best_k       = k;
+                    best_score   = score;
+                    best_overdue = overdue;
+                }
+            }
+            if (best_k == active.size()) {
+                break;
+            }
+            selected[best_k] = 1;
+            ordered_slots.push_back(active[best_k].slot_idx);
+            if (cur_prefix != 0ULL && active[best_k].prefix_hash == cur_prefix && cur_group_size < 8u) {
+                cohort_mask |= active[best_k].recent_mask;
+                ++cur_group_size;
+            } else {
+                cur_prefix     = active[best_k].prefix_hash;
+                cohort_mask    = active[best_k].recent_mask;
+                cur_group_size = 1;
+            }
+        }
+    }
+
+    for (size_t k = 0; k < active.size(); ++k) {
+        const size_t si = active[k].slot_idx;
+        if (selected[k]) {
+            cohort_st.slot_wait_ticks[si] = 0u;
+        } else {
+            cohort_st.slot_wait_ticks[si]++;
+            slots[si].i_batch = -1;
+            slots[si].i_batch_dft.clear();
+        }
+    }
+
+    for (size_t si : ordered_slots) {
+        auto & slot = slots[si];
         slot.spec_target_only = false;
 
         // generate draft tokens in speculative decoding mode
@@ -5534,6 +6072,12 @@ void server_context::create_checkpoint_at_interval(server_slot & slot) {
         return;
     }
     if (this->params_base.ctx_checkpoints_interval <= 0) {
+        return;
+    }
+    // Single prompt-end checkpoint mode (--ctx-checkpoints 1): do not create redundant
+    // mid-prompt or mid-generation interval checkpoints that evict the prompt-end snapshot
+    // and cause 143+ MiB D2H freeze storms on recurrent/KDA models.
+    if (this->params_base.ctx_checkpoints_n <= 1) {
         return;
     }
     // a token is given the next position of cache_tokens when it is cached (after the system prompt's,
@@ -5781,6 +6325,16 @@ static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram
 }
 
 bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
+    // Under single-checkpoint mode (--ctx-checkpoints 1), never let a non-prompt-end snapshot
+    // overwrite and invalidate an existing prompt-end checkpoint.
+    if (!prompt_end && params_base.ctx_checkpoints_n <= 1) {
+        for (const auto & ckpt : slot.server_cached_prompt.checkpoints) {
+            if (ckpt.prompt_end) {
+                return false;
+            }
+        }
+    }
+
     bool do_checkpoint = !slot.image_just_processed;
     int32_t pos_min = llama_kv_cache_seq_pos_min(slot.ctx, slot.id);
     const auto pos_max = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
@@ -6140,7 +6694,73 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 }
             }
         }
-        for (auto& slot : slots) {
+        // Order pending prompts by shared prefix-hash cohort (ordered by each cohort's lowest
+        // slot ID so Radix leaders still prefill first, followed immediately by same-prefix peers).
+        std::vector<size_t> prompt_slot_order;
+        prompt_slot_order.reserve(slots.size());
+        {
+            struct prompt_order_key {
+                size_t   slot_idx;
+                int      group_leader_id;
+                int      slot_id;
+            };
+            std::unordered_map<uint64_t, int> group_min_id;
+            std::vector<prompt_order_key> pending_keys;
+            pending_keys.reserve(slots.size());
+            for (size_t si = 0; si < slots.size(); ++si) {
+                const auto & s = slots[si];
+                if (s.state == SLOT_STATE_IDLE && s.command == SLOT_COMMAND_LOAD_PROMPT) {
+                    const uint64_t ph = server_slot_prefix_hash(s);
+                    int leader_id = s.id;
+                    if (ph != 0ULL) {
+                        auto it = group_min_id.find(ph);
+                        if (it == group_min_id.end()) {
+                            group_min_id.emplace(ph, s.id);
+                        } else {
+                            leader_id = std::min(it->second, s.id);
+                            it->second = leader_id;
+                        }
+                    }
+                    pending_keys.push_back({ si, leader_id, s.id });
+                }
+            }
+            for (auto & k : pending_keys) {
+                const uint64_t ph = server_slot_prefix_hash(slots[k.slot_idx]);
+                if (ph != 0ULL) {
+                    auto it = group_min_id.find(ph);
+                    if (it != group_min_id.end()) {
+                        k.group_leader_id = it->second;
+                    }
+                }
+            }
+            std::sort(pending_keys.begin(), pending_keys.end(),
+                    [](const prompt_order_key & a, const prompt_order_key & b) {
+                        if (a.group_leader_id != b.group_leader_id) {
+                            return a.group_leader_id < b.group_leader_id;
+                        }
+                        return a.slot_id < b.slot_id;
+                    });
+            for (const auto & k : pending_keys) {
+                prompt_slot_order.push_back(k.slot_idx);
+            }
+        }
+
+        const bool is_hybrid = llama_model_is_hybrid(model);
+        bool batch_has_multi_tok_seq = false;
+        if (is_hybrid && batch.n_tokens > 1 && batch.n_seq_id != nullptr && batch.seq_id != nullptr) {
+            std::unordered_set<llama_seq_id> seen_in_batch;
+            seen_in_batch.reserve((size_t) batch.n_tokens);
+            for (int32_t t = 0; t < batch.n_tokens; ++t) {
+                if (batch.n_seq_id[t] > 0 && batch.seq_id[t] != nullptr &&
+                    !seen_in_batch.insert(batch.seq_id[t][0]).second) {
+                    batch_has_multi_tok_seq = true;
+                    break;
+                }
+            }
+        }
+
+        for (size_t prompt_si : prompt_slot_order) {
+            auto & slot = slots[prompt_si];
             // this slot still has a prompt to be processed
             if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT) {
                 // If the batch is already full, only continue for slots that have not tokenized
@@ -6366,6 +6986,16 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 if (batch.n_tokens >= n_batch) {
                     continue;
                 }
+                if (is_hybrid && batch.n_tokens > 0) {
+                    const int32_t rem_prompt = slot.n_prompt_tokens - slot.n_past_prompt;
+                    if (batch_has_multi_tok_seq || rem_prompt > 1 || slot.prompt_tokens.has_mtmd) {
+                        // Hybrid recurrent/KDA batches cannot mix a multi-token sequence with
+                        // other sequences without triggering repeated-seq_id splits; defer
+                        // multi-token prompts (or anything after a multi-token prompt) cleanly
+                        // while still allowing 1-token Radix CoW follower tails to co-batch.
+                        continue;
+                    }
+                }
 
                 if (slot.embedding) {
                     // cannot fit the prompt in the current batch - will try next iter
@@ -6462,6 +7092,13 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
 
 
 
+                if (is_hybrid && batch.n_tokens > 0 &&
+                    (batch_has_multi_tok_seq || (slot.n_prompt_tokens - slot.n_past_prompt) > 1)) {
+                    // Cache trim fallback may have rewound n_past_prompt to 0; defer this
+                    // now multi-token prompt cleanly to the next pure prefill tick.
+                    continue;
+                }
+
                 int32_t slot_npast = slot.n_past_se > 0 ? slot.n_past_se : slot.n_past;
 
                 int32_t ga_i = slot.ga_i;
@@ -6527,6 +7164,9 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 }
                 slot.prompt_batch_i0 = prompt_batch_i0;
                 slot.prompt_batch_i1 = batch.n_tokens;
+                if (batch.n_tokens - prompt_batch_i0 > 1) {
+                    batch_has_multi_tok_seq = true;
+                }
 
                 LOG_VERBOSE("prompt processing progress", {
                     {"id_slot",  slot.id},
@@ -6838,7 +7478,12 @@ bool server_context::accept_special_token(const server_slot& slot, const  llama_
 
 void server_context::release_slot_after_final_response(server_slot & slot) {
     slot.print_timings();
-    if (params_base.do_checkpoint) {
+    // Under single prompt-end checkpoint mode (--ctx-checkpoints 1) on recurrent models,
+    // keep the prompt-end checkpoint intact instead of performing a redundant release D2H copy
+    // (the live recurrent slot state already holds end-of-generation for multi-turn reuse).
+    const bool skip_release_ckpt =
+        params_base.ctx_checkpoints_n <= 1 && llama_model_has_recurrent(model);
+    if (params_base.do_checkpoint && !skip_release_ckpt) {
         create_checkpoint(slot);
     }
     slot.release();
@@ -7188,7 +7833,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
         }();
         bool use_target_argmax = !disable_target_argmax &&
-            i == 0 && batch.n_tokens == n_tokens && n_tokens >= 1 && n_tokens <= 8;
+            i == 0 && batch.n_tokens == n_tokens && n_tokens >= 1 && n_tokens <= 128;
         if (use_target_argmax) {
             int n_eligible_slots = 0;
             for (const auto & slot : slots) {
@@ -7320,7 +7965,129 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
         }
     }
 
-        for (auto& slot : slots) {
+        // Parallel multi-slot sampling + pre-sampling logprobs when >= 4 eligible slots are
+        // ready in this batch chunk. Keeps per-slot RNG/seed state 100% private and deterministic.
+        struct parallel_sample_job {
+            size_t      slot_idx      = 0;
+            int         tok_idx       = -1;
+            float     * logits        = nullptr;
+            bool        do_pre_probs  = false;
+            bool        do_post_sort  = false;
+            bool        failed        = false;
+            std::string error;
+            llama_token sampled_tok   = LLAMA_TOKEN_NULL;
+            float       sampled_prob  = 1.0f;
+            std::vector<llama_token_data> pre_probs;
+        };
+        std::vector<parallel_sample_job> par_jobs;
+        std::vector<int32_t> slot_to_par_job;
+        if (!use_target_argmax) {
+            par_jobs.reserve(slots.size());
+            for (size_t si = 0; si < slots.size(); ++si) {
+                const auto & slot = slots[si];
+                if (slot.state != SLOT_STATE_PROCESSING ||
+                    slot.i_batch < (int) i || slot.i_batch >= (int) (i + n_tokens)) {
+                    continue;
+                }
+                if (slot.embedding ||
+                    (slot.task && slot.task->type == SERVER_TASK_TYPE_DECISION) ||
+                    !slot.i_batch_dft.empty()) {
+                    continue;
+                }
+                if (!server_slot_can_parallel_sample(slot)) {
+                    continue;
+                }
+                parallel_sample_job job;
+                job.slot_idx     = si;
+                job.tok_idx      = slot.i_batch - i;
+                job.do_pre_probs = slot.sparams.n_probs > 0 && !slot.params.post_sampling_probs;
+                job.do_post_sort = slot.sparams.n_probs > 0 && slot.params.post_sampling_probs;
+                par_jobs.push_back(std::move(job));
+            }
+        }
+        if (par_jobs.size() >= 4u) {
+            slot_to_par_job.assign(slots.size(), -1);
+            const int n_vocab = llama_n_vocab(model);
+            const llama_token nl_token = llama_token_nl(model);
+
+            // Owner-thread pre-pass: prepare per-slot biases, speculative/MTP hooks, and fetch
+            // disjoint logits pointers (synchronizing the backend once safely on the owner thread).
+            for (size_t ji = 0; ji < par_jobs.size(); ++ji) {
+                auto & job  = par_jobs[ji];
+                auto & slot = slots[job.slot_idx];
+                slot_to_par_job[job.slot_idx] = (int32_t) ji;
+
+                if (slot.n_decoded == 0 && slot.can_speculate()) {
+                    static const llama_tokens empty_prompt;
+                    const llama_tokens & spec_prompt =
+                        (slot.params.speculative.has_dflash_family_stage() || slot.uses_mtp()) &&
+                        !slot.params.speculative.has_composite_stage_chain()
+                            ? empty_prompt
+                            : slot.cache_tokens.get_text_tokens();
+                    common_speculative_begin(slot.spec, spec_prompt);
+                }
+
+                slot.ctx_sampling->params.logit_bias = slot.logit_bias;
+                auto ban_it = slot.positional_bans.find(slot.n_past);
+                if (ban_it != slot.positional_bans.end()) {
+                    for (llama_token tok : ban_it->second) {
+                        slot.ctx_sampling->params.logit_bias[tok] += slot.ban_phrases_bias;
+                    }
+                }
+
+                if (slot.uses_mtp() && slot.n_decoded == 0) {
+                    const int out_idx = batch_out_index(slot.i_batch);
+                    (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
+                }
+
+                apply_server_biases(slot);
+
+                slot.ctx_sampling->generated_text = slot.generated_text;
+                slot.ctx_sampling->playing_text.clear();
+                for (const auto & token : slot.token_buffer) {
+                    slot.ctx_sampling->playing_text.append(token.text_to_send);
+                }
+
+                try {
+                    job.logits = llama_get_logits_ith(ctx, job.tok_idx);
+                } catch (const std::exception & e) {
+                    job.failed = true;
+                    job.error  = e.what();
+                }
+            }
+
+            server_get_sampling_pool().parallel_for(par_jobs.size(), [&](size_t ji) {
+                auto & job = par_jobs[ji];
+                if (job.failed || job.logits == nullptr) {
+                    return;
+                }
+                auto & slot = slots[job.slot_idx];
+                try {
+                    server_sample_slot_parallel(
+                            slot.ctx_sampling,
+                            job.logits,
+                            n_vocab,
+                            nl_token,
+                            slot.sparams.n_probs,
+                            job.do_pre_probs,
+                            job.do_post_sort,
+                            job.sampled_tok,
+                            job.sampled_prob,
+                            job.pre_probs);
+                } catch (const std::exception & e) {
+                    job.failed = true;
+                    job.error  = e.what();
+                } catch (...) {
+                    job.failed = true;
+                    job.error  = "unknown parallel sampling exception";
+                }
+            });
+        } else {
+            par_jobs.clear();
+        }
+
+        for (size_t slot_si = 0; slot_si < slots.size(); ++slot_si) {
+            auto & slot = slots[slot_si];
             bool is_active_slot = (slot.state == SLOT_STATE_PROCESSING);
 
             if (!is_active_slot || slot.i_batch < (int)i || slot.i_batch >= (int)(i + n_tokens)) {
@@ -7355,28 +8122,32 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 continue; // continue loop of slots
             }
 
-            if (slot.n_decoded == 0 && slot.can_speculate()) {
-                static const llama_tokens empty_prompt;
-                // Standalone DFlash/DSpark or MTP drafts ignore the text stream, so skip it when mtmd is loaded.
-                // Composite two-stage chains (e.g. sam -> dflash / sam -> mtp) still need text history for Stage 1.
-                const llama_tokens & spec_prompt =
-                    (slot.params.speculative.has_dflash_family_stage() || slot.uses_mtp()) &&
-                    !slot.params.speculative.has_composite_stage_chain()
-                        ? empty_prompt
-                        : slot.cache_tokens.get_text_tokens();
-                common_speculative_begin(slot.spec, spec_prompt);
-            }
+            const int32_t par_idx = (slot_si < slot_to_par_job.size()) ? slot_to_par_job[slot_si] : -1;
 
-            if (slot.i_batch_dft.size() > 0) {
-                continue; // sample using speculative decoding
-            }
+            if (par_idx < 0) {
+                if (slot.n_decoded == 0 && slot.can_speculate()) {
+                    static const llama_tokens empty_prompt;
+                    // Standalone DFlash/DSpark or MTP drafts ignore the text stream, so skip it when mtmd is loaded.
+                    // Composite two-stage chains (e.g. sam -> dflash / sam -> mtp) still need text history for Stage 1.
+                    const llama_tokens & spec_prompt =
+                        (slot.params.speculative.has_dflash_family_stage() || slot.uses_mtp()) &&
+                        !slot.params.speculative.has_composite_stage_chain()
+                            ? empty_prompt
+                            : slot.cache_tokens.get_text_tokens();
+                    common_speculative_begin(slot.spec, spec_prompt);
+                }
 
-            // RESTORE AND APPLY POSITIONAL BANS
-            slot.ctx_sampling->params.logit_bias = slot.logit_bias;
-            auto ban_it = slot.positional_bans.find(slot.n_past);
-            if (ban_it != slot.positional_bans.end()) {
-                for (llama_token tok : ban_it->second) {
-                    slot.ctx_sampling->params.logit_bias[tok] += slot.ban_phrases_bias;
+                if (slot.i_batch_dft.size() > 0) {
+                    continue; // sample using speculative decoding
+                }
+
+                // RESTORE AND APPLY POSITIONAL BANS
+                slot.ctx_sampling->params.logit_bias = slot.logit_bias;
+                auto ban_it = slot.positional_bans.find(slot.n_past);
+                if (ban_it != slot.positional_bans.end()) {
+                    for (llama_token tok : ban_it->second) {
+                        slot.ctx_sampling->params.logit_bias[tok] += slot.ban_phrases_bias;
+                    }
                 }
             }
 
@@ -7384,23 +8155,34 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             // logits/sampling use a token index; hidden capture uses an output-row index
             const int tok_idx = slot.i_batch - i;
 
-            if (slot.uses_mtp() && slot.n_decoded == 0) {
-                const int out_idx = batch_out_index(slot.i_batch);
-                (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
-            }
+            if (par_idx < 0) {
+                if (slot.uses_mtp() && slot.n_decoded == 0) {
+                    const int out_idx = batch_out_index(slot.i_batch);
+                    (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
+                }
 
-            apply_server_biases(slot);
+                apply_server_biases(slot);
 
-            slot.ctx_sampling->generated_text = slot.generated_text;
-            slot.ctx_sampling->playing_text.clear();
-            for (const auto& token: slot.token_buffer) {
-                slot.ctx_sampling->playing_text.append(token.text_to_send);
+                slot.ctx_sampling->generated_text = slot.generated_text;
+                slot.ctx_sampling->playing_text.clear();
+                for (const auto& token: slot.token_buffer) {
+                    slot.ctx_sampling->playing_text.append(token.text_to_send);
+                }
             }
 
             llama_token id;
             try {
-                id = common_sampler_sample(slot.ctx_sampling, ctx, tok_idx);
-                common_sampler_accept(slot.ctx_sampling, ctx, id, true);
+                if (par_idx >= 0) {
+                    const auto & job = par_jobs[(size_t) par_idx];
+                    if (job.failed) {
+                        throw std::runtime_error(job.error);
+                    }
+                    id = job.sampled_tok;
+                    common_sampler_accept(slot.ctx_sampling, ctx, id, true);
+                } else {
+                    id = common_sampler_sample(slot.ctx_sampling, ctx, tok_idx);
+                    common_sampler_accept(slot.ctx_sampling, ctx, id, true);
+                }
             } catch (const std::exception & e) {
                 LOG_ERROR("sampling failed, releasing slot", {
                     {"id_slot", slot.id},
@@ -7447,7 +8229,20 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             result.prob = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
             result.text_to_send = common_token_to_piece(ctx, result.tok, accept_special_token(slot, result.tok));
             if (slot.sparams.n_probs > 0) {
-                populate_token_probs(slot, result, slot.params.post_sampling_probs, params_base.special, tok_idx);
+                if (par_idx >= 0 && par_jobs[(size_t) par_idx].do_pre_probs) {
+                    const auto & job = par_jobs[(size_t) par_idx];
+                    result.prob = job.sampled_prob;
+                    result.probs.reserve(job.pre_probs.size());
+                    for (const auto & td : job.pre_probs) {
+                        result.probs.push_back({
+                            td.id,
+                            common_token_to_piece(ctx, td.id, params_base.special),
+                            td.p
+                        });
+                    }
+                } else {
+                    populate_token_probs(slot, result, slot.params.post_sampling_probs, params_base.special, tok_idx);
+                }
             }
 
             slot.ctx_sampling->n_rewind = 0;
@@ -7583,14 +8378,16 @@ void server_context::update_slots() {
         const char * ev = std::getenv("ESE_RAGGED_PREFILL_DECODE");
         return ev != nullptr && ev[0] != '\0' && std::strcmp(ev, "0") != 0;
     }();
+    const bool is_hybrid = llama_model_is_hybrid(model);
     int32_t batch_type = -1;
-    if (chunk_limit > 0 && has_decoding_slot && has_pending_prompt) {
-        if (ragged_prefill_decode) {
+    if ((chunk_limit > 0 || is_hybrid) && has_decoding_slot && has_pending_prompt) {
+        const int32_t prefill_cap = chunk_limit > 0 ? std::min<int32_t>(n_batch, chunk_limit) : n_batch;
+        if (ragged_prefill_decode && !is_hybrid) {
             // Unified Ragged Prefill+Decode Batching (Sarathi-Serve / POD-Attention):
             // pack active decode tokens + bounded prefill chunk into one llama_batch!
             add_sampled_tokens();
             batch_type = batch.n_tokens > 0 ? 0 : -1;
-            const int32_t ragged_cap = std::min<int32_t>(n_batch, batch.n_tokens + chunk_limit);
+            const int32_t ragged_cap = std::min<int32_t>(n_batch, batch.n_tokens + prefill_cap);
             batch_pending_prompt(n_ubatch, ragged_cap, batch_type);
             interleave_decode_streak = 0;
             metrics.chunked_prefill_interleaves++;
@@ -7604,7 +8401,7 @@ void server_context::update_slots() {
                 s.released = false;
                 s.i_batch  = -1;
             }
-            batch_pending_prompt(n_ubatch, std::min<int32_t>(n_batch, chunk_limit), batch_type);
+            batch_pending_prompt(n_ubatch, prefill_cap, batch_type);
             interleave_decode_streak = 0;
             metrics.chunked_prefill_interleaves++;
             if (batch.n_tokens == 0) {
@@ -7623,7 +8420,10 @@ void server_context::update_slots() {
         batch_type = batch.n_tokens > 0 ? 0 : -1;
 
         // next, batch any pending prompts without exceeding n_batch
-        batch_pending_prompt(n_ubatch, n_batch, batch_type); // Prepare batch for prompt process
+        // (on hybrid recurrent/KDA models, never append multi-token prompts into a decode batch)
+        if (!is_hybrid || batch.n_tokens == 0) {
+            batch_pending_prompt(n_ubatch, n_batch, batch_type); // Prepare batch for prompt process
+        }
     }
 
     if (batch.n_tokens == 0) {
