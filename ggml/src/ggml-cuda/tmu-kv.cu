@@ -3086,6 +3086,99 @@ void ggml_cuda_tmu_kv_flash_attn(
 // ptxas "cutlass" Kernel-Name A/B Benchmark Hook (called by test-tmu-kv-cuda)
 // ============================================================================
 
+template <int NB, int GM>
+static void tmu_kv_bench_cutlass_ab_impl(
+        const dim3 blocks,
+        const void * d_q,
+        void * d_o,
+        float * d_pv,
+        float2 * d_pml,
+        const tmu_tex_desc_dev k_tmu,
+        const tmu_tex_desc_dev v_tmu,
+        const float scale,
+        const uint32_t nh_log2,
+        const int head_dim,
+        const int n_kv,
+        const int n_head_q,
+        const int n_head_kv,
+        const int n_splits,
+        const int iters,
+        int * out_regs_std,
+        size_t * out_local_std,
+        float * out_us_std,
+        int * out_regs_cutlass,
+        size_t * out_local_cutlass,
+        float * out_us_cutlass) {
+    cudaFuncAttributes attr_std = {}, attr_cut = {};
+    CUDA_CHECK(cudaFuncGetAttributes(&attr_std, k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM>));
+    CUDA_CHECK(cudaFuncGetAttributes(&attr_cut, k_tmu_bc5_flash_attn_decode_cutlass<NB, GM>));
+
+    cudaEvent_t t0, t1;
+    CUDA_CHECK(cudaEventCreate(&t0));
+    CUDA_CHECK(cudaEventCreate(&t1));
+
+    // Lock GPU solidly into P0 boost clocks (~50-100ms warmup) before A/B timing!
+    for (int w = 0; w < 400; ++w) {
+        k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM><<<blocks, 128>>>(
+            static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
+            nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
+            scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
+            1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
+            n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // Timed ABBA (std -> cutlass -> cutlass -> std) in locked P0 clocks to eliminate order bias
+    const int n_timed = std::max(iters, 200);
+    auto time_std = [&]() {
+        CUDA_CHECK(cudaEventRecord(t0));
+        for (int it = 0; it < n_timed; ++it) {
+            k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM><<<blocks, 128>>>(
+                static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
+                nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
+                scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
+                1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
+                n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
+        }
+        CUDA_CHECK(cudaEventRecord(t1));
+        CUDA_CHECK(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+        return ms;
+    };
+    auto time_cut = [&]() {
+        CUDA_CHECK(cudaEventRecord(t0));
+        for (int it = 0; it < n_timed; ++it) {
+            k_tmu_bc5_flash_attn_decode_cutlass<NB, GM><<<blocks, 128>>>(
+                static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
+                nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
+                scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
+                1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
+                n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
+        }
+        CUDA_CHECK(cudaEventRecord(t1));
+        CUDA_CHECK(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+        return ms;
+    };
+    const float ms_std1 = time_std();
+    const float ms_cut1 = time_cut();
+    const float ms_cut2 = time_cut();
+    const float ms_std2 = time_std();
+    const float ms_std = 0.5f * (ms_std1 + ms_std2);
+    const float ms_cut = 0.5f * (ms_cut1 + ms_cut2);
+
+    CUDA_CHECK(cudaEventDestroy(t0));
+    CUDA_CHECK(cudaEventDestroy(t1));
+
+    if (out_regs_std)      *out_regs_std      = attr_std.numRegs;
+    if (out_local_std)     *out_local_std     = attr_std.localSizeBytes;
+    if (out_us_std)        *out_us_std        = (ms_std * 1000.0f) / static_cast<float>(n_timed);
+    if (out_regs_cutlass)  *out_regs_cutlass  = attr_cut.numRegs;
+    if (out_local_cutlass) *out_local_cutlass = attr_cut.localSizeBytes;
+    if (out_us_cutlass)    *out_us_cutlass    = (ms_cut * 1000.0f) / static_cast<float>(n_timed);
+}
+
 extern "C" GGML_CALL void ggml_cuda_tmu_kv_bench_cutlass_ab(
         int device,
         int head_dim,
@@ -3147,91 +3240,34 @@ extern "C" GGML_CALL void ggml_cuda_tmu_kv_bench_cutlass_ab(
         CUDA_CHECK(cudaMalloc(&d_pml, static_cast<size_t>(n_head_q) * n_splits * sizeof(float2)));
     }
 
-    cudaFuncAttributes attr_std = {}, attr_cut = {};
     const dim3 blocks(1, groups_y, n_splits);
     const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
     const uint32_t nh_log2 = 1u << static_cast<uint32_t>(floorf(log2f(static_cast<float>(n_head_q))));
 
-    auto run_both = [&](auto tag_nblk, auto tag_gmax) {
-        constexpr int NB = decltype(tag_nblk)::value;
-        constexpr int GM = decltype(tag_gmax)::value;
-        CUDA_CHECK(cudaFuncGetAttributes(&attr_std, k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM>));
-        CUDA_CHECK(cudaFuncGetAttributes(&attr_cut, k_tmu_bc5_flash_attn_decode_cutlass<NB, GM>));
-
-        cudaEvent_t t0, t1;
-        CUDA_CHECK(cudaEventCreate(&t0));
-        CUDA_CHECK(cudaEventCreate(&t1));
-
-        // Lock GPU solidly into P0 boost clocks (~50-100ms warmup) before A/B timing!
-        for (int w = 0; w < 400; ++w) {
-            k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM><<<blocks, 128>>>(
-                static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
-                nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
-                scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
-                1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
-                n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
-        }
-        CUDA_CHECK(cudaDeviceSynchronize());
-        // Timed ABBA (std -> cutlass -> cutlass -> std) in locked P0 clocks to eliminate order bias
-        const int n_timed = std::max(iters, 200);
-        auto time_std = [&]() {
-            CUDA_CHECK(cudaEventRecord(t0));
-            for (int it = 0; it < n_timed; ++it) {
-                k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM><<<blocks, 128>>>(
-                    static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
-                    nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
-                    scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
-                    1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
-                    n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
-            }
-            CUDA_CHECK(cudaEventRecord(t1));
-            CUDA_CHECK(cudaEventSynchronize(t1));
-            float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
-            return ms;
-        };
-        auto time_cut = [&]() {
-            CUDA_CHECK(cudaEventRecord(t0));
-            for (int it = 0; it < n_timed; ++it) {
-                k_tmu_bc5_flash_attn_decode_cutlass<NB, GM><<<blocks, 128>>>(
-                    static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
-                    nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
-                    scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
-                    1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
-                    n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
-            }
-            CUDA_CHECK(cudaEventRecord(t1));
-            CUDA_CHECK(cudaEventSynchronize(t1));
-            float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
-            return ms;
-        };
-        const float ms_std1 = time_std();
-        const float ms_cut1 = time_cut();
-        const float ms_cut2 = time_cut();
-        const float ms_std2 = time_std();
-        const float ms_std = 0.5f * (ms_std1 + ms_std2);
-        const float ms_cut = 0.5f * (ms_cut1 + ms_cut2);
-
-        CUDA_CHECK(cudaEventDestroy(t0));
-        CUDA_CHECK(cudaEventDestroy(t1));
-
-        if (out_regs_std)      *out_regs_std      = attr_std.numRegs;
-        if (out_local_std)     *out_local_std     = attr_std.localSizeBytes;
-        if (out_us_std)        *out_us_std        = (ms_std * 1000.0f) / static_cast<float>(n_timed);
-        if (out_regs_cutlass)  *out_regs_cutlass  = attr_cut.numRegs;
-        if (out_local_cutlass) *out_local_cutlass = attr_cut.localSizeBytes;
-        if (out_us_cutlass)    *out_us_cutlass    = (ms_cut * 1000.0f) / static_cast<float>(n_timed);
-    };
-
     if (n_blk == 1 && g_max == 8) {
-        run_both(std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{});
+        tmu_kv_bench_cutlass_ab_impl<1, 8>(
+            blocks, d_q, d_o, d_pv, d_pml, k_tmu, v_tmu, scale, nh_log2,
+            head_dim, n_kv, n_head_q, n_head_kv, n_splits, iters,
+            out_regs_std, out_local_std, out_us_std,
+            out_regs_cutlass, out_local_cutlass, out_us_cutlass);
     } else if (n_blk == 1) {
-        run_both(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+        tmu_kv_bench_cutlass_ab_impl<1, 4>(
+            blocks, d_q, d_o, d_pv, d_pml, k_tmu, v_tmu, scale, nh_log2,
+            head_dim, n_kv, n_head_q, n_head_kv, n_splits, iters,
+            out_regs_std, out_local_std, out_us_std,
+            out_regs_cutlass, out_local_cutlass, out_us_cutlass);
     } else if (g_max == 8) {
-        run_both(std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{});
+        tmu_kv_bench_cutlass_ab_impl<2, 8>(
+            blocks, d_q, d_o, d_pv, d_pml, k_tmu, v_tmu, scale, nh_log2,
+            head_dim, n_kv, n_head_q, n_head_kv, n_splits, iters,
+            out_regs_std, out_local_std, out_us_std,
+            out_regs_cutlass, out_local_cutlass, out_us_cutlass);
     } else {
-        run_both(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
+        tmu_kv_bench_cutlass_ab_impl<2, 4>(
+            blocks, d_q, d_o, d_pv, d_pml, k_tmu, v_tmu, scale, nh_log2,
+            head_dim, n_kv, n_head_q, n_head_kv, n_splits, iters,
+            out_regs_std, out_local_std, out_us_std,
+            out_regs_cutlass, out_local_cutlass, out_us_cutlass);
     }
 
     if (d_pv)  CUDA_CHECK(cudaFree(d_pv));
