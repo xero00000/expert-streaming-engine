@@ -1490,8 +1490,15 @@ void llm_load_hparams(
                 ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
                 ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
-                if (!ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps, false)) {
+                const bool has_rms_eps = ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps, false);
+                const bool has_ln_eps  = ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,     hparams.f_norm_eps,     false);
+                if (!has_rms_eps && !has_ln_eps) {
                     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_rms_eps);
+                    hparams.f_norm_eps = hparams.f_norm_rms_eps;
+                } else if (!has_rms_eps) {
+                    hparams.f_norm_rms_eps = hparams.f_norm_eps;
+                } else if (!has_ln_eps) {
+                    hparams.f_norm_eps = hparams.f_norm_rms_eps;
                 }
 
                 // the graph and the loader divide by these, so reject broken metadata with a
@@ -1511,11 +1518,42 @@ void llm_load_hparams(
                     if (n_nextn >= hparams.n_layer) {
                         throw std::runtime_error("nemotron_h: nextn_predict_layers >= block_count");
                     }
-                    hparams.n_layer -= n_nextn;
-                    hparams.nextn_predict_layers = 0;
-                    hparams.n_layer_kv_from_start = hparams.n_layer;
-                    LLAMA_LOG_INFO("%s: nemotron_h: trimming %u appended NextN/MTP block(s) -> trunk n_layer = %u\n",
-                            __func__, n_nextn, hparams.n_layer);
+                    const uint32_t n_trunk_cand = hparams.n_layer - n_nextn;
+                    const auto tn_probe = LLM_TN(model.arch);
+                    bool has_mtp_tensors = true;
+                    for (uint32_t i = n_trunk_cand; i < hparams.n_layer; ++i) {
+                        const bool has_eh    = ml.get_tensor_meta(tn_probe(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i).c_str()) != nullptr;
+                        const bool has_enorm = ml.get_tensor_meta(tn_probe(LLM_TENSOR_NEXTN_ENORM,   "weight", i).c_str()) != nullptr;
+                        if (!has_eh && !has_enorm) {
+                            has_mtp_tensors = false;
+                            break;
+                        }
+                    }
+                    if (has_mtp_tensors) {
+                        hparams.nextn_predict_layers = n_nextn;
+                        hparams.n_layer_main = n_trunk_cand;
+                        // Backfill per-layer KV head count on appended MTP blocks if metadata left it zero
+                        // while blk.{i}.attn_k.weight is actually present.
+                        for (uint32_t i = n_trunk_cand; i < hparams.n_layer; ++i) {
+                            if (hparams.n_head_kv_arr[i] == 0 && hparams.n_embd_head_k_full > 0) {
+                                if (const auto * k_meta = ml.get_tensor_meta(tn_probe(LLM_TENSOR_ATTN_K, "weight", i).c_str())) {
+                                    if (k_meta->ne[1] > 0 && k_meta->ne[1] % hparams.n_embd_head_k_full == 0) {
+                                        hparams.n_head_kv_arr[i] = (uint32_t) (k_meta->ne[1] / hparams.n_embd_head_k_full);
+                                    }
+                                }
+                            }
+                        }
+                        LLAMA_LOG_INFO("%s: nemotron_h: preserved %u native NextN/MTP block(s) (trunk n_layer = %u, total n_layer = %u)\n",
+                                __func__, hparams.nextn_predict_layers, n_trunk_cand, hparams.n_layer);
+                    } else {
+                        // Legacy or stripped GGUF declaring nextn_predict_layers without MTP tensors:
+                        // trim gracefully so trunk-only loading continues with zero regression.
+                        hparams.n_layer -= n_nextn;
+                        hparams.nextn_predict_layers = 0;
+                        hparams.n_layer_kv_from_start = hparams.n_layer;
+                        LLAMA_LOG_INFO("%s: nemotron_h: trimming %u unpopulated NextN/MTP block(s) -> trunk n_layer = %u\n",
+                                __func__, n_nextn, hparams.n_layer);
+                    }
                 }
                 for (uint32_t i = 0; i < hparams.n_layer; ++i) {
                     if (hparams.n_ff_exp_arr[i] > hparams.n_ff_exp) {
@@ -1527,11 +1565,14 @@ void llm_load_hparams(
                 ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
                 ml.get_key(LLM_KV_MOE_LATENT_SIZE,                   hparams.moe_latent_size,      false);
 
-                // A layer is recurrent (SSM) iff it has no KV heads and no FFN.
+                // A trunk layer is recurrent (SSM) iff it has no KV heads and no FFN.
                 // Attention layers: n_head_kv != 0, n_ff == 0. FFN layers: n_ff != 0.
+                // Appended NextN/MTP blocks (i >= n_trunk) are never recurrent SSM layers so
+                // they never allocate or corrupt trunk Mamba-2 state.
+                const uint32_t n_trunk = hparams.n_layer - hparams.nextn_predict_layers;
                 uint32_t n_recurrent = 0;
                 for (uint32_t i = 0; i < hparams.n_layer; ++i) {
-                    hparams.recurrent_layer_arr[i] = (hparams.n_head_kv(i) == 0 && hparams.n_ff(i) == 0);
+                    hparams.recurrent_layer_arr[i] = (i < n_trunk) && (hparams.n_head_kv(i) == 0 && hparams.n_ff(i) == 0);
                     n_recurrent += hparams.recurrent_layer_arr[i] ? 1 : 0;
                 }
                 if (n_recurrent == 0) {
@@ -1542,11 +1583,11 @@ void llm_load_hparams(
                             "provide per-layer attention.head_count_kv / feed_forward_length");
                 }
 
-                switch (hparams.n_layer) {
+                switch (n_trunk) {
                     case 42: model.type = e_model::MODEL_4B;      break; // Nemotron 3 Nano 4B (dense)
-                    case 52: model.type = e_model::MODEL_30B_A3B; break; // Nemotron 3 Nano 30B-A3B
+                    case 52: model.type = e_model::MODEL_30B_A3B; break; // Nemotron 3 Nano / 3.5 Lightning 30B-A3B
                     case 56: model.type = e_model::MODEL_9B;      break; // Nemotron-H-9B
-                    case 88: model.type = e_model::MODEL_70B;     break; // Nemotron 3 Super / 3.5 class
+                    case 88: model.type = e_model::MODEL_70B;     break; // Nemotron 3 Super / 3.5 Super class
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
