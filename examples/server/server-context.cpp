@@ -4678,25 +4678,38 @@ void server_context::process_single_task(server_task&& task) {
             const double avg_extra = loop_tel.total_tokens > 0
                 ? double(loop_tel.total_extra_loops) / double(loop_tel.total_tokens)
                 : 0.0;
+            json loop_hist_json = json::array();
+            for (int hi = 0; hi < 8; ++hi) {
+                loop_hist_json.push_back(loop_tel.loop_hist[hi]);
+            }
             res.data["ese"]["mhc_loop"] = {
-                {"enabled",           loop_tel.enabled},
-                {"has_adapter",       loop_tel.has_adapter},
-                {"start_layer",       loop_tel.start_layer},
-                {"end_layer",         loop_tel.end_layer},
-                {"max_loops",         loop_tel.max_loops},
-                {"gate_mode",         loop_gate_str},
-                {"damped_beta",       loop_tel.damped_beta},
-                {"entropy_threshold", loop_tel.entropy_threshold},
-                {"gate_threshold",    loop_tel.gate_threshold},
-                {"total_tokens",      loop_tel.total_tokens},
-                {"looped_tokens",     loop_tel.looped_tokens},
-                {"total_extra_loops", loop_tel.total_extra_loops},
-                {"avg_extra_loops",   avg_extra},
-                {"entropy_triggers",  loop_tel.entropy_triggers},
-                {"gate_triggers",     loop_tel.gate_triggers},
-                {"last_p_max",        loop_tel.last_p_max},
-                {"last_gate_prob",    loop_tel.last_gate_prob},
-                {"memory_bytes",      loop_tel.memory_bytes},
+                {"enabled",                loop_tel.enabled},
+                {"has_adapter",            loop_tel.has_adapter},
+                {"adapter_version",        loop_tel.adapter_version},
+                {"start_layer",            loop_tel.start_layer},
+                {"end_layer",              loop_tel.end_layer},
+                {"max_loops",              loop_tel.max_loops},
+                {"gate_mode",              loop_gate_str},
+                {"damped_beta",            loop_tel.damped_beta},
+                {"entropy_threshold",      loop_tel.entropy_threshold},
+                {"gate_threshold",         loop_tel.gate_threshold},
+                {"halt_threshold",         loop_tel.halt_threshold},
+                {"total_tokens",           loop_tel.total_tokens},
+                {"looped_tokens",          loop_tel.looped_tokens},
+                {"total_extra_loops",      loop_tel.total_extra_loops},
+                {"avg_extra_loops",        avg_extra},
+                {"loop_tokens_total",      loop_tel.loop_tokens_total},
+                {"loop_passes_total",      loop_tel.loop_passes_total},
+                {"loop_hist",              std::move(loop_hist_json)},
+                {"mean_loops",             loop_tel.mean_loops},
+                {"split_graph_dispatches", loop_tel.split_graph_dispatches},
+                {"split_early_exits",      loop_tel.split_early_exits},
+                {"entropy_triggers",       loop_tel.entropy_triggers},
+                {"gate_triggers",          loop_tel.gate_triggers},
+                {"last_p_max",             loop_tel.last_p_max},
+                {"last_gate_prob",         loop_tel.last_gate_prob},
+                {"last_halt_prob",         loop_tel.last_halt_prob},
+                {"memory_bytes",           loop_tel.memory_bytes},
             };
         }
 

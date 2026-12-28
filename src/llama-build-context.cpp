@@ -3371,7 +3371,7 @@ llm_expert_gating_func_type   gating_op,
         GGML_ASSERT(!split_exps_gate_b || split_exps_gate_b->splits[id]);
         GGML_ASSERT(!split_exps_up_b   || split_exps_up_b->splits[id]);
         auto routed_out = llm_build_moe_ffn(ctx, lctx, cur,
-                    split_gate_inp->splits[id],  split_gate_inp_b ? split_gate_inp_b->splits[id] : nullptr,
+                    split_gate_inp->splits[id],  split_gate_inp_b ? split_gate_inp_b->splits[id] : gate_inp_b,
                     split_up_exps ? split_up_exps->splits[id] : nullptr, split_exps_up_b  ? split_exps_up_b->splits[id]  : nullptr,
                     split_gate_exps ? split_gate_exps->splits[id] : nullptr, split_exps_gate_b ? split_exps_gate_b->splits[id] : nullptr,
                     split_down_exps->splits[id], !down_bias_added && split_exps_down_b ? split_exps_down_b->splits[id] : nullptr,
@@ -5108,8 +5108,11 @@ ggml_cgraph * llm_build_context::llama_build_graph(
 
     result->n_batch = llm.n_tokens;
 
-    // add on pooling layer
-    if (lctx.cparams.mtp_op_type == MTP_OP_NONE && (lctx.cparams.embeddings ||
+    // add on pooling layer (skip on mHC-LoopMoE v2 partial subgraphs PRELUDE/LOOP_STEP which terminate before output norm)
+    const bool mhc_partial_graph =
+        lctx.mhc_loop.pass.stage == llama_mhc_loop_graph_stage::PRELUDE ||
+        lctx.mhc_loop.pass.stage == llama_mhc_loop_graph_stage::LOOP_STEP;
+    if (!mhc_partial_graph && lctx.cparams.mtp_op_type == MTP_OP_NONE && (lctx.cparams.embeddings ||
         (lctx.model.hparams.nextn_predict_layers > 0 || lctx.model.mtp))) {
         result = llm.append_pooling(result);
     }

@@ -2740,9 +2740,15 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         if (params.loop_max > 0 && params.loop_gate == "off") params.loop_gate = "always";
         return true;
     }
+    if (arg == "--loop-max-passes") {
+        CHECK_ARG;
+        params.loop_max_passes = std::clamp(std::stoi(argv[i]), 1, 8);
+        return true;
+    }
     if (arg == "--loop-gate") {
         CHECK_ARG;
         params.loop_gate = argv[i];
+        params.loop_gate_set = true;
         if (params.loop_gate != "off" && params.loop_gate != "always" &&
                 params.loop_gate != "entropy" && params.loop_gate != "auto") {
             fprintf(stderr, "error: --loop-gate must be off, always, entropy, or auto\n");
@@ -2763,6 +2769,12 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     if (arg == "--loop-gate-thresh") {
         CHECK_ARG;
         params.loop_gate_thresh = std::clamp(std::stof(argv[i]), 0.0f, 1.0f);
+        params.loop_gate_thresh_set = true;
+        return true;
+    }
+    if (arg == "--loop-halt-thresh") {
+        CHECK_ARG;
+        params.loop_halt_thresh = std::clamp(std::stof(argv[i]), 0.0f, 1.0f);
         return true;
     }
     if (arg == "--loop-adapter") {
@@ -4305,6 +4317,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --ple-cartridge-router M", "PLE cartridge O(1) router mode: auto (default), always, or off"});
     options.push_back({ "*",           "       --ple-cartridge-topk K", "max simultaneous cartridges blended in auto-router mode (default: 1)"});
     options.push_back({ "*",           "       --ple-cartridge-temp T", "softmax blending temperature when --ple-cartridge-topk > 1 (default: 0.15)"});
+    options.push_back({ "*",           "       --loop-adapter PATH", "load mHC-LoopMoE adapter GGUF (version 1 or 2) for zero-KV-growth latent refinement"});
+    options.push_back({ "*",           "       --loop-gate MODE", "mHC-LoopMoE gate mode: auto (default with adapter), always, entropy, or off"});
+    options.push_back({ "*",           "       --loop-halt-thresh F", "mHC-LoopMoE v2 PonderNet cumulative halt threshold (default: adapter metadata or 0.50)"});
+    options.push_back({ "*",           "       --loop-max-passes N", "mHC-LoopMoE total max passes including Loop-0, 1..8 (default: adapter 1 + max_loops)"});
     options.push_back({ "*",           "       --expert-vram-cache-mib N[,N...]", "per-device adaptive GPU expert-cache bound in MiB; scalar or comma-separated per-GPU list with 0=auto-fit (default: disabled)"});
     options.push_back({ "*",           "       --expert-vram-reserve-mib N", "VRAM that the expert cache must leave unallocated per device"});
     options.push_back({ "*",           "       --expert-l2-ram-mib N", "3-tier expert hierarchy bounded pinned RAM L2 budget in MiB (-1=auto, 0=off, >0=strict L2 cap + O_DIRECT NVMe L3)"});
@@ -5601,25 +5617,38 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
                 llama_free_model(model);
                 return iparams;
             }
-            if (params.loop_gate != "off" || params.loop_max > 0 || params.loop_prefill) {
+            if (params.loop_gate_set || params.loop_gate != "off" || params.loop_max > 0 ||
+                params.loop_max_passes >= 1 || params.loop_halt_thresh >= 0.0f ||
+                params.loop_gate_thresh_set || params.loop_prefill || params.loop_start_layer >= 0) {
                 llama_mhc_loop_telemetry cur_tel = {};
                 llama_get_mhc_loop_telemetry(lctx, &cur_tel);
                 const int32_t s_l = params.loop_start_layer >= 0 ? params.loop_start_layer : cur_tel.start_layer;
                 const int32_t e_l = params.loop_end_layer > s_l  ? params.loop_end_layer   : cur_tel.end_layer;
-                const int32_t m_l = params.loop_max > 0          ? params.loop_max         : cur_tel.max_loops;
-                const auto g_m    = params.loop_gate != "off"    ? parse_loop_gate(params.loop_gate)
-                                                                 : static_cast<llama_mhc_loop_gate_mode_c>(cur_tel.gate_mode);
+                const int32_t m_l = params.loop_max_passes >= 1  ? (params.loop_max_passes - 1)
+                                  : (params.loop_max > 0         ? params.loop_max : cur_tel.max_loops);
+                const auto g_m    = params.loop_gate_set         ? parse_loop_gate(params.loop_gate)
+                                  : (params.loop_gate != "off"   ? parse_loop_gate(params.loop_gate)
+                                                                 : static_cast<llama_mhc_loop_gate_mode_c>(cur_tel.gate_mode));
+                const float g_thr = params.loop_gate_thresh_set  ? params.loop_gate_thresh : cur_tel.gate_threshold;
                 llama_mhc_loop_configure(lctx, s_l, e_l, m_l, g_m,
-                        params.loop_beta, params.loop_entropy_thresh, params.loop_gate_thresh, params.loop_prefill);
+                        params.loop_beta, params.loop_entropy_thresh, g_thr, params.loop_prefill);
+                if (params.loop_halt_thresh >= 0.0f || params.loop_max_passes >= 1) {
+                    llama_mhc_loop_set_v2_params(lctx, params.loop_halt_thresh, params.loop_max_passes);
+                }
             }
-        } else if (params.loop_start_layer >= 0 && params.loop_end_layer > params.loop_start_layer && params.loop_max > 0) {
+        } else if (params.loop_start_layer >= 0 && params.loop_end_layer > params.loop_start_layer &&
+                   (params.loop_max > 0 || params.loop_max_passes > 1)) {
+            const int32_t eff_max = params.loop_max_passes > 1 ? (params.loop_max_passes - 1) : params.loop_max;
             const auto g_m = parse_loop_gate(params.loop_gate == "off" ? "always" : params.loop_gate);
-            if (llama_mhc_loop_configure(lctx, params.loop_start_layer, params.loop_end_layer, params.loop_max,
+            if (llama_mhc_loop_configure(lctx, params.loop_start_layer, params.loop_end_layer, eff_max,
                     g_m, params.loop_beta, params.loop_entropy_thresh, params.loop_gate_thresh, params.loop_prefill) < 0) {
                 fprintf(stderr, "%s: error: invalid --loop-layers configuration\n", __func__);
                 llama_free(lctx);
                 llama_free_model(model);
                 return iparams;
+            }
+            if (params.loop_halt_thresh >= 0.0f || params.loop_max_passes >= 1) {
+                llama_mhc_loop_set_v2_params(lctx, params.loop_halt_thresh, params.loop_max_passes);
             }
         }
     }

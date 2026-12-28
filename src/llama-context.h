@@ -1130,6 +1130,76 @@ struct llama_context {
     std::unique_ptr<qwen4exp_ple_sequence_state> qwen4exp_ple_sequences_pending;
     std::unique_ptr<qwen4exp_ple_cartridge_bank> qwen4exp_ple_cartridges;
     llama_mhc_loop_state mhc_loop;
+
+    // ESE mHC-LoopMoE v2: 3-Graph Split Early-Exit Decode Cache (gf_prelude, gf_loop_step, gf_coda)
+    struct mhc_loop_split_slot {
+        ggml_backend_sched_t              sched = nullptr;
+        std::vector<uint8_t>              buf_compute_meta;
+        ggml_cgraph                     * graph = nullptr;
+        std::vector<CacheCopy>            cache_copies;
+        std::vector<CacheCopy>            dsa_cache_copies;
+        std::vector<ggml_gpu_expert_step> gpu_expert_steps;
+        const ggml_cgraph               * gpu_expert_graph = nullptr;
+
+        ggml_tensor * inp_tokens                  = nullptr;
+        ggml_tensor * inp_embd                    = nullptr;
+        ggml_tensor * inp_pos                     = nullptr;
+        ggml_tensor * inp_out_ids                 = nullptr;
+        ggml_tensor * inp_s_seq_qnext             = nullptr;
+        ggml_tensor * inp_qwen4exp_ple            = nullptr;
+        ggml_tensor * inp_qwen4exp_prefix_columns = nullptr;
+        std::vector<qwen4exp_attention_input> qwen4exp_attention_inputs;
+        ggml_tensor * target_argmax_tensor        = nullptr;
+        ggml_tensor * halt_out_tensor             = nullptr;
+        bool          qwen4exp_kp_graph_non_sparse = false;
+
+        int32_t  all_seq_id             = 0;
+        int32_t  n_outputs              = 0;
+        int32_t  n_kv                   = 0;
+        int32_t  n_tokens               = 0;
+        int32_t  qwen4exp_prefix_offset = -1;
+        bool     target_argmax_only     = false;
+        uint64_t seq_fingerprint        = 0;
+        uint64_t model_state_hash       = 0;
+        enum ggml_backend_expert_hybrid_guard_status expert_hybrid_guard_status =
+            GGML_BACKEND_EXPERT_HYBRID_GUARD_DISABLED;
+        std::vector<std::pair<llama_seq_id, bool>> recurrent_state_identity;
+        bool     valid                  = false;
+
+        void invalidate() noexcept {
+            valid            = false;
+            graph            = nullptr;
+            gpu_expert_graph = nullptr;
+            gpu_expert_steps.clear();
+            cache_copies.clear();
+            dsa_cache_copies.clear();
+            qwen4exp_attention_inputs.clear();
+            inp_tokens = inp_embd = inp_pos = inp_out_ids = inp_s_seq_qnext = nullptr;
+            inp_qwen4exp_ple = inp_qwen4exp_prefix_columns = nullptr;
+            target_argmax_tensor = halt_out_tensor = nullptr;
+            qwen4exp_kp_graph_non_sparse = false;
+        }
+    };
+    struct mhc_loop_split_cache {
+        mhc_loop_split_slot prelude;
+        mhc_loop_split_slot loop_step;
+        mhc_loop_split_slot coda;
+
+        void invalidate_all() noexcept {
+            prelude.invalidate();
+            loop_step.invalidate();
+            coda.invalidate();
+        }
+        void release() noexcept {
+            invalidate_all();
+            if (prelude.sched)   { ggml_backend_sched_free(prelude.sched);   prelude.sched   = nullptr; }
+            if (loop_step.sched) { ggml_backend_sched_free(loop_step.sched); loop_step.sched = nullptr; }
+            if (coda.sched)      { ggml_backend_sched_free(coda.sched);      coda.sched      = nullptr; }
+            prelude.buf_compute_meta.clear();
+            loop_step.buf_compute_meta.clear();
+            coda.buf_compute_meta.clear();
+        }
+    } mhc_loop_split;
     std::unique_ptr<llama_kvbits_runtime> kvbits;
     std::unique_ptr<qwen4exp_ple_storage::two_tier_store> qwen4exp_ple_store;
     std::unique_ptr<qwen4exp_ple_storage::row_store> qwen4exp_ple_row_store;

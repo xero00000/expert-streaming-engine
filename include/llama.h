@@ -2399,6 +2399,16 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
         float    last_p_max;
         float    last_gate_prob;
         uint64_t memory_bytes;
+        // mHC-LoopMoE v2 telemetry extensions
+        uint32_t adapter_version;
+        float    halt_threshold;
+        float    last_halt_prob;
+        uint64_t loop_tokens_total;
+        uint64_t loop_passes_total;
+        uint64_t loop_hist[8];
+        double   mean_loops;
+        uint64_t split_graph_dispatches;
+        uint64_t split_early_exits;
     };
 
     LLAMA_API int32_t llama_mhc_loop_configure(
@@ -2411,6 +2421,12 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
             float entropy_threshold,
             float gate_threshold,
             bool loop_prefill);
+
+    // Override v2 adaptive halting threshold (<0 keeps adapter/current default) and total max passes (1..8; <1 keeps current).
+    LLAMA_API int32_t llama_mhc_loop_set_v2_params(
+            struct llama_context * ctx,
+            float halt_threshold,
+            int32_t max_passes);
 
     LLAMA_API int32_t llama_mhc_loop_load_adapter(
             struct llama_context * ctx,
