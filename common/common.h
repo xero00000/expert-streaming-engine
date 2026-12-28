@@ -526,10 +526,14 @@ struct gpt_params {
     int32_t     loop_start_layer    = -1;
     int32_t     loop_end_layer      = -1;
     int32_t     loop_max            = 0;
+    int32_t     loop_max_passes     = -1;    // -1 = use adapter (1 + max_loops); runtime overridable 1..8
     std::string loop_gate           = "off"; // off | always | entropy | auto
+    bool        loop_gate_set       = false;
     float       loop_beta           = 0.25f;
     float       loop_entropy_thresh = 0.65f;
     float       loop_gate_thresh    = 0.50f;
+    bool        loop_gate_thresh_set = false;
+    float       loop_halt_thresh    = -1.0f; // -1.0 = use adapter mhc_loop.halt_threshold (fallback 0.50)
     bool        loop_prefill        = false;
     std::string loop_adapter;
     int64_t expert_vram_cache_mib = 0; // explicit per-device capacity; 0 disables

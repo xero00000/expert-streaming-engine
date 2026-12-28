@@ -263,7 +263,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '-s', '-ser', '-sm', '-spf', '-sps',
     '-t', '-tb', '-tbd', '-td', '-tm',
     '-to', '-ts', '-ub', '-wgt',
-    '--cache-type-k', '--cache-type-k-swa', '--cache-type-v', '--cache-type-v-swa', '--cpu-mask', '--cpu-range', '--ctx-checkpoints-live-n', '--ctx-checkpoints-spill-dir', '--ctx-ckpt-live-n', '--ctx-ckpt-spill-dir', '--dsv41-replay-keep', '--fp8-precision', '--indexer-cache-type-k', '--kvbits', '--loop-adapter', '--loop-beta', '--loop-entropy-thresh', '--loop-gate', '--loop-gate-thresh', '--loop-layers', '--loop-max', '--moe-cache-cpu-share', '--moe-cache-mib', '--moe-cache-policy', '--moe-experts', '--moe-weight-scale', '--ngram-file', '--nvfp4-precision', '--ple', '--ple-cartridge', '--ple-cartridge-router', '--ple-cartridge-temp', '--ple-cartridge-topk', '-cm', '-cr', '-ctk', '-ctks', '-ctv', '-ctvs', '-ictk', '-prexp-t',
+    '--cache-type-k', '--cache-type-k-swa', '--cache-type-v', '--cache-type-v-swa', '--cpu-mask', '--cpu-range', '--ctx-checkpoints-live-n', '--ctx-checkpoints-spill-dir', '--ctx-ckpt-live-n', '--ctx-ckpt-spill-dir', '--dsv41-replay-keep', '--fp8-precision', '--indexer-cache-type-k', '--kvbits', '--loop-adapter', '--loop-beta', '--loop-entropy-thresh', '--loop-gate', '--loop-gate-thresh', '--loop-halt-thresh', '--loop-layers', '--loop-max', '--loop-max-passes', '--moe-cache-cpu-share', '--moe-cache-mib', '--moe-cache-policy', '--moe-experts', '--moe-weight-scale', '--ngram-file', '--nvfp4-precision', '--ple', '--ple-cartridge', '--ple-cartridge-router', '--ple-cartridge-temp', '--ple-cartridge-topk', '-cm', '-cr', '-ctk', '-ctks', '-ctv', '-ctvs', '-ictk', '-prexp-t',
 })
 
 
