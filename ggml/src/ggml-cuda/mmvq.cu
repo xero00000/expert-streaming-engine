@@ -485,10 +485,10 @@ static __device__ __forceinline__ void mmvq_emit_group_mask64(
         const int q = __ffs(mask_lo) - 1;
         mask_lo &= mask_lo - 1u;
         const uint32_t sp = (uint32_t)(((q / n_ids) << 4) | ((q % n_ids) & 0x0F));
-        if (cnt < 4) p0 |= (sp << (cnt * 8));
-        else         p1 |= (sp << ((cnt - 4) * 8));
-        if (++cnt == 8) {
-            groups_u4[g++] = make_uint4((uint32_t)my_id, 8u, p0, p1);
+        if (cnt < 2) p0 |= (sp << (cnt * 16));
+        else         p1 |= (sp << ((cnt - 2) * 16));
+        if (++cnt == 4) {
+            groups_u4[g++] = make_uint4((uint32_t)my_id, 4u, p0, p1);
             cnt = 0; p0 = 0u; p1 = 0u;
         }
     }
@@ -496,10 +496,10 @@ static __device__ __forceinline__ void mmvq_emit_group_mask64(
         const int q = 32 + (__ffs(mask_hi) - 1);
         mask_hi &= mask_hi - 1u;
         const uint32_t sp = (uint32_t)(((q / n_ids) << 4) | ((q % n_ids) & 0x0F));
-        if (cnt < 4) p0 |= (sp << (cnt * 8));
-        else         p1 |= (sp << ((cnt - 4) * 8));
-        if (++cnt == 8) {
-            groups_u4[g++] = make_uint4((uint32_t)my_id, 8u, p0, p1);
+        if (cnt < 2) p0 |= (sp << (cnt * 16));
+        else         p1 |= (sp << ((cnt - 2) * 16));
+        if (++cnt == 4) {
+            groups_u4[g++] = make_uint4((uint32_t)my_id, 4u, p0, p1);
             cnt = 0; p0 = 0u; p1 = 0u;
         }
     }
@@ -532,7 +532,7 @@ static __global__ void mmvq_build_moe_groups_warp32_kernel(
     if (lane < S) {
         if (my_id >= 0) {
             if (lane == (__ffs(match) - 1)) {
-                chunks = (__popc(match) + 7) >> 3;
+                chunks = (__popc(match) + 3) >> 2;
             }
         } else if (my_id != -2) {
             chunks = 1;
@@ -573,7 +573,7 @@ static __global__ void mmvq_build_moe_groups_warp32_kernel(
                 }
             }
             if (is_first) {
-                const int chunks = (__popc(match) + 7) >> 3;
+                const int chunks = (__popc(match) + 3) >> 2;
                 const int g_base = atomicAdd(&s_cnt, chunks);
                 mmvq_emit_group_mask64(groups_u4, g_base, my_id, n_ids, match, 0u);
             }
@@ -628,7 +628,7 @@ static __global__ void mmvq_build_moe_groups_warp64_kernel(
                             match_hi |= (1u << (q - 32));
                         }
                     }
-                    chunks = (__popc(match_lo) + __popc(match_hi) + 7) >> 3;
+                    chunks = (__popc(match_lo) + __popc(match_hi) + 3) >> 2;
                 } else {
                     bool seen_lo = false;
                     for (int p = 0; p < 32; ++p) {
@@ -639,7 +639,7 @@ static __global__ void mmvq_build_moe_groups_warp64_kernel(
                     }
                     if (!seen_lo) {
                         match_hi = match_self;
-                        chunks = (__popc(match_hi) + 7) >> 3;
+                        chunks = (__popc(match_hi) + 3) >> 2;
                     }
                 }
             }
@@ -687,7 +687,7 @@ static __global__ void mmvq_build_moe_groups_warp64_kernel(
                 }
             }
             if (is_first) {
-                const int chunks = (__popc(mlo) + __popc(mhi) + 7) >> 3;
+                const int chunks = (__popc(mlo) + __popc(mhi) + 3) >> 2;
                 const int g_base = atomicAdd(&s_cnt, chunks);
                 mmvq_emit_group_mask64(groups_u4, g_base, my_id, n_ids, mlo, mhi);
             }
@@ -757,7 +757,7 @@ static __global__ void mmvq_build_moe_groups_warp128_kernel(
                         }
                     }
                     const int total_cnt = __popc(m0) + __popc(m1) + __popc(m2) + __popc(m3);
-                    chunks = (total_cnt + 7) >> 3;
+                    chunks = (total_cnt + 3) >> 2;
                 }
             }
         } else if (my_id != -2) {
@@ -796,10 +796,10 @@ static __global__ void mmvq_build_moe_groups_warp128_kernel(
                     const int q = (w << 5) + (__ffs(mm) - 1);
                     mm &= mm - 1u;
                     const uint32_t sp = (uint32_t)(((q / n_ids) << 4) | ((q % n_ids) & 0x0F));
-                    if (cnt < 4) p0 |= (sp << (cnt * 8));
-                    else         p1 |= (sp << ((cnt - 4) * 8));
-                    if (++cnt == 8) {
-                        groups_u4[g++] = make_uint4((uint32_t)my_id, 8u, p0, p1);
+                    if (cnt < 2) p0 |= (sp << (cnt * 16));
+                    else         p1 |= (sp << ((cnt - 2) * 16));
+                    if (++cnt == 4) {
+                        groups_u4[g++] = make_uint4((uint32_t)my_id, 4u, p0, p1);
                         cnt = 0; p0 = 0u; p1 = 0u;
                     }
                 }
@@ -827,10 +827,10 @@ static __global__ void mmvq_build_moe_groups_warp128_kernel(
                 for (int q = tid; q < S; ++q) {
                     if (s_ids[q] == my_id) {
                         const uint32_t sp = (uint32_t)(((q / n_ids) << 4) | ((q % n_ids) & 0x0F));
-                        if (cnt < 4) p0 |= (sp << (cnt * 8)); else p1 |= (sp << ((cnt - 4) * 8));
-                        if (++cnt == 8) {
+                        if (cnt < 2) p0 |= (sp << (cnt * 16)); else p1 |= (sp << ((cnt - 2) * 16));
+                        if (++cnt == 4) {
                             const int g = atomicAdd(&s_cnt, 1);
-                            groups_u4[g] = make_uint4((uint32_t)my_id, 8u, p0, p1);
+                            groups_u4[g] = make_uint4((uint32_t)my_id, 4u, p0, p1);
                             cnt = 0; p0 = 0u; p1 = 0u;
                         }
                     }
@@ -857,7 +857,7 @@ static __global__ void mmvq_build_moe_groups_kernel(
         int n_ids, int n_tokens, int64_t ids_nb0, uint64_t ids_nb1,
         mmvq_moe_group * __restrict__ groups) {
     const int S = n_tokens * n_ids;
-    __shared__ int32_t s_ids[256];
+    __shared__ int32_t s_ids[512];
     __shared__ int32_t s_group_count;
 
     const int tid = threadIdx.x;
@@ -890,15 +890,15 @@ static __global__ void mmvq_build_moe_groups_kernel(
                         const int tok = q / n_ids;
                         const int ie  = q % n_ids;
                         const uint32_t sp = (uint32_t)((tok << 4) | (ie & 0x0F));
-                        if (cnt < 4) {
-                            p0 |= (sp << (cnt * 8));
+                        if (cnt < 2) {
+                            p0 |= (sp << (cnt * 16));
                         } else {
-                            p1 |= (sp << ((cnt - 4) * 8));
+                            p1 |= (sp << ((cnt - 2) * 16));
                         }
                         ++cnt;
-                        if (cnt == 8) {
+                        if (cnt == 4) {
                             const int g = atomicAdd(&s_group_count, 1);
-                            groups_u4[g] = make_uint4((uint32_t)my_id, 8u, p0, p1);
+                            groups_u4[g] = make_uint4((uint32_t)my_id, 4u, p0, p1);
                             cnt = 0;
                             p0 = 0u;
                             p1 = 0u;
@@ -940,11 +940,11 @@ bool ggml_cuda_mmvq_build_moe_groups(
     const int n_ids = (int)ids->ne[0];
     // For n_tokens == 2 on sparse MoE (E=128..256), ~80% of active experts have count==1,
     // so the packed 2-token x 2-row ungrouped kernel beats grouping overhead; engage at T >= 3.
-    if (n_tokens < 3 || n_tokens > 16 || n_ids < 1 || n_ids > 16) {
+    if (n_tokens < 3 || n_tokens > 64 || n_ids < 1 || n_ids > 16) {
         return false;
     }
     const int S = (int)n_tokens * n_ids;
-    if (S > 256) {
+    if (S > 512) {
         return false;
     }
     // Allocate S group slots + 1 trailing slot whose first int32 holds the exact active n_groups.
@@ -967,7 +967,8 @@ bool ggml_cuda_mmvq_build_moe_groups(
         return true;
     }
 #endif
-    mmvq_build_moe_groups_kernel<<<1, 256, 0, stream>>>(
+    const int n_threads = (S <= 256) ? 256 : 512;
+    mmvq_build_moe_groups_kernel<<<1, n_threads, 0, stream>>>(
         (const char *)ids->data, n_ids, (int)n_tokens, ids->nb[0], ids->nb[1], out_groups.get());
     return true;
 }
@@ -982,7 +983,7 @@ void ggml_cuda_op_mul_mat_vec_q_id_batched(ggml_backend_cuda_context & ctx,
 
     GGML_ASSERT(ggml_cuda_mmvq_moe_batched_supported(src0->type));
     GGML_ASSERT(src1->ne[0] % QK8_1 == 0);
-    GGML_ASSERT(n_tokens >= 1 && n_tokens <= (moe_groups ? 16 : MMVQ_MAX_BATCH_SIZE));
+    GGML_ASSERT(n_tokens >= 1 && n_tokens <= (moe_groups ? 64 : MMVQ_MAX_BATCH_SIZE));
     GGML_ASSERT(ids != nullptr);
 
     if (bias) {
@@ -1012,7 +1013,7 @@ void ggml_cuda_op_fused_mul_mat_vec_q_id_batched(ggml_backend_cuda_context & ctx
 
     GGML_ASSERT(ggml_cuda_mmvq_moe_batched_supported(src0->type));
     GGML_ASSERT(src1->ne[0] % QK8_1 == 0);
-    GGML_ASSERT(n_tokens >= 1 && n_tokens <= (moe_groups ? 16 : MMVQ_MAX_BATCH_SIZE));
+    GGML_ASSERT(n_tokens >= 1 && n_tokens <= (moe_groups ? 64 : MMVQ_MAX_BATCH_SIZE));
     GGML_ASSERT(ids != nullptr);
     GGML_ASSERT(src0_dd_u && src0_dd_g);
     if (!bias_u && !bias_g) {

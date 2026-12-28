@@ -174,6 +174,7 @@ struct llama_kv_cache {
     std::vector<struct ggml_tensor *> k_l; // per layer
     std::vector<struct ggml_tensor *> v_l;
     std::vector<struct ggml_tensor *> s_l; // per layer recurrent state storage (Qwen3Next)
+    std::vector<struct ggml_tensor *> s_ssm_l; // optional separate BF16 SSM state matrix [ssm_state_dim, slots]
 
     // Persistent DSA indexer-key cache. One per indexer layer, MQA single head:
     // [indexer_head_size, kv_size]. Stores architecture-specific indexer keys in their
@@ -199,6 +200,22 @@ struct llama_kv_cache {
     uint32_t     qwen4exp_identity_len       = 0;
     llama_seq_id qwen4exp_identity_seq       = -1;
     int64_t      qwen4exp_identity_max_order = -1;
+
+    // O(1) incremental per-sequence chronological row index for multi-slot Qwen4Exp caches.
+    // Eliminates O(N * kv.n) full-cache scans on every decode step while remaining exact
+    // under seq_rm / seq_cp / seq_keep / defrag / rollback via invalidate_qwen4exp_seq_rows().
+    struct qwen4exp_seq_rows_entry {
+        std::vector<int32_t> rows;
+        int64_t              max_order   = -1;
+        bool                 is_identity = false;
+    };
+    mutable std::unordered_map<llama_seq_id, qwen4exp_seq_rows_entry> qwen4exp_seq_rows;
+    mutable bool qwen4exp_seq_rows_valid = false;
+
+    void invalidate_qwen4exp_seq_rows() const noexcept {
+        qwen4exp_seq_rows_valid = false;
+        qwen4exp_seq_rows.clear();
+    }
 
     bool is_qwen4exp_identity(llama_seq_id seq) const {
         return qwen4exp_identity_len > 0 &&
@@ -947,6 +964,7 @@ struct llama_context {
     struct ggml_tensor * inp_s_mask = nullptr;      // F32 [1, n_kv]
     struct ggml_tensor * inp_s_seq = nullptr;       // I32 [n_kv, n_batch]
     struct ggml_tensor * inp_s_seq_qnext = nullptr; // I32 [1, n_batch]
+    struct ggml_tensor * inp_delta_net_seq_ids = nullptr; // I32 [n_batch] (slot | (reset ? 0x40000000 : 0))
     struct ggml_tensor * inp_ssm_ids = nullptr;     // I32 [n_seqs] — ssm_scan source state ids (Mamba-2 / Nemotron-H)
     struct ggml_tensor * inp_ple_rows = nullptr; // I32 [ple_n_heads * n_batch], qwen4exp n-gram rows
     struct ggml_tensor * inp_pos_bucket = nullptr;    // I32 [n_batch|n_kv, n_batch]
@@ -987,8 +1005,11 @@ struct llama_context {
         bool identity_order = false;
         bool uses_identity_order = false;
         bool use_compact_mask = false;
+        bool direct_phys_kv_idx = false;
+        int32_t phys_kv_idx_cols = 0;
         std::vector<int32_t> physical_rows;
         ggml_tensor * rows = nullptr; // I32 [key_count, KV heads]
+        ggml_tensor * phys_kv_idx = nullptr; // I32 [phys_kv_idx_cols, query_count] direct physical KV rows (or -1)
         ggml_tensor * causal_mask = nullptr;
         ggml_tensor * n_visible = nullptr;        // I32 [1, pad(query_count)]
         ggml_tensor * n_visible_blocks = nullptr; // I32 [1, query_count]
@@ -1000,8 +1021,10 @@ struct llama_context {
         ggml_tensor * tail_enabled = nullptr;
         std::vector<ggml_tensor *> layer_masks;
         std::vector<ggml_tensor *> layer_kv_idx;
+        std::vector<uint8_t>       layer_kv_idx_is_physical;
     };
     std::vector<qwen4exp_attention_input> qwen4exp_attention_inputs;
+    struct ggml_tensor * inp_qwen4exp_phys_kv_idx = nullptr; // I32 [K_sel, n_tokens] batched direct physical KV rows
 
     // Qwen sparse attention: everything that depends on cache layout is computed on the host,
     // so the graph only gathers, pools and scores. One entry per distinct compress ratio.
@@ -1146,8 +1169,10 @@ struct llama_context {
         ggml_tensor * inp_pos                     = nullptr;
         ggml_tensor * inp_out_ids                 = nullptr;
         ggml_tensor * inp_s_seq_qnext             = nullptr;
+        ggml_tensor * inp_delta_net_seq_ids       = nullptr;
         ggml_tensor * inp_qwen4exp_ple            = nullptr;
         ggml_tensor * inp_qwen4exp_prefix_columns = nullptr;
+        ggml_tensor * inp_qwen4exp_phys_kv_idx    = nullptr;
         std::vector<qwen4exp_attention_input> qwen4exp_attention_inputs;
         ggml_tensor * target_argmax_tensor        = nullptr;
         ggml_tensor * halt_out_tensor             = nullptr;
@@ -1171,11 +1196,11 @@ struct llama_context {
             graph            = nullptr;
             gpu_expert_graph = nullptr;
             gpu_expert_steps.clear();
-            cache_copies.clear();
-            dsa_cache_copies.clear();
+            std::fill(cache_copies.begin(), cache_copies.end(), CacheCopy{});
+            std::fill(dsa_cache_copies.begin(), dsa_cache_copies.end(), CacheCopy{});
             qwen4exp_attention_inputs.clear();
-            inp_tokens = inp_embd = inp_pos = inp_out_ids = inp_s_seq_qnext = nullptr;
-            inp_qwen4exp_ple = inp_qwen4exp_prefix_columns = nullptr;
+            inp_tokens = inp_embd = inp_pos = inp_out_ids = inp_s_seq_qnext = inp_delta_net_seq_ids = nullptr;
+            inp_qwen4exp_ple = inp_qwen4exp_prefix_columns = inp_qwen4exp_phys_kv_idx = nullptr;
             target_argmax_tensor = halt_out_tensor = nullptr;
             qwen4exp_kp_graph_non_sparse = false;
         }

@@ -2735,6 +2735,18 @@ extern "C" {
             struct ggml_tensor  * sq,
             struct ggml_tensor  * saved_steps);
 
+    // 1-launch CUDA-Graph-safe indexed multi-sequence depthwise conv1d + optional SiLU + in-place state update.
+    // s_all: [d_conv-1, d_inner, state_slots] (F32, slot stride = s_all->nb[2]), x: [d_inner, n_tokens],
+    // c: [d_conv, d_inner], seq_ids: [n_tokens] (I32, bit 30 = reset state, low 30 bits = slot).
+    GGML_API struct ggml_tensor * ggml_ssm_conv_indexed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s_all,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * seq_ids,
+            bool                  fuse_silu,
+            bool                  read_only);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2854,6 +2866,26 @@ extern "C" {
             int32_t               head_v_dim,
             int32_t               householder_count);
 
+    // 1-launch CUDA-Graph-safe indexed multi-sequence GatedDeltaNet decode (1 token per unique seq_id).
+    // conv_silu: [conv_dim, n_seqs] (F32), g: [num_v_heads, n_seqs] (F32), beta: [num_v_heads, 1, n_seqs, 1] (F32),
+    // state_all: [head_v_dim, head_v_dim * num_v_heads, state_slots] (F32 or BF16),
+    // seq_ids: [n_seqs] (I32, bit 30 = reset state, low 30 bits = slot).
+    // Returns [head_v_dim, num_v_heads, n_seqs] (F32) and updates state_all in-place unless read_only.
+    GGML_API struct ggml_tensor * ggml_delta_net_indexed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * conv_silu,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state_all,
+            struct ggml_tensor  * seq_ids,
+            int32_t               head_k_dim,
+            int32_t               num_k_heads,
+            int32_t               head_v_dim,
+            int32_t               num_v_heads,
+            int32_t               repeat_type,
+            bool                  qwen4exp_l2,
+            bool                  read_only);
+
     GGML_API struct ggml_tensor * ggml_indexer_topk(
             struct ggml_context * ctx,
             struct ggml_tensor  * k,
@@ -2926,6 +2958,14 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
             struct ggml_tensor  * topk,
+            int                   max_row_size);
+
+    // Compact-visibility top-k to index with direct physical-row remapping (phys_map[logical_col]).
+    GGML_API struct ggml_tensor * ggml_indexer_mask_to_index_remap(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * n_visible,
+            struct ggml_tensor  * topk,
+            struct ggml_tensor  * phys_map,
             int                   max_row_size);
 
     GGML_API struct ggml_tensor * ggml_ds4_comp(

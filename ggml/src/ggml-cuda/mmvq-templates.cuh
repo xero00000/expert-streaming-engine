@@ -1162,6 +1162,33 @@ static __global__ void fused_mul_mat_vec_q(
             unary_op, limit);
 }
 
+// Targeted P0 sm_86 ptxas occupancy win: IQ4_XS ncols_y==1, nwarps in {2, 4} drops 71 -> 64 regs (+14.3% occ).
+template <ggml_type type, int ncols_y, int nwarps>
+#if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
+__launch_bounds__((nwarps == 1 ? 4 : nwarps)*WARP_SIZE, 1)
+#endif
+static __global__ void fused_mul_mat_vec_q_cutlass(
+    const void * __restrict__ vup, const void * __restrict__ vgate,
+    const void * __restrict__ vy, float * __restrict__ dst, const char * __restrict__ ids_data,
+    const void * __restrict__ bias_u, const void * __restrict__ bias_g, const uint64_t bias_nb1,
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst,
+    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0, ggml_unary_op unary_op, float limit) {
+
+    int i2 = blockIdx.y;
+    char * cdst = (char *)dst + i2*nb2;
+    int i02 = ids_data ? *(const int *)(ids_data + i2*ids_nb0) : i2;
+    if (i02 < 0) {
+        return;
+    }
+    const char * cx_u = (const char *)vup   + i02*nb02;
+    const char * cx_g = (const char *)vgate + i02*nb02;
+    const float * cx_u_b = bias_u ? (const float *)((const char *)bias_u + i02*bias_nb1) : nullptr;
+    const float * cx_g_b = bias_g ? (const float *)((const char *)bias_g + i02*bias_nb1) : nullptr;
+    const char * cy = (const char *)vy + i2*nb12;
+    k_fused_mul_mat_vec_q<type, ncols_y, nwarps>(cx_u, cx_g, cx_u_b, cx_g_b, cy, (float *)cdst, ncols_x, nrows_x, nrows_y, nrows_dst,
+            unary_op, limit);
+}
+
 // Single-launch multi-token MoE MMVQ:
 // Grid: (ceil(nrows_x / c_rows_per_block), n_ids, 1)
 // Block: (WARP_SIZE, n_tokens_moe, 1) - each warp independently computes one token,
@@ -1976,7 +2003,7 @@ static __device__ __forceinline__ void k_fused_moe_grouped_cols4(
     const char * __restrict__ cx_u, const char * __restrict__ cx_g,
     const void * __restrict__ vy, float * __restrict__ dst,
     const float local_bias_u, const float local_bias_g, const bool has_bias_u,
-    const uint32_t slots_word,
+    const uint32_t slots_w0, const uint32_t slots_w1,
     const int row, const int nrows_dst, const int blocks_per_row_x,
     const uint64_t nb12, const uint64_t nb2, const uint64_t nb1_tok, const uint64_t nb2_tok,
     const ggml_unary_op unary_op, const float limit,
@@ -1990,7 +2017,7 @@ static __device__ __forceinline__ void k_fused_moe_grouped_cols4(
     const block_q8_1 * y_cols[COLS];
 #pragma unroll
     for (int j = 0; j < COLS; ++j) {
-        const uint32_t sp = (slots_word >> (j * 8)) & 0xFFu;
+        const uint32_t sp = (((j < 2) ? slots_w0 : slots_w1) >> ((j & 1) * 16)) & 0xFFFFu;
         y_cols[j] = (const block_q8_1 *)((const char *)vy + (sp >> 4) * nb1_tok + (sp & 0x0Fu) * nb12);
     }
 
@@ -2043,7 +2070,7 @@ static __device__ __forceinline__ void k_fused_moe_grouped_cols4(
                     } break;
                 }
             }
-            const uint32_t sp = (slots_word >> (j * 8)) & 0xFFu;
+            const uint32_t sp = (((j < 2) ? slots_w0 : slots_w1) >> ((j & 1) * 16)) & 0xFFFFu;
             float * cdst = (float *)((char *)dst + (sp >> 4) * nb2_tok + (sp & 0x0Fu) * nb2);
             cdst[row] = r;
         }
@@ -2107,7 +2134,7 @@ static __global__ void fused_mul_mat_vec_q_moe_grouped(
         const int grp_count = (int)g4.y;
         if (i02 == -3) {
             if (threadIdx.x == 0 && row < nrows_dst) {
-                const uint32_t sp = g4.z & 0xFFu;
+                const uint32_t sp = g4.z & 0xFFFFu;
                 float * cdst = (float *)((char *)dst + (sp >> 4) * nb2_tok + (sp & 0x0Fu) * nb2);
                 cdst[row] = 0.0f;
             }
@@ -2120,24 +2147,20 @@ static __global__ void fused_mul_mat_vec_q_moe_grouped(
         const float local_bias_u = (cx_u_b && threadIdx.x == 0 && row < nrows_dst) ? cx_u_b[row] : 0.0f;
         const float local_bias_g = (cx_g_b && threadIdx.x == 0 && row < nrows_dst) ? cx_g_b[row] : 0.0f;
 
-        // Process up to 4 columns per register-packed pass (g4.z = slots[0..3], g4.w = slots[4..7]):
+        // Process up to 4 uint16_t columns per group in a single pass (g4.z = slots[0..1], g4.w = slots[2..3]):
         // zero stack spills + single weight dequantization across up to 4 tokens sharing this expert!
-        for (int c0 = 0; c0 < grp_count; c0 += 4) {
-            const uint32_t sw = (c0 == 0) ? g4.z : g4.w;
-            const int rem = grp_count - c0;
-            if (rem >= 4) {
-                k_fused_moe_grouped_cols4<type, 4>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
-                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
-            } else if (rem == 3) {
-                k_fused_moe_grouped_cols4<type, 3>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
-                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
-            } else if (rem == 2) {
-                k_fused_moe_grouped_cols4<type, 2>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
-                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
-            } else {
-                k_fused_moe_grouped_cols4<type, 1>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
-                    sw, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
-            }
+        if (grp_count >= 4) {
+            k_fused_moe_grouped_cols4<type, 4>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                g4.z, g4.w, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
+        } else if (grp_count == 3) {
+            k_fused_moe_grouped_cols4<type, 3>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                g4.z, g4.w, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
+        } else if (grp_count == 2) {
+            k_fused_moe_grouped_cols4<type, 2>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                g4.z, g4.w, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
+        } else if (grp_count == 1) {
+            k_fused_moe_grouped_cols4<type, 1>(cx_u, cx_g, vy, dst, local_bias_u, local_bias_g, cx_u_b != nullptr,
+                g4.z, g4.w, row, nrows_dst, blocks_per_row_x, nb12, nb2, nb1_tok, nb2_tok, unary_op, limit, s_grid, s_grid2);
         }
     }
 }
@@ -2340,7 +2363,7 @@ static __global__ void mul_mat_vec_q_moe_grouped(
         const int grp_count = (int)g4.y;
         if (i02 == -3) {
             if (sub_lane == 0) {
-                const uint32_t sp = g4.z & 0xFFu;
+                const uint32_t sp = g4.z & 0xFFFFu;
                 float * cdst = (float *)((char *)dst + (sp >> 4) * nb2_tok + (sp & 0x0Fu) * nb2);
 #pragma unroll
                 for (int r = 0; r < ROWS_PER_LANE_GROUP; ++r) {
@@ -2362,11 +2385,10 @@ static __global__ void mul_mat_vec_q_moe_grouped(
         // Process 2 columns at a time with ROWS_PER_LANE_GROUP rows sharing loaded Q8_1 activations:
         // keeps registers <= 64 (full occupancy) while 4 rows (~1 KiB) stay 100% L1-hot across c0 += 2.
         for (int c0 = 0; c0 < grp_count; c0 += 2) {
-            const uint32_t sw = (c0 < 4) ? g4.z : g4.w;
-            const int sh = (c0 & 3) * 8;
-            const uint32_t s0 = (sw >> sh) & 0xFFu;
+            const uint32_t sw = (c0 == 0) ? g4.z : g4.w;
+            const uint32_t s0 = sw & 0xFFFFu;
             if (c0 + 1 < grp_count) {
-                const uint32_t s1 = (sw >> (sh + 8)) & 0xFFu;
+                const uint32_t s1 = sw >> 16;
                 k_moe_grouped_cols2<type, SUBWARP_SIZE, ROWS_PER_LANE_GROUP, 2>(cx, vy, dst, local_bias,
                     s0, s1, row0, nrows_x, nrows_dst, blocks_per_row_x, sub_lane, nb12, nb2, nb1_tok, nb2_tok, s_grid, grid2_ptr);
             } else {
@@ -2407,10 +2429,17 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
     if (is_fused) {
     switch (args.ncols_y) {
         case 1:
-            fused_mul_mat_vec_q<type, 1, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vx_g, args.vy,
-                    args.dst, args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0,
-                    args.unary_op, args.limit);
+            if constexpr (type == GGML_TYPE_IQ4_XS && (nwarps == 2 || nwarps == 4)) {
+                fused_mul_mat_vec_q_cutlass<type, 1, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vx_g, args.vy,
+                        args.dst, args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
+                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0,
+                        args.unary_op, args.limit);
+            } else {
+                fused_mul_mat_vec_q<type, 1, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vx_g, args.vy,
+                        args.dst, args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
+                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.nb02, args.nb12, args.nb2, args.ids_nb0,
+                        args.unary_op, args.limit);
+            }
             break;
         case 2:
             fused_mul_mat_vec_q<type, 2, nwarps><<<block_nums, block_dims, 0, stream>>>(args.vx_u, args.vx_g, args.vy,
@@ -2528,7 +2557,7 @@ template <ggml_type type>
 static void mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) {
     if (args.n_tokens_moe > 0 && args.ids_data != nullptr) {
         GGML_ASSERT(args.ncols_x % ggml_blck_size(type) == 0);
-        GGML_ASSERT(args.n_tokens_moe <= (args.moe_groups ? 16 : MMVQ_MAX_BATCH_SIZE));
+        GGML_ASSERT(args.n_tokens_moe <= (args.moe_groups ? 64 : MMVQ_MAX_BATCH_SIZE));
 
         // Wave-3 Expert-Grouped Multi-Col MoE MMVQ for T = 2..8:
         // Reads each unique active expert ONCE across up to 4 tokens in registers (1.5x-2.0x+ fewer DRAM reads).

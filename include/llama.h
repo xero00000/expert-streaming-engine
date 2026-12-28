@@ -666,6 +666,9 @@ extern "C" {
         // When n_expert_vram_cache_bytes_per_dev > 0: non-zero entry caps that device; 0 auto-fits that device.
         uint64_t expert_vram_cache_bytes_per_dev[LLAMA_EXPERT_CACHE_MAX_DEVICES];
         uint32_t n_expert_vram_cache_bytes_per_dev;
+        // Store DeltaNet SSM recurrence state matrix (S_t) in BF16 (~47.5% less recurrent state VRAM
+        // per concurrent slot) while keeping conv_state, PLE conv state, and all kernel math in F32.
+        bool ssm_state_bf16;
     };
 
     enum llama_expert_hybrid_guard_status {

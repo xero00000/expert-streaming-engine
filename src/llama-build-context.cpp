@@ -147,6 +147,7 @@ void llm_build_context::init() {
         lctx.inp_s_mask      = nullptr;
         lctx.inp_s_seq       = nullptr;
         lctx.inp_s_seq_qnext = nullptr;
+        lctx.inp_delta_net_seq_ids = nullptr;
         lctx.inp_ssm_ids     = nullptr;
         lctx.inp_pos_bucket    = nullptr;
         lctx.inp_rel_pos       = nullptr;
@@ -168,6 +169,7 @@ void llm_build_context::init() {
         lctx.inp_qwen4exp_qsa_block_end = nullptr;
         lctx.inp_qwen4exp_qsa_block_map = nullptr;
         lctx.qwen4exp_attention_inputs.clear();
+        lctx.inp_qwen4exp_phys_kv_idx = nullptr;
         lctx.inp_mtp_carry     = nullptr;
         lctx.inp_qsa.clear();
         lctx.dflash.inputs.target_features = nullptr;
@@ -420,6 +422,14 @@ ggml_cgraph * llm_build_context::build_s_copy() {
             struct ggml_tensor * qnext_states = ggml_get_rows(ctx0, qnext_states_all, qnext_state_copy);
 
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, qnext_states, kv_self.s_l[il]));
+        }
+        if (kv_self.s_ssm_l.size() > (size_t) il && kv_self.s_ssm_l[il] != nullptr) {
+            struct ggml_tensor * ssm_all = ggml_reshape_2d(ctx0, kv_self.s_ssm_l[il], kv_self.s_ssm_l[il]->ne[0], kv_self.s_ssm_l[il]->ne[1]);
+            GGML_ASSERT((uint32_t) ssm_all->ne[1] == qnext_state_slots);
+            struct ggml_tensor * qnext_state_copy = ggml_view_1d(ctx0, state_copy, qnext_state_slots, 0);
+            struct ggml_tensor * ssm_rows = ggml_get_rows(ctx0, ssm_all, qnext_state_copy);
+
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ssm_rows, kv_self.s_ssm_l[il]));
         }
     }
 
@@ -3519,6 +3529,55 @@ static ggml_tensor * llm_build_kqv(
                     ggml_row_size(v_cache->type, value_width), 0);
         }
         ggml_tensor * last_seq_kv_node = nullptr;
+        bool all_direct_phys = cparams.flash_attn && !kv.v_trans && !lctx.qwen4exp_attention_inputs.empty();
+        bool all_batched_phys = all_direct_phys && lctx.inp_qwen4exp_phys_kv_idx != nullptr;
+        for (const auto & input : lctx.qwen4exp_attention_inputs) {
+            if (!input.direct_phys_kv_idx ||
+                il >= (int) input.layer_kv_idx_is_physical.size() || !input.layer_kv_idx_is_physical[il] ||
+                il >= (int) input.layer_kv_idx.size() || input.layer_kv_idx[il] == nullptr ||
+                input.layer_masks.at(il) != nullptr) {
+                all_direct_phys = false;
+                all_batched_phys = false;
+                break;
+            }
+            if (input.layer_kv_idx[il] != lctx.inp_qwen4exp_phys_kv_idx) {
+                all_batched_phys = false;
+            }
+        }
+        if (all_direct_phys) {
+            ggml_tensor * batched_kv_idx = nullptr;
+            if (all_batched_phys) {
+                batched_kv_idx = lctx.inp_qwen4exp_phys_kv_idx;
+            } else if (lctx.qwen4exp_attention_inputs.size() == 1) {
+                batched_kv_idx = lctx.qwen4exp_attention_inputs[0].layer_kv_idx[il];
+            } else {
+                std::vector<ggml_tensor *> idx_parts;
+                idx_parts.reserve(lctx.qwen4exp_attention_inputs.size());
+                for (const auto & input : lctx.qwen4exp_attention_inputs) {
+                    ggml_tensor * kvi = input.layer_kv_idx[il];
+                    if (kvi->ne[1] != input.query_count) {
+                        kvi = ggml_view_2d(ctx, kvi, kvi->ne[0], input.query_count, kvi->nb[1], 0);
+                    }
+                    idx_parts.push_back(kvi);
+                }
+                while (idx_parts.size() > 1) {
+                    std::vector<ggml_tensor *> next;
+                    next.reserve((idx_parts.size() + 1) / 2);
+                    for (size_t p = 0; p < idx_parts.size(); p += 2) {
+                        if (p + 1 < idx_parts.size()) {
+                            next.push_back(ggml_concat(ctx, idx_parts[p], idx_parts[p + 1], 1));
+                        } else {
+                            next.push_back(idx_parts[p]);
+                        }
+                    }
+                    idx_parts = std::move(next);
+                }
+                batched_kv_idx = idx_parts.front();
+            }
+            result = llm_build_kqv(ctx, lctx, kv, graph, nullptr, nullptr, q_cur,
+                    nullptr, n_tokens, n_kv, kq_scale, cb, il,
+                    sinks, n_swa, kv_il, &physical_k, &physical_v, 0, batched_kv_idx, &last_seq_kv_node);
+        } else {
         for (auto & input : lctx.qwen4exp_attention_inputs) {
             ggml_tensor * ordered_k = nullptr;
             ggml_tensor * ordered_v = nullptr;
@@ -3552,6 +3611,7 @@ static ggml_tensor * llm_build_kqv(
                 last_seq_kv_node = seq_kv_node;
             }
             result = result ? ggml_concat(ctx, result, sequence_output, 1) : sequence_output;
+        }
         }
         GGML_ASSERT(result && result->ne[1] == n_tokens);
         ggml_build_forward_expand(graph, result);

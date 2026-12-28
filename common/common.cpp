@@ -1040,6 +1040,8 @@ void gpt_params_parse_from_env(gpt_params & params) {
     get_env("LLAMA_ARG_MLOCK",            params.use_mlock);
     get_env("LLAMA_ARG_K_CACHE_HADAMARD", params.k_cache_hadamard);
     get_env("LLAMA_ARG_V_CACHE_HADAMARD", params.v_cache_hadamard);
+    get_env("LLAMA_ARG_SSM_STATE_BF16",   params.ssm_state_bf16);
+    get_env("ESE_SSM_STATE_BF16",         params.ssm_state_bf16);
 
 }
 
@@ -2173,6 +2175,14 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     if (arg == "-ictk" || arg == "--indexer-cache-type-k") {
         CHECK_ARG
         params.indexer_cache_type_k = argv[i];
+        return true;
+    }
+    if (arg == "--ssm-state-bf16") {
+        params.ssm_state_bf16 = true;
+        return true;
+    }
+    if (arg == "--no-ssm-state-bf16") {
+        params.ssm_state_bf16 = false;
         return true;
     }
     if (arg == "-ctk-first" || arg == "--cache-type-k-first") {
@@ -4238,6 +4248,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-nkvo, --no-kv-offload",        "disable KV offload" });
     options.push_back({ "*",           "-ctk,  --cache-type-k TYPE",    "KV cache data type for K (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq, bc5_tmu, bc6h [experimental]; default: %s)", params.cache_type_k.c_str() });
     options.push_back({ "*",           "-ictk, --indexer-cache-type-k TYPE", "indexer K-cache data type (default: %s)", params.indexer_cache_type_k.c_str() });
+    options.push_back({ "*",           "       --ssm-state-bf16",      "store DeltaNet SSM state in BF16 (~47.5%% less recurrent state VRAM; conv & kernel math stay F32)" });
+    options.push_back({ "*",           "       --no-ssm-state-bf16",   "store DeltaNet SSM state in F32 (default)" });
     options.push_back({ "*",           "-ctv,  --cache-type-v TYPE",    "KV cache data type for V (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq, bc5_tmu, bc6h [experimental]; default: %s)", params.cache_type_v.c_str() });
     options.push_back({ "*",           "       --kv TYPE",              "shorthand to set both -ctk and -ctv to TYPE (e.g. bc5_tmu, turbo4_0, turbo3_tcq, q4_0, f16; bc6h experimental)" });
     options.push_back({ "*",           "-ctks, --cache-type-k-swa TYPE", "separate SWA KV cache data type for K (inherit or KV cache type; default: %s)", params.cache_type_k_swa.c_str() });
@@ -6209,6 +6221,7 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
     cparams.type_v_swa = (params.cache_type_v_swa.empty() || params.cache_type_v_swa == "inherit")
         ? GGML_TYPE_COUNT : kv_cache_type_from_str(params.cache_type_v_swa);
     cparams.idx_type_k = kv_cache_type_from_str(params.indexer_cache_type_k);
+    cparams.ssm_state_bf16 = params.ssm_state_bf16;
     cparams.type_reduce = ggml_type_from_str(params.reduce_type);
     cparams.type_graph_attn = ggml_type_from_str(params.graph_attn_precision);
     cparams.type_k_first    = kv_cache_type_from_str(params.type_k_first);

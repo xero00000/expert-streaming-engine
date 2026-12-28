@@ -2788,7 +2788,9 @@ static void mask_topk_to_index_dense(ggml_backend_cuda_context & ctx, const ggml
 
 static __global__ void k_visible_topk_to_index(int ne0, int ntopk, int ntok, int P,
         size_t nb01, size_t nb11, size_t nb1,
-        const char * __restrict__ n_visible, const char * __restrict__ topk, int * __restrict__ idx) {
+        const char * __restrict__ n_visible, const char * __restrict__ topk,
+        const int * __restrict__ phys_map, int phys_map_len,
+        int * __restrict__ idx) {
     extern __shared__ uint32_t keys[];
     __shared__ int n_on;
 
@@ -2854,13 +2856,21 @@ static __global__ void k_visible_topk_to_index(int ne0, int ntopk, int ntok, int
 
     for (int j = threadIdx.x; j < ne0; j += blockDim.x) {
         const uint32_t v = j < P ? keys[j] : 0xffffffffu;
-        idx_r[j] = v == 0xffffffffu ? -1 : int(v);
+        if (v == 0xffffffffu) {
+            idx_r[j] = -1;
+        } else if (phys_map != nullptr) {
+            idx_r[j] = (int(v) < phys_map_len) ? phys_map[v] : -1;
+        } else {
+            idx_r[j] = int(v);
+        }
     }
 }
 
 static __global__ void k_visible_topk_to_index_unsorted(int ne0, int ntopk, int ntok,
         size_t nb01, size_t nb11, size_t nb1,
-        const char * __restrict__ n_visible, const char * __restrict__ topk, int * __restrict__ idx) {
+        const char * __restrict__ n_visible, const char * __restrict__ topk,
+        const int * __restrict__ phys_map, int phys_map_len,
+        int * __restrict__ idx) {
     const int row = blockIdx.x;
     int * idx_r = (int *)((char *)idx + row*nb1);
 
@@ -2910,7 +2920,9 @@ static __global__ void k_visible_topk_to_index_unsorted(int ne0, int ntopk, int 
         if (valid) {
             const int local_off = __popc(mask & ((1u << lane) - 1u));
             const int s = total_on + before + local_off;
-            if (s < ne0) idx_r[s] = c;
+            if (s < ne0) {
+                idx_r[s] = phys_map != nullptr ? (c < phys_map_len ? phys_map[c] : -1) : c;
+            }
         }
         total_on += iter_total;
         __syncthreads();
@@ -2929,7 +2941,9 @@ static __global__ void k_visible_topk_to_index_unsorted(int ne0, int ntopk, int 
         const int c = t[j];
         if (c >= 0 && c < n) {
             const int s = atomicAdd(&n_on, 1);
-            if (s < ne0) idx_r[s] = c;
+            if (s < ne0) {
+                idx_r[s] = phys_map != nullptr ? (c < phys_map_len ? phys_map[c] : -1) : c;
+            }
         }
     }
     __syncthreads();
@@ -2946,7 +2960,10 @@ void ggml_cuda_op_mask_to_index(ggml_backend_cuda_context & ctx, ggml_tensor * d
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     if (src->type == GGML_TYPE_I32 && src->ne[0] == 1) {
         auto topk = dst->src[1];
+        auto pmap = dst->src[2];
         GGML_ASSERT(topk != nullptr && topk->type == GGML_TYPE_I32);
+        const int * phys_map = (pmap != nullptr && pmap->type == GGML_TYPE_I32) ? (const int *) pmap->data : nullptr;
+        const int phys_map_len = (phys_map != nullptr) ? (int) pmap->ne[0] : 0;
         static const bool force_sort = []() {
             const char * e = std::getenv("ESE_CUDA_SORT_QSA_INDEX");
             return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
@@ -2954,7 +2971,7 @@ void ggml_cuda_op_mask_to_index(ggml_backend_cuda_context & ctx, ggml_tensor * d
         if (!force_sort) {
             k_visible_topk_to_index_unsorted<<<dst->ne[1], 256, 0, ctx.stream()>>>(
                 dst->ne[0], topk->ne[0], src->ne[1], src->nb[1], topk->nb[1], dst->nb[1],
-                (const char *)src->data, (const char *)topk->data, (int *)dst->data);
+                (const char *)src->data, (const char *)topk->data, phys_map, phys_map_len, (int *)dst->data);
             return;
         }
         int P = 1;
@@ -2964,7 +2981,7 @@ void ggml_cuda_op_mask_to_index(ggml_backend_cuda_context & ctx, ggml_tensor * d
         k_visible_topk_to_index<<<dst->ne[1], 256, P*sizeof(uint32_t), ctx.stream()>>>(
                 dst->ne[0], topk->ne[0], topk->ne[1], P,
                 src->nb[1], topk->nb[1], dst->nb[1],
-                (const char *)src->data, (const char *)topk->data, (int *)dst->data);
+                (const char *)src->data, (const char *)topk->data, phys_map, phys_map_len, (int *)dst->data);
         return;
     }
     GGML_ASSERT(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);

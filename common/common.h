@@ -579,6 +579,7 @@ struct gpt_params {
     std::string cache_type_k_swa = "inherit"; // separate SWA KV cache data type for K ("inherit" uses cache_type_k)
     std::string cache_type_v_swa = "inherit"; // separate SWA KV cache data type for V ("inherit" uses cache_type_v)
     std::string indexer_cache_type_k = "f16"; // indexer K-cache data type
+    bool ssm_state_bf16 = false; // store DeltaNet SSM state matrix in BF16 (conv/PLE & kernel math stay F32)
 
     std::string reduce_type = "f16";
     std::string graph_attn_precision = "f16";

@@ -2726,7 +2726,7 @@ bool ggml_cuda_tmu_kv_fattn_is_supported(const ggml_tensor * dst) {
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1])) return false;
 
     const bool sparse_direct = (kv_idx != nullptr) && (mask == nullptr);
-    const bool is_decode_batch = (q->ne[1] <= 8) || sparse_direct;
+    const bool is_decode_batch = (q->ne[1] <= 64) || sparse_direct;
     if (is_decode_batch && (tmu_bc5_decode_supported(dst) || tmu_bc6h_decode_supported(dst))) {
         return true;
     }

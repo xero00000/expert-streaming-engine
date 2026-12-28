@@ -3599,6 +3599,7 @@ static bool llama_kv_cache_init(
     }
     if (needs_v_cache && !is_dsv4_k_only) cache.v_l.reserve(n_layer);
     cache.s_l.resize(n_layer, nullptr);
+    cache.s_ssm_l.resize(n_layer, nullptr);
 
     // DSA indexer-key cache: one [indexer_head_size, kv_size] tensor per indexer layer.
     // Allocated below only when the model carries persistent DSA indexer tensors.
@@ -3740,12 +3741,37 @@ static bool llama_kv_cache_init(
                 continue;
             }
             if (qnext_recurrent) {
-                const int64_t recurrent_state_width = int64_t(hparams.n_embd_v_s()) +
-                    hparams.qwen4exp_ple_conv_state_size(i);
-                s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, recurrent_state_width, qnext_state_slots);
+                const int64_t ple_dim = hparams.qwen4exp_ple_conv_state_size(i);
                 auto s_name = std::string{"cache_s_l"} + std::to_string(i);
-                ggml_set_name(s, s_name.c_str());
-                cache.s_l[i] = s;
+                const bool use_bf16_ssm =
+                    cparams.ssm_state_bf16 && !split_cache &&
+                    hparams.use_qnext_state_layout &&
+                    hparams.ssm_householder_count == 0 &&
+                    hparams.n_embd_head_kda == 0 &&
+                    hparams.n_shortconv_l_cache == 0 &&
+                    hparams.ssm_dt_rank > 0 && hparams.ssm_d_inner > 0 &&
+                    hparams.ssm_d_conv > 0 &&
+                    (hparams.ssm_d_inner % hparams.ssm_dt_rank) == 0;
+                if (use_bf16_ssm) {
+                    const int64_t head_v_dim     = int64_t(hparams.ssm_d_inner) / int64_t(hparams.ssm_dt_rank);
+                    const int64_t key_dim        = int64_t(hparams.ssm_d_state) * int64_t(hparams.ssm_n_group);
+                    const int64_t conv_dim       = 2 * key_dim + int64_t(hparams.ssm_d_inner);
+                    const int64_t conv_state_dim = int64_t(hparams.ssm_d_conv - 1) * conv_dim;
+                    const int64_t ssm_state_dim  = head_v_dim * head_v_dim * int64_t(hparams.ssm_dt_rank);
+                    GGML_ASSERT(conv_state_dim + ssm_state_dim == int64_t(hparams.n_embd_v_s()));
+                    s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, conv_state_dim + ple_dim, qnext_state_slots);
+                    ggml_set_name(s, s_name.c_str());
+                    cache.s_l[i] = s;
+                    ggml_tensor * s_ssm = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, ssm_state_dim, qnext_state_slots);
+                    auto ssm_name = std::string{"cache_s_ssm_l"} + std::to_string(i);
+                    ggml_set_name(s_ssm, ssm_name.c_str());
+                    cache.s_ssm_l[i] = s_ssm;
+                } else {
+                    const int64_t recurrent_state_width = int64_t(hparams.n_embd_v_s()) + ple_dim;
+                    s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, recurrent_state_width, qnext_state_slots);
+                    ggml_set_name(s, s_name.c_str());
+                    cache.s_l[i] = s;
+                }
                 if (!hparams.use_qnext_state_layout && hparams.n_embd_k_s() > 0) {
                     k = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_k_s(), qnext_state_slots);
                     auto k_name = std::string{"cache_k_l"} + std::to_string(i);
@@ -4557,6 +4583,7 @@ static void llama_kv_cache_swap_storage(llama_kv_cache & left, llama_kv_cache & 
     swap(left.k_l, right.k_l);
     swap(left.v_l, right.v_l);
     swap(left.s_l, right.s_l);
+    swap(left.s_ssm_l, right.s_ssm_l);
     swap(left.kr_l, right.kr_l);
     swap(left.kp_l, right.kp_l);
     swap(left.kr_tail_l, right.kr_tail_l);
@@ -4565,6 +4592,8 @@ static void llama_kv_cache_swap_storage(llama_kv_cache & left, llama_kv_cache & 
     swap(left.qwen4exp_identity_len, right.qwen4exp_identity_len);
     swap(left.qwen4exp_identity_seq, right.qwen4exp_identity_seq);
     swap(left.qwen4exp_identity_max_order, right.qwen4exp_identity_max_order);
+    swap(left.qwen4exp_seq_rows, right.qwen4exp_seq_rows);
+    swap(left.qwen4exp_seq_rows_valid, right.qwen4exp_seq_rows_valid);
     swap(left.save_per_step_ssm, right.save_per_step_ssm);
     swap(left.split_k_l, right.split_k_l);
     swap(left.split_v_l, right.split_v_l);
@@ -4589,6 +4618,67 @@ static int64_t llama_kv_retier_failure_row() {
 // updates the cache head
 // Note: On success, it's important that cache.head points
 // to the first cell of the slot.
+static void llama_qwen4exp_ensure_seq_rows(const llama_kv_cache & kv) {
+    if (!kv.qwen4exp_ordered || kv.qwen4exp_seq_rows_valid) {
+        return;
+    }
+    kv.qwen4exp_seq_rows.clear();
+    const uint32_t used_before = kv.used;
+    uint32_t seen_used = 0;
+    const auto order = [&](int32_t row) {
+        return kv.cells[row].qwen4exp_order >= 0 ? kv.cells[row].qwen4exp_order : int64_t(kv.cells[row].pos);
+    };
+    for (uint32_t row = 0; row < kv.cells.size(); ++row) {
+        const auto & cell = kv.cells[row];
+        if (cell.pos < 0 || cell.is_empty()) continue;
+        const int64_t ord = order(int32_t(row));
+        for (const llama_seq_id seq : cell.seq_id) {
+            auto & entry = kv.qwen4exp_seq_rows[seq];
+            if (entry.rows.empty()) {
+                entry.max_order   = ord;
+                entry.is_identity = (row == 0);
+            } else {
+                if (ord > entry.max_order) {
+                    entry.max_order = ord;
+                }
+                entry.is_identity = entry.is_identity && (row == entry.rows.size());
+            }
+            entry.rows.push_back(int32_t(row));
+        }
+        if (used_before > 0 && ++seen_used >= used_before) break;
+    }
+    for (auto & kv_pair : kv.qwen4exp_seq_rows) {
+        auto & entry = kv_pair.second;
+        bool already_sorted = true;
+        int64_t prev_order = INT64_MIN;
+        for (int32_t r : entry.rows) {
+            const int64_t cur = order(r);
+            if (cur <= prev_order) {
+                already_sorted = false;
+                break;
+            }
+            prev_order = cur;
+        }
+        if (!already_sorted) {
+            std::sort(entry.rows.begin(), entry.rows.end(), [&](int32_t a, int32_t b) {
+                return order(a) < order(b);
+            });
+            for (size_t i = 1; i < entry.rows.size(); ++i) {
+                if (order(entry.rows[i - 1]) == order(entry.rows[i])) {
+                    kv.qwen4exp_seq_rows.clear();
+                    throw std::runtime_error("Qwen attention cache contains duplicate chronological token order");
+                }
+            }
+            entry.max_order = entry.rows.empty() ? -1 : order(entry.rows.back());
+            entry.is_identity = !entry.rows.empty();
+            for (size_t i = 0; entry.is_identity && i < entry.rows.size(); ++i) {
+                entry.is_identity = (entry.rows[i] == int32_t(i));
+            }
+        }
+    }
+    kv.qwen4exp_seq_rows_valid = true;
+}
+
 static bool llama_kv_cache_find_slot(
            struct llama_kv_cache & cache,
         const struct llama_batch & batch) {
@@ -4715,31 +4805,28 @@ static bool llama_kv_cache_find_slot(
             if (can_extend_identity) {
                 qwen4exp_single_order = (used_before == 0) ? -1 : cache.qwen4exp_identity_max_order;
             } else if (used_before > 0) {
-                uint32_t seen_used = 0;
-                for (const auto & cell : cache.cells) {
-                    if (cell.pos < 0) continue;
-                    if (cell.has_seq_id(qwen4exp_seq0)) {
-                        const int64_t ord = cell.qwen4exp_order >= 0 ? cell.qwen4exp_order : int64_t(cell.pos);
-                        if (ord > qwen4exp_single_order) qwen4exp_single_order = ord;
-                    }
-                    if (++seen_used >= used_before) break;
+                llama_qwen4exp_ensure_seq_rows(cache);
+                auto it = cache.qwen4exp_seq_rows.find(qwen4exp_seq0);
+                if (it != cache.qwen4exp_seq_rows.end()) {
+                    qwen4exp_single_order = it->second.max_order;
                 }
             }
             if (qwen4exp_single_order > std::numeric_limits<int64_t>::max() - 1 - n_tokens) return false;
         } else {
-            for (uint32_t i = 0; i < n_tokens; ++i) {
-                next_order.emplace(batch.seq_id[i][0], -1);
-            }
             if (used_before > 0) {
-                uint32_t seen_used = 0;
-                for (const auto & cell : cache.cells) {
-                    if (cell.pos < 0) continue;
-                    for (auto seq : cell.seq_id) {
-                        auto found = next_order.find(seq);
-                        if (found != next_order.end())
-                            found->second = std::max(found->second, cell.qwen4exp_order >= 0 ? cell.qwen4exp_order : int64_t(cell.pos));
+                llama_qwen4exp_ensure_seq_rows(cache);
+            }
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const llama_seq_id sid = batch.seq_id[i][0];
+                if (next_order.find(sid) == next_order.end()) {
+                    int64_t prev_ord = -1;
+                    if (used_before > 0) {
+                        auto it = cache.qwen4exp_seq_rows.find(sid);
+                        if (it != cache.qwen4exp_seq_rows.end()) {
+                            prev_ord = it->second.max_order;
+                        }
                     }
-                    if (++seen_used >= used_before) break;
+                    next_order.emplace(sid, prev_ord);
                 }
             }
             for (const auto & entry : next_order)
@@ -4771,7 +4858,24 @@ static bool llama_kv_cache_find_slot(
         if (batch.pos[i] != (llama_pos) (cache.head + i)) all_pos_nonneg = false;
 
         for (int32_t j = 0; j < batch.n_seq_id[i]; j++) {
-            cache.cells[cache.head + i].seq_id.insert(batch.seq_id[i][j]);
+            const llama_seq_id sid = batch.seq_id[i][j];
+            cache.cells[cache.head + i].seq_id.insert(sid);
+            if (cache.qwen4exp_ordered && cache.qwen4exp_seq_rows_valid) {
+                auto & entry = cache.qwen4exp_seq_rows[sid];
+                const uint32_t row_idx = cache.head + i;
+                const int64_t ord = cell.qwen4exp_order >= 0 ? cell.qwen4exp_order : int64_t(cell.pos);
+                if (entry.rows.empty()) {
+                    entry.rows.push_back(int32_t(row_idx));
+                    entry.max_order = ord;
+                    entry.is_identity = (row_idx == 0);
+                } else if (ord > entry.max_order) {
+                    entry.is_identity = entry.is_identity && (row_idx == entry.rows.size());
+                    entry.rows.push_back(int32_t(row_idx));
+                    entry.max_order = ord;
+                } else {
+                    cache.invalidate_qwen4exp_seq_rows();
+                }
+            }
         }
     }
 
@@ -5557,6 +5661,7 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     cache.qwen4exp_identity_len = 0;
     cache.qwen4exp_identity_seq = -1;
     cache.qwen4exp_identity_max_order = -1;
+    cache.invalidate_qwen4exp_seq_rows();
     if (cache.qwen4exp_ordered) cache.has_shift = false;
 
     for (auto & buf : cache.bufs) {
@@ -5656,6 +5761,7 @@ static bool llama_kv_cache_seq_rm(
             if (cut == 0) {
                 cache.qwen4exp_identity_seq = -1;
             }
+            cache.invalidate_qwen4exp_seq_rows();
         }
     } else {
         uint32_t seen = 0;
@@ -5692,6 +5798,7 @@ static bool llama_kv_cache_seq_rm(
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
         cache.qwen4exp_identity_len = 0;
+        cache.invalidate_qwen4exp_seq_rows();
     }
 
     if (cache.qwen4exp_kp_tail_base > 0 && cache.qwen4exp_kp_ratio > 0) {
@@ -5773,6 +5880,7 @@ static void llama_kv_cache_seq_cp(
 
     cache.head = 0;
     cache.qwen4exp_identity_len = 0;
+    cache.invalidate_qwen4exp_seq_rows();
 
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (cache.cells[i].has_seq_id(seq_id_src) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
@@ -5810,6 +5918,7 @@ static void llama_kv_cache_seq_keep(struct llama_kv_cache & cache, llama_seq_id 
     cache.qwen4exp_identity_len = 0;
     cache.qwen4exp_identity_seq = -1;
     cache.qwen4exp_identity_max_order = -1;
+    cache.invalidate_qwen4exp_seq_rows();
 #ifdef GGML_USE_CUDA
     if (new_head != cache.size && cache.stream.gpu_sparse != nullptr) {
         ggml_backend_cuda_flash_kv_sparse_invalidate_vram(cache.stream.gpu_sparse, -1);
@@ -5886,6 +5995,7 @@ static void llama_kv_cache_seq_add(
     // Otherwise we just start the next search from the beginning.
     cache.head = new_head != cache.size ? new_head : 0;
     cache.qwen4exp_identity_len = 0;
+    cache.invalidate_qwen4exp_seq_rows();
 }
 
 static void llama_kv_cache_seq_div(
@@ -5918,6 +6028,7 @@ static void llama_kv_cache_seq_div(
         if (((cache.qwen4exp_ordered && seq_id < 0) || cache.cells[i].has_seq_id(seq_id)) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
             cache.qwen4exp_identity_len = 0;
+            cache.invalidate_qwen4exp_seq_rows();
 
             {
                 llama_pos p_old = cache.cells[i].pos;
@@ -5977,6 +6088,7 @@ static void llama_kv_cache_defrag(struct llama_kv_cache & cache) {
     }
     cache.do_defrag = true;
     cache.qwen4exp_identity_len = 0;
+    cache.invalidate_qwen4exp_seq_rows();
 }
 
 static uint32_t llama_kv_cache_get_padding(const struct llama_cparams & cparams) {
@@ -5989,7 +6101,25 @@ std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_la
         bool populate_physical_rows) {
     std::vector<llama_context::qwen4exp_attention_input> result;
     const auto & kv = context.kv_self;
-    const uint32_t padding = llama_kv_cache_get_padding(context.cparams);
+    const uint32_t base_padding = llama_kv_cache_get_padding(context.cparams);
+    // For multi-slot Qwen4Exp decode batches (1 token per distinct sequence), pad each
+    // sequence's key_count to 1024 so graph reuse & CUDA Graph capture stay locked for
+    // 1024 consecutive decode steps per slot instead of recapturing every 256/N steps!
+    bool is_multi_slot_decode = (reservation_rows == 0 &&
+            context.model.arch == LLM_ARCH_QWEN4EXP &&
+            context.cparams.n_seq_max > 1 &&
+            context.cparams.flash_attn &&
+            batch.n_tokens >= 1 &&
+            batch.n_tokens <= (int32_t) context.cparams.n_seq_max);
+    if (is_multi_slot_decode && batch.n_tokens > 1 && batch.seq_id != nullptr) {
+        for (int32_t q = 1; q < batch.n_tokens; ++q) {
+            if (batch.seq_id[q] && batch.seq_id[q - 1] && batch.seq_id[q][0] == batch.seq_id[q - 1][0]) {
+                is_multi_slot_decode = false;
+                break;
+            }
+        }
+    }
+    const uint32_t padding = is_multi_slot_decode ? std::max<uint32_t>(base_padding, 1024u) : base_padding;
     for (int32_t query = 0; query < batch.n_tokens; ++query) {
         if (batch.n_seq_id && batch.seq_id &&
                 (batch.n_seq_id[query] != 1 || batch.seq_id[query] == nullptr)) {
@@ -6007,11 +6137,25 @@ std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_la
                         group.physical_rows[i] = int32_t(i);
                     }
                 }
+                const uint32_t id_pad = (is_multi_slot_decode && batch.n_tokens > 1) ? padding : base_padding;
                 group.key_count = reservation_rows > 0 ? reservation_rows :
-                        int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(n_id, padding))));
+                        int32_t(std::min<size_t>(kv.size, std::max<size_t>(id_pad, GGML_PAD(n_id, id_pad))));
                 group.identity_order = reservation_rows > 0
                         ? (context.cparams.n_seq_max <= 1)
                         : (n_id > 0);
+                result.push_back(std::move(group));
+            } else if (kv.qwen4exp_ordered) {
+                llama_qwen4exp_ensure_seq_rows(kv);
+                auto it = kv.qwen4exp_seq_rows.find(sequence);
+                const size_t n_rows = (it != kv.qwen4exp_seq_rows.end()) ? it->second.rows.size() : 0;
+                if (populate_physical_rows && n_rows > 0) {
+                    group.physical_rows = it->second.rows;
+                }
+                group.key_count = reservation_rows > 0 ? reservation_rows :
+                        int32_t(std::min<size_t>(kv.size, std::max<size_t>(padding, GGML_PAD(n_rows, padding))));
+                group.identity_order = reservation_rows > 0
+                        ? (context.cparams.n_seq_max <= 1)
+                        : (n_rows > 0 && it->second.is_identity);
                 result.push_back(std::move(group));
             } else {
                 group.physical_rows.reserve(kv.n);
@@ -6077,14 +6221,30 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
         const auto layout = llama_qwen4exp_attention_layout(lctx, batch, 0, false);
         if (layout.size() != lctx.qwen4exp_attention_inputs.size())
             throw std::runtime_error("Qwen attention input sequence layout changed");
+        int32_t * batched_phys_data = nullptr;
+        int64_t   batched_phys_cols = 0;
+        if (lctx.inp_qwen4exp_phys_kv_idx && lctx.inp_qwen4exp_phys_kv_idx->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_qwen4exp_phys_kv_idx->buffer));
+            batched_phys_data = static_cast<int32_t *>(lctx.inp_qwen4exp_phys_kv_idx->data);
+            batched_phys_cols = lctx.inp_qwen4exp_phys_kv_idx->ne[0];
+        }
         for (size_t i = 0; i < layout.size(); ++i) {
             auto & input = lctx.qwen4exp_attention_inputs[i];
             const auto & group = layout[i];
             const bool fast_id = group.physical_rows.empty() && group.identity_order &&
                     kv_self.is_qwen4exp_identity(group.sequence);
-            const size_t n_phys = fast_id ? size_t(kv_self.qwen4exp_identity_len) : group.physical_rows.size();
+            const std::vector<int32_t> * cached_rows = nullptr;
+            if (!fast_id && group.physical_rows.empty() && kv_self.qwen4exp_ordered && kv_self.qwen4exp_seq_rows_valid) {
+                auto it_r = kv_self.qwen4exp_seq_rows.find(group.sequence);
+                if (it_r != kv_self.qwen4exp_seq_rows.end()) {
+                    cached_rows = &it_r->second.rows;
+                }
+            }
+            const size_t n_phys = fast_id
+                    ? size_t(kv_self.qwen4exp_identity_len)
+                    : (cached_rows ? cached_rows->size() : group.physical_rows.size());
             auto phys_row = [&](size_t idx) -> int32_t {
-                return fast_id ? int32_t(idx) : group.physical_rows[idx];
+                return fast_id ? int32_t(idx) : (cached_rows ? (*cached_rows)[idx] : group.physical_rows[idx]);
             };
             if (group.sequence != input.sequence || group.first_query != input.first_query ||
                     group.query_count != input.query_count || group.key_count != input.key_count ||
@@ -6102,7 +6262,7 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                 GGML_ASSERT(ggml_backend_buffer_is_host(input.causal_mask->buffer));
             }
             for (auto * tensor : {input.block_pos, input.block_end, input.block_map,
-                    input.tail, input.tail_enabled, input.rows}) {
+                    input.tail, input.tail_enabled, input.rows, input.phys_kv_idx}) {
                 if (tensor && tensor->buffer) {
                     GGML_ASSERT(ggml_backend_buffer_is_host(tensor->buffer));
                 }
@@ -6198,6 +6358,26 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                     } else if (mask_f32) {
                         std::fill_n(mask_f32 + int64_t(query) * input.key_count, visible, 0.0f);
                     }
+                    if (batched_phys_data != nullptr) {
+                        int32_t * row_dst = batched_phys_data + int64_t(query_index) * batched_phys_cols;
+                        const int64_t vis_n = std::min<int64_t>(int64_t(visible), batched_phys_cols);
+                        for (int64_t c = 0; c < vis_n; ++c) {
+                            row_dst[c] = phys_row(size_t(c));
+                        }
+                        if (vis_n < batched_phys_cols) {
+                            std::fill_n(row_dst + vis_n, batched_phys_cols - vis_n, int32_t(-1));
+                        }
+                    } else if (input.phys_kv_idx && input.phys_kv_idx->buffer) {
+                        const int64_t cols = input.phys_kv_idx->ne[0];
+                        int32_t * row_dst = static_cast<int32_t *>(input.phys_kv_idx->data) + int64_t(query) * cols;
+                        const int64_t vis_n = std::min<int64_t>(int64_t(visible), cols);
+                        for (int64_t c = 0; c < vis_n; ++c) {
+                            row_dst[c] = phys_row(size_t(c));
+                        }
+                        if (vis_n < cols) {
+                            std::fill_n(row_dst + vis_n, cols - vis_n, int32_t(-1));
+                        }
+                    }
                 }
                 const size_t tail_count = visible % ratio;
                 if (enabled) enabled[query] = tail_count ? 1 : 0;
@@ -6231,7 +6411,7 @@ void llama_qwen4exp_set_attention_inputs(llama_context & lctx, const llama_batch
                         map[block * ratio + offset] = int32_t(block * ratio + offset);
                 }
             }
-            if (fast_id) {
+            if (fast_id || cached_rows != nullptr) {
                 input.physical_rows.clear();
             } else {
                 input.physical_rows = group.physical_rows;
@@ -11598,6 +11778,18 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
     }
 
+    if (lctx.inp_delta_net_seq_ids && lctx.inp_delta_net_seq_ids->buffer) {
+        const int64_t n_tokens = batch.n_tokens;
+        GGML_ASSERT(ggml_backend_buffer_is_host(lctx.inp_delta_net_seq_ids->buffer));
+        int32_t * data = (int32_t *) lctx.inp_delta_net_seq_ids->data;
+        const bool explicit_sequences = batch.n_seq_id != nullptr && batch.seq_id != nullptr;
+        for (int64_t j = 0; j < n_tokens; ++j) {
+            const llama_seq_id seq_id = explicit_sequences ? batch.seq_id[j][0] : batch.all_seq_id;
+            const bool reset = batch.pos != nullptr && batch.pos[j] == 0;
+            data[j] = (int32_t) ((uint32_t) seq_id | (reset ? 0x40000000u : 0u));
+        }
+    }
+
     if (lctx.inp_ssm_ids) {
         // Mamba-2 / Nemotron-H: ids[i] is the source state slot of output sequence i.
         // The recurrent state cache has exactly one slot (single-sequence path).
@@ -13052,6 +13244,12 @@ static bool llama_mhc_loop_ensure_split_sched(
         llama_context & lctx,
         llama_context::mhc_loop_split_slot & slot) {
     if (slot.sched != nullptr) {
+        if (slot.cache_copies.size() != lctx.cache_copies.size()) {
+            slot.cache_copies.assign(lctx.cache_copies.size(), {});
+        }
+        if (slot.dsa_cache_copies.size() != lctx.dsa_cache_copies.size()) {
+            slot.dsa_cache_copies.assign(lctx.dsa_cache_copies.size(), {});
+        }
         return true;
     }
     std::vector<ggml_backend_buffer_type_t> backend_buft;
@@ -13118,8 +13316,10 @@ private:
         std::swap(lctx.inp_pos, slot.inp_pos);
         std::swap(lctx.inp_out_ids, slot.inp_out_ids);
         std::swap(lctx.inp_s_seq_qnext, slot.inp_s_seq_qnext);
+        std::swap(lctx.inp_delta_net_seq_ids, slot.inp_delta_net_seq_ids);
         std::swap(lctx.inp_qwen4exp_ple, slot.inp_qwen4exp_ple);
         std::swap(lctx.inp_qwen4exp_prefix_columns, slot.inp_qwen4exp_prefix_columns);
+        std::swap(lctx.inp_qwen4exp_phys_kv_idx, slot.inp_qwen4exp_phys_kv_idx);
         std::swap(lctx.qwen4exp_attention_inputs, slot.qwen4exp_attention_inputs);
         std::swap(lctx.target_argmax_tensor, slot.target_argmax_tensor);
         std::swap(lctx.mhc_loop.pass.halt_out_tensor, slot.halt_out_tensor);
@@ -13715,10 +13915,17 @@ static int llama_decode_internal(
                 // after enough generations, the benefit from this heuristic disappears
                 // if we start defragmenting the cache, the benefit from this will be more important
                 const uint32_t pad = llama_kv_cache::get_padding(cparams.flash_attn);
-                auto max_cell = std::max<uint32_t>(
-                        llama_kv_cache_cell_max(kv_self, pad),
-                        kv_self.head + (uint32_t) n_tokens);
-                kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(max_cell, pad)));
+                if (lctx.model.arch == LLM_ARCH_QWEN4EXP && cparams.n_seq_max > 1 &&
+                    cparams.flash_attn && kv_self.stream.sparse == nullptr) {
+                    // Multi-slot Qwen4Exp attends via physical-row kv_idx, so holding kv_self.n == kv_self.size
+                    // avoids graph rebuild + CUDA Graph recapture churn every 256/N steps with zero extra work.
+                    kv_self.n = kv_self.size;
+                } else {
+                    auto max_cell = std::max<uint32_t>(
+                            llama_kv_cache_cell_max(kv_self, pad),
+                            kv_self.head + (uint32_t) n_tokens);
+                    kv_self.n = std::min(kv_self.size, std::max(pad, GGML_PAD(max_cell, pad)));
+                }
             }
 
             // must run before can_reuse_graph()
@@ -15190,6 +15397,7 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
     // defrag moves cells from the end of the cache into earlier holes
     kv_self.cells_disordered = true;
     kv_self.qwen4exp_identity_len = 0;
+    kv_self.invalidate_qwen4exp_seq_rows();
 
     //LLAMA_LOG_INFO("(tmp log) KV defrag cell moves: %u\n", n_moves);
 
@@ -16043,6 +16251,7 @@ struct llama_context_params llama_context_default_params() {
         /*.kvbits_enabled              =*/ false,
         /*.expert_vram_cache_bytes_per_dev   =*/ { 0 },
         /*.n_expert_vram_cache_bytes_per_dev =*/ 0,
+        /*.ssm_state_bf16                    =*/ false,
     };
 
     return result;
@@ -16721,6 +16930,13 @@ static struct llama_context * llama_init_from_model(
     cparams.reduce_type      = params.type_reduce;
     cparams.graph_attn_precision = params.type_graph_attn;
     cparams.idx_type_k       = params.idx_type_k;
+    cparams.ssm_state_bf16   = params.ssm_state_bf16;
+    if (const char * env_ssm_bf16 = std::getenv("ESE_SSM_STATE_BF16")) {
+        if (env_ssm_bf16[0] != '\0') {
+            cparams.ssm_state_bf16 = (std::strcmp(env_ssm_bf16, "0") != 0 &&
+                                      std::strcmp(env_ssm_bf16, "false") != 0);
+        }
+    }
     if (cparams.graph_attn_precision != GGML_TYPE_F16 && cparams.graph_attn_precision != GGML_TYPE_F32) {
         throw std::runtime_error(format("--graph-attn-precision must be f16 or f32, got %s",
                                         ggml_type_name(cparams.graph_attn_precision)));
@@ -21167,6 +21383,7 @@ static void llama_qwen4exp_transform_positions(llama_context & ctx, llama_seq_id
         cache.qwen4exp_identity_seq = -1;
         cache.qwen4exp_identity_max_order = -1;
         cache.qwen4exp_kp_tail_base = 0;
+        cache.invalidate_qwen4exp_seq_rows();
 #ifdef GGML_USE_CUDA
         if (cache.stream.gpu_sparse != nullptr) {
             ggml_backend_cuda_flash_kv_sparse_invalidate_vram(cache.stream.gpu_sparse, -1);
@@ -24270,6 +24487,7 @@ struct llama_data_read {
             if (qwen_ordered) {
                 for (uint32_t i = 0; i < cell_count; ++i) kv_self.cells[kv_self.head + i].qwen4exp_order = token_order[i];
                 kv_self.qwen4exp_identity_len = 0;
+                kv_self.invalidate_qwen4exp_seq_rows();
             }
 
             // DEBUG CHECK: kv_self.head should be our first cell, kv_self.head + cell_count - 1 should be our last cell (verify seq_id and pos values)
@@ -27634,6 +27852,7 @@ bool llama_fusespec_kv_cleanup(struct llama_context * ctx, llama_seq_id seq_id, 
         cache.qwen4exp_identity_len = rm_begin;
         cache.qwen4exp_identity_max_order = rm_begin > 0 ? cache.cells[rm_begin - 1].qwen4exp_order : -1;
     }
+    cache.invalidate_qwen4exp_seq_rows();
     if (first_removed_verify_pos >= 0) {
         cache.checkpoint_invalidate(seq_id, first_removed_verify_pos, -1);
         if (ctx->qwen4exp_ple_sequences) {

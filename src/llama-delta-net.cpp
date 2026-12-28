@@ -470,7 +470,8 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
         float eps_norm, int repeat_type, int il, const llm_build_cb & cb, ggml_cgraph * gf,
         ggml_tensor * per_step_ckpt, ggml_tensor * per_step_conv, bool qwen4exp_l2,
         ggml_tensor * prefix_destination, ggml_tensor * ple_prefix_states, ggml_tensor * rda_delta,
-        ggml_tensor * deferred_ssm_dst, const llama_fusespec_pass * fs_pass, bool read_only) {
+        ggml_tensor * deferred_ssm_dst, const llama_fusespec_pass * fs_pass, bool read_only,
+        ggml_tensor * ssm_state_storage) {
     const int64_t key_dim        = head_k_dim * num_k_heads;
     const int64_t value_dim      = head_v_dim * num_v_heads;
     const int64_t conv_dim       = key_dim * 2 + value_dim;
@@ -483,29 +484,58 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     const int64_t n_seqs       = qkv_mixed->ne[2];
     const int64_t n_tok        = n_seq_tokens * n_seqs;
 
+    const bool separate_ssm = (ssm_state_storage != nullptr);
+    const bool ssm_is_bf16  = separate_ssm && ssm_state_storage->type == GGML_TYPE_BF16;
+
     size_t state_row_size = 0;
-    ggml_tensor * state_all = nullptr;
     GGML_ASSERT(state_storage->type == GGML_TYPE_F32);
-    GGML_ASSERT(state_storage->ne[0] >= state_dim);
+    GGML_ASSERT(state_storage->ne[0] >= (separate_ssm ? conv_state_dim : state_dim));
     GGML_ASSERT((uint32_t) state_storage->ne[1] == qnext_state_slots);
     state_row_size = state_storage->nb[1];
     GGML_ASSERT(ggml_nbytes(state_storage) >= state_row_size * qnext_state_slots);
 
-    state_all = ggml_view_2d(ctx0, state_storage, state_dim, qnext_state_slots, state_row_size, 0);
+    ggml_tensor * state_dst       = nullptr;
+    ggml_tensor * ssm_state_dst   = nullptr;
+    ggml_tensor * conv_state_flat = nullptr;
+    ggml_tensor * ssm_state_flat  = nullptr;
 
-    ggml_tensor * state_dst = ggml_view_2d(ctx0, state_all, state_dim, 1, state_row_size, state_seq_id_local * state_row_size);
-    ggml_tensor * state_f32 = state_dst;
-    if (state_f32->type != GGML_TYPE_F32) {
-        state_f32 = ggml_cast(ctx0, state_f32, GGML_TYPE_F32);
-    }
-    if (reset_state_local) {
-        state_f32 = ggml_scale(ctx0, state_f32, 0.0f);
-        cb(state_f32, "state_reset", il);
-    }
+    if (separate_ssm) {
+        GGML_ASSERT(ssm_state_storage->type == GGML_TYPE_BF16 || ssm_state_storage->type == GGML_TYPE_F32);
+        GGML_ASSERT(ssm_state_storage->ne[0] == ssm_state_dim);
+        GGML_ASSERT((uint32_t) ssm_state_storage->ne[1] == qnext_state_slots);
 
-    ggml_tensor * conv_state_flat = ggml_view_2d(ctx0, state_f32, conv_state_dim, 1, state_f32->nb[1], 0);
-    ggml_tensor * ssm_state_flat  = ggml_view_2d(ctx0, state_f32, ssm_state_dim, 1, state_f32->nb[1],
-            conv_state_dim * ggml_element_size(state_f32));
+        ggml_tensor * conv_all = ggml_view_2d(ctx0, state_storage, conv_state_dim, qnext_state_slots, state_row_size, 0);
+        state_dst = ggml_view_2d(ctx0, conv_all, conv_state_dim, 1, state_row_size, state_seq_id_local * state_row_size);
+        conv_state_flat = state_dst;
+        if (reset_state_local) {
+            conv_state_flat = ggml_scale(ctx0, conv_state_flat, 0.0f);
+            cb(conv_state_flat, "state_reset", il);
+        }
+
+        const size_t ssm_row_size = ssm_state_storage->nb[1];
+        ssm_state_dst = ggml_view_2d(ctx0, ssm_state_storage, ssm_state_dim, 1, ssm_row_size,
+                state_seq_id_local * ssm_row_size);
+        ssm_state_flat = ssm_state_dst;
+        if (reset_state_local && !ssm_is_bf16) {
+            ssm_state_flat = ggml_scale(ctx0, ssm_state_flat, 0.0f);
+        }
+    } else {
+        ggml_tensor * state_all = ggml_view_2d(ctx0, state_storage, state_dim, qnext_state_slots, state_row_size, 0);
+        state_dst = ggml_view_2d(ctx0, state_all, state_dim, 1, state_row_size, state_seq_id_local * state_row_size);
+        ggml_tensor * state_f32 = state_dst;
+        if (state_f32->type != GGML_TYPE_F32) {
+            state_f32 = ggml_cast(ctx0, state_f32, GGML_TYPE_F32);
+        }
+        if (reset_state_local) {
+            state_f32 = ggml_scale(ctx0, state_f32, 0.0f);
+            cb(state_f32, "state_reset", il);
+        }
+        conv_state_flat = ggml_view_2d(ctx0, state_f32, conv_state_dim, 1, state_f32->nb[1], 0);
+        ssm_state_flat  = ggml_view_2d(ctx0, state_f32, ssm_state_dim, 1, state_f32->nb[1],
+                conv_state_dim * ggml_element_size(state_f32));
+        ssm_state_dst   = ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
+                conv_state_dim * ggml_element_size(state_dst));
+    }
 
     ggml_tensor * conv_states = ggml_reshape_3d(ctx0, conv_state_flat, ssm_d_conv - 1, conv_dim, 1);
     ggml_tensor * state       = ggml_reshape_4d(ctx0, ssm_state_flat, head_v_dim, head_v_dim, num_v_heads, 1);
@@ -581,15 +611,16 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
 
             auto [seg_out, seg_new_st] = build_fused_delta_net(
                     ctx0, q_c, k_c, v_c, seg_gate, seg_beta, seg_ssm_in, il, cb, repeat_type, seg_per_step_ckpt);
+            if (reset_state_local && ssm_is_bf16 && seg_ssm_in == state && seg_new_st->view_src) {
+                seg_new_st->view_src->op_params[3] |= 1;
+            }
             if (out_new_state) *out_new_state = seg_new_st;
 
             if (commit_state) {
                 // Retain final state tail in delta_result so branches with k == n_verify can read it directly.
                 ggml_set_output(seg_new_st->view_src);
                 ggml_tensor * new_ssm_flat = ggml_reshape_2d(ctx0, seg_new_st, ssm_state_dim, 1);
-                ggml_tensor * ssm_dst = ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
-                        conv_state_dim * ggml_element_size(state_dst));
-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_ssm_flat, ssm_dst));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_ssm_flat, ssm_state_dst));
             }
             ggml_build_forward_expand(gf, seg_out);
             return seg_out;
@@ -743,6 +774,9 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
 
     auto [output, new_state] = build_fused_delta_net(ctx0, q_conv, k_conv, v_conv, gate, beta, state, il, cb, repeat_type,
             per_step_ckpt);
+    if (reset_state_local && ssm_is_bf16 && new_state->view_src) {
+        new_state->view_src->op_params[3] |= 1;
+    }
     if (deferred_ssm_dst != nullptr) {
         GGML_ASSERT(new_state->view_src && new_state->view_src->op == GGML_OP_DELTA_NET);
         new_state->view_src->op_params[1] = 1;
@@ -753,10 +787,7 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
 
     if (!read_only) {
         ggml_tensor * new_ssm_flat  = ggml_reshape_2d(ctx0, new_state, ssm_state_dim, 1);
-        ggml_tensor * ssm_dst       = deferred_ssm_dst != nullptr
-            ? deferred_ssm_dst
-            : ggml_view_2d(ctx0, state_dst, ssm_state_dim, 1, state_row_size,
-                    conv_state_dim * ggml_element_size(state_dst));
+        ggml_tensor * ssm_dst       = deferred_ssm_dst != nullptr ? deferred_ssm_dst : ssm_state_dst;
 
         // expand this one first: ggml_delta_net_find_state_cpy() matches this copy only while nothing
         // but view no-ops stands between it and the op, and the backends then write the slot directly
@@ -984,12 +1015,13 @@ ggml_tensor * delta_net::build_layer_attn_linear_core(ggml_context * ctx0, ggml_
     auto per_step_conv = save_per_step_states && il < (int)kv_self.ckpt.per_step_conv.size() && !kv_self.ckpt.per_step_conv[il].empty()
                        ? kv_self.ckpt.per_step_conv[il].front() : nullptr;
 
+    ggml_tensor * ssm_state_storage = (il < (int) kv_self.s_ssm_l.size()) ? kv_self.s_ssm_l[il] : nullptr;
     auto output = build_qkv(ctx0, kv_self.s_l[il], model.layers[il].ssm_conv1d,
         qkv_mixed, inp_s_seq_qnext, beta, gate,
         head_k_dim, num_k_heads, head_v_dim, num_v_heads, hparams.ssm_d_conv,
         state_seq_id_local, qnext_state_slots, reset_state_local, hparams.f_norm_rms_eps,
         model.layers[il].ssm_beta_alpha ? 0 : 1, il, cb, gf, per_step_ckpt, per_step_conv,
-        false, nullptr, nullptr, nullptr, nullptr, &lctx.fusespec.pass);
+        false, nullptr, nullptr, nullptr, nullptr, &lctx.fusespec.pass, false, ssm_state_storage);
 
     auto gated_output = build_gated_output(lctx, ctx0, model.layers[il].ssm_norm, model.layers[il].ssm_out, output, z, head_v_dim, num_v_heads, n_tok, il, cb, gate_op);
     if (inp_out_ids) {
@@ -1134,6 +1166,7 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear_core(
     }
 
     const uint32_t state_slots = llm_build_context::llama_kv_qnext_state_slots(kv_self);
+    ggml_tensor * ssm_state_storage = (il < (int) kv_self.s_ssm_l.size()) ? kv_self.s_ssm_l[il] : nullptr;
     ggml_tensor * output = build_qkv(ctx0, kv_self.s_l[il], layer.ssm_conv1d,
             qkv_mixed, inp_s_seq_qnext, beta, gate,
             head_k_dim, num_k_heads, head_v_dim, num_v_heads, hparams.ssm_d_conv,
@@ -1147,7 +1180,8 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear_core(
             nullptr,
             read_only ? nullptr : deferred_ssm_dst,
             read_only ? nullptr : &lctx.fusespec.pass,
-            read_only);
+            read_only,
+            ssm_state_storage);
     output = build_gated_output(lctx, ctx0, layer.ssm_norm, layer.ssm_out,
             output, z, head_v_dim, num_v_heads, n_tok, il, cb);
     if (inp_out_ids != nullptr) {
@@ -1172,18 +1206,118 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
     }
 
     GGML_ASSERT(has_unique_seq_ids && "Qwen4Exp mixed-sequence batches require unique sequence IDs per token");
-    ggml_tensor * result = nullptr;
-    for (int64_t i = 0; i < batch.n_tokens; ++i) {
-        ggml_tensor * input_i = ggml_view_2d(ctx0, mixed_input, mixed_input->ne[0], 1,
-                mixed_input->nb[1], (size_t) i * mixed_input->nb[1]);
+    const auto & model   = lctx.model;
+    const auto & hparams = model.hparams;
+    const auto & layer   = model.layers[il];
+    auto & kv_self       = lctx.kv_self;
+
+    const int64_t head_k_dim     = hparams.ssm_d_state;
+    const int64_t num_k_heads    = hparams.ssm_n_group;
+    const int64_t num_v_heads    = hparams.ssm_dt_rank;
+    const int64_t head_v_dim     = hparams.ssm_d_inner / num_v_heads;
+    const int64_t key_dim        = head_k_dim * num_k_heads;
+    const int64_t value_dim      = head_v_dim * num_v_heads;
+    const int64_t conv_dim       = key_dim * 2 + value_dim;
+    const int64_t conv_state_dim = (hparams.ssm_d_conv - 1) * conv_dim;
+    const int64_t n_tok          = mixed_input->ne[1];
+    const uint32_t state_slots   = llm_build_context::llama_kv_qnext_state_slots(kv_self);
+
+    // Phase 1a: Hoist all three dense projections (wqkv+gate, beta+alpha, ssm_out) OUTSIDE
+    // the per-sequence dimension so weights are read ONCE per decode step instead of N times.
+    auto [qkv_mixed, z] = build_qkvz(lctx, ctx0, layer.wqkv, layer.wqkv_gate,
+            mixed_input, il, cb, gf);
+    auto [beta, gate] = build_beta_gate(lctx, ctx0, nullptr, layer.ssm_beta, layer.ssm_alpha,
+            layer.ssm_dt, layer.ssm_a, num_k_heads, num_v_heads, 1,
+            mixed_input, il, cb, gf);
+
+    if (lctx.inp_delta_net_seq_ids != nullptr && head_k_dim == head_v_dim &&
+        (head_v_dim == 64 || head_v_dim == 128) && lctx.cparams.cb_eval == nullptr) {
+        // Phase 1b: 1-launch CUDA-Graph-safe indexed conv1d+SiLU + 1-launch indexed DeltaNet.
+        ggml_tensor * state_storage = kv_self.s_l[il];
+        ggml_tensor * conv_s_all = ggml_view_3d(ctx0, state_storage,
+                hparams.ssm_d_conv - 1, conv_dim, state_slots,
+                (size_t) (hparams.ssm_d_conv - 1) * sizeof(float),
+                state_storage->nb[1], 0);
+        ggml_tensor * qkv_2d = ggml_view_2d(ctx0, qkv_mixed, conv_dim, n_tok, qkv_mixed->nb[1], 0);
+        ggml_tensor * conv_silu = ggml_ssm_conv_indexed(ctx0, conv_s_all, qkv_2d,
+                layer.ssm_conv1d, lctx.inp_delta_net_seq_ids,
+                /*apply_silu=*/ true, /*read_only=*/ read_only);
+        cb(conv_silu, "conv_output_silu", il);
+        ggml_build_forward_expand(gf, conv_silu);
+
+        ggml_tensor * ssm_src = (il < (int) kv_self.s_ssm_l.size() && kv_self.s_ssm_l[il] != nullptr)
+                ? kv_self.s_ssm_l[il] : nullptr;
+        ggml_tensor * ssm_all = nullptr;
+        if (ssm_src != nullptr) {
+            const size_t elem_sz = ggml_element_size(ssm_src);
+            ssm_all = ggml_view_3d(ctx0, ssm_src,
+                    head_v_dim, head_v_dim * num_v_heads, state_slots,
+                    (size_t) head_v_dim * elem_sz, ssm_src->nb[1], 0);
+        } else {
+            const size_t elem_sz = ggml_element_size(state_storage);
+            ssm_all = ggml_view_3d(ctx0, state_storage,
+                    head_v_dim, head_v_dim * num_v_heads, state_slots,
+                    (size_t) head_v_dim * elem_sz, state_storage->nb[1],
+                    (size_t) conv_state_dim * elem_sz);
+        }
+        ggml_tensor * output = ggml_delta_net_indexed(ctx0, conv_silu, gate, beta,
+                ssm_all, lctx.inp_delta_net_seq_ids,
+                (int32_t) head_k_dim, (int32_t) num_k_heads, (int32_t) head_v_dim, (int32_t) num_v_heads,
+                qwen4exp_repeat_type, /*qwen4exp_l2=*/ true, /*read_only=*/ read_only);
+        cb(output, "attn_output", il);
+        ggml_build_forward_expand(gf, output);
+
+        output = build_gated_output(lctx, ctx0, layer.ssm_norm, layer.ssm_out,
+                output, z, head_v_dim, num_v_heads, n_tok, il, cb);
+        if (inp_out_ids != nullptr) {
+            output = ggml_get_rows(ctx0, output, inp_out_ids);
+        }
+        cb(output, "qwen4exp_linear_attn_output", il);
+        return output;
+    }
+
+    // Fallback (e.g. cb_eval tracing): hoisted dense projections with per-seq recurrence + tree concat.
+    ggml_tensor * ssm_state_storage = (il < (int) kv_self.s_ssm_l.size()) ? kv_self.s_ssm_l[il] : nullptr;
+    std::vector<ggml_tensor *> seq_outputs;
+    seq_outputs.reserve((size_t) n_tok);
+    for (int64_t i = 0; i < n_tok; ++i) {
+        ggml_tensor * qkv_i = ggml_view_3d(ctx0, qkv_mixed, conv_dim, 1, 1,
+                qkv_mixed->nb[1], qkv_mixed->nb[2], (size_t) i * qkv_mixed->nb[1]);
         ggml_tensor * seq_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, 1,
                 lctx.inp_s_seq_qnext->nb[1], (size_t) i * lctx.inp_s_seq_qnext->nb[1]);
+        ggml_tensor * beta_i = ggml_view_4d(ctx0, beta, num_v_heads, 1, 1, 1,
+                beta->nb[1], beta->nb[2], beta->nb[3], (size_t) i * beta->nb[2]);
+        ggml_tensor * gate_i = ggml_view_3d(ctx0, gate, num_v_heads, 1, 1,
+                gate->nb[1], gate->nb[2], (size_t) i * gate->nb[1]);
         const bool reset_state = batch.pos != nullptr && batch.pos[i] == 0;
-        ggml_tensor * output_i = build_qwen4exp_attn_linear_core(ctx0, gf, input_i, seq_i,
-                nullptr, token_seq_ids[i], reset_state, il, cb, nullptr, read_only);
-        result = result == nullptr ? output_i : ggml_concat(ctx0, result, output_i, 1);
+        ggml_tensor * out_i = build_qkv(ctx0, kv_self.s_l[il], layer.ssm_conv1d,
+                qkv_i, seq_i, beta_i, gate_i,
+                head_k_dim, num_k_heads, head_v_dim, num_v_heads, hparams.ssm_d_conv,
+                token_seq_ids[i], state_slots, reset_state, hparams.f_norm_rms_eps,
+                qwen4exp_repeat_type, il, cb, gf,
+                nullptr, nullptr, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+                read_only, ssm_state_storage);
+        seq_outputs.push_back(out_i);
     }
-    return inp_out_ids == nullptr ? result : ggml_get_rows(ctx0, result, inp_out_ids);
+    while (seq_outputs.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        next.reserve((seq_outputs.size() + 1) / 2);
+        for (size_t p = 0; p < seq_outputs.size(); p += 2) {
+            if (p + 1 < seq_outputs.size()) {
+                next.push_back(ggml_concat(ctx0, seq_outputs[p], seq_outputs[p + 1], 2));
+            } else {
+                next.push_back(seq_outputs[p]);
+            }
+        }
+        seq_outputs = std::move(next);
+    }
+    ggml_tensor * output = build_gated_output(lctx, ctx0, layer.ssm_norm, layer.ssm_out,
+            seq_outputs.front(), z, head_v_dim, num_v_heads, n_tok, il, cb);
+    if (inp_out_ids != nullptr) {
+        output = ggml_get_rows(ctx0, output, inp_out_ids);
+    }
+    cb(output, "qwen4exp_linear_attn_output", il);
+    return output;
 }
 
 ggml_tensor * delta_net::snapshot_qwen4exp_conv_state(
@@ -1211,9 +1345,9 @@ ggml_tensor * delta_net::snapshot_qwen4exp_conv_state(
 
     ggml_tensor * state_storage  = kv_self.s_l[il];
     const size_t state_row_size  = state_storage->nb[1];
-    ggml_tensor * state_all      = ggml_view_2d(ctx0, state_storage, state_dim, state_slots, state_row_size, 0);
-    ggml_tensor * state_row      = ggml_view_2d(ctx0, state_all, state_dim, 1, state_row_size, seq_id * state_row_size);
-    ggml_tensor * conv_flat      = ggml_view_2d(ctx0, state_row, conv_state_dim, 1, state_row->nb[1], 0);
+    GGML_ASSERT(state_storage->ne[0] >= conv_state_dim);
+    ggml_tensor * conv_flat      = ggml_view_2d(ctx0, state_storage, conv_state_dim, 1,
+            state_row_size, seq_id * state_row_size);
     ggml_tensor * conv_snap      = reset_state ? ggml_scale(ctx0, conv_flat, 0.0f) : ggml_dup(ctx0, conv_flat);
     ggml_build_forward_expand(gf, conv_snap);
     return conv_snap;
@@ -1277,14 +1411,21 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear_readonly(
         q_v = ggml_concat(ctx0, q_v, q_perm, 2);
     }
 
-    // Read Loop-0's ALREADY-COMMITTED S_t in kv_self.s_l[il] as [head_k_dim, head_v_dim, num_v_heads, 1]
-    ggml_tensor * state_storage = kv_self.s_l[il];
-    const size_t state_row_size = state_storage->nb[1];
-    ggml_tensor * state_all = ggml_view_2d(ctx0, state_storage, state_dim, state_slots, state_row_size, 0);
-    ggml_tensor * state_row = ggml_view_2d(ctx0, state_all, state_dim, 1, state_row_size, seq_id * state_row_size);
-    ggml_tensor * ssm_flat  = ggml_view_2d(ctx0, state_row, ssm_state_dim, 1, state_row->nb[1],
-            conv_state_dim * ggml_element_size(state_row));
-    ggml_tensor * state_4d  = ggml_reshape_4d(ctx0, ssm_flat, head_k_dim, head_v_dim, num_v_heads, 1);
+    // Read Loop-0's ALREADY-COMMITTED S_t in kv_self.s_ssm_l[il] (BF16) or kv_self.s_l[il] (F32)
+    ggml_tensor * ssm_flat = nullptr;
+    if (il < (int) kv_self.s_ssm_l.size() && kv_self.s_ssm_l[il] != nullptr) {
+        ggml_tensor * ssm_storage = kv_self.s_ssm_l[il];
+        ssm_flat = ggml_view_2d(ctx0, ssm_storage, ssm_state_dim, 1,
+                ssm_storage->nb[1], seq_id * ssm_storage->nb[1]);
+    } else {
+        ggml_tensor * state_storage = kv_self.s_l[il];
+        const size_t state_row_size = state_storage->nb[1];
+        ggml_tensor * state_all = ggml_view_2d(ctx0, state_storage, state_dim, state_slots, state_row_size, 0);
+        ggml_tensor * state_row = ggml_view_2d(ctx0, state_all, state_dim, 1, state_row_size, seq_id * state_row_size);
+        ssm_flat = ggml_view_2d(ctx0, state_row, ssm_state_dim, 1, state_row->nb[1],
+                conv_state_dim * ggml_element_size(state_row));
+    }
+    ggml_tensor * state_4d = ggml_reshape_4d(ctx0, ssm_flat, head_k_dim, head_v_dim, num_v_heads, 1);
 
     // Pure associative memory read: y = S_t @ (q_r * scale) -> [head_v_dim, 1, num_v_heads, 1]
     // Zero conv writes, zero SSM writes, zero extra VRAM!

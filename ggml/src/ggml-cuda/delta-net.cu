@@ -14,6 +14,71 @@ __device__ __forceinline__ float sigmoid_f(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+// Pure IEEE-754 RNE BF16 <-> FP32 helpers (works identically on sm_75, sm_86, sm_89+, HIP, MUSA).
+static __device__ __forceinline__ float dn_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+static __device__ __forceinline__ uint16_t dn_f32_to_bf16_rn(float f) {
+    const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x00007FFFu + lsb) >> 16);
+}
+
+template <typename T>
+static __device__ __forceinline__ float4 dn_load_state4(const T * ptr, int lane);
+template <>
+__device__ __forceinline__ float4 dn_load_state4<float>(const float * ptr, int lane) {
+    return reinterpret_cast<const float4 *>(ptr)[lane];
+}
+template <>
+__device__ __forceinline__ float4 dn_load_state4<uint16_t>(const uint16_t * ptr, int lane) {
+    const uint2 v = reinterpret_cast<const uint2 *>(ptr)[lane];
+    return make_float4(
+        dn_bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu)),
+        dn_bf16_to_f32(static_cast<uint16_t>(v.x >> 16)),
+        dn_bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu)),
+        dn_bf16_to_f32(static_cast<uint16_t>(v.y >> 16)));
+}
+
+template <typename T>
+static __device__ __forceinline__ void dn_store_state4(T * ptr, int lane, float a, float b, float c, float d);
+template <>
+__device__ __forceinline__ void dn_store_state4<float>(float * ptr, int lane, float a, float b, float c, float d) {
+    reinterpret_cast<float4 *>(ptr)[lane] = make_float4(a, b, c, d);
+}
+template <>
+__device__ __forceinline__ void dn_store_state4<uint16_t>(uint16_t * ptr, int lane, float a, float b, float c, float d) {
+    const uint32_t lo = static_cast<uint32_t>(dn_f32_to_bf16_rn(a)) | (static_cast<uint32_t>(dn_f32_to_bf16_rn(b)) << 16);
+    const uint32_t hi = static_cast<uint32_t>(dn_f32_to_bf16_rn(c)) | (static_cast<uint32_t>(dn_f32_to_bf16_rn(d)) << 16);
+    reinterpret_cast<uint2 *>(ptr)[lane] = make_uint2(lo, hi);
+}
+
+template <typename T>
+static __device__ __forceinline__ float dn_load_state1(const T * ptr, int idx);
+template <>
+__device__ __forceinline__ float dn_load_state1<float>(const float * ptr, int idx) {
+    return ptr[idx];
+}
+template <>
+__device__ __forceinline__ float dn_load_state1<uint16_t>(const uint16_t * ptr, int idx) {
+    return dn_bf16_to_f32(ptr[idx]);
+}
+
+template <typename T>
+static __device__ __forceinline__ void dn_store_state1(T * ptr, int idx, float v);
+template <>
+__device__ __forceinline__ void dn_store_state1<float>(float * ptr, int idx, float v) {
+    ptr[idx] = v;
+}
+template <>
+__device__ __forceinline__ void dn_store_state1<uint16_t>(uint16_t * ptr, int idx, float v) {
+    ptr[idx] = dn_f32_to_bf16_rn(v);
+}
+
 template <int block_size>
 __device__ __forceinline__ float reduce_sum(float x, float * s) {
     x = warp_reduce_sum(x);
@@ -31,16 +96,16 @@ __device__ __forceinline__ float reduce_sum(float x, float * s) {
     return x;
 }
 
-template <int HEAD_DIM, int block_size, int NORM_MODE = 0, bool FUSED_BA = false, int ROWS_PER_WARP = 1>
+template <int HEAD_DIM, int block_size, int NORM_MODE = 0, bool FUSED_BA = false, int ROWS_PER_WARP = 1, typename StateInT = float, typename StateOutT = float>
 __global__ void delta_net_recurrent_f32(
     const float * __restrict__ q,         // [HEAD_DIM, n_tokens, n_heads, n_seqs]
     const float * __restrict__ k,         // [HEAD_DIM, n_tokens, n_heads, n_seqs]
     const float * __restrict__ v,         // [HEAD_DIM, n_tokens, n_heads, n_seqs]
     const float * __restrict__ g,         // [n_tokens, 1, n_heads, n_seqs]
     const float * __restrict__ beta_in,   // [1, n_tokens, n_heads, n_seqs]
-    const float * state_in,               // [HEAD_DIM, HEAD_DIM*n_heads, 1, n_seqs], aliases state_out when fused
+    const StateInT * state_in,            // [HEAD_DIM, HEAD_DIM*n_heads, 1, n_seqs], aliases state_out when fused
     float * __restrict__ dst,             // output
-    float * state_out,                    // new state
+    StateOutT * state_out,                // new state
     float * __restrict__ saved_states,
     const int64_t n_heads,
     const int64_t gqa_ratio,
@@ -59,7 +124,8 @@ __global__ void delta_net_recurrent_f32(
     size_t anb1 = 0,
     const float * __restrict__ b_raw = nullptr,
     size_t bnb1 = 0,
-    bool compact_ckpt = false) {
+    bool compact_ckpt = false,
+    bool reset_state = false) {
     constexpr int num_warps = block_size / WARP_SIZE;
     constexpr int blocks_per_head = HEAD_DIM / (num_warps * ROWS_PER_WARP);
     constexpr int elems_per_lane = HEAD_DIM / WARP_SIZE;
@@ -106,12 +172,12 @@ __global__ void delta_net_recurrent_f32(
     const float * g_ptr = g + batch_idx * g_stride_batch + head_idx * (kda ? HEAD_DIM * n_tokens : 1);
     const float * beta_ptr = beta_in + batch_idx * (n_tokens * n_heads) +
         (kda ? head_idx * n_tokens : head_idx);
-    const float * state_src = state_in + batch_idx * state_batch_stride + state_head_offset;
+    const StateInT * state_src = state_in + batch_idx * state_batch_stride + state_head_offset;
 
     // Output layout: [head_v_dim, num_v_heads, n_seq_tokens, n_seqs]
     float * out_base = dst + batch_idx * (HEAD_DIM * n_heads * n_tokens) + head_idx * HEAD_DIM;
     const int64_t out_token_stride = HEAD_DIM * n_heads;
-    float * state_dst = state_out + batch_idx * state_batch_stride + state_head_offset;
+    StateOutT * state_dst = state_out + batch_idx * state_batch_stride + state_head_offset;
 
     // Shared memory for Q and K (all n_tokens hoisted when NORM_MODE != 0 && elems_per_lane == 4)
     extern __shared__ float smem[];
@@ -131,8 +197,13 @@ __global__ void delta_net_recurrent_f32(
 #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
         const int row_out = row_base + r;
-        if constexpr (elems_per_lane == 4) {
-            const float4 sv = reinterpret_cast<const float4 *>(state_src + row_out * HEAD_DIM)[lane];
+        if (reset_state) {
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                state_local[r][i] = 0.0f;
+            }
+        } else if constexpr (elems_per_lane == 4) {
+            const float4 sv = dn_load_state4<StateInT>(state_src + row_out * HEAD_DIM, lane);
             state_local[r][0] = sv.x;
             state_local[r][1] = sv.y;
             state_local[r][2] = sv.z;
@@ -141,7 +212,7 @@ __global__ void delta_net_recurrent_f32(
 #pragma unroll
             for (int i = 0; i < elems_per_lane; ++i) {
                 const int col = lane + i * WARP_SIZE;
-                state_local[r][i] = state_src[row_out * HEAD_DIM + col];
+                state_local[r][i] = dn_load_state1<StateInT>(state_src, row_out * HEAD_DIM + col);
             }
         }
     }
@@ -366,35 +437,219 @@ __global__ void delta_net_recurrent_f32(
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
         const int row_out = row_base + r;
         if constexpr (elems_per_lane == 4) {
-            reinterpret_cast<float4 *>(state_dst + row_out * HEAD_DIM)[lane] =
-                make_float4(state_local[r][0], state_local[r][1], state_local[r][2], state_local[r][3]);
+            dn_store_state4<StateOutT>(state_dst + row_out * HEAD_DIM, lane,
+                state_local[r][0], state_local[r][1], state_local[r][2], state_local[r][3]);
         } else {
 #pragma unroll
             for (int i = 0; i < elems_per_lane; ++i) {
                 const int col = lane + i * WARP_SIZE;
-                state_dst[row_out * HEAD_DIM + col] = state_local[r][i];
+                dn_store_state1<StateOutT>(state_dst, row_out * HEAD_DIM + col, state_local[r][i]);
             }
         }
     }
 }
 
-template <int HEAD_DIM, int block_size, int tile>
+// 1-launch CUDA-Graph-safe indexed multi-sequence GatedDeltaNet decode kernel (n_tokens == 1 per unique seq_id).
+// Performs fused Q/K L2-norm, exact FP32 recurrence in registers, and in-place F32 or BF16 state update!
+template <int HEAD_DIM, int block_size, typename StateT, int ROWS_PER_WARP, bool QWEN4EXP_L2, bool READ_ONLY>
+__global__ void delta_net_indexed_multi_seq(
+    const float * __restrict__ conv_silu,  // [conv_dim, n_seqs]
+    const float * __restrict__ g_in,       // [n_heads, n_seqs]
+    const float * __restrict__ beta_in,    // [n_heads, n_seqs]
+    StateT * state_all,                    // [HEAD_DIM, HEAD_DIM * n_heads, n_slots]
+    const int32_t * __restrict__ seq_ids,  // [n_seqs] (bit 30 = reset, low 30 bits = slot)
+    float * __restrict__ dst,              // [HEAD_DIM, n_heads, n_seqs]
+    const int64_t n_heads_kq,
+    const int64_t n_heads,
+    const int repeat_type,
+    const size_t conv_nb1_f,               // stride between tokens in conv_silu (in floats)
+    const size_t state_slot_stride_elems) { // stride between slots in state_all (in StateT elems)
+    constexpr int num_warps = block_size / WARP_SIZE;
+    constexpr int blocks_per_head = HEAD_DIM / (num_warps * ROWS_PER_WARP);
+    constexpr int elems_per_lane = HEAD_DIM / WARP_SIZE;
+    static_assert(HEAD_DIM % (num_warps * ROWS_PER_WARP) == 0 && HEAD_DIM % WARP_SIZE == 0, "bad HEAD_DIM");
+
+    const int batch_idx    = blockIdx.x / (blocks_per_head * n_heads);
+    const int sub_head_idx = blockIdx.x % (blocks_per_head * n_heads);
+    const int head_idx     = sub_head_idx / blocks_per_head;
+    const int sub_idx      = sub_head_idx % blocks_per_head;
+    const int gqa_ratio    = (int)(n_heads / n_heads_kq);
+    const int head_idx_kq  = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (int)n_heads_kq;
+
+    const int tid      = threadIdx.x;
+    const int warp_id  = tid / WARP_SIZE;
+    const int lane     = tid % WARP_SIZE;
+    const int row_base = (sub_idx * num_warps + warp_id) * ROWS_PER_WARP;
+
+    const int32_t raw_seq    = seq_ids[batch_idx];
+    const bool    reset_slot = (raw_seq & 0x40000000) != 0;
+    const int32_t slot       = raw_seq & 0x3FFFFFFF;
+
+    const float * conv_row = conv_silu + (size_t) batch_idx * conv_nb1_f;
+    const float * q_ptr = conv_row + head_idx_kq * HEAD_DIM;
+    const float * k_ptr = conv_row + (n_heads_kq + head_idx_kq) * HEAD_DIM;
+    const float * v_ptr = conv_row + (2 * n_heads_kq) * HEAD_DIM + head_idx * HEAD_DIM;
+
+    const float scale = rsqrtf((float) HEAD_DIM);
+    __shared__ float sQ[HEAD_DIM];
+    __shared__ float sK[HEAD_DIM];
+
+    if (warp_id == 0) {
+        if constexpr (elems_per_lane == 4) {
+            const float4 qv = reinterpret_cast<const float4 *>(q_ptr)[lane];
+            float tmp = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+            tmp = warp_reduce_sum(tmp);
+            float nrm;
+            if constexpr (QWEN4EXP_L2) {
+                nrm = rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale;
+            } else {
+                nrm = rsqrtf(fmaxf(tmp, 1.0e-12f));
+            }
+            const float sc = nrm * scale;
+            reinterpret_cast<float4 *>(sQ)[lane] = make_float4(qv.x * sc, qv.y * sc, qv.z * sc, qv.w * sc);
+        } else {
+            float tmp = 0.0f;
+            float qv[elems_per_lane];
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                const float x = q_ptr[lane + i * WARP_SIZE];
+                qv[i] = x;
+                tmp += x * x;
+            }
+            tmp = warp_reduce_sum(tmp);
+            const float nrm = QWEN4EXP_L2
+                ? rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale
+                : rsqrtf(fmaxf(tmp, 1.0e-12f));
+            const float sc = nrm * scale;
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                sQ[lane + i * WARP_SIZE] = qv[i] * sc;
+            }
+        }
+    } else if (warp_id == 1) {
+        if constexpr (elems_per_lane == 4) {
+            const float4 kv = reinterpret_cast<const float4 *>(k_ptr)[lane];
+            float tmp = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
+            tmp = warp_reduce_sum(tmp);
+            float nrm;
+            if constexpr (QWEN4EXP_L2) {
+                nrm = rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale;
+            } else {
+                nrm = rsqrtf(fmaxf(tmp, 1.0e-12f));
+            }
+            reinterpret_cast<float4 *>(sK)[lane] = make_float4(kv.x * nrm, kv.y * nrm, kv.z * nrm, kv.w * nrm);
+        } else {
+            float tmp = 0.0f;
+            float kv[elems_per_lane];
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                const float x = k_ptr[lane + i * WARP_SIZE];
+                kv[i] = x;
+                tmp += x * x;
+            }
+            tmp = warp_reduce_sum(tmp);
+            const float nrm = QWEN4EXP_L2
+                ? rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale
+                : rsqrtf(fmaxf(tmp, 1.0e-12f));
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                sK[lane + i * WARP_SIZE] = kv[i] * nrm;
+            }
+        }
+    }
+    __syncthreads();
+
+    StateT * state_head = state_all + (size_t) slot * state_slot_stride_elems + (size_t) head_idx * HEAD_DIM * HEAD_DIM;
+    float * out_base = dst + ((size_t) batch_idx * n_heads + head_idx) * HEAD_DIM;
+
+    const float beta_val = sigmoid_f(beta_in[batch_idx * n_heads + head_idx]);
+    const float decay    = expf(fminf(g_in[batch_idx * n_heads + head_idx], 50.0f));
+
+    if constexpr (elems_per_lane == 4) {
+        const float4 qv4 = reinterpret_cast<const float4 *>(sQ)[lane];
+        const float4 kv4 = reinterpret_cast<const float4 *>(sK)[lane];
+        const float attn_score = warp_reduce_sum(fmaf(qv4.x, kv4.x, fmaf(qv4.y, kv4.y, fmaf(qv4.z, kv4.z, qv4.w * kv4.w))));
+
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int row_out = row_base + r;
+            float4 sv = reset_slot ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
+                                   : dn_load_state4<StateT>(state_head + row_out * HEAD_DIM, lane);
+            float sum1 = fmaf(sv.x, kv4.x, fmaf(sv.y, kv4.y, fmaf(sv.z, kv4.z, sv.w * kv4.w)));
+            float sum2 = fmaf(sv.x, qv4.x, fmaf(sv.y, qv4.y, fmaf(sv.z, qv4.z, sv.w * qv4.w)));
+            sum1 = warp_reduce_sum(sum1);
+            sum2 = warp_reduce_sum(sum2);
+
+            const float sv_new = beta_val * (v_ptr[row_out] - sum1 * decay);
+            if (lane == 0) {
+                out_base[row_out] = sum2 * decay + sv_new * attn_score;
+            }
+            if constexpr (!READ_ONLY) {
+                const float n0 = fminf(fmaxf(fmaf(decay, sv.x, sv_new * kv4.x), -1e6f), 1e6f);
+                const float n1 = fminf(fmaxf(fmaf(decay, sv.y, sv_new * kv4.y), -1e6f), 1e6f);
+                const float n2 = fminf(fmaxf(fmaf(decay, sv.z, sv_new * kv4.z), -1e6f), 1e6f);
+                const float n3 = fminf(fmaxf(fmaf(decay, sv.w, sv_new * kv4.w), -1e6f), 1e6f);
+                dn_store_state4<StateT>(state_head + row_out * HEAD_DIM, lane, n0, n1, n2, n3);
+            }
+        }
+    } else {
+        float attn_dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < elems_per_lane; ++i) {
+            const int col = lane + i * WARP_SIZE;
+            attn_dot += sQ[col] * sK[col];
+        }
+        const float attn_score = warp_reduce_sum(attn_dot);
+
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int row_out = row_base + r;
+            float sv[elems_per_lane];
+            float sum1 = 0.0f, sum2 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                const int col = lane + i * WARP_SIZE;
+                const float s = reset_slot ? 0.0f : dn_load_state1<StateT>(state_head, row_out * HEAD_DIM + col);
+                sv[i] = s;
+                sum1 += s * sK[col];
+                sum2 += s * sQ[col];
+            }
+            sum1 = warp_reduce_sum(sum1);
+            sum2 = warp_reduce_sum(sum2);
+            const float sv_new = beta_val * (v_ptr[row_out] - sum1 * decay);
+            if (lane == 0) {
+                out_base[row_out] = sum2 * decay + sv_new * attn_score;
+            }
+            if constexpr (!READ_ONLY) {
+#pragma unroll
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    const int col = lane + i * WARP_SIZE;
+                    const float ns = fminf(fmaxf(fmaf(decay, sv[i], sv_new * sK[col]), -1e6f), 1e6f);
+                    dn_store_state1<StateT>(state_head, row_out * HEAD_DIM + col, ns);
+                }
+            }
+        }
+    }
+}
+
+template <int HEAD_DIM, int block_size, int tile, typename StateInT = float, typename StateOutT = float>
 __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
     const float * __restrict__ q,
     const float * __restrict__ k,
     const float * __restrict__ v,
     const float * __restrict__ g,
     const float * __restrict__ beta_in,
-    const float * state_in,
+    const StateInT * state_in,
     float * __restrict__ dst,
-    float * state_out,
+    StateOutT * state_out,
     float * __restrict__ saved_states,
     const int64_t n_heads,
     const int64_t gqa_ratio,
     const int repeat_type,
     const int64_t n_tokens,
     const int64_t n_seqs,
-    size_t vnb1, size_t vnb2, size_t vnb3) {
+    size_t vnb1, size_t vnb2, size_t vnb3,
+    bool reset_state = false) {
     constexpr int warps_per_head = HEAD_DIM/WARP_SIZE;
     constexpr int num_warps = block_size/WARP_SIZE;
     constexpr int ncol = HEAD_DIM/num_warps;
@@ -420,11 +675,11 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
     const float * v_ptr = v + batch_idx * vnb3 + head_idx * vnb2;
     const float * g_ptr = g + batch_idx * g_stride_batch + head_idx;
     const float * beta_ptr = beta_in + batch_idx * g_stride_batch + head_idx;
-    const float * state_src = state_in + batch_idx * state_batch_stride + state_head_offset;
+    const StateInT * state_src = state_in + batch_idx * state_batch_stride + state_head_offset;
 
     float * out_base = dst + batch_idx * (HEAD_DIM * n_heads * n_tokens) + head_idx * HEAD_DIM;
     const int64_t out_token_stride = HEAD_DIM * n_heads;
-    float * state_dst = state_out + batch_idx * state_batch_stride + state_head_offset;
+    StateOutT * state_dst = state_out + batch_idx * state_batch_stride + state_head_offset;
 
     const float scale = rsqrtf((float)HEAD_DIM);
 
@@ -445,23 +700,31 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
 
     // Load canonical ESE [key, value] state (key + value*HEAD_DIM) coalesced via 32x32 smem transpose.
     float state_local[ncol];
-    for (int t_c = 0; t_c < HEAD_DIM / WARP_SIZE; ++t_c) {
-        const int col_base = t_c * WARP_SIZE;
+    if (reset_state) {
 #pragma unroll
-        for (int k = 0; k < k_per_chunk; ++k) {
-            const int r = col_idx_0 + k * num_warps;
-            s_trans[r][row] = state_src[(sub_idx * WARP_SIZE + r) * HEAD_DIM + col_base + row];
+        for (int i = 0; i < ncol; ++i) {
+            state_local[i] = 0.0f;
         }
-        __syncthreads();
+    } else {
+        for (int t_c = 0; t_c < HEAD_DIM / WARP_SIZE; ++t_c) {
+            const int col_base = t_c * WARP_SIZE;
 #pragma unroll
-        for (int k = 0; k < k_per_chunk; ++k) {
-            const int c = col_idx_0 + k * num_warps;
-            state_local[t_c * k_per_chunk + k] = s_trans[row][c];
+            for (int k = 0; k < k_per_chunk; ++k) {
+                const int r = col_idx_0 + k * num_warps;
+                s_trans[r][row] = dn_load_state1<StateInT>(state_src, (sub_idx * WARP_SIZE + r) * HEAD_DIM + col_base + row);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int k = 0; k < k_per_chunk; ++k) {
+                const int c = col_idx_0 + k * num_warps;
+                state_local[t_c * k_per_chunk + k] = s_trans[row][c];
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
-    auto store_state = [&](float * dst_ptr) {
+    auto store_state = [&](auto * dst_ptr) {
+        using DstElemT = typename std::remove_pointer<decltype(dst_ptr)>::type;
         for (int t_c = 0; t_c < HEAD_DIM / WARP_SIZE; ++t_c) {
             const int col_base = t_c * WARP_SIZE;
 #pragma unroll
@@ -473,7 +736,7 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
 #pragma unroll
             for (int k = 0; k < k_per_chunk; ++k) {
                 const int r = col_idx_0 + k * num_warps;
-                dst_ptr[(sub_idx * WARP_SIZE + r) * HEAD_DIM + col_base + row] = s_trans[r][row];
+                dn_store_state1<DstElemT>(dst_ptr, (sub_idx * WARP_SIZE + r) * HEAD_DIM + col_base + row, s_trans[r][row]);
             }
             __syncthreads();
         }
@@ -639,23 +902,24 @@ __global__ void __launch_bounds__(block_size, 3) delta_net_tiled_f32(
 //  (1) dropping kr[32] to cut registers from ~158-166 -> <=128 (unlocks 4 CTAs/SM = +33% occupancy),
 //  (2) replacing scalar strided load_tile/permute with coalesced 128-bit float4 loads/stores,
 //  (3) computing s_attn[0..tile-1] via 1-pass warp-parallel float4 dot products (saving 2 __syncthreads()/tile).
-template <int HEAD_DIM, int block_size, int tile>
+template <int HEAD_DIM, int block_size, int tile, typename StateInT = float, typename StateOutT = float>
 __global__ void __launch_bounds__(block_size, 4) delta_net_tiled_f32_v2(
     const float * __restrict__ q,
     const float * __restrict__ k,
     const float * __restrict__ v,
     const float * __restrict__ g,
     const float * __restrict__ beta_in,
-    const float * state_in,
+    const StateInT * state_in,
     float * __restrict__ dst,
-    float * state_out,
+    StateOutT * state_out,
     float * __restrict__ saved_states,
     const int64_t n_heads,
     const int64_t gqa_ratio,
     const int repeat_type,
     const int64_t n_tokens,
     const int64_t n_seqs,
-    size_t vnb1, size_t vnb2, size_t vnb3) {
+    size_t vnb1, size_t vnb2, size_t vnb3,
+    bool reset_state = false) {
 
     constexpr int warps_per_head = HEAD_DIM / WARP_SIZE;
     constexpr int num_warps      = block_size / WARP_SIZE;
@@ -685,11 +949,11 @@ __global__ void __launch_bounds__(block_size, 4) delta_net_tiled_f32_v2(
     const float * v_ptr     = v + batch_idx * vnb3 + head_idx * vnb2;
     const float * g_ptr     = g + batch_idx * g_stride_batch + head_idx;
     const float * beta_ptr  = beta_in + batch_idx * g_stride_batch + head_idx;
-    const float * state_src = state_in + batch_idx * state_batch_stride + state_head_offset;
+    const StateInT * state_src = state_in + batch_idx * state_batch_stride + state_head_offset;
 
     float * out_base = dst + batch_idx * (HEAD_DIM * n_heads * n_tokens) + head_idx * HEAD_DIM;
     const int64_t out_token_stride = HEAD_DIM * n_heads;
-    float * state_dst = state_out + batch_idx * state_batch_stride + state_head_offset;
+    StateOutT * state_dst = state_out + batch_idx * state_batch_stride + state_head_offset;
 
     const float scale = rsqrtf((float)HEAD_DIM);
 
@@ -705,14 +969,19 @@ __global__ void __launch_bounds__(block_size, 4) delta_net_tiled_f32_v2(
     // Load canonical ESE [key, value] state (key + value*HEAD_DIM) coalesced via 32x32 smem transpose.
     // Thread (col_idx_0, row) holds contiguous key chunk [col_idx_0*32 .. col_idx_0*32 + 31] for value row_out!
     float state_local[ncol];
-    {
+    if (reset_state) {
+#pragma unroll
+        for (int c = 0; c < ncol; ++c) {
+            state_local[c] = 0.0f;
+        }
+    } else {
         const int key_chunk_base = col_idx_0 * 32;
         for (int blk = 0; blk < 4; ++blk) {
             const int src_col_base = blk * 32;
 #pragma unroll
             for (int r0 = 0; r0 < 32; r0 += num_warps) {
                 const int r = r0 + col_idx_0;
-                s_trans[r][row] = state_src[(sub_idx * WARP_SIZE + r) * HEAD_DIM + src_col_base + row];
+                s_trans[r][row] = dn_load_state1<StateInT>(state_src, (sub_idx * WARP_SIZE + r) * HEAD_DIM + src_col_base + row);
             }
             __syncthreads();
             if (blk == col_idx_0) {
@@ -726,7 +995,8 @@ __global__ void __launch_bounds__(block_size, 4) delta_net_tiled_f32_v2(
         (void)key_chunk_base;
     }
 
-    auto store_state = [&](float * dst_ptr) {
+    auto store_state = [&](auto * dst_ptr) {
+        using DstElemT = typename std::remove_pointer<decltype(dst_ptr)>::type;
         for (int blk = 0; blk < 4; ++blk) {
             const int dst_col_base = blk * 32;
             if (blk == col_idx_0) {
@@ -739,7 +1009,7 @@ __global__ void __launch_bounds__(block_size, 4) delta_net_tiled_f32_v2(
 #pragma unroll
             for (int r0 = 0; r0 < 32; r0 += num_warps) {
                 const int r = r0 + col_idx_0;
-                dst_ptr[(sub_idx * WARP_SIZE + r) * HEAD_DIM + dst_col_base + row] = s_trans[r][row];
+                dn_store_state1<DstElemT>(dst_ptr, (sub_idx * WARP_SIZE + r) * HEAD_DIM + dst_col_base + row, s_trans[r][row]);
             }
             __syncthreads();
         }
@@ -851,15 +1121,16 @@ __global__ void __launch_bounds__(block_size, 4) delta_net_tiled_f32_v2(
     store_state(state_dst);
 }
 
-static void delta_net_f32_cuda(
+template <typename StateInT, typename StateOutT>
+static void delta_net_typed_cuda(
     const float * q,
     const float * k,
     const float * v,
     const float * g,
     const float * beta,
-    const float * state_in,
+    const StateInT * state_in,
     float * dst,
-    float * state_out,          // where the new state goes: src7 when fused, otherwise dst's tail
+    StateOutT * state_out,      // where the new state goes: src7 when fused, otherwise dst's tail
     float * saved_states,
     const int64_t head_dim,
     const int64_t n_tokens,
@@ -872,7 +1143,8 @@ static void delta_net_f32_cuda(
     const int device_id,
     const int cc, // compute capability (e.g., 890 for SM 8.9, 1200 for SM 12.0)
     cudaStream_t stream,
-    bool compact_ckpt = false) {
+    bool compact_ckpt = false,
+    bool reset_state = false) {
     GGML_UNUSED(device_id);
     GGML_UNUSED(cc);
 
@@ -888,20 +1160,21 @@ static void delta_net_f32_cuda(
         constexpr int num_warps = threads_per_block / WARP_SIZE;
         const int num_blocks = n_seqs * n_heads * (head_dim / num_warps);
         if (head_dim == 64) {
-            delta_net_recurrent_f32<64, threads_per_block><<<num_blocks, threads_per_block, smem_size, stream>>>(
-                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, kda, vnb1, vnb2, vnb3);
-        } else {
-            delta_net_recurrent_f32<128, threads_per_block><<<num_blocks, threads_per_block, smem_size, stream>>>(
+            delta_net_recurrent_f32<64, threads_per_block, 0, false, 1, StateInT, StateOutT><<<num_blocks, threads_per_block, smem_size, stream>>>(
                     q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, kda, vnb1, vnb2, vnb3,
-                    0, 0, 0, 0, 0, 0, 0.0f, 1.0f, 0.0f, 1.0f, nullptr, nullptr, nullptr, 0, nullptr, 0, compact_ckpt);
+                    0, 0, 0, 0, 0, 0, 0.0f, 1.0f, 0.0f, 1.0f, nullptr, nullptr, nullptr, 0, nullptr, 0, false, reset_state);
+        } else {
+            delta_net_recurrent_f32<128, threads_per_block, 0, false, 1, StateInT, StateOutT><<<num_blocks, threads_per_block, smem_size, stream>>>(
+                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, kda, vnb1, vnb2, vnb3,
+                    0, 0, 0, 0, 0, 0, 0.0f, 1.0f, 0.0f, 1.0f, nullptr, nullptr, nullptr, 0, nullptr, 0, compact_ckpt, reset_state);
         }
     } else {
         constexpr int threads_per_block = 128;
         constexpr int tile = 8;
         const int num_blocks = n_seqs * n_heads * (head_dim / WARP_SIZE);
         if (head_dim == 64) {
-            delta_net_tiled_f32<64, threads_per_block, tile><<<num_blocks, threads_per_block, 0, stream>>>(
-                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+            delta_net_tiled_f32<64, threads_per_block, tile, StateInT, StateOutT><<<num_blocks, threads_per_block, 0, stream>>>(
+                    q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, reset_state);
         } else {
             static const int tiled_v2_mode = []() -> int {
                 const char * e = std::getenv("ESE_CUDA_GDN_TILED_V2");
@@ -909,11 +1182,11 @@ static void delta_net_f32_cuda(
                 return std::atoi(e);     // 0 = legacy delta_net_tiled_f32, 1 = v2
             }();
             if (tiled_v2_mode != 0) {
-                delta_net_tiled_f32_v2<128, threads_per_block, 8><<<num_blocks, threads_per_block, 0, stream>>>(
-                        q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+                delta_net_tiled_f32_v2<128, threads_per_block, 8, StateInT, StateOutT><<<num_blocks, threads_per_block, 0, stream>>>(
+                        q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, reset_state);
             } else {
-                delta_net_tiled_f32<128, threads_per_block, tile><<<num_blocks, threads_per_block, 0, stream>>>(
-                        q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3);
+                delta_net_tiled_f32<128, threads_per_block, tile, StateInT, StateOutT><<<num_blocks, threads_per_block, 0, stream>>>(
+                        q, k, v, g, beta, state_in, dst, state_out, saved_states, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3, reset_state);
             }
         }
     }
@@ -1197,6 +1470,70 @@ __global__ void delta_net_gdp_generic_f32(
 }
 
 void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->op_params[2] == -1) {
+        // 1-launch CUDA-Graph-safe indexed multi-sequence GatedDeltaNet decode (1 token per unique seq_id).
+        const ggml_tensor * src_conv = dst->src[0];
+        const ggml_tensor * src_g    = dst->src[3];
+        const ggml_tensor * src_beta = dst->src[4];
+        ggml_tensor       * src_st   = dst->src[5];
+        const ggml_tensor * src_sids = dst->src[6];
+
+        const int     repeat_type = dst->op_params[0];
+        const int64_t num_k_heads = dst->op_params[1] & 0xFFFF;
+        const int64_t num_v_heads = (dst->op_params[1] >> 16) & 0xFFFF;
+        const int64_t head_dim    = (dst->op_params[3] >> 16) & 0xFFFF;
+        const bool    read_only   = (dst->op_params[3] & 1) != 0;
+        const bool    qwen4exp_l2 = (dst->op_params[3] & 2) != 0;
+        const int64_t n_seqs      = src_conv->ne[1];
+        const bool    st_bf16     = (src_st->type == GGML_TYPE_BF16);
+
+        GGML_ASSERT(head_dim == 64 || head_dim == 128);
+        GGML_ASSERT(src_st->type == GGML_TYPE_F32 || src_st->type == GGML_TYPE_BF16);
+
+        constexpr int block_size    = 256;
+        constexpr int num_warps     = block_size / WARP_SIZE;
+        constexpr int rows_per_warp = 2;
+        const int num_blocks = (int)(n_seqs * num_v_heads * (head_dim / (num_warps * rows_per_warp)));
+        const size_t conv_nb1_f = src_conv->nb[1] / sizeof(float);
+        const size_t elem_sz = st_bf16 ? sizeof(uint16_t) : sizeof(float);
+        GGML_ASSERT((src_st->nb[2] % elem_sz) == 0);
+        const size_t slot_stride_elems = src_st->nb[2] / elem_sz;
+
+        auto launch = [&](auto hd_tag, auto st_tag, auto l2_tag, auto ro_tag) {
+            constexpr int  HD = decltype(hd_tag)::value;
+            using          ST = typename decltype(st_tag)::type;
+            constexpr bool L2 = decltype(l2_tag)::value;
+            constexpr bool RO = decltype(ro_tag)::value;
+            delta_net_indexed_multi_seq<HD, block_size, ST, rows_per_warp, L2, RO><<<num_blocks, block_size, 0, ctx.stream()>>>(
+                    (const float *) src_conv->data,
+                    (const float *) src_g->data,
+                    (const float *) src_beta->data,
+                    (ST *) src_st->data,
+                    (const int32_t *) src_sids->data,
+                    (float *) dst->data,
+                    num_k_heads, num_v_heads, repeat_type,
+                    conv_nb1_f, slot_stride_elems);
+        };
+        auto dispatch_ro = [&](auto hd_tag, auto st_tag, auto l2_tag) {
+            if (read_only) launch(hd_tag, st_tag, l2_tag, std::true_type{});
+            else           launch(hd_tag, st_tag, l2_tag, std::false_type{});
+        };
+        auto dispatch_l2 = [&](auto hd_tag, auto st_tag) {
+            if (qwen4exp_l2) dispatch_ro(hd_tag, st_tag, std::true_type{});
+            else             dispatch_ro(hd_tag, st_tag, std::false_type{});
+        };
+        struct dn_tag_bf16 { using type = uint16_t; };
+        struct dn_tag_f32  { using type = float; };
+        auto dispatch_st = [&](auto hd_tag) {
+            if (st_bf16) dispatch_l2(hd_tag, dn_tag_bf16{});
+            else         dispatch_l2(hd_tag, dn_tag_f32{});
+        };
+        if (head_dim == 128) dispatch_st(std::integral_constant<int, 128>{});
+        else                 dispatch_st(std::integral_constant<int, 64>{});
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     if (dst->op_params[2] >= 2) {
         const ggml_tensor * src_mixed = dst->src[0];
         const ggml_tensor * src_g     = dst->src[3];
@@ -1302,7 +1639,7 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         // the copy was fused away, so the state goes into the op's own input - the alias is
         // safe for the reason spelled out at ggml_delta_net_find_state_cpy()
         GGML_ASSERT(src7->data == src5->data);
-        GGML_ASSERT(src7->type == GGML_TYPE_F32);
+        GGML_ASSERT(src7->type == src5->type);
         GGML_ASSERT(ggml_is_contiguous(src7));
         GGML_ASSERT(ggml_nelements(src7) == state_size);
     }
@@ -1343,8 +1680,12 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         if (!e || !*e || *e == '0') return 0; // default off: delta_net_tiled_f32 is faster
         return 1;
     }();
+    const bool state_in_bf16  = (src5->type == GGML_TYPE_BF16);
+    const bool state_out_bf16 = (src7 != nullptr && src7->type == GGML_TYPE_BF16);
+    const bool reset_state    = (dst->op_params[3] & 1) != 0;
+
     const int gdn_cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (_gdn_chunk_mode != 0 && gdn_cc >= 750 && !kda && n_tokens >= 64 && head_dim == 128 && src6 == nullptr &&
+    if (_gdn_chunk_mode != 0 && !state_in_bf16 && !state_out_bf16 && !reset_state && gdn_cc >= 750 && !kda && n_tokens >= 64 && head_dim == 128 && src6 == nullptr &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous_rows(src2) &&
         ggml_is_contiguous(src5)) {
         ggml_tensor * src_q_mut    = dst->src[0];
@@ -1398,21 +1739,35 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int cc = ggml_cuda_info().devices[device_id].cc;
 
     const bool compact_ckpt = (dst->op_params[1] == 1 && head_dim == 128 && n_seqs == 1 && !kda && src6 != nullptr);
-    delta_net_f32_cuda(
-        (const float *)src0->data,
-        (const float *)src1->data,
-        (const float *)src2->data,
-        (const float *)src3->data,
-        (const float *)src4->data,
-        (const float *)src5->data,
-        (float *)dst->data,
-        src7 ? (float *)src7->data : (float *)dst->data + output_size,
-        src6 ? (float *)src6->data : nullptr,
-        head_dim, n_tokens, n_heads, gqa_ratio, repeat_type, kda, n_seqs,
-        src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
-        device_id, cc,
-        ctx.stream(),
-        compact_ckpt);
+    if (state_in_bf16) {
+        if (state_out_bf16) {
+            delta_net_typed_cuda<uint16_t, uint16_t>(
+                (const float *)src0->data, (const float *)src1->data, (const float *)src2->data,
+                (const float *)src3->data, (const float *)src4->data, (const uint16_t *)src5->data,
+                (float *)dst->data, (uint16_t *)src7->data, src6 ? (float *)src6->data : nullptr,
+                head_dim, n_tokens, n_heads, gqa_ratio, repeat_type, kda, n_seqs,
+                src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+                device_id, cc, ctx.stream(), compact_ckpt, reset_state);
+        } else {
+            delta_net_typed_cuda<uint16_t, float>(
+                (const float *)src0->data, (const float *)src1->data, (const float *)src2->data,
+                (const float *)src3->data, (const float *)src4->data, (const uint16_t *)src5->data,
+                (float *)dst->data, src7 ? (float *)src7->data : (float *)dst->data + output_size,
+                src6 ? (float *)src6->data : nullptr,
+                head_dim, n_tokens, n_heads, gqa_ratio, repeat_type, kda, n_seqs,
+                src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+                device_id, cc, ctx.stream(), compact_ckpt, reset_state);
+        }
+    } else {
+        delta_net_typed_cuda<float, float>(
+            (const float *)src0->data, (const float *)src1->data, (const float *)src2->data,
+            (const float *)src3->data, (const float *)src4->data, (const float *)src5->data,
+            (float *)dst->data, src7 ? (float *)src7->data : (float *)dst->data + output_size,
+            src6 ? (float *)src6->data : nullptr,
+            head_dim, n_tokens, n_heads, gqa_ratio, repeat_type, kda, n_seqs,
+            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+            device_id, cc, ctx.stream(), compact_ckpt, reset_state);
+    }
 
 }
 
@@ -1442,25 +1797,57 @@ void ggml_cuda_op_delta_net_fused_norm(ggml_backend_cuda_context & ctx, ggml_ten
     const int num_blocks = (int)(n_seqs * n_heads * (head_dim / (num_warps * rows_per_warp)));
     const size_t smem_size = 2 * (size_t)n_tokens * head_dim * sizeof(float);
 
-    float * state_out = src7 ? (float *)src7->data : (float *)dst->data + output_size;
     float * saved_states = src6 ? (float *)src6->data : nullptr;
+    const bool state_in_bf16  = (src5->type == GGML_TYPE_BF16);
+    const bool state_out_bf16 = (src7 != nullptr && src7->type == GGML_TYPE_BF16);
+    const bool reset_state    = (dst->op_params[3] & 1) != 0;
 
     const bool compact_ckpt = (dst->op_params[1] == 1 && head_dim == 128 && n_seqs == 1 && src6 != nullptr);
     auto launch = [&](auto norm_tag, auto ba_tag) {
         constexpr int NM = decltype(norm_tag)::value;
         constexpr bool FB = decltype(ba_tag)::value;
-        delta_net_recurrent_f32<128, threads_per_block, NM, FB, rows_per_warp><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
-            qk_norm.q_raw, qk_norm.k_raw,
-            (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
-            (const float *)src5->data, (float *)dst->data, state_out, saved_states,
-            n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
-            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
-            qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
-            qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
-            qk_norm.q_eps, qk_norm.q_out_scale,
-            qk_norm.k_eps, qk_norm.k_out_scale,
-            qk_norm.a_raw, qk_norm.dt_bias, qk_norm.ssm_a, qk_norm.anb1,
-            qk_norm.b_raw, qk_norm.bnb1, compact_ckpt);
+        if (state_in_bf16 && state_out_bf16) {
+            delta_net_recurrent_f32<128, threads_per_block, NM, FB, rows_per_warp, uint16_t, uint16_t><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
+                qk_norm.q_raw, qk_norm.k_raw,
+                (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
+                (const uint16_t *)src5->data, (float *)dst->data, (uint16_t *)src7->data, saved_states,
+                n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
+                src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+                qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
+                qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
+                qk_norm.q_eps, qk_norm.q_out_scale,
+                qk_norm.k_eps, qk_norm.k_out_scale,
+                qk_norm.a_raw, qk_norm.dt_bias, qk_norm.ssm_a, qk_norm.anb1,
+                qk_norm.b_raw, qk_norm.bnb1, compact_ckpt, reset_state);
+        } else if (state_in_bf16) {
+            float * state_out = src7 ? (float *)src7->data : (float *)dst->data + output_size;
+            delta_net_recurrent_f32<128, threads_per_block, NM, FB, rows_per_warp, uint16_t, float><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
+                qk_norm.q_raw, qk_norm.k_raw,
+                (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
+                (const uint16_t *)src5->data, (float *)dst->data, state_out, saved_states,
+                n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
+                src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+                qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
+                qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
+                qk_norm.q_eps, qk_norm.q_out_scale,
+                qk_norm.k_eps, qk_norm.k_out_scale,
+                qk_norm.a_raw, qk_norm.dt_bias, qk_norm.ssm_a, qk_norm.anb1,
+                qk_norm.b_raw, qk_norm.bnb1, compact_ckpt, reset_state);
+        } else {
+            float * state_out = src7 ? (float *)src7->data : (float *)dst->data + output_size;
+            delta_net_recurrent_f32<128, threads_per_block, NM, FB, rows_per_warp, float, float><<<num_blocks, threads_per_block, smem_size, ctx.stream()>>>(
+                qk_norm.q_raw, qk_norm.k_raw,
+                (const float *)src2->data, (const float *)src3->data, (const float *)src4->data,
+                (const float *)src5->data, (float *)dst->data, state_out, saved_states,
+                n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, false,
+                src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+                qk_norm.qnb1, qk_norm.qnb2, qk_norm.qnb3,
+                qk_norm.knb1, qk_norm.knb2, qk_norm.knb3,
+                qk_norm.q_eps, qk_norm.q_out_scale,
+                qk_norm.k_eps, qk_norm.k_out_scale,
+                qk_norm.a_raw, qk_norm.dt_bias, qk_norm.ssm_a, qk_norm.anb1,
+                qk_norm.b_raw, qk_norm.bnb1, compact_ckpt, reset_state);
+        }
     };
     if (qk_norm.norm_mode == 1) {
         if (qk_norm.fuse_ba) launch(std::integral_constant<int, 1>{}, std::true_type{});

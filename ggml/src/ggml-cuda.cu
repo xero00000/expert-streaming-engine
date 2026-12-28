@@ -767,11 +767,13 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device, const void * mo
 }
 
 struct ese_cuda_xfer_state {
-    static constexpr int    k_h2d_stage_slots = 4;
-    static constexpr size_t k_h2d_stage_bytes = 256u * 1024u;
-    uint8_t *   h2d_stage_buf[k_h2d_stage_slots]  = { nullptr };
-    cudaEvent_t h2d_stage_ev[k_h2d_stage_slots]   = { nullptr };
-    bool        h2d_stage_busy[k_h2d_stage_slots] = { false };
+    static constexpr int    k_h2d_stage_slots      = 4;
+    static constexpr size_t k_h2d_stage_init_bytes = 256u * 1024u;
+    static constexpr size_t k_h2d_stage_max_bytes  = 8u * 1024u * 1024u;
+    uint8_t *   h2d_stage_buf[k_h2d_stage_slots]   = { nullptr };
+    size_t      h2d_stage_cap[k_h2d_stage_slots]   = { 0 };
+    cudaEvent_t h2d_stage_ev[k_h2d_stage_slots]    = { nullptr };
+    bool        h2d_stage_busy[k_h2d_stage_slots]  = { false };
     int         h2d_stage_cursor = 0;
     void *      wire_bf16_buf    = nullptr;
     size_t      wire_bf16_bytes  = 0;
@@ -813,6 +815,7 @@ static void ese_destroy_xfer_state(const ggml_backend_cuda_context * ctx) {
             CUDA_CHECK(cudaFreeHost(st->h2d_stage_buf[s]));
             st->h2d_stage_buf[s] = nullptr;
         }
+        st->h2d_stage_cap[s]  = 0;
         st->h2d_stage_busy[s] = false;
     }
 }
@@ -1371,8 +1374,8 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
         return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
     }();
     // First copy all host inputs that are not experts.
-    // Use a 4-slot pinned host staging ring for small non-weight host inputs (<= 256 KiB total)
-    // so downstream GPUs never stall the CPU on cudaStreamSynchronize(ctx.stream())!
+    // Use a 4-slot pinned host staging ring (auto-growing from 256 KiB up to 8 MiB)
+    // so multi-slot decode batches never stall downstream GPUs on cudaStreamSynchronize(ctx.stream())!
     size_t stage_need_bytes = 0;
     for (int j = 0; j < n_inputs; ++j) {
         if (!ggml_backend_buffer_is_host(inputs[j]->buffer)) continue;
@@ -1388,16 +1391,35 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
     auto & ctx_xs = ese_get_xfer_state(ctx);
     bool use_pinned_ring = (!disable_async_p2p_handoff &&
                             stage_need_bytes > 0 &&
-                            stage_need_bytes <= ese_cuda_xfer_state::k_h2d_stage_bytes);
+                            stage_need_bytes <= ese_cuda_xfer_state::k_h2d_stage_max_bytes);
     int stage_slot = -1;
     size_t stage_off = 0;
     if (use_pinned_ring) {
         stage_slot = ctx_xs.h2d_stage_cursor & (ese_cuda_xfer_state::k_h2d_stage_slots - 1);
-        if (ctx_xs.h2d_stage_buf[stage_slot] == nullptr) {
+        if (ctx_xs.h2d_stage_busy[stage_slot]) {
+            CUDA_CHECK(cudaEventSynchronize(ctx_xs.h2d_stage_ev[stage_slot]));
+            ctx_xs.h2d_stage_busy[stage_slot] = false;
+        }
+        if (ctx_xs.h2d_stage_buf[stage_slot] == nullptr || ctx_xs.h2d_stage_cap[stage_slot] < stage_need_bytes) {
+            size_t alloc_bytes = ese_cuda_xfer_state::k_h2d_stage_init_bytes;
+            while (alloc_bytes < stage_need_bytes && alloc_bytes < ese_cuda_xfer_state::k_h2d_stage_max_bytes) {
+                alloc_bytes <<= 1;
+            }
+            if (alloc_bytes > ese_cuda_xfer_state::k_h2d_stage_max_bytes) {
+                alloc_bytes = ese_cuda_xfer_state::k_h2d_stage_max_bytes;
+            }
+            if (ctx_xs.h2d_stage_buf[stage_slot] != nullptr) {
+                CUDA_CHECK(cudaFreeHost(ctx_xs.h2d_stage_buf[stage_slot]));
+                ctx_xs.h2d_stage_buf[stage_slot] = nullptr;
+                ctx_xs.h2d_stage_cap[stage_slot] = 0;
+            }
             void * raw = nullptr;
-            if (cudaHostAlloc(&raw, ese_cuda_xfer_state::k_h2d_stage_bytes, cudaHostAllocPortable) == cudaSuccess && raw != nullptr) {
+            if (cudaHostAlloc(&raw, alloc_bytes, cudaHostAllocPortable) == cudaSuccess && raw != nullptr) {
                 ctx_xs.h2d_stage_buf[stage_slot] = reinterpret_cast<uint8_t *>(raw);
-                CUDA_CHECK(cudaEventCreateWithFlags(&ctx_xs.h2d_stage_ev[stage_slot], cudaEventDisableTiming));
+                ctx_xs.h2d_stage_cap[stage_slot] = alloc_bytes;
+                if (ctx_xs.h2d_stage_ev[stage_slot] == nullptr) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&ctx_xs.h2d_stage_ev[stage_slot], cudaEventDisableTiming));
+                }
                 ctx_xs.h2d_stage_busy[stage_slot] = false;
             } else {
                 (void) cudaGetLastError();
@@ -1405,10 +1427,6 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
             }
         }
         if (use_pinned_ring) {
-            if (ctx_xs.h2d_stage_busy[stage_slot]) {
-                CUDA_CHECK(cudaEventSynchronize(ctx_xs.h2d_stage_ev[stage_slot]));
-                ctx_xs.h2d_stage_busy[stage_slot] = false;
-            }
             ctx_xs.h2d_stage_cursor++;
         }
     }
@@ -4705,8 +4723,12 @@ static void ggml_cuda_q8_1_cache_invalidate_node(ggml_cuda_q8_1_cache & cache, c
         cache.invalidate_range(t->src[2]->data, ggml_cuda_tensor_byte_span(t->src[2]), node_idx);
     } else if (t->op == GGML_OP_SSM_CONV && t->src[0]) {
         cache.invalidate_range(t->src[0]->data, ggml_cuda_tensor_byte_span(t->src[0]), node_idx);
-    } else if (t->op == GGML_OP_DELTA_NET && t->src[6]) {
-        cache.invalidate_range(t->src[6]->data, ggml_cuda_tensor_byte_span(t->src[6]), node_idx);
+    } else if (t->op == GGML_OP_DELTA_NET) {
+        if (t->op_params[2] == -1 && t->src[5]) {
+            cache.invalidate_range(t->src[5]->data, ggml_cuda_tensor_byte_span(t->src[5]), node_idx);
+        } else if (t->src[6]) {
+            cache.invalidate_range(t->src[6]->data, ggml_cuda_tensor_byte_span(t->src[6]), node_idx);
+        }
     }
     cache.clear_produced_node(node_idx);
 }
@@ -6338,9 +6360,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     const bool mmvq_sparse_ext_id = ggml_cuda_mmvq_moe_grouped_enabled() &&
-        src1->ne[2] > MMVQ_MAX_BATCH_SIZE && src1->ne[2] <= 16 &&
+        src1->ne[2] > MMVQ_MAX_BATCH_SIZE && src1->ne[2] <= 64 &&
         ids->ne[0] >= 1 && ids->ne[0] <= 16 &&
-        src1->ne[2] * ids->ne[0] <= 256 &&
+        src1->ne[2] * ids->ne[0] <= 512 &&
         src1->ne[2] * ids->ne[0] <= 2 * src0->ne[2] &&
         ggml_cuda_mmvq_moe_grouped_supported(src0->type);
     if (((src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_moe_batched_supported(src0->type)) ||
@@ -6864,9 +6886,9 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
     }
 
     const bool mmvq_sparse_ext_ug = ggml_cuda_mmvq_moe_grouped_enabled() &&
-        src1->ne[2] > 8 && src1->ne[2] <= 16 &&
+        src1->ne[2] > 8 && src1->ne[2] <= 64 &&
         ids->ne[0] >= 1 && ids->ne[0] <= 16 &&
-        src1->ne[2] * ids->ne[0] <= 256 &&
+        src1->ne[2] * ids->ne[0] <= 512 &&
         src1->ne[2] * ids->ne[0] <= 2 * src0_1->ne[2] &&
         ggml_cuda_mmvq_moe_grouped_supported(src0_1->type) &&
         (!src0_2 || src0_1->type == src0_2->type);
@@ -7865,7 +7887,7 @@ static int ggml_cuda_try_fuse_delta_net_qk_norm(ggml_backend_cuda_context & ctx,
     }
 
     ggml_tensor * dn = cgraph->nodes[pos];
-    if (!dn || dn->op != GGML_OP_DELTA_NET || dn->op_params[2] >= 2) return -1;
+    if (!dn || dn->op != GGML_OP_DELTA_NET || dn->op_params[2] != 0) return -1;
 
     const ggml_tensor * q_in    = dn->src[0];
     const ggml_tensor * k_in    = dn->src[1];
@@ -9229,7 +9251,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_grouped_topk(ctx, dst);
             break;
         case GGML_OP_SSM_CONV:
-            if (dst->src[3] == nullptr) {
+            if (dst->op_params[0] == 1) {
+                ggml_cuda_op_ssm_conv(ctx, dst);
+            } else if (dst->src[3] == nullptr) {
                 // Mamba-2 layout (Nemotron-H etc.)
                 ggml_cuda_op_ssm_conv_m2(ctx, dst);
             } else if (fusion &&
@@ -9332,6 +9356,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_solve_tri(ctx, dst);
             break;
         case GGML_OP_DELTA_NET: {
+            if (dst->op_params[2] == -1) {
+                ggml_cuda_op_delta_net(ctx, dst);
+                break;
+            }
             const int64_t head_dim = dst->src[0]->ne[0];
             const int64_t n_tokens = dst->src[0]->ne[1];
             const ggml_tensor * g  = dst->src[3];
@@ -10057,8 +10085,8 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
                 (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]) &&
                 ggml_is_contiguous(src1) &&
                 ((src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_moe_batched_supported(src0->type)) ||
-                 (ggml_cuda_mmvq_moe_grouped_enabled() && src1->ne[2] > MMVQ_MAX_BATCH_SIZE && src1->ne[2] <= 16 &&
-                  ids->ne[0] >= 1 && ids->ne[0] <= 16 && src1->ne[2] * ids->ne[0] <= 256 &&
+                 (ggml_cuda_mmvq_moe_grouped_enabled() && src1->ne[2] > MMVQ_MAX_BATCH_SIZE && src1->ne[2] <= 64 &&
+                  ids->ne[0] >= 1 && ids->ne[0] <= 16 && src1->ne[2] * ids->ne[0] <= 512 &&
                   src1->ne[2] * ids->ne[0] <= 2 * src0->ne[2] && ggml_cuda_mmvq_moe_grouped_supported(src0->type)));
             const bool device_side_mmvq_single = same_cuda_device && !is_f8 &&
                 src1->type == GGML_TYPE_F32 && (src1->ne[0] % QK8_1 == 0) &&
@@ -10102,9 +10130,9 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             auto ids_ug = node->src[3];
             const int cc = ggml_cuda_info().devices[device_id].cc;
             const bool ug_sparse_ext_ok = ggml_cuda_mmvq_moe_grouped_enabled() && ids_ug &&
-                src1->ne[2] > 8 && src1->ne[2] <= 16 &&
+                src1->ne[2] > 8 && src1->ne[2] <= 64 &&
                 ids_ug->ne[0] >= 1 && ids_ug->ne[0] <= 16 &&
-                src1->ne[2] * ids_ug->ne[0] <= 256 &&
+                src1->ne[2] * ids_ug->ne[0] <= 512 &&
                 src1->ne[2] * ids_ug->ne[0] <= 2 * src0_1->ne[2] &&
                 ggml_cuda_mmvq_moe_grouped_supported(src0_1->type) &&
                 (!src0_2 || src0_1->type == src0_2->type);
@@ -12476,6 +12504,23 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                    op->src[0]->ne[2] == op->src[1]->ne[2] &&
                    op->src[0]->ne[3] == op->src[1]->ne[3];
         case GGML_OP_SSM_CONV:
+            if (op->op_params[0] == 1) {
+                return op->src[0] != nullptr && op->src[1] != nullptr &&
+                       op->src[2] != nullptr && op->src[3] != nullptr &&
+                       op->src[0]->type == GGML_TYPE_F32 &&
+                       op->src[1]->type == GGML_TYPE_F32 &&
+                       op->src[2]->type == GGML_TYPE_F32 &&
+                       op->src[3]->type == GGML_TYPE_I32 &&
+                       op->type == GGML_TYPE_F32 &&
+                       op->src[0]->nb[0] == sizeof(float) &&
+                       op->src[1]->nb[0] == sizeof(float) &&
+                       op->src[2]->nb[0] == sizeof(float) &&
+                       op->src[3]->nb[0] == sizeof(int32_t) &&
+                       op->src[2]->ne[0] == op->src[0]->ne[0] + 1 &&
+                       op->src[2]->ne[1] == op->src[0]->ne[1] &&
+                       op->src[1]->ne[0] == op->src[0]->ne[1] &&
+                       op->src[3]->ne[0] == op->src[1]->ne[1];
+            }
             if (op->src[3] == nullptr) {
                 // Mamba-2 layout: sx = conv_x {d_conv - 1 + n_t, d_inner, n_s}, c = conv1d.weight.
                 // The kernel is instantiated for d_conv 3/4/5/9/15 and requires d_inner % 128 == 0;

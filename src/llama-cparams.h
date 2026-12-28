@@ -91,6 +91,7 @@ struct llama_cparams {
     bool     auto_vram = false;
     std::string kvbits_path;
     bool     kvbits_enabled = false;
+    bool     ssm_state_bf16 = false;
 
     enum ggml_type reduce_type;
     enum ggml_type graph_attn_precision;

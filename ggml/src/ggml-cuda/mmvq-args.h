@@ -2,12 +2,12 @@
 
 #include "common.cuh"
 
-// Device-built unique-expert group descriptor for Expert-Grouped Multi-Col MoE MMVQ (T = 2..16, n_ids <= 16).
+// Device-built unique-expert group descriptor for Expert-Grouped Multi-Col MoE MMVQ (T = 2..64, S <= 512).
 // 16-byte aligned for single-instruction uint4 load/store with zero local stack spills.
 struct alignas(16) mmvq_moe_group {
-    int32_t expert_id; // >= 0: active unique expert; -1: unused CTA slot; -3: negative-id zeroing slot
-    int32_t count;     // 1..8 slots sharing this expert
-    uint8_t slots[8];  // packed (tok << 4) | (ie & 0x0F)
+    int32_t  expert_id; // >= 0: active unique expert; -1: unused CTA slot; -3: negative-id zeroing slot
+    int32_t  count;     // 1..4 slots sharing this expert
+    uint16_t slots[4];  // packed (tok << 4) | (ie & 0x0F), supports tok <= 4095, ie <= 15
 };
 static_assert(sizeof(mmvq_moe_group) == 16, "unexpected mmvq_moe_group size");
 
