@@ -15,7 +15,8 @@ bool qwen4exp_cache_type_supported(ggml_type type) {
         case GGML_TYPE_F16: case GGML_TYPE_F32: case GGML_TYPE_BF16:
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
-        case GGML_TYPE_TURBO4_0: case GGML_TYPE_TURBO3_TCQ:
+        case GGML_TYPE_TURBO3_0: case GGML_TYPE_TURBO4_0: case GGML_TYPE_TURBO3_TCQ:
+        case GGML_TYPE_BC5_TMU: case GGML_TYPE_BC6H:
             return true;
         default: return false;
     }
@@ -28,12 +29,16 @@ bool qwen4exp_validate_cache_type(ggml_type type, int64_t head_width,
         error = "unsupported Qwen4Exp cache type";
         return false;
     }
-    if (head_width <= 0 || head_width % ggml_blck_size(type) != 0) {
+    if (head_width <= 0 || (type != GGML_TYPE_BC6H && head_width % ggml_blck_size(type) != 0)) {
         error = "Qwen4Exp cache head width must be positive and block-aligned";
         return false;
     }
-    if ((type == GGML_TYPE_TURBO4_0 || type == GGML_TYPE_TURBO3_TCQ) && !flash_attn) {
+    if ((type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 || type == GGML_TYPE_TURBO3_TCQ) && !flash_attn) {
         error = "TurboKV Qwen4Exp cache requires Flash Attention";
+        return false;
+    }
+    if ((type == GGML_TYPE_BC5_TMU || type == GGML_TYPE_BC6H) && !flash_attn) {
+        error = "TMU-compressed Qwen4Exp cache requires Flash Attention";
         return false;
     }
     if (value_cache && ggml_is_quantized(type) && !flash_attn) {

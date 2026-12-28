@@ -2154,6 +2154,12 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.cache_type_v = argv[i];
         return true;
     }
+    if (arg == "--kv") {
+        CHECK_ARG
+        params.cache_type_k = argv[i];
+        params.cache_type_v = argv[i];
+        return true;
+    }
     if (arg == "-ctks" || arg == "--cache-type-k-swa") {
         CHECK_ARG
         params.cache_type_k_swa = argv[i];
@@ -4230,9 +4236,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-gaw,  --grp-attn-w N",         "group-attention width (default: %.1f)", (double)params.grp_attn_w });
     options.push_back({ "*",           "-dkvc, --dump-kv-cache",        "verbose print of the KV cache" });
     options.push_back({ "*",           "-nkvo, --no-kv-offload",        "disable KV offload" });
-    options.push_back({ "*",           "-ctk,  --cache-type-k TYPE",    "KV cache data type for K (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq; default: %s)", params.cache_type_k.c_str() });
+    options.push_back({ "*",           "-ctk,  --cache-type-k TYPE",    "KV cache data type for K (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_0, turbo3_tcq, bc5_tmu, bc6h; default: %s)", params.cache_type_k.c_str() });
     options.push_back({ "*",           "-ictk, --indexer-cache-type-k TYPE", "indexer K-cache data type (default: %s)", params.indexer_cache_type_k.c_str() });
-    options.push_back({ "*",           "-ctv,  --cache-type-v TYPE",    "KV cache data type for V (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq; default: %s)", params.cache_type_v.c_str() });
+    options.push_back({ "*",           "-ctv,  --cache-type-v TYPE",    "KV cache data type for V (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_0, turbo3_tcq, bc5_tmu, bc6h; default: %s)", params.cache_type_v.c_str() });
+    options.push_back({ "*",           "       --kv TYPE",              "shorthand to set both -ctk and -ctv to TYPE (e.g. bc5_tmu, bc6h, turbo4_0, q4_0, f16)" });
     options.push_back({ "*",           "-ctks, --cache-type-k-swa TYPE", "separate SWA KV cache data type for K (inherit or KV cache type; default: %s)", params.cache_type_k_swa.c_str() });
     options.push_back({ "*",           "-ctvs, --cache-type-v-swa TYPE", "separate SWA KV cache data type for V (inherit or KV cache type; default: %s)", params.cache_type_v_swa.c_str() });
     options.push_back({ "*",           "-ctk-first, --cache-type-k-first TYPE,N", "KV cache data type for the first N layers of K (default: %s,-1)", params.type_k_first.c_str() });
@@ -5889,11 +5896,20 @@ static ggml_type kv_cache_type_from_str(const std::string & s) {
     if (s == "q8_KV") {
         return GGML_TYPE_Q8_KV;
     }
+    if (s == "turbo3_0") {
+        return GGML_TYPE_TURBO3_0;
+    }
     if (s == "turbo4_0") {
         return GGML_TYPE_TURBO4_0;
     }
     if (s == "turbo3_tcq") {
         return GGML_TYPE_TURBO3_TCQ;
+    }
+    if (s == "bc5_tmu") {
+        return GGML_TYPE_BC5_TMU;
+    }
+    if (s == "bc6h") {
+        return GGML_TYPE_BC6H;
     }
 
     throw std::runtime_error("Invalid cache type: " + s);

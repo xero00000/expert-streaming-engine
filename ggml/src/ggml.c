@@ -12,6 +12,7 @@
 
 #include "ggml-impl.h"
 #include "ggml-turbo-kv.h"
+#include "ggml-tmu-kv.h"
 #include "ggml-quants.h"
 #include "ggml.h"
 #include "ggml-hc.h"
@@ -1995,6 +1996,32 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = ggml_turbo3_tcq_from_float,
         .from_float_ref           = ggml_turbo3_tcq_from_float,
         .vec_dot                  = ggml_turbo3_tcq_vec_dot_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+        .row_meta_size            = 0,
+    },
+    [GGML_TYPE_BC5_TMU] = {
+        .type_name                = "bc5_tmu",
+        .blck_size                = GGML_TMU_BC5_BLOCK_ELEMENTS,
+        .type_size                = sizeof(struct ggml_bc5_tmu_block),
+        .is_quantized             = true,
+        .to_float                 = ggml_bc5_tmu_to_float,
+        .from_float               = ggml_bc5_tmu_from_float,
+        .from_float_ref           = ggml_bc5_tmu_from_float,
+        .vec_dot                  = ggml_bc5_tmu_vec_dot_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+        .row_meta_size            = 0,
+    },
+    [GGML_TYPE_BC6H] = {
+        .type_name                = "bc6h",
+        .blck_size                = GGML_TMU_BC6H_BLOCK_ELEMENTS,
+        .type_size                = sizeof(struct ggml_bc6h_block),
+        .is_quantized             = true,
+        .to_float                 = ggml_bc6h_to_float,
+        .from_float               = ggml_bc6h_from_float,
+        .from_float_ref           = ggml_bc6h_from_float,
+        .vec_dot                  = ggml_bc6h_vec_dot_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
         .row_meta_size            = 0,
@@ -25293,10 +25320,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO8_0 ||
         k->type == GGML_TYPE_TURBO1_TCQ || k->type == GGML_TYPE_TURBO2_TCQ ||
         k->type == GGML_TYPE_TURBO3_TCQ ||
+        k->type == GGML_TYPE_BC5_TMU || k->type == GGML_TYPE_BC6H ||
         v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO3_0 ||
         v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO8_0 ||
         v->type == GGML_TYPE_TURBO1_TCQ || v->type == GGML_TYPE_TURBO2_TCQ ||
-        v->type == GGML_TYPE_TURBO3_TCQ;
+        v->type == GGML_TYPE_TURBO3_TCQ ||
+        v->type == GGML_TYPE_BC5_TMU || v->type == GGML_TYPE_BC6H;
     const bool use_iqk_fa = !implicit_causal_mask && !is_turbo_kv && dst->op_params[4] != GGML_FLASH_ATTN_EXT_IQK_DISABLED;
     if (use_iqk_fa && iqk_flash_attn_noalibi(q->type, mask ? mask->type : GGML_TYPE_F16, max_bias,
                 q->ne[3], q->ne[2], q->nb[3], q->nb[2],
@@ -34170,6 +34199,8 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TURBO1_TCQ: result = ggml_turbo1_tcq_quantize_rows(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TURBO2_TCQ: result = ggml_turbo2_tcq_quantize_rows(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TURBO3_TCQ: result = ggml_turbo3_tcq_quantize_rows(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_BC5_TMU:    result = ggml_bc5_tmu_quantize_rows(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_BC6H:       result = ggml_bc6h_quantize_rows(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ1_0:     result = quantize_tq1_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ2_0:     result = quantize_tq2_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q1_0_G128: result = quantize_q1_0_g128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;

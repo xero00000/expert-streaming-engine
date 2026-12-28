@@ -13,6 +13,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-turbo-kv.h"
+#include "ggml-tmu-kv.h"
 #include "ggml-qat.h"
 #include "ggml-cuda/qat.cuh"
 //#include "ggml-impl.h"
@@ -91,6 +92,7 @@ static void ggml_cuda_flash_kv_destroy_state(ggml_backend_cuda_context * ctx);
 #include "ggml-cuda/flash-kv-sparse.cuh"
 #include "ggml-cuda/expert-cache-gpu.cuh"
 #include "ggml-cuda/turbo-kv.cuh"
+#include "ggml-cuda/tmu-kv.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/conv-transpose-1d.cuh"
@@ -923,17 +925,29 @@ struct ggml_backend_cuda_buffer_context {
     const uint64_t allocation_id;
     bool from_mempool = false;
     struct ggml_cuda_vmm_slab * vmm_slab = nullptr;
+    size_t tmu_va_reserved = 0;
 
-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, bool from_mempool = false, struct ggml_cuda_vmm_slab * vmm_slab = nullptr) :
+    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, bool from_mempool = false, struct ggml_cuda_vmm_slab * vmm_slab = nullptr, size_t tmu_va_reserved = 0) :
         device(device), dev_ptr(dev_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)),
         allocation_id(ggml_cuda_next_allocation_id.fetch_add(1, std::memory_order_relaxed)),
         from_mempool(from_mempool),
-        vmm_slab(vmm_slab) {
+        vmm_slab(vmm_slab),
+        tmu_va_reserved(tmu_va_reserved) {
         GGML_ASSERT(allocation_id != 0);
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        if (tmu_va_reserved > 0) {
+            ggml_cuda_tmu_kv_unregister_range(device, dev_ptr, tmu_va_reserved);
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+            if (dev_ptr != nullptr) {
+                ggml_cuda_set_device(device);
+                CU_CHECK(cuMemAddressFree(reinterpret_cast<CUdeviceptr>(dev_ptr), tmu_va_reserved));
+            }
+#endif
+            return;
+        }
         if (vmm_slab != nullptr) {
             ggml_backend_cuda_vmm_slab_destroy(vmm_slab);
             return;
@@ -960,6 +974,9 @@ GGML_CALL bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
 
 GGML_CALL static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    if (ctx->tmu_va_reserved == 0 && ctx->dev_ptr != nullptr && buffer->size > 0) {
+        ggml_cuda_tmu_kv_unregister_range(ctx->device, ctx->dev_ptr, buffer->size);
+    }
     delete ctx;
 }
 
@@ -970,6 +987,10 @@ GGML_CALL static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t 
 
 GGML_CALL static void ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+
+    if (ctx->tmu_va_reserved > 0) {
+        return;
+    }
 
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
@@ -995,6 +1016,11 @@ GGML_CALL static void ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t
 GGML_CALL static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    if (ctx->tmu_va_reserved > 0) {
+        ggml_cuda_tmu_kv_memset_tensor(ctx->device, tensor, value, offset, size);
+        return;
+    }
+
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1003,13 +1029,26 @@ GGML_CALL static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer
 GGML_CALL static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    if (ctx->tmu_va_reserved > 0) {
+        ggml_cuda_tmu_kv_set_tensor(ctx->device, tensor, data, offset, size);
+        return;
+    }
+
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *)tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (ggml_cuda_tmu_kv_type_supported(tensor->type)) {
+        ggml_cuda_tmu_kv_mark_dirty_from_linear(ctx->device, tensor);
+    }
 }
 
 GGML_CALL static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+
+    if (ctx->tmu_va_reserved > 0) {
+        ggml_cuda_tmu_kv_get_tensor(ctx->device, tensor, data, offset, size);
+        return;
+    }
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *)tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -1023,6 +1062,9 @@ GGML_CALL static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t 
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        if (src_ctx->tmu_va_reserved > 0 || dst_ctx->tmu_va_reserved > 0) {
+            return false; // fallback cleanly through get_tensor/set_tensor TMU adapters
+        }
         if (src_ctx->device == dst_ctx->device) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         } else {
@@ -1033,6 +1075,9 @@ GGML_CALL static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t 
 #endif
         }
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        if (ggml_cuda_tmu_kv_type_supported(dst->type)) {
+            ggml_cuda_tmu_kv_mark_dirty_from_linear(dst_ctx->device, dst);
+        }
         return true;
     }
     return false;
@@ -1177,6 +1222,11 @@ static void copy_up_or_gate_experts(const ggml_tensor * src, const int32_t * exp
 
 GGML_CALL static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+
+    if (ctx->tmu_va_reserved > 0) {
+        ggml_cuda_tmu_kv_clear_range(ctx->device, ctx->dev_ptr, ctx->tmu_va_reserved, value);
+        return;
+    }
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1759,6 +1809,9 @@ GGML_CALL static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend
 
 GGML_CALL static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     size_t size = ggml_nbytes(tensor);
+    if (ggml_cuda_tmu_kv_type_supported(tensor->type)) {
+        return size;
+    }
     int64_t ne0 = tensor->ne[0];
 
     if (ggml_is_quantized(tensor->type)) {
@@ -2009,6 +2062,91 @@ GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_wrap_vmm_slab_buffer(
     GGML_UNUSED(max_bytes);
     return nullptr;
 #endif
+}
+
+GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors(
+        struct ggml_context * ctx,
+        int device,
+        struct ggml_cuda_tmu_alloc_stats * out_stats) {
+    if (out_stats) {
+        std::memset(out_stats, 0, sizeof(*out_stats));
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+    if (!ctx || !buft) return nullptr;
+
+    size_t total_vbytes = 0;
+    int n_tensors = 0;
+    constexpr size_t kAlign = 128u;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr) continue;
+        GGML_ASSERT(ggml_cuda_tmu_kv_type_supported(t->type));
+        total_vbytes = (total_vbytes + kAlign - 1u) & ~(kAlign - 1u);
+        total_vbytes += ggml_nbytes(t);
+        ++n_tensors;
+    }
+    if (n_tensors == 0) return nullptr;
+
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    const auto & dev_info = ggml_cuda_info().devices[device];
+    if (dev_info.vmm && dev_info.vmm_granularity > 0) {
+        const size_t gran = dev_info.vmm_granularity;
+        const size_t res_bytes = ((std::max<size_t>(total_vbytes, 1u) + gran - 1u) / gran) * gran;
+        ggml_cuda_set_device(device);
+        CUdeviceptr va = 0;
+        if (cuMemAddressReserve(&va, res_bytes, 0, 0, 0) == CUDA_SUCCESS && va != 0) {
+            void * base_ptr = reinterpret_cast<void *>(va);
+            auto * bctx = new ggml_backend_cuda_buffer_context(device, base_ptr, false, nullptr, res_bytes);
+            ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, bctx, total_vbytes);
+            if (!buf) {
+                delete bctx;
+                return nullptr;
+            }
+
+            size_t off = 0;
+            size_t sum_arr = 0, sum_sc = 0;
+            bool ok = true;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->view_src != nullptr) continue;
+                off = (off + kAlign - 1u) & ~(kAlign - 1u);
+                t->buffer = buf;
+                t->data   = static_cast<char *>(base_ptr) + off;
+                size_t ab = 0, sb = 0;
+                if (!ggml_cuda_tmu_kv_register_virtual(device, t->type, t->data, ggml_nbytes(t), &ab, &sb)) {
+                    ok = false;
+                    break;
+                }
+                sum_arr += ab;
+                sum_sc  += sb;
+                off     += ggml_nbytes(t);
+            }
+            if (!ok) {
+                ggml_backend_buffer_free(buf);
+                return nullptr;
+            }
+            if (out_stats) {
+                out_stats->virtual_bytes    = total_vbytes;
+                out_stats->array_vram_bytes = sum_arr;
+                out_stats->scale_vram_bytes = sum_sc;
+                out_stats->linear_dup_bytes = 0;
+                out_stats->n_tensors        = n_tensors;
+                out_stats->single_copy_vmm  = true;
+            }
+            return buf;
+        }
+    }
+#endif
+
+    // Graceful fallback when VMM address reservation is unavailable: standard linear buffer + shadow cudaArray
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buf) return nullptr;
+    ggml_backend_buffer_clear(buf, 0);
+    if (out_stats) {
+        out_stats->virtual_bytes    = total_vbytes;
+        out_stats->linear_dup_bytes = ggml_backend_buffer_get_size(buf);
+        out_stats->n_tensors        = n_tensors;
+        out_stats->single_copy_vmm  = false;
+    }
+    return buf;
 }
 
 // cuda split buffer
@@ -12101,6 +12239,8 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                     case GGML_TYPE_TURBO1_TCQ:
                     case GGML_TYPE_TURBO2_TCQ:
                     case GGML_TYPE_TURBO3_TCQ:
+                    case GGML_TYPE_BC5_TMU:
+                    case GGML_TYPE_BC6H:
                     case GGML_TYPE_NVFP4_KS:
                     case GGML_TYPE_F8_E4M3_KS:
                     case GGML_TYPE_F8_E4M3_B128:
@@ -12120,7 +12260,8 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                        op->type == GGML_TYPE_TURBO2_0 || op->type == GGML_TYPE_TURBO3_0 ||
                        op->type == GGML_TYPE_TURBO4_0 || op->type == GGML_TYPE_TURBO8_0 ||
                        op->type == GGML_TYPE_TURBO1_TCQ || op->type == GGML_TYPE_TURBO2_TCQ ||
-                       op->type == GGML_TYPE_TURBO3_TCQ) &&
+                       op->type == GGML_TYPE_TURBO3_TCQ ||
+                       op->type == GGML_TYPE_BC5_TMU || op->type == GGML_TYPE_BC6H) &&
                        op->src[0]->type == GGML_TYPE_F32 &&
                        (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
             } break;
@@ -12142,6 +12283,11 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                 }
                 if (src0_type == GGML_TYPE_F32 && ggml_cuda_turbo_kv_type_supported(src1_type)) {
                     return op->src[0]->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS == 0 &&
+                           op->src[0]->nb[0] == sizeof(float) &&
+                           ggml_are_same_shape(op->src[0], op->src[1]);
+                }
+                if (src0_type == GGML_TYPE_F32 && ggml_cuda_tmu_kv_type_supported(src1_type)) {
+                    return op->src[0]->ne[0] % ggml_blck_size(src1_type) == 0 &&
                            op->src[0]->nb[0] == sizeof(float) &&
                            ggml_are_same_shape(op->src[0], op->src[1]);
                 }

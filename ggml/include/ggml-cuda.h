@@ -141,6 +141,35 @@ GGML_API GGML_CALL bool ggml_backend_cuda_flash_kv_sparse_set_peer_pool(
         void * peer_vram_v,
         uint32_t peer_n_pages);
 
+// ESE Hardware TMU Block-Compressed KV Cache (BC5_TMU & BC6H) single-copy cudaArray backing.
+struct ggml_cuda_tmu_alloc_stats {
+    size_t virtual_bytes;     // GGML tensor virtual address span (0 physical DRAM when virtual=true)
+    size_t array_vram_bytes;  // Physical cudaArray VRAM bytes (BC5 / BC6H blocks)
+    size_t scale_vram_bytes;  // Physical linear FP16 scale VRAM bytes (BC5_TMU only; 0 for BC6H)
+    size_t linear_dup_bytes;  // Duplicate linear VRAM bytes (0 when single-copy VMM is active)
+    int    n_tensors;
+    bool   single_copy_vmm;
+};
+
+GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors(
+        struct ggml_context * ctx,
+        int device,
+        struct ggml_cuda_tmu_alloc_stats * out_stats);
+
+GGML_API GGML_CALL void ggml_cuda_tmu_kv_bench_cutlass_ab(
+        int device,
+        int head_dim,
+        int n_kv,
+        int n_head_q,
+        int n_head_kv,
+        int iters,
+        int * out_regs_std,
+        size_t * out_local_std,
+        float * out_us_std,
+        int * out_regs_cutlass,
+        size_t * out_local_cutlass,
+        float * out_us_cutlass);
+
 #ifdef  __cplusplus
 }
 #endif

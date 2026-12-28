@@ -4,6 +4,8 @@
 #include "cpy-utils.cuh"
 #include "turbo-kv.cuh"
 #include "ggml-turbo-kv.h"
+#include "tmu-kv.cuh"
+#include "ggml-tmu-kv.h"
 #include "convert.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
@@ -851,6 +853,11 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         if (dest_ptrs_d != nullptr && graph_cpynode_index >= 0) {
             graph_cpynode_index++;
         }
+    } else if (src0->type == GGML_TYPE_F32 && ggml_cuda_tmu_kv_type_supported(src1->type)) {
+        ggml_cuda_tmu_kv_quantize(ctx, src0, src1, dest_ptrs_d, graph_cpynode_index);
+        if (dest_ptrs_d != nullptr && graph_cpynode_index >= 0) {
+            graph_cpynode_index++;
+        }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q8_0) {
         ggml_cpy_f32_q8_0_cuda(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream, dest_ptrs_d, graph_cpynode_index);
     } else if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32) {
@@ -988,6 +995,8 @@ void* ggml_cuda_cpy_fn(const ggml_tensor * src0, ggml_tensor * src1) {
         return fast_cpy ? (void *)cpy_flt_contiguous<float, half> : (void*) cpy_flt<cpy_1_flt<float, half>>;
     } else if (src0->type == GGML_TYPE_F32 && ggml_cuda_turbo_kv_type_supported(src1->type)) {
         return ggml_cuda_turbo_kv_quantize_fn(src1->type);
+    } else if (src0->type == GGML_TYPE_F32 && ggml_cuda_tmu_kv_type_supported(src1->type)) {
+        return ggml_cuda_tmu_kv_quantize_fn(src1->type);
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_Q8_0) {
         return (void*) cpy_f32_q<cpy_blck_f32_q8_0, QK8_0>;
     } else if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32) {

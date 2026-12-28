@@ -16,6 +16,8 @@
 #include "dsa_attn.cuh"
 #include "turbo-kv.cuh"
 #include "ggml-turbo-kv.h"
+#include "tmu-kv.cuh"
+#include "ggml-tmu-kv.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -43,6 +45,10 @@ static inline bool is_turbo_kv_type(ggml_type type) {
            type == GGML_TYPE_TURBO4_0 || type == GGML_TYPE_TURBO8_0 ||
            type == GGML_TYPE_TURBO1_TCQ || type == GGML_TYPE_TURBO2_TCQ ||
            type == GGML_TYPE_TURBO3_TCQ;
+}
+
+static inline bool is_tmu_kv_type(ggml_type type) {
+    return type == GGML_TYPE_BC5_TMU || type == GGML_TYPE_BC6H;
 }
 
 static ggml_tensor turbo_f16_staging_tensor(const ggml_tensor * src, half * data) {
@@ -131,6 +137,71 @@ static void ggml_cuda_flash_attn_ext_turbo(ggml_backend_cuda_context & ctx, ggml
     }
 }
 
+static void ggml_cuda_flash_attn_ext_tmu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    GGML_ASSERT(is_tmu_kv_type(K->type) || is_tmu_kv_type(V->type));
+
+    if (ggml_cuda_tmu_kv_fattn_is_supported(dst)) {
+        ggml_cuda_tmu_kv_flash_attn(ctx, dst);
+        return;
+    }
+
+    // Fast rotated-domain Tensor-Core prefill path for BC5_TMU (skip K/V inverse FWHT-128:
+    // rotate Q once -> unpack K/V via hardware TMU tex2D<float2> -> fattn-mma-f16 -> inverse-rotate O once!).
+    const bool k_is_bc5 = K->type == GGML_TYPE_BC5_TMU;
+    const bool v_is_bc5 = V->type == GGML_TYPE_BC5_TMU;
+    const bool use_rot_fast_k = k_is_bc5 && Q->type == GGML_TYPE_F32 && (Q->ne[0] % 128) == 0 && K->ne[0] == Q->ne[0];
+    const bool use_rot_fast_v = v_is_bc5 && dst->type == GGML_TYPE_F32 && (V->ne[0] % 128) == 0 && dst->ne[0] == V->ne[0];
+
+    ggml_cuda_pool_alloc<float> q_rot_data(ctx.pool());
+    ggml_cuda_pool_alloc<half>  k_data(ctx.pool());
+    ggml_cuda_pool_alloc<half>  v_data(ctx.pool());
+    ggml_tensor local_Q = *Q;
+    ggml_tensor local_K = *K;
+    ggml_tensor local_V = *V;
+
+    if (use_rot_fast_k) {
+        q_rot_data.alloc(ggml_nelements(Q));
+        ggml_cuda_tmu_kv_rotate_f32(ctx, Q, q_rot_data.get(), /*inverse=*/false);
+        local_Q.data  = q_rot_data.get();
+        local_Q.nb[0] = sizeof(float);
+        local_Q.nb[1] = local_Q.nb[0] * local_Q.ne[0];
+        local_Q.nb[2] = local_Q.nb[1] * local_Q.ne[1];
+        local_Q.nb[3] = local_Q.nb[2] * local_Q.ne[2];
+    }
+
+    if (is_tmu_kv_type(K->type)) {
+        k_data.alloc(ggml_nelements(K));
+        if (use_rot_fast_k || K->type == GGML_TYPE_BC6H) {
+            ggml_cuda_tmu_kv_unpack_rotated_f16(ctx, K, k_data.get());
+        } else {
+            ggml_cuda_tmu_kv_dequantize_f16(ctx, K, k_data.get());
+        }
+        local_K = turbo_f16_staging_tensor(K, k_data.get());
+    }
+    if (is_tmu_kv_type(V->type)) {
+        v_data.alloc(ggml_nelements(V));
+        if (use_rot_fast_v || V->type == GGML_TYPE_BC6H) {
+            ggml_cuda_tmu_kv_unpack_rotated_f16(ctx, V, v_data.get());
+        } else {
+            ggml_cuda_tmu_kv_dequantize_f16(ctx, V, v_data.get());
+        }
+        local_V = turbo_f16_staging_tensor(V, v_data.get());
+    }
+
+    ggml_tensor local_dst = *dst;
+    local_dst.src[0] = &local_Q;
+    local_dst.src[1] = &local_K;
+    local_dst.src[2] = &local_V;
+    ggml_cuda_flash_attn_ext(ctx, &local_dst);
+
+    if (use_rot_fast_v) {
+        ggml_cuda_tmu_kv_rotate_f32(ctx, dst, static_cast<float *>(dst->data), /*inverse=*/true);
+    }
+}
+
 // Pascal has no other kernel for head size 512 (the Gemma-4 global layers), in prefill or decode.
 static inline bool is_pascal_hs512(const int cc, const ggml_tensor * K, const ggml_tensor * V) {
     return cc >= CC_PASCAL && cc < CC_VOLTA && K->ne[0] == 512 && V->ne[0] == 512;
@@ -207,11 +278,16 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_tensor idx_dst, Mi;
     if (dst->src[5]) {
         const bool is_turbo_kv = is_turbo_kv_type(K->type) || is_turbo_kv_type(V->type);
+        const bool is_tmu_kv   = is_tmu_kv_type(K->type) || is_tmu_kv_type(V->type);
         if (is_turbo_kv && !mask && ggml_cuda_turbo_kv_fattn_is_supported(dst)) {
             ggml_cuda_turbo_kv_flash_attn(ctx, dst);
             return;
         }
-        if (!is_turbo_kv && ggml_cuda_flash_attn_ext_mma_new_sparse(ctx, dst)) {
+        if (is_tmu_kv && !mask && ggml_cuda_tmu_kv_fattn_is_supported(dst)) {
+            ggml_cuda_tmu_kv_flash_attn(ctx, dst);
+            return;
+        }
+        if (!is_turbo_kv && !is_tmu_kv && ggml_cuda_flash_attn_ext_mma_new_sparse(ctx, dst)) {
             return;
         }
         if (!mask) {
@@ -233,7 +309,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             mask = &Mi;
         }
         materialize_implicit_causal_if_needed();
-        if (!is_turbo_kv && ggml_cuda_dsa_attn_ext(ctx, dst)) {
+        if (!is_turbo_kv && !is_tmu_kv && ggml_cuda_dsa_attn_ext(ctx, dst)) {
             return;
         }
     }
@@ -263,6 +339,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (is_turbo_kv_type(dst->src[1]->type) || is_turbo_kv_type(dst->src[2]->type)) {
         materialize_implicit_causal_if_needed();
         ggml_cuda_flash_attn_ext_turbo(ctx, dst);
+        return;
+    }
+
+    if (is_tmu_kv_type(dst->src[1]->type) || is_tmu_kv_type(dst->src[2]->type)) {
+        materialize_implicit_causal_if_needed();
+        ggml_cuda_flash_attn_ext_tmu(ctx, dst);
         return;
     }
 
@@ -472,6 +554,34 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
         local_dst.src[2] = is_turbo_kv_type(V->type) ? &local_V : dst->src[2];
         return ggml_cuda_fattn_is_supported(ctx, &local_dst);
     }
+    if (is_tmu_kv_type(K->type) || is_tmu_kv_type(V->type)) {
+        if ((is_tmu_kv_type(K->type) && K->ne[0] % ggml_blck_size(K->type) != 0) ||
+            (is_tmu_kv_type(V->type) && V->ne[0] % ggml_blck_size(V->type) != 0)) {
+            return false;
+        }
+        if (ggml_cuda_tmu_kv_fattn_is_supported(dst)) {
+            return true;
+        }
+        if (fattn_is_implicit_causal_mask(mask)) {
+            ggml_tensor fake_mask = *mask;
+            fake_mask.type  = GGML_TYPE_F16;
+            fake_mask.ne[0] = K->ne[1];
+            fake_mask.nb[0] = sizeof(half);
+            fake_mask.nb[1] = fake_mask.ne[0] * fake_mask.nb[0];
+            ggml_tensor local_dst = *dst;
+            local_dst.src[3] = &fake_mask;
+            if (ggml_cuda_tmu_kv_fattn_is_supported(&local_dst)) {
+                return true;
+            }
+        }
+        ggml_tensor local_K = turbo_f16_staging_tensor(K, nullptr);
+        ggml_tensor local_V = turbo_f16_staging_tensor(V, nullptr);
+        ggml_tensor local_dst = *dst;
+        local_dst.src[1] = is_tmu_kv_type(K->type) ? &local_K : dst->src[1];
+        local_dst.src[2] = is_tmu_kv_type(V->type) ? &local_V : dst->src[2];
+        return ggml_cuda_fattn_is_supported(ctx, &local_dst);
+    }
+
     // Do not advertise half MMA as a fallback for an unsupported F32 request.
     // Architecture-private indexed attention has its own dispatch contract.
     if (precision == GGML_PREC_F32 && !dst->src[5] && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16)

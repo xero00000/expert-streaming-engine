@@ -462,6 +462,8 @@ llama_build(test-turbo-kv-recurrent.cpp)
 if (GGML_CUDA)
     llama_build(test-turbo-kv-cuda.cpp)
     llama_test(test-turbo-kv-cuda)
+    llama_build(test-tmu-kv-cuda.cpp)
+    llama_test(test-tmu-kv-cuda)
 
     # ggml enables CUDA in its own directory; initialize it in this scope too.
     enable_language(CUDA)

@@ -61,7 +61,7 @@ MIB = 1024**2
 DEFAULT_HARDWARE_BENCH = Path("build/bin") / (
     "ese-hardware-bench.exe" if os.name == "nt" else "ese-hardware-bench"
 )
-KNOWN_KV_TYPES = ("auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_tcq")
+KNOWN_KV_TYPES = ("auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_0", "turbo3_tcq", "bc5_tmu", "bc6h")
 POLICIES = ("auto", "resident", "hybrid", "cache", "stream")
 HYBRID_VERIFICATION_VERSION = 4
 HYBRID_MAX_CALIBRATION_DRIFT = 4.0

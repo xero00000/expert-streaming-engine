@@ -1418,6 +1418,7 @@ add_library(ggml
             ggml-qat.h
             ggml-qat-impl.h
             ggml-turbo-kv.cpp
+            ggml-tmu-kv.cpp
             ggml-alloc.c
             ggml-backend.cpp
             ggml-memory-budget.cpp

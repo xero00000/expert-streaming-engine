@@ -3038,6 +3038,10 @@ static bool llama_kv_cache_init(
                 LLAMA_LOG_ERROR("%s: Turbo KV cache types require Flash Attention\n", __func__);
                 return false;
             }
+            if (llama_kv_type_is_tmu(tier.key) || llama_kv_type_is_tmu(tier.value)) {
+                LLAMA_LOG_ERROR("%s: TMU-compressed KV cache types require Flash Attention\n", __func__);
+                return false;
+            }
         }
     }
 
@@ -3505,6 +3509,34 @@ static bool llama_kv_cache_init(
 
     // create a context for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+#ifdef GGML_USE_CUDA
+    // Single-copy virtual-VA cudaArray contexts for hardware TMU KV caches (bc5_tmu / bc6h):
+    // eliminates linear+cudaArray VRAM duplication so nvidia-smi reflects true 3.88x / 5.33x savings.
+    std::map<int, ggml_context *> tmu_ctx_map;
+    auto get_or_create_tmu_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        if (metadata_only != nullptr || !offload || split_cache || replicate_mla) {
+            return nullptr;
+        }
+        const int n_dev = ggml_backend_cuda_get_device_count();
+        for (int d = 0; d < n_dev; ++d) {
+            if (buft == ggml_backend_cuda_buffer_type(d)) {
+                auto it = tmu_ctx_map.find(d);
+                if (it != tmu_ctx_map.end()) return it->second;
+                struct ggml_init_params tp = {
+                    /*.mem_size   =*/ (size_t) (4u * n_layer + 8u) * ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * tctx = ggml_init(tp);
+                if (!tctx) return nullptr;
+                tmu_ctx_map[d] = tctx;
+                cache.ctxs.push_back(tctx);
+                return tctx;
+            }
+        }
+        return nullptr;
+    };
+#endif
     if (!stream_nvme_layouts.empty()) {
         struct ggml_init_params nvme_ctx_params = {
             /*.mem_size   =*/ (size_t) (4u * stream_nvme_layouts.size() + 4u) * ggml_tensor_overhead(),
@@ -3818,12 +3850,28 @@ static bool llama_kv_cache_init(
                 } else if (host_kv_buft && cache.is_streamed(i)) {
                     kv_alloc_ctx = ctx_map.at(host_kv_buft);
                 }
-                k = ggml_new_tensor_2d(kv_alloc_ctx, this_type_k, n_embd_head_k_alloc, n_head_kv * cache.rows(i));
+                struct ggml_context * k_alloc_ctx = kv_alloc_ctx;
+                struct ggml_context * v_alloc_ctx = kv_alloc_ctx;
+#ifdef GGML_USE_CUDA
+                if (kv_alloc_ctx == ctx) {
+                    if (llama_kv_type_is_tmu(this_type_k)) {
+                        if (ggml_context * tctx = get_or_create_tmu_ctx(model.buft_layer[i].buft)) {
+                            k_alloc_ctx = tctx;
+                        }
+                    }
+                    if (llama_kv_type_is_tmu(this_type_v)) {
+                        if (ggml_context * tctx = get_or_create_tmu_ctx(model.buft_layer[i].buft)) {
+                            v_alloc_ctx = tctx;
+                        }
+                    }
+                }
+#endif
+                k = ggml_new_tensor_2d(k_alloc_ctx, this_type_k, n_embd_head_k_alloc, n_head_kv * cache.rows(i));
                 if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
                     LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
                     return false;
                 }
-                v = ggml_new_tensor_1d(kv_alloc_ctx, this_type_v, v_ne);
+                v = ggml_new_tensor_1d(v_alloc_ctx, this_type_v, v_ne);
             }
 
             // inkling2 keeps one short-convolution window per sequence slot: K, V, the
@@ -4018,6 +4066,26 @@ static bool llama_kv_cache_init(
             cache.bufs.push_back(buf);
         }
     }
+#ifdef GGML_USE_CUDA
+    for (auto & it : tmu_ctx_map) {
+        const int dev = it.first;
+        ggml_context * tctx = it.second;
+        ggml_cuda_tmu_alloc_stats stats = {};
+        ggml_backend_buffer_t buf = ggml_backend_cuda_alloc_tmu_ctx_tensors(tctx, dev, &stats);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate TMU cudaArray KV buffer on CUDA%d\n", __func__, dev);
+            return false;
+        }
+        const double phys_mib = (stats.array_vram_bytes + stats.scale_vram_bytes + stats.linear_dup_bytes) / (1024.0 * 1024.0);
+        LLAMA_LOG_INFO("%s:  CUDA%d-TMU KV buffer size = %8.2f MiB (single_copy_vmm=%s, cudaArray=%.2f MiB, scales=%.2f MiB, linear_dup=%.2f MiB, %d tensors)\n",
+                __func__, dev, phys_mib, stats.single_copy_vmm ? "yes" : "no",
+                stats.array_vram_bytes / (1024.0 * 1024.0),
+                stats.scale_vram_bytes / (1024.0 * 1024.0),
+                stats.linear_dup_bytes / (1024.0 * 1024.0),
+                stats.n_tensors);
+        cache.bufs.push_back(buf);
+    }
+#endif
     if (split_cache || replicate_mla) {
         LLAMA_LOG_INFO("%s: KV cache size per device%s:\n", __func__,
                        replicate_mla ? " (MLA replicated)" : "");
@@ -15283,7 +15351,8 @@ static bool get_can_shift(const struct llama_context & lctx) {
     no_shift = no_shift || lctx.model.hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE;
     // build_k_shift views n_ctx rows per layer, but a compacted, NVMe-streamed, or rotated TurboKV layer cannot run GPU K-shift directly
     no_shift = no_shift || lctx.kv_self.any_compacted() || lctx.kv_self.has_nvme_streamed_layers();
-    no_shift = no_shift || lctx.kv_self.type_k == GGML_TYPE_TURBO4_0 || lctx.kv_self.type_k == GGML_TYPE_TURBO3_TCQ;
+    no_shift = no_shift || lctx.kv_self.type_k == GGML_TYPE_TURBO3_0 || lctx.kv_self.type_k == GGML_TYPE_TURBO4_0 || lctx.kv_self.type_k == GGML_TYPE_TURBO3_TCQ;
+    no_shift = no_shift || llama_kv_type_is_tmu(lctx.kv_self.type_k);
     return !no_shift;
 }
 
