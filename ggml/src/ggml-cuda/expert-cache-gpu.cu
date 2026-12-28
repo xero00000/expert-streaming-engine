@@ -9581,7 +9581,7 @@ int32_t ggml_cuda_gpu_expert_transient_wave_count(const ggml_gpu_expert_step & s
         return 0;
     }
     ggml_cuda_gpu_expert_cache * cache = step.cache;
-    if (cache->vram_draft_only.load(std::memory_order_acquire)) {
+    if (!cache->uva_mode || cache->vram_draft_only.load(std::memory_order_acquire)) {
         return 0;
     }
     if (step.layer_idx < 0 || (size_t) step.layer_idx >= cache->layer_to_entry.size()) return 0;

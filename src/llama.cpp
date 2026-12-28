@@ -24957,36 +24957,21 @@ static size_t llama_state_seq_set_data_internal(struct llama_context * ctx, llam
 }
 
 size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id dest_seq_id, llama_state_seq_flags flags) {
-    // Retain cache bytes for recoverable parse/layout errors when overwriting small live
-    // sequence states. Skip the synchronous D2H rollback backup when overwriting a cleared
-    // slot, a pending seq_cp/Radix-CoW slot, a PARTIAL_ONLY recurrent snapshot, or a huge
-    // (>16 MiB) state (opt-in via ESE_STATE_SET_ROLLBACK=1).
+    // Retain cache bytes for recoverable parse/layout errors when overwriting live
+    // sequence states (up to 16 MiB unless ESE_STATE_SET_ROLLBACK=1). Skipping only
+    // huge (>16 MiB) synchronous D2H backups preserves full rollback semantics for
+    // conventional/partial/checkpoint restores while avoiding 143+ MiB D2H stalls
+    // on high-concurrency recurrent slots.
     static const bool force_rollback = []() {
         const char * e = std::getenv("ESE_STATE_SET_ROLLBACK");
         return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0);
     }();
-    bool dest_has_live_cells = (dest_seq_id < 0);
-    bool pending_overwrite = false;
-    if (dest_seq_id >= 0) {
-        if (ctx->kv_self.recurrent) {
-            dest_has_live_cells = (uint32_t) dest_seq_id < ctx->kv_self.cells.size() &&
-                                  ctx->kv_self.cells[(size_t) dest_seq_id].has_seq_id(dest_seq_id);
-        } else {
-            for (const auto & cell : ctx->kv_self.cells) {
-                if (cell.has_seq_id(dest_seq_id)) {
-                    dest_has_live_cells = true;
-                    break;
-                }
-            }
-        }
-        if (ctx->kv_self.do_copy && (uint32_t) dest_seq_id < ctx->kv_self.cells.size() &&
-            ctx->kv_self.cells[(size_t) dest_seq_id].src != dest_seq_id) {
-            pending_overwrite = true;
-        }
-    }
-    const bool is_partial_only = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
-    const bool capture_rollback = force_rollback ||
-        (dest_has_live_cells && !pending_overwrite && !is_partial_only);
+    const bool pending_overwrite =
+        dest_seq_id >= 0 &&
+        ctx->kv_self.do_copy &&
+        (uint32_t) dest_seq_id < ctx->kv_self.cells.size() &&
+        ctx->kv_self.cells[(size_t) dest_seq_id].src != dest_seq_id;
+    const bool capture_rollback = force_rollback || !pending_overwrite;
 
     std::vector<uint8_t> rollback_state;
     if (capture_rollback) {
