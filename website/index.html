@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Expert Streaming Engine (ESE) — 3-Tier MoE Streaming &amp; 1M-Token Context</title>
+    <meta
+      name="description"
+      content="Stream 145 GiB MoE models, 64 concurrent Gemma-4-26B streams, and 1M-token contexts across consumer GPU VRAM, pinned RAM, and NVMe SSD on Linux, Windows, and Android."
+    />
+    <meta property="og:title" content="Expert Streaming Engine (ESE)" />
+    <meta
+      property="og:description"
+      content="CUDA-Graph-native 3-tier MoE streaming (VRAM L1 -> Pinned RAM L2 -> io_uring NVMe L3), 1M-token TurboKV 3.0, and ESE Studio for Linux, Windows, and Android."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://xero00000.github.io/expert-streaming-engine/" />
+    <meta
+      property="og:image"
+      content="https://xero00000.github.io/expert-streaming-engine/media/hero-64-poster.jpg"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#090d0c" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
