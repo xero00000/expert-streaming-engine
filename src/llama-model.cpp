@@ -1397,6 +1397,15 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             // dense FFN layers (relu^2, no gate)
             { LLM_TENSOR_FFN_UP,          "blk.%d.ffn_up" },
             { LLM_TENSOR_FFN_DOWN,        "blk.%d.ffn_down" },
+            // NextN / MTP sub-layer tensors
+            { LLM_TENSOR_ATTN_POST_NORM,         "blk.%d.post_attention_norm" },
+            { LLM_TENSOR_FFN_NORM,               "blk.%d.ffn_norm" },
+            { LLM_TENSOR_NEXTN_EH_PROJ,          "blk.%d.nextn.eh_proj" },
+            { LLM_TENSOR_NEXTN_EMBED_TOKENS,     "blk.%d.nextn.embed_tokens" },
+            { LLM_TENSOR_NEXTN_ENORM,            "blk.%d.nextn.enorm" },
+            { LLM_TENSOR_NEXTN_HNORM,            "blk.%d.nextn.hnorm" },
+            { LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "blk.%d.nextn.shared_head_head" },
+            { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "blk.%d.nextn.shared_head_norm" },
         },
     },
     {
@@ -1428,6 +1437,15 @@ static const std::map<llm_arch, std::map<llm_tensor, std::string>> LLM_TENSOR_NA
             { LLM_TENSOR_FFN_EXP_PROBS_B, "blk.%d.exp_probs_b" },
             { LLM_TENSOR_FFN_LATENT_DOWN, "blk.%d.ffn_latent_down" },
             { LLM_TENSOR_FFN_LATENT_UP,   "blk.%d.ffn_latent_up" },
+            // NextN / MTP sub-layer tensors
+            { LLM_TENSOR_ATTN_POST_NORM,         "blk.%d.post_attention_norm" },
+            { LLM_TENSOR_FFN_NORM,               "blk.%d.ffn_norm" },
+            { LLM_TENSOR_NEXTN_EH_PROJ,          "blk.%d.nextn.eh_proj" },
+            { LLM_TENSOR_NEXTN_EMBED_TOKENS,     "blk.%d.nextn.embed_tokens" },
+            { LLM_TENSOR_NEXTN_ENORM,            "blk.%d.nextn.enorm" },
+            { LLM_TENSOR_NEXTN_HNORM,            "blk.%d.nextn.hnorm" },
+            { LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "blk.%d.nextn.shared_head_head" },
+            { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "blk.%d.nextn.shared_head_norm" },
         },
     },
     {
@@ -3226,6 +3244,10 @@ bool llama_model_is_qwen35_family(const llama_model * model) {
     return model && (model->arch == LLM_ARCH_QWEN35 || model->arch == LLM_ARCH_QWEN35MOE);
 }
 
+bool llama_model_is_nemotron_h_family(const llama_model * model) {
+    return model && (model->arch == LLM_ARCH_NEMOTRON_H || model->arch == LLM_ARCH_NEMOTRON_H_MOE);
+}
+
 enum llama_mtp_package llama_model_mtp_package(const llama_model * model) {
     if (!model) {
         return LLAMA_MTP_PACKAGE_INVALID;
@@ -3238,15 +3260,16 @@ enum llama_mtp_package llama_model_mtp_package(const llama_model * model) {
     const size_t n_nextn = model->hparams.nextn_predict_layers;
     const bool has_common_package_contract =
         llama_model_is_step35(model) || llama_model_is_deepseek4(model) ||
-        llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model) ||
-        llama_model_is_gemma4_mtp_assistant(model);
+        llama_model_is_qwen35_family(model) || llama_model_is_nemotron_h_family(model) ||
+        llama_model_is_qwen4exp(model) || llama_model_is_gemma4_mtp_assistant(model);
     if (!has_common_package_contract) {
         return n_nextn > 0 ? LLAMA_MTP_PACKAGE_EMBEDDED : LLAMA_MTP_PACKAGE_NONE;
     }
 
     if (n_nextn == 0) {
         if (llama_model_is_step35(model) || llama_model_is_deepseek4(model) ||
-            llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model)) {
+            llama_model_is_qwen35_family(model) || llama_model_is_nemotron_h_family(model) ||
+            llama_model_is_qwen4exp(model)) {
             for (const auto & layer : model->layers) {
                 if (llama_model_trunk_block_present(layer)) {
                     return LLAMA_MTP_PACKAGE_TARGET_ONLY;
@@ -3265,7 +3288,8 @@ enum llama_mtp_package llama_model_mtp_package(const llama_model * model) {
     // A Qwen3.5 NextN block loads eh_proj, attn_q and the MLP as optional, so none of them
     // marks a predictor tail on its own; enorm is required and is present in all of them.
     const bool has_tail = model->layers[first].nextn.eh_proj != nullptr ||
-        (llama_model_is_qwen35_family(model) && model->layers[first].nextn.enorm != nullptr);
+        ((llama_model_is_qwen35_family(model) || llama_model_is_nemotron_h_family(model)) &&
+         model->layers[first].nextn.enorm != nullptr);
 
     bool has_trunk = false;
     for (size_t il = 0; il < first; ++il) {

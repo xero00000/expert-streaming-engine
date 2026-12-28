@@ -5225,6 +5225,172 @@ class StarCoder2Model(Model):
     model_arch = gguf.MODEL_ARCH.STARCODER2
 
 
+@Model.register("NemotronHForCausalLM", "NemotronHForConditionalGeneration")
+class NemotronHModel(Model):
+    model_arch = gguf.MODEL_ARCH.NEMOTRON_H
+    supports_mtp_export = True
+    mtp_only = False
+
+    _MTP_SPECIAL_RENAMES = {
+        "mtp.layers.0.enorm.weight":           "model.layers.{bid}.enorm.weight",
+        "mtp.layers.0.hnorm.weight":           "model.layers.{bid}.hnorm.weight",
+        "mtp.layers.0.eh_proj.weight":         "model.layers.{bid}.eh_proj.weight",
+        "mtp.layers.1.norm.weight":            "model.layers.{bid}.post_attention_layernorm.weight",
+        "mtp.layers.1.final_layernorm.weight": "model.layers.{bid}.shared_head.norm.weight",
+    }
+
+    def __init__(self, *args, **kwargs):
+        type(self).mtp_only = bool(type(self).mtp_only)
+        super().__init__(*args, **kwargs)
+        hp = self.hparams
+        if "text_config" in hp and isinstance(hp["text_config"], dict):
+            hp = hp["text_config"]
+            self.hparams = hp
+
+        self.is_moe = bool(hp.get("n_routed_experts", 0) or 0)
+        if self.is_moe:
+            self.model_arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE
+
+        pattern = hp.get("hybrid_override_pattern") or hp.get("layers_block_type") or ""
+        if isinstance(pattern, str):
+            self._attn_layers = [i for i, ch in enumerate(pattern) if ch == "*"]
+            self._ssm_layers  = [i for i, ch in enumerate(pattern) if ch == "M"]
+            self._mlp_layers  = [i for i, ch in enumerate(pattern) if ch in ("-", "E")]
+        else:
+            self._attn_layers = [i for i, t in enumerate(pattern) if t in ("attention", "full_attention")]
+            self._ssm_layers  = [i for i, t in enumerate(pattern) if t in ("mamba", "mamba2", "ssm")]
+            self._mlp_layers  = [i for i, t in enumerate(pattern) if t in ("mlp", "moe")]
+
+        self._n_trunk = int(hp.get("num_hidden_layers", len(pattern)))
+        self._n_nextn = int(hp.get("num_nextn_predict_layers", 0) or 0)
+        self._mtp_bid: int | None = None
+        if self._n_nextn > 0:
+            self._mtp_bid = self._n_trunk
+            self.block_count = self._n_trunk + self._n_nextn
+            for d in range(self._n_nextn):
+                bid = self._n_trunk + d
+                self._attn_layers.append(bid)
+                self._mlp_layers.append(bid)
+        else:
+            self.block_count = self._n_trunk
+            if self.mtp_only:
+                raise ValueError("--mtp was requested, but this NemotronH checkpoint declares num_nextn_predict_layers=0")
+
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+        self._mtp_experts: dict[tuple[int, str], dict[int, Tensor]] = {}
+
+    def set_gguf_parameters(self):
+        hp = self.hparams
+        n_blocks = self.block_count
+        n_heads = int(hp["num_attention_heads"])
+        n_heads_kv = int(hp.get("num_key_value_heads", n_heads))
+        head_dim = int(hp.get("head_dim", hp["hidden_size"] // n_heads))
+        n_ff_default = int(hp.get("moe_intermediate_size", hp.get("intermediate_size", 0)))
+
+        ff_arr = [n_ff_default if i in self._mlp_layers else 0 for i in range(n_blocks)]
+        kv_arr = [n_heads_kv if i in self._attn_layers else 0 for i in range(n_blocks)]
+
+        self.gguf_writer.add_context_length(int(hp.get("max_position_embeddings", 4096)))
+        self.gguf_writer.add_embedding_length(int(hp["hidden_size"]))
+        self.gguf_writer.add_block_count(n_blocks)
+        self.gguf_writer.add_feed_forward_length(ff_arr)
+        self.gguf_writer.add_head_count(n_heads)
+        self.gguf_writer.add_head_count_kv(kv_arr)
+        self.gguf_writer.add_key_length(head_dim)
+        self.gguf_writer.add_value_length(head_dim)
+        self.gguf_writer.add_layer_norm_eps(float(hp.get("layer_norm_epsilon", hp.get("rms_norm_eps", 1e-5))))
+
+        mamba_heads = int(hp["mamba_num_heads"])
+        mamba_head_dim = int(hp["mamba_head_dim"])
+        self.gguf_writer.add_ssm_conv_kernel(int(hp.get("conv_kernel", 4)))
+        self.gguf_writer.add_ssm_inner_size(mamba_heads * mamba_head_dim)
+        self.gguf_writer.add_ssm_state_size(int(hp["ssm_state_size"]))
+        self.gguf_writer.add_ssm_time_step_rank(mamba_heads)
+        self.gguf_writer.add_ssm_group_count(int(hp.get("n_groups", 8)))
+
+        if self.is_moe:
+            self.gguf_writer.add_expert_count(int(hp["n_routed_experts"]))
+            self.gguf_writer.add_expert_used_count(int(hp["num_experts_per_tok"]))
+            if "moe_intermediate_size" in hp:
+                self.gguf_writer.add_expert_feed_forward_length(int(hp["moe_intermediate_size"]))
+            if "moe_shared_expert_intermediate_size" in hp:
+                self.gguf_writer.add_expert_shared_feed_forward_length(int(hp["moe_shared_expert_intermediate_size"]))
+            if "n_shared_experts" in hp:
+                self.gguf_writer.add_expert_shared_count(int(hp["n_shared_experts"]))
+            if "norm_topk_prob" in hp:
+                self.gguf_writer.add_expert_weights_norm(bool(hp["norm_topk_prob"]))
+            if "routed_scaling_factor" in hp:
+                self.gguf_writer.add_expert_weights_scale(float(hp["routed_scaling_factor"]))
+            if hp.get("moe_latent_size") is not None:
+                self.gguf_writer.add_moe_latent_size(int(hp["moe_latent_size"]))
+
+        if self._n_nextn > 0:
+            self.gguf_writer.add_nextn_predict_layers(self._n_nextn)
+        self.gguf_writer.add_file_type(self.ftype)
+
+    def _remap_nemotron_mtp_name(self, name: str) -> tuple[str, int | None]:
+        if name.startswith("language_model."):
+            name = name[len("language_model."):]
+        if self._mtp_bid is None or not name.startswith("mtp.layers."):
+            return name, None
+        parts = name.split(".", 3)
+        if len(parts) < 4 or not parts[2].isdigit():
+            return name, None
+        sub_idx = int(parts[2])
+        suffix = parts[3]
+        # Each Nemotron 3/3.5 MTP depth folds 2 sublayers (*E): even=attention+fusion, odd=MoE+final_norm
+        depth = sub_idx // 2
+        rel   = sub_idx % 2
+        if depth >= self._n_nextn:
+            return name, None
+        bid = self._mtp_bid + depth
+        canonical_key = f"mtp.layers.{rel}.{suffix}"
+        renamed = self._MTP_SPECIAL_RENAMES.get(canonical_key)
+        if renamed is not None:
+            return renamed.format(bid=bid), bid
+        return f"backbone.layers.{bid}.{suffix}", bid
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("language_model."):
+            name = name[len("language_model."):]
+        if self.mtp_only and not name.startswith(("mtp.", "backbone.embeddings.", "backbone.norm_f.", "lm_head.")):
+            return
+        mapped_name, mtp_bid = self._remap_nemotron_mtp_name(name)
+        if mtp_bid is not None:
+            name = mapped_name
+            bid = mtp_bid
+        if self.is_moe and bid is not None:
+            m_exp = re.match(r"backbone\.layers\.(\d+)\.mixer\.experts\.(\d+)\.(up_proj|down_proj)\.weight$", name)
+            if m_exp:
+                exp_bid = int(m_exp.group(1))
+                exp_id  = int(m_exp.group(2))
+                proj    = m_exp.group(3)
+                key = (exp_bid, proj)
+                bucket = self._mtp_experts.setdefault(key, {})
+                bucket[exp_id] = data_torch
+                n_exp = int(self.hparams["n_routed_experts"])
+                if len(bucket) == n_exp:
+                    stacked = torch.stack([bucket[e] for e in range(n_exp)], dim=0)
+                    del self._mtp_experts[key]
+                    stacked_name = f"backbone.layers.{exp_bid}.mixer.experts.{proj}.weight"
+                    yield from super().modify_tensors(stacked, stacked_name, exp_bid)
+                return
+        if name.endswith(".mixer.conv1d.weight") and data_torch.ndim == 3 and data_torch.shape[1] == 1:
+            data_torch = data_torch.squeeze(1)
+        elif name.endswith(".mixer.A_log"):
+            data_torch = -torch.exp(data_torch.float()).unsqueeze(-1)
+        elif name.endswith(".mixer.D"):
+            data_torch = data_torch.unsqueeze(-1)
+        elif name.endswith(".mixer.norm.weight") and data_torch.ndim == 1:
+            n_groups = int(self.hparams.get("n_groups", 8))
+            data_torch = data_torch.reshape(n_groups, -1)
+        elif name.endswith(".mixer.dt_bias"):
+            name = name[:-len(".dt_bias")] + ".dt.bias"
+        elif name.endswith(".mixer.gate.e_score_correction_bias"):
+            name = name[:-len("_bias")] + ".bias"
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @Model.register("MambaForCausalLM", "MambaLMHeadModel")
 class MambaModel(Model):
     model_arch = gguf.MODEL_ARCH.MAMBA

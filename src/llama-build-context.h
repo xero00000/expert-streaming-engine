@@ -373,6 +373,10 @@ struct llm_build_context {
 
     ggml_cgraph * build_nemotron_h();
 
+    ggml_cgraph * build_nemotron_h_mtp();
+
+    ggml_tensor * build_nemotron_ffn(ggml_cgraph * gf, ggml_tensor * cur, int il, bool is_mtp);
+
     ggml_tensor * build_nemotron_mamba2(ggml_cgraph * gf, ggml_tensor * cur, ggml_tensor * ssm_ids, int il);
 
     ggml_cgraph * build_nemochonk();

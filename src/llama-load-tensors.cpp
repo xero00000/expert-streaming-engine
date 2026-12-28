@@ -3688,106 +3688,226 @@ bool create_tensors_helper::create_nemotron_h_tensors(const LLM_TN & tn) {
     const int64_t n_group    = hparams.ssm_n_group;
     const int64_t d_in_proj  = 2*d_inner + 2*n_group*d_state + n_ssm_head;
 
-    create_embd_output(tn, n_embd, n_vocab);
+    const int64_t n_trunk = n_layer - (int64_t) hparams.nextn_predict_layers;
 
-    for (int i = 0; i < n_layer; ++i) {
+    // A predictor-only Nemotron MTP companion GGUF declares the full block_count but only
+    // carries shared I/O tensors and the appended NextN/MTP tail blocks.
+    const bool mtp_only = hparams.nextn_predict_layers > 0 &&
+                          ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_NORM, "weight", 0).c_str()) == nullptr;
+
+    model.tok_embd    = create_tensor(ctx_input,  tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+    model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd},
+            mtp_only ? llama_model_loader::TENSOR_NOT_REQUIRED : 0);
+    model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab},
+            llama_model_loader::TENSOR_NOT_REQUIRED);
+    if (model.output == NULL) {
+        model.output = create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab},
+                llama_model_loader::TENSOR_DUPLICATED);
+    }
+    if (model.mtp && !model.output_mtp) {
+        model.output_mtp = model.output;
+    }
+
+    // ---- trunk layers [0, n_trunk) ----
+    if (!mtp_only) {
+        for (int i = 0; i < n_trunk; ++i) {
+            ggml_context * ctx_layer = ctx_for_layer(i);
+            ggml_context * ctx_split = ctx_for_layer_split(i);
+
+            auto & layer = model.layers[i];
+
+            // all blocks use the same pre-norm
+            layer.attn_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd});
+
+            if (hparams.is_recurrent(i)) {
+                // ---- SSM (mamba2) layer ----
+                layer.ssm_in = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_IN, "weight", i), {n_embd, d_in_proj});
+
+                layer.ssm_conv1d   = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_CONV1D, "weight", i), {d_conv, d_inner + 2*n_group*d_state});
+                layer.ssm_conv1d_b = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_CONV1D, "bias",   i), {d_inner + 2*n_group*d_state},
+                                                   llama_model_loader::TENSOR_NOT_REQUIRED);
+
+                layer.ssm_dt_b = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_DT, "bias", i), {n_ssm_head});
+
+                // no "weight" suffix for these
+                layer.ssm_a = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_A, i), {1, n_ssm_head});
+                layer.ssm_d = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_D, i), {1, n_ssm_head});
+
+                layer.ssm_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_NORM, "weight", i), {d_inner / n_group, n_group});
+
+                // out_proj
+                layer.ssm_out = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_OUT, "weight", i), {d_inner, n_embd});
+            } else if (hparams.n_ff(i) == 0) {
+                // ---- attention layer (no positional encoding) ----
+                const int64_t n_head_i       = hparams.n_head(i);
+                const int64_t n_embd_k_gqa_i = hparams.n_embd_k_gqa(i);
+                const int64_t n_embd_v_gqa_i = hparams.n_embd_v_gqa(i);
+                const int64_t n_embd_head_i  = hparams.n_embd_head_k(i);
+
+                layer.wq = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_i * n_head_i});
+                layer.wk = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa_i});
+                layer.wv = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa_i});
+                layer.wo = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_i * n_head_i, n_embd});
+
+                layer.bq = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_Q,   "bias", i), {n_embd_head_i * n_head_i},
+                                         llama_model_loader::TENSOR_NOT_REQUIRED);
+                layer.bk = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_K,   "bias", i), {n_embd_k_gqa_i},
+                                         llama_model_loader::TENSOR_NOT_REQUIRED);
+                layer.bv = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_V,   "bias", i), {n_embd_v_gqa_i},
+                                         llama_model_loader::TENSOR_NOT_REQUIRED);
+                layer.bo = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd},
+                                         llama_model_loader::TENSOR_NOT_REQUIRED);
+            } else {
+                // ---- FFN layer ----
+                if (n_expert > 0) {
+                    // routed MoE (+ optional shared expert, + optional latent projections).
+                    // The per-layer expert count is read from the router tensor metadata
+                    // ("Puzzle"-style GGUFs have heterogeneous expert counts 240..496).
+                    const auto * router_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i).c_str());
+                    const int64_t n_expert_layer = router_meta ? router_meta->ne[1] : n_expert;
+                    if (n_expert_layer < hparams.n_expert_used_layer(i) || n_expert_layer > n_expert) {
+                        throw std::runtime_error("invalid per-layer expert count for Nemotron-H");
+                    }
+                    if (hparams.n_expert_used_layer(i) <= 0) {
+                        // would otherwise silently fall back to the global maximum and route too many
+                        // experts in this layer
+                        throw std::runtime_error("nemotron_h: layer " + std::to_string(i) +
+                                " has a router but no expert_used_count entry");
+                    }
+                    const int64_t n_ff_exp   = hparams.n_ff_exp_layer(i)
+                        ? hparams.n_ff_exp_layer(i) : hparams.n_ff(i) / hparams.n_expert_used_layer(i);
+                    const int64_t n_ff_shexp = hparams.n_ff_shexp;
+                    const int64_t moe_n_embd = hparams.moe_latent_size > 0 ? hparams.moe_latent_size : n_embd;
+
+                    layer.ffn_gate_inp    = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert_layer});
+                    layer.ffn_exp_probs_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert_layer},
+                                                          llama_model_loader::TENSOR_NOT_REQUIRED);
+
+                    layer.ffn_latent_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_embd, moe_n_embd},
+                                                          llama_model_loader::TENSOR_NOT_REQUIRED);
+                    layer.ffn_latent_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), {moe_n_embd, n_embd},
+                                                          llama_model_loader::TENSOR_NOT_REQUIRED);
+
+                    layer.ffn_down_exps = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, moe_n_embd, n_expert_layer});
+                    layer.ffn_up_exps   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {moe_n_embd, n_ff_exp, n_expert_layer});
+
+                    if (n_ff_shexp > 0) {
+                        layer.ffn_down_shexp = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd});
+                        layer.ffn_up_shexp   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp});
+                    }
+                } else {
+                    // dense FFN: up/down only, relu^2 (no gate)
+                    layer.ffn_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, hparams.n_ff(i)});
+                    layer.ffn_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {hparams.n_ff(i), n_embd});
+
+                    layer.ffn_up_b   = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_UP,   "bias", i), {hparams.n_ff(i)},
+                                                     llama_model_loader::TENSOR_NOT_REQUIRED);
+                    layer.ffn_down_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_DOWN, "bias", i), {n_embd},
+                                                     llama_model_loader::TENSOR_NOT_REQUIRED);
+                }
+            }
+        }
+    }
+
+    // ---- NextN / MTP tail blocks [n_trunk, n_layer) ----
+    // Each Nemotron 3 / 3.5 MTP block folds an attention sub-layer (mtp.layers.0) and
+    // a MoE or dense FFN sub-layer (mtp.layers.1) into a single trailing block.
+    for (int i = (int) n_trunk; i < n_layer; ++i) {
         ggml_context * ctx_layer = ctx_for_layer(i);
         ggml_context * ctx_split = ctx_for_layer_split(i);
-
         auto & layer = model.layers[i];
 
-        // all blocks use the same pre-norm
-        layer.attn_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd});
+        int mtp_flags = 0;
+        if (!model.mtp) {
+            mtp_flags |= llama_model_loader::TENSOR_SKIP | llama_model_loader::TENSOR_NOT_REQUIRED;
+        }
+        const int opt_mtp_flags = mtp_flags | llama_model_loader::TENSOR_NOT_REQUIRED;
 
-        if (hparams.is_recurrent(i)) {
-            // ---- SSM (mamba2) layer ----
-            layer.ssm_in = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_IN, "weight", i), {n_embd, d_in_proj});
+        // NextN input-fusion & output head norms/projections
+        layer.nextn.enorm            = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd},           mtp_flags);
+        layer.nextn.hnorm            = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd},           mtp_flags);
+        layer.nextn.eh_proj          = create_tensor(ctx_split, tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, opt_mtp_flags);
+        layer.nextn.shared_head_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd},           opt_mtp_flags);
+        layer.nextn.embed_tokens     = create_tensor(ctx_split, tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), {n_embd, n_vocab},  opt_mtp_flags);
+        layer.nextn.shared_head_head = create_tensor(ctx_split, tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), {n_embd, n_vocab},  opt_mtp_flags);
 
-            layer.ssm_conv1d   = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_CONV1D, "weight", i), {d_conv, d_inner + 2*n_group*d_state});
-            layer.ssm_conv1d_b = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_CONV1D, "bias",   i), {d_inner + 2*n_group*d_state},
-                                               llama_model_loader::TENSOR_NOT_REQUIRED);
-
-            layer.ssm_dt_b = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_DT, "bias", i), {n_ssm_head});
-
-            // no "weight" suffix for these
-            layer.ssm_a = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_A, i), {1, n_ssm_head});
-            layer.ssm_d = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_D, i), {1, n_ssm_head});
-
-            layer.ssm_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_SSM_NORM, "weight", i), {d_inner / n_group, n_group});
-
-            // out_proj
-            layer.ssm_out = create_tensor(ctx_split, tn(LLM_TENSOR_SSM_OUT, "weight", i), {d_inner, n_embd});
-        } else if (hparams.n_ff(i) == 0) {
-            // ---- attention layer (no positional encoding) ----
+        // Attention sub-layer (NoPE GQA)
+        layer.attn_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, opt_mtp_flags);
+        const auto * q_meta = ml.get_tensor_meta(tn(LLM_TENSOR_ATTN_Q, "weight", i).c_str());
+        if (q_meta != nullptr) {
             const int64_t n_head_i       = hparams.n_head(i);
             const int64_t n_embd_k_gqa_i = hparams.n_embd_k_gqa(i);
             const int64_t n_embd_v_gqa_i = hparams.n_embd_v_gqa(i);
             const int64_t n_embd_head_i  = hparams.n_embd_head_k(i);
 
-            layer.wq = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_i * n_head_i});
-            layer.wk = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa_i});
-            layer.wv = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa_i});
-            layer.wo = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_i * n_head_i, n_embd});
+            layer.wq = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_i * n_head_i}, mtp_flags);
+            layer.wk = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa_i},           mtp_flags);
+            layer.wv = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa_i},           mtp_flags);
+            layer.wo = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_i * n_head_i, n_embd}, mtp_flags);
 
-            layer.bq = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_Q,   "bias", i), {n_embd_head_i * n_head_i},
-                                     llama_model_loader::TENSOR_NOT_REQUIRED);
-            layer.bk = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_K,   "bias", i), {n_embd_k_gqa_i},
-                                     llama_model_loader::TENSOR_NOT_REQUIRED);
-            layer.bv = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_V,   "bias", i), {n_embd_v_gqa_i},
-                                     llama_model_loader::TENSOR_NOT_REQUIRED);
-            layer.bo = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd},
-                                     llama_model_loader::TENSOR_NOT_REQUIRED);
-        } else {
-            // ---- FFN layer ----
-            if (n_expert > 0) {
-                // routed MoE (+ optional shared expert, + optional latent projections).
-                // The per-layer expert count is read from the router tensor metadata
-                // ("Puzzle"-style GGUFs have heterogeneous expert counts 240..496).
-                const auto * router_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i).c_str());
-                const int64_t n_expert_layer = router_meta ? router_meta->ne[1] : n_expert;
-                if (n_expert_layer < hparams.n_expert_used_layer(i) || n_expert_layer > n_expert) {
-                    throw std::runtime_error("invalid per-layer expert count for Nemotron-H");
-                }
-                if (hparams.n_expert_used_layer(i) <= 0) {
-                    // would otherwise silently fall back to the global maximum and route too many
-                    // experts in this layer
-                    throw std::runtime_error("nemotron_h: layer " + std::to_string(i) +
-                            " has a router but no expert_used_count entry");
-                }
-                const int64_t n_ff_exp   = hparams.n_ff_exp_layer(i)
-                    ? hparams.n_ff_exp_layer(i) : hparams.n_ff(i) / hparams.n_expert_used_layer(i);
-                const int64_t n_ff_shexp = hparams.n_ff_shexp;
-                const int64_t moe_n_embd = hparams.moe_latent_size > 0 ? hparams.moe_latent_size : n_embd;
+            layer.bq = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_Q,   "bias", i), {n_embd_head_i * n_head_i}, opt_mtp_flags);
+            layer.bk = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_K,   "bias", i), {n_embd_k_gqa_i},           opt_mtp_flags);
+            layer.bv = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_V,   "bias", i), {n_embd_v_gqa_i},           opt_mtp_flags);
+            layer.bo = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd},                   opt_mtp_flags);
+        }
 
-                layer.ffn_gate_inp    = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert_layer});
-                layer.ffn_exp_probs_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert_layer},
-                                                      llama_model_loader::TENSOR_NOT_REQUIRED);
+        // Pre-FFN norm (upstream/Unsloth emit post_attention_norm; accept ffn_norm fallback too)
+        layer.attn_post_norm = create_tensor(ctx_layer, tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, opt_mtp_flags);
+        layer.ffn_norm       = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_NORM,       "weight", i), {n_embd}, opt_mtp_flags);
 
-                layer.ffn_latent_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_embd, moe_n_embd},
-                                                      llama_model_loader::TENSOR_NOT_REQUIRED);
-                layer.ffn_latent_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), {moe_n_embd, n_embd},
-                                                      llama_model_loader::TENSOR_NOT_REQUIRED);
-
-                layer.ffn_down_exps = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, moe_n_embd, n_expert_layer});
-                layer.ffn_up_exps   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {moe_n_embd, n_ff_exp, n_expert_layer});
-
-                if (n_ff_shexp > 0) {
-                    layer.ffn_down_shexp = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd});
-                    layer.ffn_up_shexp   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp});
-                }
-            } else {
-                // dense FFN: up/down only, relu^2 (no gate)
-                layer.ffn_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, hparams.n_ff(i)});
-                layer.ffn_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {hparams.n_ff(i), n_embd});
-
-                layer.ffn_up_b   = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_UP,   "bias", i), {hparams.n_ff(i)},
-                                                 llama_model_loader::TENSOR_NOT_REQUIRED);
-                layer.ffn_down_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_DOWN, "bias", i), {n_embd},
-                                                 llama_model_loader::TENSOR_NOT_REQUIRED);
+        // MoE or dense FFN sub-layer
+        const auto * router_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i).c_str());
+        const auto * ffn_up_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_UP,       "weight", i).c_str());
+        if (n_expert > 0 && router_meta != nullptr) {
+            const int64_t n_expert_layer  = router_meta->ne[1];
+            const int64_t n_expert_used_i = hparams.n_expert_used_layer(i) > 0
+                ? (int64_t) hparams.n_expert_used_layer(i) : (int64_t) hparams.n_expert_used;
+            if (n_expert_layer < n_expert_used_i || n_expert_layer > n_expert) {
+                throw std::runtime_error("invalid per-layer expert count for Nemotron-H MTP layer " + std::to_string(i));
             }
+            const auto * up_exps_meta  = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_UP_EXPS,     "weight", i).c_str());
+            const auto * lat_down_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i).c_str());
+            const int64_t moe_n_embd_i = lat_down_meta
+                ? lat_down_meta->ne[1]
+                : (hparams.moe_latent_size > 0 ? hparams.moe_latent_size : n_embd);
+            int64_t n_ff_exp_i = hparams.n_ff_exp_layer(i);
+            if (n_ff_exp_i <= 0 && up_exps_meta != nullptr) {
+                n_ff_exp_i = up_exps_meta->ne[1];
+            }
+            if (n_ff_exp_i <= 0 && n_expert_used_i > 0) {
+                n_ff_exp_i = hparams.n_ff(i) / n_expert_used_i;
+            }
+            if (n_ff_exp_i <= 0) {
+                throw std::runtime_error("nemotron_h: cannot determine expert FFN size for MTP layer " + std::to_string(i));
+            }
+
+            layer.ffn_gate_inp    = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert_layer}, mtp_flags);
+            layer.ffn_exp_probs_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert_layer},         opt_mtp_flags);
+
+            layer.ffn_latent_down = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_embd, moe_n_embd_i},   opt_mtp_flags);
+            layer.ffn_latent_up   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), {moe_n_embd_i, n_embd},   opt_mtp_flags);
+
+            layer.ffn_down_exps   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), {n_ff_exp_i, moe_n_embd_i, n_expert_layer}, mtp_flags);
+            layer.ffn_up_exps     = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_EXPS,     "weight", i), {moe_n_embd_i, n_ff_exp_i, n_expert_layer}, mtp_flags);
+
+            const auto * sh_up_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_UP_SHEXP, "weight", i).c_str());
+            const int64_t n_ff_shexp_i = hparams.n_ff_shexp > 0
+                ? (int64_t) hparams.n_ff_shexp
+                : (sh_up_meta != nullptr ? sh_up_meta->ne[1] : 0);
+            if (n_ff_shexp_i > 0) {
+                layer.ffn_down_shexp = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp_i, n_embd}, opt_mtp_flags);
+                layer.ffn_up_shexp   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp_i}, opt_mtp_flags);
+            }
+        } else if (ffn_up_meta != nullptr) {
+            const int64_t n_ff_i = hparams.n_ff(i) > 0 ? (int64_t) hparams.n_ff(i) : ffn_up_meta->ne[1];
+            layer.ffn_up     = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff_i}, mtp_flags);
+            layer.ffn_down   = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_i, n_embd}, mtp_flags);
+            layer.ffn_up_b   = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_UP,   "bias",   i), {n_ff_i},         opt_mtp_flags);
+            layer.ffn_down_b = create_tensor(ctx_layer, tn(LLM_TENSOR_FFN_DOWN, "bias",   i), {n_embd},         opt_mtp_flags);
         }
     }
-    // Skip any appended NextN/MTP tail blocks trimmed from hparams.n_layer.
+
+    // Skip any appended NextN/MTP tail blocks trimmed from hparams.n_layer (unpopulated legacy files).
     {
         const int skip_flags = llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SKIP;
         for (const auto & w : ml.weights) {

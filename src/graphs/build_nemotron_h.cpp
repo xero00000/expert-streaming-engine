@@ -2,8 +2,242 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 
-// Nemotron-H: Mamba-2 + NoPE attention + relu^2 FFN, single sequence per context.
-// Ported from upstream llama.cpp (src/models/nemotron-h.cpp, mamba-base.cpp).
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+// Nemotron-H: Mamba-2 + NoPE attention + relu^2 FFN / LatentMoE + native NextN/MTP.
+// Single sequence per context. Ported from upstream llama.cpp (src/models/nemotron-h.cpp, mamba-base.cpp).
+
+ggml_tensor * llm_build_context::build_nemotron_ffn(ggml_cgraph * gf, ggml_tensor * cur, int il, bool is_mtp) {
+    const auto & layer = model.layers[il];
+
+    if (layer.ffn_gate_inp != nullptr) {
+        ggml_tensor * inp_emb = cur;
+        ggml_tensor * inp_latent = cur;
+        if (layer.ffn_latent_down) {
+            inp_latent = llm_build_lora_mm(lctx, ctx0, layer.ffn_latent_down, cur);
+            cb(inp_latent, is_mtp ? "mtp_ffn_moe_latent_down" : "ffn_moe_latent_down", il);
+        }
+
+        // the router reads the full-width input; the experts may read the latent
+        ggml_tensor * router_logits = nullptr;
+        ggml_tensor * gate_inp = layer.ffn_gate_inp;
+        if (layer.ffn_latent_down) {
+            router_logits = llm_build_lora_mm(lctx, ctx0, layer.ffn_gate_inp, cur);
+            cb(router_logits, is_mtp ? "mtp_ffn_moe_logits" : "ffn_moe_logits", il);
+            gate_inp = nullptr;
+        }
+
+        const int64_t n_expert_il = layer.ffn_up_exps->ne[2]; // per-layer expert count
+        int64_t n_expert_used_il  = (int64_t) hparams.n_expert_used_layer(il);
+        if (n_expert_used_il <= 0) {
+            n_expert_used_il = (int64_t) hparams.n_expert_used;
+        }
+        if (is_mtp && n_expert_used_il >= 6) {
+            static const int64_t mtp_k = []() -> int64_t {
+                const char * e = std::getenv("ESE_MTP_EXPERTS");
+                if (e && e[0]) {
+                    const int v = std::atoi(e);
+                    return v > 0 ? (int64_t) v : 0;
+                }
+                return 0; // Full experts by default for exact parity; opt-in ESE_MTP_EXPERTS=k
+            }();
+            if (mtp_k > 0 && mtp_k < n_expert_used_il) {
+                n_expert_used_il = mtp_k;
+            }
+        }
+
+        ggml_tensor * moe_out = llm_build_moe_ffn(ctx0, lctx, inp_latent,
+                gate_inp,            nullptr,
+                layer.ffn_up_exps,   nullptr,
+                nullptr,             nullptr, // no gate — relu^2(up)
+                layer.ffn_down_exps, nullptr,
+                layer.ffn_exp_probs_b,
+                n_expert_il, n_expert_used_il,
+                LLM_FFN_RELU_SQR,
+                hparams.expert_weights_norm,
+                hparams.expert_weights_scale > 0.0f && hparams.expert_weights_scale != 1.0f,
+                hparams.expert_weights_scale,
+                LLM_EXPERT_GATING_FUNC_SIGMOID,
+                cb, il, gf, false,
+                nullptr, nullptr,
+                router_logits, nullptr, nullptr);
+        cb(moe_out, is_mtp ? "mtp_ffn_moe_out" : "ffn_moe_out", il);
+
+        if (layer.ffn_latent_up) {
+            moe_out = llm_build_lora_mm(lctx, ctx0, layer.ffn_latent_up, moe_out);
+            cb(moe_out, is_mtp ? "mtp_ffn_moe_latent_up" : "ffn_moe_latent_up", il);
+        }
+
+        if (layer.ffn_up_shexp && layer.ffn_down_shexp) {
+            ggml_tensor * shexp = llm_build_ffn(ctx0, lctx, /*ffn_norm*/ nullptr, inp_emb,
+                    layer.ffn_up_shexp,   nullptr, nullptr,
+                    nullptr,              nullptr, nullptr,
+                    layer.ffn_down_shexp, nullptr, nullptr,
+                    nullptr,
+                    LLM_FFN_RELU_SQR, LLM_FFN_PAR, cb, il);
+            cb(shexp, is_mtp ? "mtp_ffn_shexp" : "ffn_shexp", il);
+            cur = ggml_add(ctx0, moe_out, shexp);
+        } else {
+            cur = moe_out;
+        }
+        cb(cur, is_mtp ? "mtp_ffn_out" : "ffn_out", il);
+    } else {
+        // dense FFN: up/down only, relu^2 (no gate)
+        cur = llm_build_ffn(ctx0, lctx, /*ffn_norm*/ nullptr, cur,
+                layer.ffn_up,   layer.ffn_up_b,   nullptr,
+                nullptr,        nullptr,          nullptr,
+                layer.ffn_down, layer.ffn_down_b, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, cb, il);
+        cb(cur, is_mtp ? "mtp_ffn_out" : "ffn_out", il);
+    }
+
+    return cur;
+}
+
+ggml_cgraph * llm_build_context::build_nemotron_h_mtp() {
+    ggml_cgraph * gf = new_graph_custom();
+
+    GGML_ASSERT(model.mtp && hparams.nextn_predict_layers > 0);
+    GGML_ASSERT(n_layer > (int) hparams.nextn_predict_layers);
+
+    const int n_trunk       = n_layer - (int) hparams.nextn_predict_layers;
+    const int n_heads_model = (int) hparams.nextn_predict_layers;
+    const int n_heads       = lctx.mtp_n_heads > 0
+        ? std::max(1, std::min((int) lctx.mtp_n_heads, n_heads_model))
+        : n_heads_model;
+    const int step          = std::max(0, std::min((int) lctx.mtp_step_idx, n_heads - 1));
+
+    ggml_tensor * hidden_states = build_inp_mtp_states(hparams.n_embd);
+    ggml_tensor * KQ_mask       = build_inp_KQ_mask();
+    ggml_tensor * inp_out_ids   = (n_tokens > 1 && n_outputs < n_tokens && n_outputs > 0)
+        ? build_inp_out_ids() : nullptr;
+
+    // Cache token embeddings for model.tok_embd across heads during multi-head warmup/sync
+    // (build_inp_embd_mtp reuses lctx.inp_tokens / lctx.inp_embd within a graph).
+    ggml_tensor * shared_tok_emb = nullptr;
+    auto get_head_token_emb = [&](ggml_tensor * tok_embd_w) -> ggml_tensor * {
+        GGML_ASSERT(tok_embd_w != nullptr);
+        if (tok_embd_w == model.tok_embd && shared_tok_emb != nullptr) {
+            return shared_tok_emb;
+        }
+        ggml_tensor * emb = build_inp_embd_mtp(tok_embd_w);
+        if (tok_embd_w == model.tok_embd) {
+            shared_tok_emb = emb;
+        }
+        return emb;
+    };
+
+    auto build_one_head = [&](int head_il, bool emit_logits) -> ggml_tensor * {
+        const auto & mtp_layer = model.layers[head_il];
+        GGML_ASSERT(mtp_layer.nextn.enorm != nullptr && mtp_layer.nextn.hnorm != nullptr);
+
+        ggml_tensor * tok_embd_w = mtp_layer.nextn.embed_tokens ? mtp_layer.nextn.embed_tokens : model.tok_embd;
+        ggml_tensor * token_emb  = get_head_token_emb(tok_embd_w);
+
+        // Input fusion: eh_proj([RMSNorm(token_emb, enorm) || RMSNorm(hidden_states, hnorm)])
+        ggml_tensor * cur = build_mtp_input(mtp_layer, hidden_states, token_emb, head_il, "mtp_eh_proj");
+
+        // Sub-layer 0 (mtp.layers.0): dense NoPE GQA self-attention + residual
+        if (mtp_layer.wq != nullptr && mtp_layer.wk != nullptr &&
+            mtp_layer.wv != nullptr && mtp_layer.wo != nullptr) {
+            GGML_ASSERT(head_il < (int) kv_self.k_l.size() && head_il < (int) kv_self.v_l.size());
+            if (!kv_self.k_l[head_il] || !kv_self.v_l[head_il]) {
+                LLAMA_LOG_ERROR("%s: KV cache not allocated for Nemotron MTP layer %d (k=%p, v=%p)\n",
+                        __func__, head_il, (void *) kv_self.k_l[head_il], (void *) kv_self.v_l[head_il]);
+                GGML_ABORT("KV cache not allocated for Nemotron MTP layer");
+            }
+            const int64_t n_embd_head = hparams.n_embd_head_k(head_il);
+            const float kq_scale_l = hparams.f_attention_scale == 0.0f
+                ? 1.0f / sqrtf(float(n_embd_head))
+                : hparams.f_attention_scale;
+            ggml_tensor * inpSA = cur;
+            ggml_tensor * attn_out = build_std_attention(gf, mtp_layer.attn_norm, cur,
+                    /*inp_pos*/ nullptr, /*inp_out_ids*/ nullptr, /*rope_factors*/ nullptr,
+                    KQ_mask, mtp_layer.attn_sinks, /*inp_attn_scale*/ nullptr,
+                    kq_scale_l, /*f_attn_scale*/ 0.0f, /*n_swa*/ 0, head_il,
+                    /*do_rope*/ false, /*add_graph_split*/ false, /*add_input*/ false);
+            cb(attn_out, "mtp_attn_out", head_il);
+            cur = ggml_add(ctx0, attn_out, inpSA);
+            cb(cur, "mtp_attn_residual", head_il);
+        }
+
+        // Warmup only needs to populate the MTP attention KV cache; skip stateless MoE + LM head.
+        if (!emit_logits) {
+            return cur;
+        }
+
+        // Gather kept output rows before the MoE/FFN sub-layer so accepted-prefix updates only
+        // run MoE + LM head on the final token(s).
+        if (inp_out_ids != nullptr) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+
+        // Sub-layer 1 (mtp.layers.1): MoE / LatentMoE / dense FFN + residual
+        if (mtp_layer.ffn_gate_inp != nullptr || (mtp_layer.ffn_up != nullptr && mtp_layer.ffn_down != nullptr)) {
+            ggml_tensor * ffn_residual = cur;
+            ggml_tensor * ffn_norm_w   = mtp_layer.attn_post_norm ? mtp_layer.attn_post_norm : mtp_layer.ffn_norm;
+            if (ffn_norm_w != nullptr) {
+                cur = llm_build_norm(ctx0, cur, hparams, ffn_norm_w, NULL, LLM_NORM_RMS, cb, head_il);
+                cb(cur, "mtp_attn_post_norm", head_il);
+            }
+            cur = build_nemotron_ffn(gf, cur, head_il, /*is_mtp=*/ true);
+            cur = ggml_add(ctx0, cur, ffn_residual);
+            cur = lctx.cvec.apply_to(ctx0, cur, head_il);
+            cb(cur, "mtp_post_ffn", head_il);
+        }
+
+        // Final head RMSNorm (Megatron-Core / TensorRT-LLM / SGLang final_layernorm is RMSNorm)
+        ggml_tensor * head_norm = mtp_layer.nextn.shared_head_norm
+            ? mtp_layer.nextn.shared_head_norm
+            : model.output_norm;
+        if (head_norm != nullptr) {
+            cur = llm_build_norm(ctx0, cur, hparams, head_norm, NULL, LLM_NORM_RMS, cb, -1);
+        }
+        cb(cur, "result_norm", -1);
+        // Preserved for chained multi-step drafting (repeated or multi-head MTP)
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+
+        // Shared or dedicated LM head
+        ggml_tensor * head_w = mtp_layer.nextn.shared_head_head
+            ? mtp_layer.nextn.shared_head_head
+            : (model.output_mtp ? model.output_mtp : model.output);
+        GGML_ASSERT(head_w != nullptr);
+        cur = build_output(lctx, ctx0, cur, head_w, cb);
+        cb(cur, "result_output", -1);
+        return cur;
+    };
+
+    const bool multi_head_sync = n_heads > 1 &&
+        (cparams.mtp_op_type == MTP_OP_WARMUP || cparams.mtp_op_type == MTP_OP_UPDATE_ACCEPTED);
+    if (multi_head_sync) {
+        // Warm all dedicated MTP head KV caches; only head 0 emits logits on UPDATE_ACCEPTED.
+        for (int h = n_heads - 1; h >= 0; --h) {
+            const bool emit_logits = (h == 0) && (cparams.mtp_op_type == MTP_OP_UPDATE_ACCEPTED);
+            ggml_tensor * out = build_one_head(n_trunk + h, emit_logits);
+            ggml_build_forward_expand(gf, out);
+        }
+        return gf;
+    }
+
+    // During DRAFT_GEN with multiple dedicated heads, pre-fill deeper heads' KV cache at the
+    // current draft position so no unwritten KV hole exists when later steps select head > step.
+    if (cparams.mtp_op_type == MTP_OP_DRAFT_GEN && step + 1 < n_heads) {
+        for (int h = n_heads - 1; h > step; --h) {
+            ggml_tensor * kv_fill = build_one_head(n_trunk + h, /*emit_logits=*/ false);
+            ggml_build_forward_expand(gf, kv_fill);
+        }
+    }
+
+    const bool emit_logits = cparams.mtp_op_type == MTP_OP_DRAFT_GEN ||
+                             cparams.mtp_op_type == MTP_OP_UPDATE_ACCEPTED;
+    ggml_tensor * out = build_one_head(n_trunk + step, emit_logits);
+    ggml_build_forward_expand(gf, out);
+    return gf;
+}
 
 ggml_tensor * llm_build_context::build_nemotron_mamba2(ggml_cgraph * gf, ggml_tensor * cur, ggml_tensor * ssm_ids, int il) {
     const auto & layer = model.layers[il];
@@ -152,6 +386,10 @@ ggml_tensor * llm_build_context::build_nemotron_mamba2(ggml_cgraph * gf, ggml_te
 }
 
 ggml_cgraph * llm_build_context::build_nemotron_h() {
+    if (cparams.mtp_op_type != MTP_OP_NONE) {
+        return build_nemotron_h_mtp();
+    }
+
     ggml_cgraph * gf = new_graph_custom();
 
     struct ggml_tensor * cur;
@@ -171,12 +409,16 @@ ggml_cgraph * llm_build_context::build_nemotron_h() {
 
     // output row selection (skipped for single-token decodes, matching the other builders)
     struct ggml_tensor * inp_out_ids = (!llm_arch_requires_all_graph_output_rows(model.arch) &&
-            n_tokens > 1 && n_outputs < n_tokens) ? build_inp_out_ids() : nullptr;
+            n_tokens > 1 && n_outputs < n_tokens &&
+            (!lctx.cparams.mtp || n_outputs > 0)) ? build_inp_out_ids() : nullptr;
 
-    for (int il = 0; il < n_layer; ++il) {
+    const int n_trunk = n_layer - (int) hparams.nextn_predict_layers;
+
+    for (int il = 0; il < n_trunk; ++il) {
         struct ggml_tensor * inpSA = inpL;
         const bool is_attention = !hparams.is_recurrent(il) && hparams.n_ff(il) == 0;
-        struct ggml_tensor * attn_out_ids = is_attention && il == n_layer - 1 ? inp_out_ids : nullptr;
+        const bool crop_last_layer = (il == n_trunk - 1) && !lctx.cparams.mtp && (inp_out_ids != nullptr);
+        struct ggml_tensor * attn_out_ids = is_attention && crop_last_layer ? inp_out_ids : nullptr;
 
         if (is_attention) {
             // attention layer without positional encoding: the shared builder covers the norm,
@@ -201,78 +443,13 @@ ggml_cgraph * llm_build_context::build_nemotron_h() {
                 // SSM (mamba2) layer
                 cur = build_nemotron_mamba2(gf, cur, lctx.inp_ssm_ids, il);
             } else {
-                // FFN layer: dense relu^2, or routed relu^2 experts (+ shared expert)
-                if (model.layers[il].ffn_gate_inp != nullptr) {
-                    const auto & layer = model.layers[il];
-
-                    ggml_tensor * inp_emb = cur;
-                    ggml_tensor * inp_latent = cur;
-                    if (layer.ffn_latent_down) {
-                        inp_latent = llm_build_lora_mm(lctx, ctx0, layer.ffn_latent_down, cur);
-                        cb(inp_latent, "ffn_moe_latent_down", il);
-                    }
-
-                    // the router reads the full-width input; the experts may read the latent
-                    ggml_tensor * router_logits = nullptr;
-                    ggml_tensor * gate_inp = layer.ffn_gate_inp;
-                    if (layer.ffn_latent_down) {
-                        router_logits = llm_build_lora_mm(lctx, ctx0, layer.ffn_gate_inp, cur);
-                        gate_inp = nullptr;
-                    }
-
-                    const int64_t n_expert_il      = layer.ffn_up_exps->ne[2]; // per-layer expert count
-                    const int64_t n_expert_used_il = (int64_t) hparams.n_expert_used_layer(il);
-
-                    ggml_tensor * moe_out = llm_build_moe_ffn(ctx0, lctx, inp_latent,
-                            gate_inp,            nullptr,
-                            layer.ffn_up_exps,   nullptr,
-                            nullptr,             nullptr, // no gate — relu^2(up)
-                            layer.ffn_down_exps, nullptr,
-                            layer.ffn_exp_probs_b,
-                            n_expert_il, n_expert_used_il,
-                            LLM_FFN_RELU_SQR,
-                            hparams.expert_weights_norm,
-                            hparams.expert_weights_scale > 0.0f && hparams.expert_weights_scale != 1.0f,
-                            hparams.expert_weights_scale,
-                            LLM_EXPERT_GATING_FUNC_SIGMOID,
-                            cb, il, gf, false,
-                            nullptr, nullptr,
-                            router_logits, nullptr, nullptr);
-                    cb(moe_out, "ffn_moe_out", il);
-
-                    if (layer.ffn_latent_up) {
-                        moe_out = llm_build_lora_mm(lctx, ctx0, layer.ffn_latent_up, moe_out);
-                        cb(moe_out, "ffn_moe_latent_up", il);
-                    }
-
-                    if (layer.ffn_up_shexp && layer.ffn_down_shexp) {
-                        ggml_tensor * shexp = llm_build_ffn(ctx0, lctx, /*ffn_norm*/ nullptr, inp_emb,
-                                layer.ffn_up_shexp,   nullptr, nullptr,
-                                nullptr,              nullptr, nullptr,
-                                layer.ffn_down_shexp, nullptr, nullptr,
-                                nullptr,
-                                LLM_FFN_RELU_SQR, LLM_FFN_PAR, cb, il);
-                        cb(shexp, "ffn_shexp", il);
-                        cur = ggml_add(ctx0, moe_out, shexp);
-                    } else {
-                        cur = moe_out;
-                    }
-                    cb(cur, "ffn_out", il);
-                } else {
-                    // dense FFN: up/down only, relu^2 (no gate)
-                    cur = llm_build_ffn(ctx0, lctx, /*ffn_norm*/ nullptr, cur,
-                            model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   nullptr,
-                            nullptr,                    nullptr,                    nullptr,
-                            model.layers[il].ffn_down, model.layers[il].ffn_down_b, nullptr,
-                            nullptr,
-                            LLM_FFN_RELU_SQR, LLM_FFN_PAR, cb, il);
-                    cb(cur, "ffn_out", il);
-                }
+                // FFN layer: dense relu^2, or routed relu^2 experts (+ shared expert / LatentMoE)
+                cur = build_nemotron_ffn(gf, cur, il, /*is_mtp=*/ false);
             }
 
         } // !is_attention
 
-        if (il == n_layer - 1 && inp_out_ids != nullptr) {
+        if (crop_last_layer) {
             // skip computing output for unused tokens (the attention builder already applied
             // attn_out_ids inside its own graph)
             if (!is_attention) {
@@ -291,11 +468,23 @@ ggml_cgraph * llm_build_context::build_nemotron_h() {
     }
 
     // final rmsnorm
-    cur = llm_build_norm(ctx0, inpL, hparams, model.output_norm, NULL, LLM_NORM_RMS, cb, -1);
-    cb(cur, "result_norm", -1);
+    ggml_tensor * hidden = llm_build_norm(ctx0, inpL, hparams, model.output_norm, NULL, LLM_NORM_RMS, cb, -1);
+    cb(hidden, "result_norm", -1);
+
+    if (lctx.cparams.mtp) {
+        // MTP reads all rows of result_norm after graph compute; preserve its buffer
+        ggml_set_output(hidden);
+        ggml_build_forward_expand(gf, hidden);
+        if (n_outputs == 0) {
+            return gf;
+        }
+        if (inp_out_ids != nullptr && hidden->ne[1] > n_outputs) {
+            hidden = ggml_get_rows(ctx0, hidden, inp_out_ids);
+        }
+    }
 
     // lm_head
-    cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);
+    cur = llm_build_lora_mm(lctx, ctx0, model.output, hidden);
     cb(cur, "result_output", -1);
 
     ggml_build_forward_expand(gf, cur);

@@ -2898,6 +2898,8 @@ static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
          model.arch == LLM_ARCH_QWEN35MOE ||
          model.arch == LLM_ARCH_QWEN4EXP ||
          model.arch == LLM_ARCH_STEP35 ||
+         model.arch == LLM_ARCH_NEMOTRON_H ||
+         model.arch == LLM_ARCH_NEMOTRON_H_MOE ||
          model.arch == LLM_ARCH_NEMOCHONK);
 }
 
@@ -3692,12 +3694,13 @@ static bool llama_kv_cache_init(
         else {
             // Qwen 3 MTP layer always need KV cache in the MTP context
             const bool is_mtp_layer = (cparams.mtp_op_type != MTP_OP_NONE && i >= (int)n_mtp_first_layer);
-            // Nemotron-H: only the attention layers have KV heads — plain FFN layers
-            // must not get a (zero-width) standard cache, while Mamba-2 recurrent layers
-            // fall through to the qnext_recurrent state allocation below.
+            // Nemotron-H: only the attention layers (and attention-bearing MTP layers) have KV heads —
+            // plain FFN layers must not get a (zero-width) standard cache, while Mamba-2 recurrent
+            // layers fall through to the qnext_recurrent state allocation below.
             const bool nemotron   = model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE;
+            const bool is_mtp_kv_layer = is_mtp_layer && (!nemotron || hparams.n_head_kv(i) != 0);
             const bool layer_has_kv = hparams.has_kv(i) && (!nemotron || hparams.n_head_kv(i) != 0);
-            if (!qnext_recurrent && !layer_has_kv && !is_mtp_layer) {
+            if (!qnext_recurrent && !layer_has_kv && !is_mtp_kv_layer) {
                 cache.k_l.push_back(nullptr);
                 if (!is_dsv4_k_only) {
                     cache.v_l.push_back(nullptr);
@@ -4927,11 +4930,13 @@ bool llama_kv_cache::checkpoint_alloc_shadows(bool conv_only_shadow, uint32_t n_
 
     const uint32_t n_layer = (uint32_t)s_l.size();
     ckpt.s_l_shadow.resize(n_layer, nullptr);
+    ckpt.k_l_shadow.resize(n_layer, nullptr);
 
     struct tensor_entry {
         ggml_tensor * primary;
         uint32_t      il;
         int           split_idx; // -1 for non-split
+        bool          is_k_conv; // true for standard-layout Mamba-2 conv window in k_l
     };
 
     std::map<ggml_backend_buffer_type_t, std::vector<tensor_entry>> buft_entries;
@@ -4947,11 +4952,24 @@ bool llama_kv_cache::checkpoint_alloc_shadows(bool conv_only_shadow, uint32_t n_
             for (int d = 0; d < split_info->n_device; ++d) {
                 if (split_info->splits[d] == nullptr) continue;
                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(split_info->splits[d]->buffer);
-                buft_entries[buft].push_back({split_info->splits[d], il, d});
+                buft_entries[buft].push_back({split_info->splits[d], il, d, false});
             }
         } else {
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(s_l[il]->buffer);
-            buft_entries[buft].push_back({s_l[il], il, -1});
+            buft_entries[buft].push_back({s_l[il], il, -1, false});
+        }
+
+        // Standard-layout Mamba-2 (e.g. Nemotron-H) keeps its rolling conv window in k_l[il]
+        // (with v_l[il] == nullptr and the same slot count as s_l[il]). Shadow it alongside
+        // s_l[il] so GPU-fallback speculative rollback restores both SSM and conv state.
+        const bool has_recr_k_conv = !conv_only_shadow &&
+            il < k_l.size() && k_l[il] != nullptr &&
+            (il >= v_l.size() || v_l[il] == nullptr) &&
+            k_l[il]->type == GGML_TYPE_F32 &&
+            k_l[il]->ne[1] == s_l[il]->ne[1];
+        if (has_recr_k_conv) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k_l[il]->buffer);
+            buft_entries[buft].push_back({k_l[il], il, -1, true});
         }
     }
 
@@ -4982,7 +5000,9 @@ bool llama_kv_cache::checkpoint_alloc_shadows(bool conv_only_shadow, uint32_t n_
             } else {
                 shadow = ggml_dup_tensor(ctx, entry.primary);
             }
-            if (entry.split_idx >= 0) {
+            if (entry.is_k_conv) {
+                ggml_format_name(shadow, "shadow_k_l%d", entry.il);
+            } else if (entry.split_idx >= 0) {
                 ggml_format_name(shadow, "shadow_s_l%d_d%d", entry.il, entry.split_idx);
             } else {
                 ggml_format_name(shadow, "shadow_s_l%d", entry.il);
@@ -5004,7 +5024,9 @@ bool llama_kv_cache::checkpoint_alloc_shadows(bool conv_only_shadow, uint32_t n_
         ckpt.shadow_bufs.push_back(buf);
 
         for (const auto & entry : entries) {
-            if (entry.split_idx < 0) {
+            if (entry.is_k_conv) {
+                ckpt.k_l_shadow[entry.il] = entry.primary;
+            } else if (entry.split_idx < 0) {
                 ckpt.s_l_shadow[entry.il] = entry.primary;
             }
         }
@@ -5100,6 +5122,9 @@ static bool llama_checkpoint_rows(
             }
         } else {
             if (il >= cache.ckpt.s_l_shadow.size() || !add(state, cache.ckpt.s_l_shadow[il])) return false;
+        }
+        if (il < cache.ckpt.k_l_shadow.size() && cache.ckpt.k_l_shadow[il] != nullptr) {
+            if (il >= cache.k_l.size() || !add(cache.k_l[il], cache.ckpt.k_l_shadow[il])) return false;
         }
     }
     return !copies.empty();
@@ -6349,6 +6374,15 @@ static void llm_load_print_meta(llama_model_loader & ml, llama_model & model) {
                 hparams.indexer_block_size, (int) hparams.indexer_kpool_select_tail);
         LLAMA_LOG_INFO("%s: engram_n_layer         = %u\n", __func__, hparams.engram_n_layer);
         LLAMA_LOG_INFO("%s: nextn_predict_layers   = %u\n", __func__, hparams.nextn_predict_layers);
+    }
+
+    if (model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE) {
+        if (hparams.moe_latent_size > 0) {
+            LLAMA_LOG_INFO("%s: moe_latent_size        = %u\n", __func__, hparams.moe_latent_size);
+        }
+        if (hparams.nextn_predict_layers > 0) {
+            LLAMA_LOG_INFO("%s: nextn_predict_layers   = %u\n", __func__, hparams.nextn_predict_layers);
+        }
     }
 
     vocab.print_info();
@@ -16805,6 +16839,8 @@ static struct llama_context * llama_init_from_model(
         model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_GEMMA4 &&
         model->arch != LLM_ARCH_GEMMA4_MTP && model->arch != LLM_ARCH_GLM_DSA &&
         model->arch != LLM_ARCH_GLM5NEXT &&
+        model->arch != LLM_ARCH_NEMOTRON_H &&
+        model->arch != LLM_ARCH_NEMOTRON_H_MOE &&
         model->arch != LLM_ARCH_NEMOCHONK &&
         !llm_arch_is_dsv4(model->arch) &&
         model->arch != LLM_ARCH_STEP35 &&

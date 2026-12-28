@@ -957,6 +957,126 @@ class TensorNameMap:
                 "model.layers.{bid}.mlp_mhc_module.norm_gamma",
             ),
         },
+        MODEL_ARCH.NEMOTRON_H: {
+            MODEL_TENSOR.ATTN_Q: (
+                "backbone.layers.{bid}.mixer.q_proj",
+            ),
+            MODEL_TENSOR.ATTN_K: (
+                "backbone.layers.{bid}.mixer.k_proj",
+            ),
+            MODEL_TENSOR.ATTN_V: (
+                "backbone.layers.{bid}.mixer.v_proj",
+            ),
+            MODEL_TENSOR.ATTN_OUT: (
+                "backbone.layers.{bid}.mixer.o_proj",
+            ),
+            MODEL_TENSOR.SSM_DT: (
+                "backbone.layers.{bid}.mixer.dt",
+            ),
+            MODEL_TENSOR.SSM_NORM: (
+                "backbone.layers.{bid}.mixer.norm",
+            ),
+            MODEL_TENSOR.FFN_UP: (
+                "backbone.layers.{bid}.mixer.up_proj",
+            ),
+            MODEL_TENSOR.FFN_DOWN: (
+                "backbone.layers.{bid}.mixer.down_proj",
+            ),
+            MODEL_TENSOR.ATTN_POST_NORM: (
+                "model.layers.{bid}.post_attention_layernorm",
+            ),
+            MODEL_TENSOR.FFN_NORM: (
+                "model.layers.{bid}.ffn_norm",
+            ),
+            MODEL_TENSOR.NEXTN_EH_PROJ: (
+                "model.layers.{bid}.eh_proj",
+                "backbone.layers.{bid}.eh_proj",
+            ),
+            MODEL_TENSOR.NEXTN_ENORM: (
+                "model.layers.{bid}.enorm",
+                "backbone.layers.{bid}.enorm",
+            ),
+            MODEL_TENSOR.NEXTN_HNORM: (
+                "model.layers.{bid}.hnorm",
+                "backbone.layers.{bid}.hnorm",
+            ),
+            MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM: (
+                "model.layers.{bid}.shared_head.norm",
+                "backbone.layers.{bid}.final_layernorm",
+            ),
+        },
+        MODEL_ARCH.NEMOTRON_H_MOE: {
+            MODEL_TENSOR.ATTN_Q: (
+                "backbone.layers.{bid}.mixer.q_proj",
+            ),
+            MODEL_TENSOR.ATTN_K: (
+                "backbone.layers.{bid}.mixer.k_proj",
+            ),
+            MODEL_TENSOR.ATTN_V: (
+                "backbone.layers.{bid}.mixer.v_proj",
+            ),
+            MODEL_TENSOR.ATTN_OUT: (
+                "backbone.layers.{bid}.mixer.o_proj",
+            ),
+            MODEL_TENSOR.SSM_DT: (
+                "backbone.layers.{bid}.mixer.dt",
+            ),
+            MODEL_TENSOR.SSM_NORM: (
+                "backbone.layers.{bid}.mixer.norm",
+            ),
+            MODEL_TENSOR.FFN_UP: (
+                "backbone.layers.{bid}.mixer.up_proj",
+            ),
+            MODEL_TENSOR.FFN_DOWN: (
+                "backbone.layers.{bid}.mixer.down_proj",
+            ),
+            MODEL_TENSOR.FFN_GATE_INP: (
+                "backbone.layers.{bid}.mixer.gate",
+            ),
+            MODEL_TENSOR.FFN_EXP_PROBS_B: (
+                "backbone.layers.{bid}.mixer.gate.e_score_correction",
+            ),
+            MODEL_TENSOR.FFN_UP_EXP: (
+                "backbone.layers.{bid}.mixer.experts.up_proj",
+            ),
+            MODEL_TENSOR.FFN_DOWN_EXP: (
+                "backbone.layers.{bid}.mixer.experts.down_proj",
+            ),
+            MODEL_TENSOR.FFN_UP_SHEXP: (
+                "backbone.layers.{bid}.mixer.shared_experts.up_proj",
+            ),
+            MODEL_TENSOR.FFN_DOWN_SHEXP: (
+                "backbone.layers.{bid}.mixer.shared_experts.down_proj",
+            ),
+            MODEL_TENSOR.FFN_LATENT_DOWN: (
+                "backbone.layers.{bid}.mixer.fc1_latent_proj",
+            ),
+            MODEL_TENSOR.FFN_LATENT_UP: (
+                "backbone.layers.{bid}.mixer.fc2_latent_proj",
+            ),
+            MODEL_TENSOR.ATTN_POST_NORM: (
+                "model.layers.{bid}.post_attention_layernorm",
+            ),
+            MODEL_TENSOR.FFN_NORM: (
+                "model.layers.{bid}.ffn_norm",
+            ),
+            MODEL_TENSOR.NEXTN_EH_PROJ: (
+                "model.layers.{bid}.eh_proj",
+                "backbone.layers.{bid}.eh_proj",
+            ),
+            MODEL_TENSOR.NEXTN_ENORM: (
+                "model.layers.{bid}.enorm",
+                "backbone.layers.{bid}.enorm",
+            ),
+            MODEL_TENSOR.NEXTN_HNORM: (
+                "model.layers.{bid}.hnorm",
+                "backbone.layers.{bid}.hnorm",
+            ),
+            MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM: (
+                "model.layers.{bid}.shared_head.norm",
+                "backbone.layers.{bid}.final_layernorm",
+            ),
+        },
     }
 
     mapping: dict[str, tuple[MODEL_TENSOR, str]]
@@ -970,10 +1090,11 @@ class TensorNameMap:
             self.mapping[tensor_name] = (tensor, tensor_name)
             for key in keys:
                 self.mapping[key] = (tensor, tensor_name)
+        block_mappings_cfg = dict(self.block_mappings_cfg)
         if arch in self.arch_block_mappings_cfg:
-            self.block_mappings_cfg.update(self.arch_block_mappings_cfg[arch])
+            block_mappings_cfg.update(self.arch_block_mappings_cfg[arch])
         for bid in range(n_blocks):
-            for tensor, keys in self.block_mappings_cfg.items():
+            for tensor, keys in block_mappings_cfg.items():
                 if tensor not in MODEL_TENSORS[arch]:
                     continue
 
