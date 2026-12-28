@@ -6,7 +6,7 @@ and GGUF model metadata, then sweeps a high-signal matrix of ESE launcher +
 native llama-server configurations:
   - ESE auto planner baseline
   - Resident + GPU dense + CPU experts + tuned --expert-vram-cache-mib (+ --swa-compress for 1-slot)
-  - Hybrid / Cache policies with KV precision sweep (f16, q8_0, q4_0, turbo4_0)
+  - Hybrid / Cache policies with KV precision sweep (f16, q8_0, q4_0, turbo4_0, bc5_tmu)
   - Multi-GPU tensor-split variants & Qwen4 PLE mmap cache tuning
   - Optional --dosa-pp-fast and SAM self-speculative checks
 
@@ -436,7 +436,15 @@ def _estimate_resident_expert_cache_mib(system: SystemProbe, model: ModelProbe, 
         return 0
     # Dense weights + KV cache budget heuristic: leave ~2.2-3.5 GiB headroom per GPU for dense/KV/graph
     # on large single GPUs, or scale conservatively on smaller 8-10 GB cards.
-    kv_mult = {"f16": 1.0, "q8_0": 0.55, "q4_0": 0.32, "turbo4_0": 0.28, "turbo3_tcq": 0.22}.get(kv_type, 0.55)
+    kv_mult = {
+        "f16": 1.0,
+        "q8_0": 0.55,
+        "q4_0": 0.32,
+        "turbo4_0": 0.28,
+        "bc5_tmu": 0.28,
+        "turbo3_tcq": 0.22,
+        "bc6h": 0.21,
+    }.get(kv_type, 0.55)
     est_kv_mib = int((context / 32768.0) * 1400 * kv_mult)
     total_free = system.free_vram_mib
     dense_reserve = min(int(model.size_bytes / MIB * 0.28), int(total_free * 0.45))
@@ -984,7 +992,14 @@ def score_measurement(m: TrialMeasurement, objective: str) -> tuple[float, ...]:
     if objective == "max-concurrency":
         return (float(m.slots), tg, pp)
     if objective == "balanced":
-        kv_bonus = {"turbo3_tcq": 1.04, "turbo4_0": 1.03, "q4_0": 1.02, "q8_0": 1.0, "f16": 0.96}.get(
+        kv_bonus = {
+            "turbo3_tcq": 1.04,
+            "turbo4_0": 1.03,
+            "bc5_tmu": 1.03,
+            "q4_0": 1.02,
+            "q8_0": 1.0,
+            "f16": 0.96,
+        }.get(
             m.kv_type, 1.0
         )
         return (tg * kv_bonus + 0.02 * pp, float(m.context))
@@ -1052,7 +1067,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--kv-types",
-        help="Optional comma-separated KV types (e.g. f16,q8_0,q4_0,turbo4_0)",
+        help="Optional comma-separated KV types (e.g. f16,q8_0,q4_0,turbo4_0,bc5_tmu)",
     )
     p.add_argument("--threads", type=int, help="Override CPU thread count (-t)")
     p.add_argument("--n-predict", type=int, default=96, help="Tokens generated per trial")

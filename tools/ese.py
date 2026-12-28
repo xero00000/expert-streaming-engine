@@ -61,7 +61,7 @@ MIB = 1024**2
 DEFAULT_HARDWARE_BENCH = Path("build/bin") / (
     "ese-hardware-bench.exe" if os.name == "nt" else "ese-hardware-bench"
 )
-KNOWN_KV_TYPES = ("auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_0", "turbo3_tcq", "bc5_tmu", "bc6h")
+KNOWN_KV_TYPES = ("auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_tcq", "bc5_tmu", "bc6h")
 POLICIES = ("auto", "resident", "hybrid", "cache", "stream")
 HYBRID_VERIFICATION_VERSION = 4
 HYBRID_MAX_CALIBRATION_DRIFT = 4.0
@@ -263,7 +263,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '-s', '-ser', '-sm', '-spf', '-sps',
     '-t', '-tb', '-tbd', '-td', '-tm',
     '-to', '-ts', '-ub', '-wgt',
-    '--cache-type-k', '--cache-type-k-swa', '--cache-type-v', '--cache-type-v-swa', '--cpu-mask', '--cpu-range', '--ctx-checkpoints-live-n', '--ctx-checkpoints-spill-dir', '--ctx-ckpt-live-n', '--ctx-ckpt-spill-dir', '--dsv41-replay-keep', '--fp8-precision', '--indexer-cache-type-k', '--kvbits', '--loop-adapter', '--loop-beta', '--loop-entropy-thresh', '--loop-gate', '--loop-gate-thresh', '--loop-halt-thresh', '--loop-layers', '--loop-max', '--loop-max-passes', '--moe-cache-cpu-share', '--moe-cache-mib', '--moe-cache-policy', '--moe-experts', '--moe-weight-scale', '--ngram-file', '--nvfp4-precision', '--ple', '--ple-cartridge', '--ple-cartridge-router', '--ple-cartridge-temp', '--ple-cartridge-topk', '-cm', '-cr', '-ctk', '-ctks', '-ctv', '-ctvs', '-ictk', '-prexp-t',
+    '--cache-type-k', '--cache-type-k-swa', '--cache-type-v', '--cache-type-v-swa', '--cpu-mask', '--cpu-range', '--ctx-checkpoints-live-n', '--ctx-checkpoints-spill-dir', '--ctx-ckpt-live-n', '--ctx-ckpt-spill-dir', '--dsv41-replay-keep', '--fp8-precision', '--indexer-cache-type-k', '--kv', '--kvbits', '--loop-adapter', '--loop-beta', '--loop-entropy-thresh', '--loop-gate', '--loop-gate-thresh', '--loop-halt-thresh', '--loop-layers', '--loop-max', '--loop-max-passes', '--moe-cache-cpu-share', '--moe-cache-mib', '--moe-cache-policy', '--moe-experts', '--moe-weight-scale', '--ngram-file', '--nvfp4-precision', '--ple', '--ple-cartridge', '--ple-cartridge-router', '--ple-cartridge-temp', '--ple-cartridge-topk', '-cm', '-cr', '-ctk', '-ctks', '-ctv', '-ctvs', '-ictk', '-prexp-t',
 })
 
 
@@ -1406,6 +1406,8 @@ _KV_BYTES_PER_ELEMENT: dict[str, float] = {
     "iq4_nl": 18.0 / 32.0,
     "turbo4_0": 66.0 / 128.0,
     "turbo3_tcq": 52.0 / 128.0,
+    "bc5_tmu": 66.0 / 128.0,
+    "bc6h": 18.0 / 48.0,
 }
 
 _FLASH_KV_INELIGIBLE_ARCHES = frozenset({
@@ -2982,7 +2984,12 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--batch-threads", type=int)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--ubatch-size", type=int)
-    parser.add_argument("--kv", choices=KNOWN_KV_TYPES, default="auto")
+    parser.add_argument(
+        "--kv",
+        choices=KNOWN_KV_TYPES,
+        default="auto",
+        help="KV cache format (bc5_tmu uses GPU hardware TMU texture compression at ~4.1-bit; bc6h is experimental)",
+    )
     parser.add_argument(
         "--reserve-vram",
         type=parse_size,

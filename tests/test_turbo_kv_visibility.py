@@ -7,7 +7,7 @@ import unittest
 
 
 ROOT = Path.cwd()
-GRADUATED_TIERS = ("turbo4_0", "turbo3_tcq")
+GRADUATED_TIERS = ("turbo4_0", "turbo3_tcq", "bc5_tmu")
 INTERNAL_ONLY_TIERS = ("turbo1_0", "turbo2_0", "turbo3_0", "turbo8_0", "turbo1_tcq", "turbo2_tcq")
 
 

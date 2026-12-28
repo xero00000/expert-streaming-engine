@@ -1861,6 +1861,45 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("--ngram-file", plan_split.arguments)
             self.assertNotIn("--defer-ple", plan_split.arguments)
 
+    def test_tmu_kv_types_cli_plan_and_byte_estimates(self) -> None:
+        parser = _make_parser()
+        model = ModelInfo(
+            requested_path=Path("/model.gguf"),
+            shards=(Path("/model.gguf"),),
+            total_bytes=4 * GIB,
+            metadata={
+                "general.architecture": "llama",
+                "llama.block_count": 32,
+                "llama.attention.head_count": 32,
+                "llama.attention.head_count_kv": 8,
+                "llama.attention.key_length": 128,
+                "llama.attention.value_length": 128,
+            },
+        )
+        hw = hardware(10)
+        for kv_type in ("bc5_tmu", "bc6h"):
+            with self.subTest(kv_type=kv_type):
+                parsed = parser.parse_args(["plan", "/model.gguf", "--kv", kv_type])
+                self.assertEqual(parsed.kv, kv_type)
+                plan = build_launch_plan(
+                    model=model,
+                    hardware=hw,
+                    binary=Path("/server"),
+                    policy="resident",
+                    context=8192,
+                    kv_type=kv_type,
+                )
+                self.assertEqual(plan.arguments[plan.arguments.index("-ctk") + 1], kv_type)
+                self.assertEqual(plan.arguments[plan.arguments.index("-ctv") + 1], kv_type)
+
+        self.assertEqual(
+            estimate_kv_bytes(model, 8192, "bc5_tmu"),
+            estimate_kv_bytes(model, 8192, "turbo4_0"),
+        )
+        bc6h_bytes = estimate_kv_bytes(model, 8192, "bc6h")
+        self.assertIsNotNone(bc6h_bytes)
+        self.assertLess(bc6h_bytes, estimate_kv_bytes(model, 8192, "bc5_tmu"))
+
 
 if __name__ == "__main__":
     unittest.main()

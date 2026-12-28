@@ -515,8 +515,8 @@ fn floor_context(context: u64) -> u64 {
 
 fn kv_memory_rank(kv_type: &str) -> u8 {
     match kv_type {
-        "turbo3_tcq" => 0,
-        "turbo4_0" => 1,
+        "turbo3_tcq" | "bc6h" => 0,
+        "turbo4_0" | "bc5_tmu" => 1,
         "q4_0" => 2,
         "q8_0" => 3,
         "f16" => 4,
@@ -1194,7 +1194,10 @@ mod tests {
     #[test]
     fn minimum_vram_prefers_quantized_kv_and_smaller_batches() {
         assert!(kv_memory_rank("turbo3_tcq") < kv_memory_rank("turbo4_0"));
+        assert_eq!(kv_memory_rank("bc5_tmu"), kv_memory_rank("turbo4_0"));
+        assert!(kv_memory_rank("bc6h") <= kv_memory_rank("turbo3_tcq"));
         assert!(kv_memory_rank("turbo4_0") < kv_memory_rank("q4_0"));
+        assert!(kv_memory_rank("bc5_tmu") < kv_memory_rank("q4_0"));
         assert!(kv_memory_rank("q4_0") < kv_memory_rank("q8_0"));
         assert!(kv_memory_rank("q8_0") < kv_memory_rank("f16"));
     }

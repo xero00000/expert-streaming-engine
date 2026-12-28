@@ -183,7 +183,7 @@ export function sanitizeModelLaunchConfig(
     splitMode: pick(r.splitMode, ["auto", "none", "layer", "graph", "attn"], "auto"),
     mainGpu: cleanInt(r.mainGpu, 0, 64),
 
-    kvType: pick(r.kvType, ["auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_tcq"], "auto"),
+    kvType: pick(r.kvType, ["auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_tcq", "bc5_tmu", "bc6h"], "auto"),
     flashKvStreamMode: pick(r.flashKvStreamMode, ["auto", "all", "budget", "off"], "auto"),
     flashKvVramMib: cleanInt(r.flashKvVramMib, 64) ?? 1024,
     flashKvHostMib: cleanInt(r.flashKvHostMib, 1),

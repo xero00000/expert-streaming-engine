@@ -76,6 +76,20 @@ llama-cli -m gemma-4-26B-A4B.gguf \
   -c 131072 -b 512 -ub 512 -fa on -t 16
 ```
 
+### Hardware TMU Block-Compressed KV Caches (`--kv bc5_tmu` and Experimental `--kv bc6h`)
+On NVIDIA CUDA GPUs, ESE can store the KV cache inside native GPU block-compressed textures and decode it through the GPU's dedicated Texture Mapping Units (TMUs) with zero linear-memory duplication:
+
+- **`--kv bc5_tmu`** *(recommended TMU mode, ~4.125 bits/element, `3.88×` smaller than `f16`)*: Applies a fast 128-element Walsh-Hadamard rotation and packs K/V into hardware `BC5_SNORM` texture blocks with one FP16 scale per 128 elements (zero padding on head dimensions 128/256/512). Supports fused hardware `tex2D` FlashAttention decode (GQA, Split-K, sparse `kv_idx`, independent K/V) and Tensor-Core MMA prefill.
+- **`--kv bc6h`** *(experimental, ~3.0 bits/element padded on `D=128/256`, `5.33×` smaller than `f16`)*: Uses GPU HDR `BC6H_SF16` Mode-11 texture blocks with zero external scales. Treat `bc6h` as **experimental** — prefer `bc5_tmu` or `turbo4_0` / `turbo3_tcq` for general production use.
+
+```bash
+# Hardware TMU BC5_SNORM KV cache (shorthand --kv sets both -ctk and -ctv)
+llama-server -m Qwen4-35B-A3B.gguf -ngl 999 -cmoe -fa on -c 65536 --kv bc5_tmu
+
+# Via the ESE launcher
+./ese serve Qwen4-35B-A3B.gguf -c 65536 --kv bc5_tmu
+```
+
 ### FlashKV Flag Reference
 
 | Flag | Purpose |
@@ -90,6 +104,7 @@ llama-cli -m gemma-4-26B-A4B.gguf \
 | `--flash-kv-sparse` | Enable Phase 6C GPU-resident sparse KV page cache + short-context identity pool (default Top-128 pages = 2,048 active tokens/layer) |
 | `--flash-kv-top-k-pages N` | Override number of active sparse KV pages per layer during decode (each page = 16 tokens by default) |
 | `-ctk / -ctv turbo4_0 \| turbo3_tcq` | Production `TurboKV` KV cache compression (`3.88×` / `4.92×` smaller than `f16`, CUDA Graph & FlashKV Sparse compatible; `--kv turbo4_0` in `ese`) |
+| `--kv bc5_tmu` (`-ctk / -ctv bc5_tmu`) | Hardware TMU `BC5_SNORM` block-compressed KV cache (~4.1-bit, `3.88×` smaller than `f16`, zero linear DRAM duplication on CUDA; `--kv bc6h` is experimental ~3.0-bit HDR compression) |
 | `--flash-kv-dir PATH` | Enable 3-tier `io_uring O_DIRECT NOCOW` NVMe/RAM paged KV prefix cache (`8.7×–49.4×` faster warm TTFT) |
 | `--flash-kv-ram-mib N` | Warm RAM pool size in MiB for `--flash-kv-dir` (default `2048`) |
 | `--flash-kv-disk-mib N` | NVMe pool capacity in MiB for `--flash-kv-dir` (default `16384`) |

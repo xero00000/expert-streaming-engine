@@ -84,6 +84,7 @@ Holding full `f16` KV for 128K–1M contexts exceeds consumer VRAM, while `-nkvo
   - **Short-context GPU-resident identity pool (`1 <= tpages <= poolk`):** When total active context fits inside the GPU pool (`<= 4,096` tokens/layer at default `poolk=256`), FlashKV bypasses descriptor scoring, Top-K selection, and LRU eviction completely (`100.0%` hit, `0` misses, `1/1` CUDA Graph) and seamlessly switches to sparse selection the instant context crosses `poolk` pages.
   - **Compact Q8 descriptors & 2-level hierarchical super-pages (`>128K`):** Stores per-page Q8 min/max descriptors (`-48.4%` VRAM) grouped into coarse super-pages with 32-SM parallel head aggregation, 1-pass histogram Top-K (`2.46×` faster at 1M), parallel bitonic LRU eviction, and per-sequence `(seq_id, logical_page)` tags for multi-sequence `-np 2..4` serving.
   - **Graduated `TurboKV` (`-ctk/-ctv turbo4_0` & `turbo3_tcq`):** Compresses KV caches **`3.88×` (`turbo4_0`)** and **`4.92×` (`turbo3_tcq`)** vs `f16` using Walsh-Hadamard rotation + Lloyd-Max / trellis-coded quantization, full CUDA Graph destination-pointer indirection (`cdst_indirect`), hybrid Tensor-Core prefill, and native FlashKV Sparse + Qwen4Exp QSA + Gemma-4 support.
+  - **Hardware TMU Block-Compressed KV (`--kv bc5_tmu`; `--kv bc6h` experimental):** Stores K/V directly in single-copy virtual-VA `cudaArray` hardware textures (`ggml/src/ggml-cuda/tmu-kv.cu`, `0.00 MiB` linear DRAM duplication) and decodes via dedicated GPU Texture Mapping Units (`tex2D`). `bc5_tmu` (~4.125-bit `BC5_SNORM` + FWHT-128, `3.88×` vs `f16`) is production-ready; `bc6h` (~3.0-bit padded `BC6H_SF16` HDR) is experimental.
 - **Native zero-mask FlashAttention, incremental `kp_l` & fused Tensor Core QSA:** Eliminates host mask allocations (`-94.8%` host compute RAM), replaces full-length `kr_l` VRAM (`-1.87 GiB` at 1M), skips all-`-inf` tiles via `BAR.SYNC.AND`, and compacts SWA layers (`--swa-compress`, up to `7.5×` KV reduction on Gemma-4).
 - **3-tier `io_uring O_DIRECT SQPOLL` NVMe prefix cache & 100%-NVMe Sparse KV (`--flash-kv-dir`):** Persists reusable prompt KV pages asynchronously via a non-blocking server background `ingest_thread` (`1.51×–3.19×` lower stall, up to `1,680 MiB/s` restore, `8.7×–49.4×` faster warm TTFT), and streams 100%-SSD sparse KV pages via a `26.7 MiB` pinned host LRU (`8.02×` faster SSD-KV decode).
 
@@ -123,6 +124,7 @@ ggml/src/ggml-cuda/
   expert-cache-gpu.cu            GPU-resident LFU-SLRU expert cache + GPU prefill + Direct-IO bounce + lookahead
   flash-kv-sparse.cu             FlashKV Phase 6C resident pool + Q8 super-pages + 1-pass Top-K + multi-seq cache
   turbo-kv.cu                    Graduated TurboKV (turbo4_0 / turbo3_tcq) with CUDA Graph indirection & MMA prefill
+  tmu-kv.cu                      Hardware TMU block-compressed KV caches (bc5_tmu + experimental bc6h) with single-copy VMM cudaArray storage
   fattn-mma-f16.cuh              Native zero-scratch QKV FlashAttention + all-(-inf) tile skip
 src/llama-flash-kv.cpp           FlashKV live streaming + 3-tier io_uring NVMe prefix/swap pools
 studio/                          ESE Studio (Tauri 2 + React + Rust desktop app)

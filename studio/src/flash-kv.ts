@@ -1,6 +1,6 @@
 export type FlashKvStreamMode = "auto" | "all" | "budget" | "off";
 export type ExpertVramCacheMode = "auto" | "custom" | "off";
-export type KvCacheType = "auto" | "f16" | "q8_0" | "q4_0" | "turbo4_0" | "turbo3_tcq";
+export type KvCacheType = "auto" | "f16" | "q8_0" | "q4_0" | "turbo4_0" | "turbo3_tcq" | "bc5_tmu" | "bc6h";
 export type SelfSpecMode = "off" | "sam";
 export type JinjaTemplateMode = "auto" | "on" | "off";
 
@@ -64,7 +64,9 @@ function normalizeKvCacheType(value: unknown): KvCacheType {
       value === "q8_0" ||
       value === "q4_0" ||
       value === "turbo4_0" ||
-      value === "turbo3_tcq"
+      value === "turbo3_tcq" ||
+      value === "bc5_tmu" ||
+      value === "bc6h"
     ? value
     : DEFAULT_FLASH_KV_SETTINGS.kvType;
 }

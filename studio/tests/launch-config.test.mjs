@@ -139,3 +139,13 @@ test("v2.12 FlashKV MGF scorer and CacheSpec-MoE vram-draft emit native flags wh
     "--spec-type", "vram-draft:n_max=3,p_min=0.0",
   ]);
 });
+
+test("hardware TMU KV types (bc5_tmu and experimental bc6h) round-trip through ModelLaunchConfig", () => {
+  const bc5Cfg = sanitizeModelLaunchConfig({ kvType: "bc5_tmu" });
+  assert.equal(bc5Cfg.kvType, "bc5_tmu");
+  assert.deepEqual(buildModelFlagsArgv(bc5Cfg), ["--slots", "1", "--kv", "bc5_tmu"]);
+
+  const bc6hCfg = sanitizeModelLaunchConfig({ kvType: "bc6h" });
+  assert.equal(bc6hCfg.kvType, "bc6h");
+  assert.deepEqual(buildModelFlagsArgv(bc6hCfg), ["--slots", "1", "--kv", "bc6h"]);
+});

@@ -324,6 +324,8 @@ export function ModelConfigDrawer({
               <option value="q4_0">q4_0 (4-bit quantized)</option>
               <option value="turbo4_0">turbo4_0 (TurboKV 4-bit)</option>
               <option value="turbo3_tcq">turbo3_tcq (TurboKV 3.25-bit TCQ)</option>
+              <option value="bc5_tmu">BC5 TMU (Hardware Texture, ~4.1-bit)</option>
+              <option value="bc6h">bc6h (BC6H TMU, ~3.0-bit — Experimental)</option>
             </select>
           </label>
           <label className="field">

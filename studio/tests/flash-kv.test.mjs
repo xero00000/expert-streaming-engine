@@ -200,6 +200,22 @@ test("TurboKV precision and SAM self-speculative modes emit expected launcher fl
     parseFlashKvSettings(JSON.stringify({ kvType: "turbo4_qjl", specMode: "invalid" })),
     DEFAULT_FLASH_KV_SETTINGS,
   );
+  assert.deepEqual(
+    buildFlashKvArgs({ ...DEFAULT_FLASH_KV_SETTINGS, kvType: "bc5_tmu" }),
+    ["--kv", "bc5_tmu"],
+  );
+  assert.equal(
+    summarizeFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS, kvType: "bc5_tmu" }),
+    "FlashKV: Auto overflow · KV bc5_tmu",
+  );
+  assert.deepEqual(
+    parseFlashKvSettings(JSON.stringify({ kvType: "bc5_tmu" })),
+    { ...DEFAULT_FLASH_KV_SETTINGS, kvType: "bc5_tmu" },
+  );
+  assert.deepEqual(
+    parseFlashKvSettings(JSON.stringify({ kvType: "bc6h" })),
+    { ...DEFAULT_FLASH_KV_SETTINGS, kvType: "bc6h" },
+  );
 });
 
 test("v2.0.0 auto-vram, 3-tier L2 RAM cap, workspace SAM, Radix CoW, and chunked prefill flags", () => {
