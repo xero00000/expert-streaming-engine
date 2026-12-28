@@ -1,8 +1,8 @@
 # ESE community benchmarks
 
-Organized, privacy-preserving results from users who enabled **Help improve ESE**. Raw submissions remain private. Groups with fewer than 3 verified sweeps are not published.
+Organized, privacy-preserving results from users who enabled **Help improve ESE**. All verified opt-in sweeps are published anonymously (no prompts, paths, hostnames, or identifiers).
 
-Last updated: 2026-12-21T15:38:28.640Z
+Last updated: 2026-12-28T16:51:39.079Z
 
 | Architecture | Quant | GPU configuration | Model size | Context | KV | Batch | Average | Range | Samples |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|
