@@ -377,9 +377,9 @@ jobs:
         shell: pwsh
         run: |
           if ($env:VULKAN_SDK -and (Test-Path (Join-Path $env:VULKAN_SDK "Bin\glslc.exe"))) {
-            cmake -S . -B build-package-vulkan -G "Ninja Multi-Config" -DGGML_CUDA=OFF -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
+            cmake -S . -B build-package-vulkan -G "Visual Studio 17 2022" -A x64 -DGGML_CUDA=OFF -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cmake --build build-package-vulkan --config Release --target llama-server -j 4
+            cmake --build build-package-vulkan --config Release --target llama-server --parallel 4
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             Write-Host "VULKAN_SDK not installed on runner; skipping optional Windows Vulkan fallback runtime."

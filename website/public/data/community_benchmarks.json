@@ -1,8 +1,32 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-28T21:30:00Z",
+  "updated_at": "2026-12-29T13:35:00Z",
   "note": "All rows below are verified hardware measurements recorded with exact model quants, flags, and telemetry. Community rows labeled benchmark-verified on GitHub Issues merge automatically.",
   "benchmarks": [
+    {
+      "id": "ese-vulkan-maxwell-1g-v215",
+      "category": "Single GPU",
+      "categories": ["Single GPU"],
+      "featured": true,
+      "source": "Official Verified",
+      "model": "Vulkan Laptop Matvec + bc5_tmu Suite",
+      "quant": "Non-DP4A uvec4 (Q4_0 / Q4_K / IQ4_XS)",
+      "gpu": "Surface Book Maxwell dGPU (1 GiB VRAM · Vulkan)",
+      "vram_gib": 1.0,
+      "vram_total_gib": 1,
+      "ram_gib": 0,
+      "os": "Windows Vulkan",
+      "context_label": "pp512 + 33 Parity",
+      "context_tokens": 512,
+      "slots": 1,
+      "kv_mode": "Vulkan bc5_tmu (staging fallback) + FlashKV NTFS",
+      "prefill_tps": 330.9,
+      "decode_tps": null,
+      "peak_tps": null,
+      "power_w": null,
+      "verification": "330.9 tok/s pp512 on 1 GiB Maxwell dGPU · 33/33 Vulkan bc5_tmu parity cases PASS · 17.8x Windows NTFS FlashKV reload speedup",
+      "release": "v2.15.0"
+    },
     {
       "id": "ese-64stream-qwen4-35b-v214",
       "category": "Multi-GPU Budget",

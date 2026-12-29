@@ -4,9 +4,18 @@ import { Copy, Check, ArrowRight, ExternalLink, Terminal } from 'lucide-react';
 const QUICKSTART_RECIPES = [
   {
     id: 'cli-bc5',
-    title: 'Hardware TMU KV (--kv bc5_tmu · 3.88x Smaller)',
+    title: 'Hardware TMU KV (--kv bc5_tmu · CUDA & Vulkan)',
     code: `llama-server -m Qwen4-35B-Alembic-v5-UD-IQ4_XS.gguf -ngl 999 -fa on \\
   -c 32768 --kv bc5_tmu`,
+  },
+  {
+    id: 'cli-vulkan-dual',
+    title: 'Vulkan Dual-GPU (dGPU + iGPU) & Remote Agent',
+    code: `# Auto-plan dGPU + iGPU over Vulkan with low-bandwidth iGPU guardrails
+./ese serve /models/model.gguf --backend vulkan --dual-gpu --kv bc5_tmu
+
+# Drive a remote multi-GPU LAN workstation from your laptop
+./ese agent --endpoint http://192.168.1.50:8080/v1`,
   },
   {
     id: 'cli-64stream-qwen4',
@@ -75,10 +84,10 @@ export function ArchitectureFooter() {
             <div className="arch-tier-badge mono">TIER 1 · HOT L1</div>
             <h3>GPU VRAM SLRU Cache</h3>
             <ul className="arch-list mono">
-              <li>Hardware TMU KV (--kv bc5_tmu · 3.88x vs FP16 · 0 MiB dup)</li>
+              <li>Hardware TMU KV (--kv bc5_tmu · CUDA + Vulkan · 3.88x vs FP16)</li>
+              <li>Desktop Vulkan uvec4 laptop shaders + Dual-GPU (dGPU + iGPU)</li>
               <li>Split Hot-L1 + Batched DeltaNet/QSA (-np 2..64 · 788.4 tok/s)</li>
-              <li>64-slot LRU CUDA Graphs · BF16 SSM · on-GPU argmax &lt;= 128</li>
-              <li>KVBits (2,052 B/tok · 14.8x) &amp; CacheSpec-MoE / Nemotron MTP</li>
+              <li>64-slot LRU CUDA Graphs · BF16 SSM · KVBits &amp; Nemotron MTP</li>
             </ul>
           </div>
 

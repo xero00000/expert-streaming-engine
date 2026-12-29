@@ -200,7 +200,7 @@ export const KV_MODES: {
     label: 'BC5 Texture (TMU)',
     tag: '3.88x vs FP16 · 0 MiB dup',
     ratioVsFp16: 1 / 3.88,
-    desc: 'v2.14.0 hardware GPU texture KV · PPL 1.3728 < FP16 · 71.83 tok/s @ 26K',
+    desc: 'CUDA + Vulkan hardware GPU texture KV (33/33 Vulkan parity) · PPL 1.3728 < FP16 · 71.83 tok/s @ 26K',
   },
   {
     id: 'turbo3_tcq',

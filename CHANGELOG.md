@@ -6,6 +6,37 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-29
+
+### Added
+
+- **Desktop Vulkan Backend, Hardware TMU `bc5_tmu` on Vulkan & Dual-GPU (`dGPU + iGPU`) Support** (`ggml/src/ggml-vulkan.cpp`, `ggml/src/vulkan-shaders/{mul_mat_vec_q4_0_laptop,mul_mat_vec_q4_k_laptop,mul_mat_vec_iq4_xs_laptop,tmu_bc5_common,tmu_bc5_encode,tmu_bc5_decode,tmu_bc5_sync,flash_attn_bc5_tmu,flash_attn_bc5_split_k_reduce}.comp`, `ggml/src/vulkan-shaders/vulkan-shaders-gen.cpp`, `tests/test-tmu-kv-vulkan.cpp`, `tools/hardware_profile.py`, `tools/ese.py`, `studio/scripts/{stage-runtime,windows-cpu-runtime}.mjs`, `.github/workflows/{studio-ci,release}.yml`):
+  - Adds custom non-DP4A coalesced `uvec4` laptop matvec compute shaders (`Q4_0`, `Q4_K`, `IQ4_XS`) with subgroup-16/32 and optional native FP16 variants, auto-dispatched on non-DP4A, Intel iGPU, and Maxwell GPUs.
+  - Ports Hardware TMU `bc5_tmu` (`VK_FORMAT_BC5_SNORM_BLOCK` + `FWHT-128`, `4.125 b/e`, `3.88×` vs FP16) to `ggml-vulkan` with both zero-copy mutable `R32G32B32A32_UINT` storage views and `vkCmdCopyBufferToImage` staging fallback for older GPUs, wired across `CPY`, `GET_ROWS`, `SET_ROWS`, and fused FlashAttention (`BC5`/`F16`/`Q4_0`/`Q8_0` and mixed head dims).
+  - Adds `tests/test-tmu-kv-vulkan.cpp` (`33/33` parity cases) and verifies honest Surface Book Maxwell `1 GiB` Vulkan performance (`330.9 tok/s` `pp512`).
+  - Adds Vulkan GPU enumeration, CUDA/Vulkan deduplication, packaged Vulkan runtime selection, `--dual-gpu` `dGPU + iGPU` auto-planning with low-bandwidth iGPU guardrails, and Desktop-only **Vulkan GPU** / **Hybrid (`dGPU + iGPU`)** LAN Server modes in ESE Studio (leaving Android untouched).
+- **Native Desktop ESE Agent UI & NDJSON Bridge** (`studio/src/components/AgentPane.tsx`, `studio/src-tauri/src/agent.rs`, `agent/ese_agent/studio_bridge.py`, `agent/tests/test_studio_bridge.py`, `studio/tests/desktop-agent-ui.test.mjs`):
+  - Adds an integrated Desktop ESE Agent & Swarm UI inside ESE Studio supporting both local servers and remote LAN multi-GPU workstations (`http://<lan-ip>:8080/v1`), structured tool-approval prompts, workspace switching, and memory inspection.
+  - Stages `ese_agent` into desktop Studio bundles and standalone Windows `ese.exe` so `ese agent` works out of the box.
+- **Dedicated Desktop LAN Server UX** (`studio/src/platform-ui.ts`, `studio/src/components/HotspotPane.tsx`, `studio/src-tauri/src/hotspot.rs`, `studio/tests/desktop-lan-server-ui.test.mjs`):
+  - Cleanly separates Desktop **LAN Server** (Linux/Windows CPU, CUDA, Vulkan, and Dual-GPU modes) from Android's **AI Hotspot** mobile UX.
+
+### Changed
+
+- **Widened Graph Split-Input Capacity (`GGML_SCHED_MAX_SPLIT_INPUTS=256`)** (`ggml/src/ggml-backend.cpp`):
+  - Raises `GGML_SCHED_MAX_SPLIT_INPUTS` from `64` to `256` to support multi-slot per-layer embedding and loop-adapter graphs without split-buffer overflow.
+
+### Fixed
+
+- **8 Live-QA Windows Reliability Fixes** (`tools/ese.py`, `tools/hardware_profile.py`, `ese.cmd`, `agent/ese_agent/`, `studio/src-tauri/src/{lib,hotspot,hub,sweep,telemetry}.rs`, `studio/scripts/linuxdeploy-runtime.c`):
+  - Routes Windows oversized MoE auto-policy cleanly to CPU-backed `hybrid` offloading instead of Linux-only bounded-RAM `cache`/`stream` modes.
+  - Hardens legacy NVIDIA driver / pre-Turing fallback (including pre-R495 drivers rejecting `compute_cap` and Maxwell/Pascal `sm_50`/`sm_61` GPUs) to select packaged Vulkan or CPU runtimes automatically.
+  - Fixes Windows NTFS FlashKV persistence (`--flash-kv-no-direct` + `\\?\` / `\\?\UNC\` verbatim prefix stripping across Studio), unlocking `17.8×` faster warm context reload.
+  - Uses Windows `taskkill.exe /PID <pid> /T /F` process-tree teardown and `CREATE_NO_WINDOW` across managed servers, sweeps, probes, and agent subprocesses.
+  - Hardens `ese.cmd`, `ese_agent` TUI/CLI, and subprocess I/O against Windows `cp437` console encoding crashes.
+  - Adds KV `head_dim` divisibility validation (`32` for `q4_0`/`q8_0`, `128` for `turbo4_0`/`turbo3_tcq`/`bc5_tmu`) in `tools/ese.py` before launch.
+  - Excludes host `libvulkan.so*` from Linux AppImage bundling in `studio/scripts/linuxdeploy-runtime.c`.
+
 ## [2.14.0] - 2026-12-28
 
 ### Added

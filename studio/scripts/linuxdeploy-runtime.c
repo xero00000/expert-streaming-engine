@@ -67,7 +67,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     const char * excluded[] = {
-        "libcuda.so*", "libnvidia-*", "libcudart.so*", "libcublas.so*",
+        "libcuda.so*", "libnvidia-*", "libvulkan.so*", "libcudart.so*", "libcublas.so*",
         "libcublasLt.so*", "libnccl.so*", "libggml.so*", "libllama.so*", "libmtmd.so*", "libgomp.so*",
     };
     const size_t count = sizeof(excluded) / sizeof(excluded[0]);

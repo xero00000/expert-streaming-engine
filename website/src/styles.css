@@ -693,7 +693,7 @@ textarea:focus-visible {
   color: var(--text-muted);
 }
 
-/* v2.14.0 Consumer Rig vs Cloud A100 Economics Card */
+/* Consumer Rig vs Cloud A100 Economics Card */
 .econ-card {
   background: linear-gradient(180deg, rgba(18, 28, 24, 0.96), var(--surface));
   border: 1px solid var(--emerald-border);

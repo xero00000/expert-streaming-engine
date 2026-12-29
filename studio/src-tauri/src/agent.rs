@@ -675,7 +675,7 @@ mod tests {
     #[test]
     fn parses_ndjson_bridge_event_lines_and_ignores_noise() {
         let ready = parse_bridge_event_line(
-            r#"{"type":"ready","version":"2.14.0","workspace":"/tmp/repo","endpoint":"http://127.0.0.1:8080/v1","mode":"agent","memory_count":3}"#,
+            r#"{"type":"ready","version":"2.15.0","workspace":"/tmp/repo","endpoint":"http://127.0.0.1:8080/v1","mode":"agent","memory_count":3}"#,
         )
         .expect("valid ready event");
         assert_eq!(ready["type"], "ready");

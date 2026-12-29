@@ -3,18 +3,18 @@ import { Activity, SlidersHorizontal, Zap, Smartphone } from 'lucide-react';
 const STUDIO_FEATURES = [
   {
     icon: SlidersHorizontal,
-    title: 'Config Sweeper & Repeatable Auto-Tuner',
-    desc: 'Benchmark TurboKV 3.0, --auto-vram, --flash-kv-mgf, and multi-GPU splits on your machine, then persist verified editable .launch.txt profiles.',
+    title: 'Desktop LAN Server (CUDA, Vulkan & Dual-GPU)',
+    desc: 'Cleanly separated from Android AI Hotspot with Desktop-only Vulkan GPU and Hybrid (dGPU + iGPU) LAN modes, Config Sweeper, and editable .launch.txt profiles.',
   },
   {
     icon: Activity,
-    title: 'Mission Control Telemetry HUD',
-    desc: 'Live /v1/ese/telemetry view tracking tok/s, GPU VRAM, Peak Host RSS (16 GB PC Fit badge), L1/L2/L3 expert hit rates, and Radix CoW savings.',
+    title: 'Native Desktop ESE Agent & Swarm UI',
+    desc: 'Built-in coding agent and single-task swarm interface powered by bundled ese_agent — drive local models or a remote multi-GPU LAN workstation straight from your laptop.',
   },
   {
     icon: Zap,
-    title: 'Local Power vs. API Cost Estimator',
-    desc: 'Editable $/kWh and API comparison strip inside Mission Control so you see real wall-power cost per million generated tokens.',
+    title: 'Mission Control HUD & Windows Hardening',
+    desc: 'Live /v1/ese/telemetry gauges, $/kWh power vs. API cost estimator, legacy NVIDIA driver fallback, clean process-tree teardown, and 17.8x NTFS FlashKV reload speedup.',
   },
   {
     icon: Smartphone,

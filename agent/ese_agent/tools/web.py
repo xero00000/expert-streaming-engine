@@ -33,7 +33,7 @@ def register_web_tools(registry: ToolRegistry, *, offline: bool = False) -> None
         if parsed.scheme not in ("http", "https"):
             return ToolExecutionResult("web_fetch", False, f"Unsupported URL scheme: {parsed.scheme}")
         async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-            resp = await client.get(url, headers={"User-Agent": "ese-agent/2.14"})
+            resp = await client.get(url, headers={"User-Agent": "ese-agent/2.15"})
             ctype = (resp.headers.get("content-type") or "").lower()
             text = resp.text
             if "html" in ctype:

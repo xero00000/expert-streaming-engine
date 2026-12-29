@@ -123,6 +123,11 @@ export function BenchmarksSection({
                         <span className="muted-xs"> · {item.prefill_tps} PP</span>
                       ) : null}
                     </>
+                  ) : item.prefill_tps !== null ? (
+                    <>
+                      <span className="text-emerald">{item.prefill_tps} tok/s</span>
+                      <span className="muted-xs"> · pp512 (Vulkan)</span>
+                    </>
                   ) : (
                     <span className="text-mint">Verified MXFP8 · 64C Pool</span>
                   )}

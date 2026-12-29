@@ -34,12 +34,17 @@ const VERIFIED_PILLARS = [
   {
     metric: '788.4 tok/s · 64 Streams',
     sub: '12.3 tok/s/stream · 128K total ctx · 24.2 GiB VRAM',
-    label: 'v2.14.0 Qwen4-35B-Alembic-v5 (bc5_tmu + BF16 SSM)',
+    label: 'Qwen4-35B-Alembic-v5 (bc5_tmu + BF16 SSM)',
   },
   {
-    metric: 'bc5_tmu · 3.88x Smaller KV',
-    sub: 'PPL 1.3728 < FP16 · 71.83 tok/s @ 26K (beats Q4_0)',
-    label: 'Idle GPU Texture Units · 0 MiB Dup · 100% NIAH',
+    metric: 'bc5_tmu · CUDA + Vulkan',
+    sub: '3.88x smaller KV · 33/33 Vulkan parity · 71.83 tok/s @ 26K',
+    label: 'Idle GPU Texture Units · Zero-Copy + Staging Fallback',
+  },
+  {
+    metric: '330.9 tok/s pp512 · 1G GPU',
+    sub: 'Non-DP4A uvec4 laptop shaders · 17.8x NTFS FlashKV reload',
+    label: 'v2.15.0 Surface Book Maxwell 1 GiB (Vulkan + Windows QA)',
   },
   {
     metric: '128.49 tok/s (4.84x)',
@@ -56,10 +61,28 @@ const VERIFIED_PILLARS = [
     sub: '83.7% L1 hit · 100% Pooled DSA NIAH',
     label: 'Hy4.1-flash 512E/16A on 26 GB VRAM',
   },
+];
+
+const V215_HIGHLIGHTS = [
   {
-    metric: '14.22x UFS 4.0 TTFT',
-    sub: '4.92x TurboKV · +71.6% SER · 14.46-17.48 tok/s',
-    label: 'Galaxy S25 Ultra (Android 12 GB)',
+    metric: 'Desktop Vulkan + Dual-GPU',
+    sub: 'bc5_tmu TMU KV (33/33 parity) · 330.9 tok/s pp512 on 1G Maxwell',
+    label: 'Zero-copy mutable views + staging fallback, custom uvec4 laptop shaders & --dual-gpu (dGPU + iGPU) planning',
+  },
+  {
+    metric: 'Native Desktop ESE Agent UI',
+    sub: 'Local models or remote LAN multi-GPU rigs over HTTP/OpenAI API',
+    label: 'Built-in coding agent & single-task swarm pane in ESE Studio with bundled ese_agent and tool approvals',
+  },
+  {
+    metric: 'Dedicated Desktop LAN Server',
+    sub: 'CPU · CUDA · Vulkan GPU · Hybrid (dGPU + iGPU) modes',
+    label: 'Cleanly separated from Android AI Hotspot so desktop & mobile each stay tailored to their hardware',
+  },
+  {
+    metric: '8 Windows Reliability Fixes',
+    sub: '17.8x NTFS FlashKV reload · legacy driver & hybrid MoE fallback',
+    label: 'Clean taskkill process-tree teardown, cp437 console UTF-8 safety, head_dim guard & 256 split inputs',
   },
 ];
 
@@ -136,24 +159,27 @@ export function HeroSection({ release, detectedOS }: HeroSectionProps) {
         <div className="hero-header">
           <div className="eyebrow-row">
             <span className="eyebrow-badge mono">
-              {release.tag} · HARDWARE TMU KV + 64-STREAM MoE · MIT LICENSE
+              {release.tag} · VULKAN + TMU KV · DESKTOP AGENT UI · MIT LICENSE
             </span>
             <span className="eyebrow-sep">·</span>
             <span className="eyebrow-note mono">
-              788.4 TOK/S QWEN4-35B · 674.2/960 GEMMA-4 · 1M CONTEXT
+              788.4 TOK/S QWEN4-35B · 330.9 PP512 1G VULKAN · 1M CONTEXT
             </span>
           </div>
 
           <h1 className="hero-title">
-            Datacenter-class AI on everyday gaming GPUs — faster, longer context, zero cloud rent.
+            Datacenter-class AI on everyday gaming GPUs &amp; laptops — faster, longer context, zero cloud rent.
           </h1>
 
           <p className="hero-subtitle">
             Built on <code className="inline-code">ik_llama.cpp</code> and{' '}
             <code className="inline-code">llama.cpp</code>, ESE puts your GPU&apos;s idle texture
-            units to work compressing KV cache (<code className="inline-code">--kv bc5_tmu</code>),
-            serves <strong>64 simultaneous streams</strong> across mismatched consumer cards, and
-            streams 145 GiB MoEs + 1M-token contexts across VRAM, RAM, NVMe, and Android flagships.
+            units to work compressing KV cache (<code className="inline-code">--kv bc5_tmu</code>)
+            on <strong>CUDA and Desktop Vulkan</strong>, pairs{' '}
+            <strong>dGPU + iGPU laptops</strong> with a native{' '}
+            <strong>Desktop LAN Server &amp; ESE Agent UI</strong>, serves{' '}
+            <strong>64 simultaneous streams</strong> on consumer cards, and streams 145 GiB MoEs +
+            1M-token contexts across VRAM, RAM, NVMe, and Android flagships.
           </p>
         </div>
 
@@ -442,12 +468,46 @@ export function HeroSection({ release, detectedOS }: HeroSectionProps) {
           </div>
         </div>
 
-        {/* v2.14.0 Economics Card: ~$950 Consumer Rig vs Stock Cloud A100 80 GB */}
+        {/* What's New in v2.15.0 */}
         <div className="econ-card">
           <div className="econ-card-header">
             <div>
               <span className="section-kicker mono">
-                V2.14.0 REAL-WORLD ECONOMICS · HONEST HARDWARE COMPARISON
+                NEW IN V2.15.0 · DESKTOP VULKAN, DUAL-GPU, LAN AGENT &amp; WINDOWS QA
+              </span>
+              <h2 className="econ-card-title">
+                From 1 GiB Legacy Laptops to Remote Multi-GPU Workstations
+              </h2>
+              <p className="econ-card-subtitle">
+                Run hardware TMU <code className="inline-code">bc5_tmu</code> KV cache and
+                custom laptop matvec kernels over Vulkan, pair dGPU + iGPU hardware, share models
+                through a dedicated Desktop LAN Server, and drive remote multi-GPU rigs from
+                ESE Studio&apos;s built-in Agent &amp; Swarm UI.
+              </p>
+            </div>
+            <div className="econ-hero-badge mono">
+              <span className="econ-hero-num text-emerald">33/33 Parity</span>
+              <span className="econ-hero-cap">Vulkan bc5_tmu · 330.9 tok/s pp512 (1G)</span>
+            </div>
+          </div>
+
+          <div className="pillars-grid">
+            {V215_HIGHLIGHTS.map((item) => (
+              <div key={item.metric} className="pillar-card">
+                <div className="pillar-metric mono">{item.metric}</div>
+                <div className="pillar-sub mono">{item.sub}</div>
+                <div className="pillar-label">{item.label}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Consumer Rig vs Stock Cloud A100 80 GB Economics Card */}
+        <div className="econ-card">
+          <div className="econ-card-header">
+            <div>
+              <span className="section-kicker mono">
+                REAL-WORLD ECONOMICS · HONEST HARDWARE COMPARISON
               </span>
               <h2 className="econ-card-title">
                 ~$950 GeForce Rig vs. Stock Cloud A100 80 GB
