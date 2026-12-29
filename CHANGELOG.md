@@ -6,6 +6,27 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-29
+
+### Added
+
+- **Shared Multi-Slot Native GPU MTP (`-np 2..32`) & Parallel Speculative Sampling** (`include/llama.h`, `src/llama-context.h`, `src/llama.cpp`, `src/graphs/build_qwen4exp.cpp`, `common/{common.h,speculative.h,speculative.cpp}`, `examples/server/server-context.cpp`):
+  - Shares one single 1-layer `ctx_mtp` across `slots[0..N-1]` (`+0.82–0.94 GiB` total VRAM), batches all active slots into 1 `llama_decode(ctx_mtp)` per draft depth and 1 batched accept pass via multi-row GPU `ggml_argmax_prob` (`<= 64` rows, 64K top-BPE shortlist), and adds zero-copy Radix CoW MTP prefix attachment (`common_speculative_mtp_copy_prefix`).
+  - Parallelizes `speculative_decoding_accept()` across the CPU sampling thread pool (`+8%` wall speedup at `-np 16`).
+  - Verified on `Qwen4-35B` (`IQ4_XS`, `bc5_tmu`, `--ssm-state-bf16`, 3 consumer GPUs): **`239.8 tok/s` gen (`59.9/stream`, `82.3%` accept)** at `-np 4`, **`270.2–297.5 tok/s`** at `-np 8`, and **`326.5–336.2 tok/s` (`71.8–73.3%` accept, `2.77×` vs pre-v2.16 SAM)** at `-np 16`.
+- **Zero-Replay Deferred DeltaNet, SSM-Conv1D & PLE Rollback (F32 & BF16 SSM)** (`ggml/src/ggml-cuda-batch-copy.h`, `ggml/src/ggml-cuda.cu`, `include/llama.h`, `src/llama.cpp`, `src/graphs/build_qwen4exp.cpp`, `common/speculative.cpp`):
+  - Logs compact 260-float rank-1 DeltaNet updates plus Conv1D and layer-1 PLE inputs during target verification and commits accepted prefixes in one `~0.2 ms` batched GPU pass (`LLAMA_SPEC_CKPT_RESTORE_DIRECT`, zero target replay, `+112 MiB/GPU` at `-np 32` vs prior OOM).
+- **Fused 1-Launch Multi-Run DeltaNet & SSM-Conv1D CUDA Kernels + Batched `Qwen4Exp` Radix Prompt-Tail Co-Batching** (`ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/{delta-net,ssm-conv}.cu`, `src/llama-delta-net.{h,cpp}`, `src/graphs/build_qwen4exp.cpp`, `examples/server/server-context.cpp`):
+  - Cuts 63-slot Radix follower prompt fan-out **11.6× (`13,084 ms → 1,131 ms`)** and reaches **`587.8 tok/s` gen / `485.9 tok/s` wall** at `-np 64` (`23.79 GiB` VRAM).
+- **Turbo `64×` Parallel Thought Collapse & Smart `qwen4exp` Auto-Planning** (`agent/ese_agent/ese/thought_collapse.py`, `agent/ese_agent/{cli.py,ui/tui.py}`, `tools/ese.py`):
+  - Fixes Radix CoW prompt prefix sharing (moves branch strategy suffix to end of `user_prompt`) and adds live background verification early-exit + straggler cutoff, cutting 64× collapse wall time **2.95× (`24.2 min → 8.2 min`, peak `491.3 tok/s`)**.
+  - Auto-selects `--ese-ple-mode mmap` (Linux), `--ssm-state-bf16` (`slots > 1`), and `--spec-type mtp:n_max=1,p_min=0.0` (`1 <= slots <= 16` on CUDA) for `qwen4exp` in `tools/ese.py`.
+
+### Fixed
+
+- **Critical `--ssm-state-bf16`, `target_argmax_only` & `MTP` Fixes** (`src/llama.cpp`, `examples/server/server-context.cpp`):
+  - Copies `s_ssm_l` in `llama_kv_cache_try_direct_s_copy` (BF16 SSM Radix CoW), allocates `s_ssm_l_shadow` in `checkpoint_alloc_shadows`, serializes/restores `s_ssm_l` in slot snapshots, adds a split-ubatch RAII guard for `target_argmax_only`, and fixes `MTP` `n_decoded == 0` hidden-row indexing (`slot.i_batch - i`).
+
 ## [2.15.0] - 2026-12-29
 
 ### Added

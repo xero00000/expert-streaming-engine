@@ -38,10 +38,11 @@ Built on `ik_llama.cpp` and `llama.cpp`, ESE turns mismatched consumer GPUs, reg
 
 Most local inference engines hit a hard wall as soon as a model or conversation outgrows a single card's VRAM. ESE removes that wall on normal consumer hardware:
 
-- **Put idle gaming & laptop silicon to work (`--kv bc5_tmu` on CUDA & Vulkan, expanded in v2.15.0):** Every modern GPU has dedicated hardware texture units (TMUs) that sit 100% idle during AI inference. ESE wires them on **both NVIDIA CUDA and Desktop Vulkan** (zero-copy mutable views + staging fallback for older GPUs, `33/33` Vulkan parity) to compress and decode your KV cache on the fly (`3.88×` smaller than FP16, `0 MiB` duplicate VRAM on CUDA) — matching FP16 quality (`1.3728` vs `1.3755` PPL), passing 26.3K & 34.5K needle recall, and decoding **faster than `q4_0`** at 26K (`71.83` vs `70.10 tok/s`). Plus custom non-DP4A coalesced `uvec4` laptop matvec shaders (`330.9 tok/s` `pp512` on a `1 GiB` Maxwell Surface Book) and **`--dual-gpu` (`dGPU + iGPU`)** planning.
+- **Single-user swarms, multi-slot GPU MTP & 64× Thought Collapse (New in `v2.16.0`):** Run **shared single-context multi-slot native GPU `MTP` (`-np 2..32`)** with **zero-replay BF16 SSM rollback (`0.2 ms`)** and **parallel multi-core speculative sampling** (`59.9 tok/s/stream` at `-np 4`, `326.5–336.2 tok/s` at `-np 16` with `72–73%` accept), plus **fused 1-launch multi-run DeltaNet/Conv CUDA kernels** (`11.6×` faster 63-slot Radix fan-out, up to **`587.8 tok/s`** gen at `-np 64` in `23.8 GiB` VRAM) and **2.95× faster 64× Parallel Thought Collapse** (`24.2 min → 8.2 min`).
+- **Put idle gaming & laptop silicon to work (`--kv bc5_tmu` on CUDA & Vulkan, `v2.15.0`):** Every modern GPU has dedicated hardware texture units (TMUs) that sit 100% idle during AI inference. ESE wires them on **both NVIDIA CUDA and Desktop Vulkan** (zero-copy mutable views + staging fallback for older GPUs, `33/33` Vulkan parity) to compress and decode your KV cache on the fly (`3.88×` smaller than FP16, `0 MiB` duplicate VRAM on CUDA) — matching FP16 quality (`1.3728` vs `1.3755` PPL), passing 26.3K & 34.5K needle recall, and decoding **faster than `q4_0`** at 26K (`71.83` vs `70.10 tok/s`). Plus custom non-DP4A coalesced `uvec4` laptop matvec shaders (`330.9 tok/s` `pp512` on a `1 GiB` Maxwell Surface Book) and **`--dual-gpu` (`dGPU + iGPU`)** planning.
 - **Serve 64 simultaneous streams on consumer GPUs:** Run **64 concurrent streams of `Qwen4-35B-Alembic-v5` (`128K` total context) at `788.4 tok/s`** (`12.3 tok/s/stream`, `24.2 GiB` VRAM) or **64 streams of `Gemma-4-26B` at `674.2` sustained / `960` peak tok/s** (`19.4 GiB` VRAM, `13.8 GiB` RAM) on three mismatched sub-$400 cards.
 - **Fit giant MoEs & 1M-token contexts on 8–10 GB cards:** Run `Gemma-4-26B` at **`128.49 tok/s`** (`4.84×` faster than stock) or `Qwen4-35B` at **1,044,368 tokens** (`4.06 GiB` KV) on a single 10 GB RTX 3080 — and stream `145 GiB` `Hy4.1-flash` cleanly in `27.33 GiB` Peak RAM.
-- **Ship with batteries included (`v2.15.0`):** One-click **ESE Studio** desktop & Android app with a dedicated **Desktop LAN Server** (CPU, CUDA, Vulkan, Dual-GPU), native **Desktop ESE Agent & Swarm UI** (drive local models or a remote multi-GPU LAN workstation from your laptop), native **Nemotron 3 / 3.5 MTP** self-speculation, **`mHC-Loop-v2`** dynamic looping, and the bundled **`ese` coding agent, single-task swarm & Harness² evolver** (`agent/`).
+- **Ship with batteries included (`v2.16.0`):** One-click **ESE Studio** desktop & Android app with a dedicated **Desktop LAN Server** (CPU, CUDA, Vulkan, Dual-GPU), native **Desktop ESE Agent & Swarm UI** (drive local models or a remote multi-GPU LAN workstation from your laptop), **shared multi-slot GPU MTP + zero-replay SSM rollback**, native **Nemotron 3 / 3.5 MTP** self-speculation, **`mHC-Loop-v2`** dynamic looping, and the bundled **`ese` coding agent, Turbo 64× Thought Collapse & Harness² evolver** (`agent/`).
 
 ### Honest Economics: ~$950 Used Consumer Rig vs. Cloud A100 80 GB
 
@@ -212,16 +213,16 @@ Native Android app (Tauri v2) featuring **Saved Per-Model Profiles**, **AI Hotsp
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.15.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.15.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.16.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.16.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.15.0 desktop installers include ESE Studio, the launcher, bundled `ese_agent`, and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.15.0). Always verify checksums for the exact version you download.
+**Release:** the v2.16.0 desktop installers include ESE Studio, the launcher, bundled `ese_agent`, and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.16.0). Always verify checksums for the exact version you download.
 
-| Your system | v2.15.0 package |
+| Your system | v2.16.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.15.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes (with automatic legacy-driver / CPU / Vulkan fallback) |
-| Linux x86_64, CPU | `ESE-Studio_2.15.0_linux-x86_64_cpu.AppImage`, DEB or RPM (includes optional Vulkan fallback runtime) |
+| Windows x64 | `ESE-Studio_2.16.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes (with automatic legacy-driver / CPU / Vulkan fallback) |
+| Linux x86_64, CPU | `ESE-Studio_2.16.0_linux-x86_64_cpu.AppImage`, DEB or RPM (includes optional Vulkan fallback runtime) |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -296,7 +297,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.15.0 release notes](docs/releases/v2.15.0.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.16.0 release notes](docs/releases/v2.16.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
@@ -306,6 +307,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 [Local MoE Trainer (`ese-moe-trainer`)](https://github.com/xero00000/ese-moe-trainer) ·
 [Bit-Exact INT4 RL (`ZeroDrift-IntRL`)](https://github.com/xero00000/zerodrift-intrl) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.16.0 Release Notes](docs/releases/v2.16.0.md) ·
 [v2.15.0 Release Notes](docs/releases/v2.15.0.md) ·
 [v2.14.0 Release Notes](docs/releases/v2.14.0.md) ·
 [v2.13.1 Release Notes](docs/releases/v2.13.1.md) ·

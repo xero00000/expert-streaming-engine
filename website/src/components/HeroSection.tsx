@@ -63,26 +63,26 @@ const VERIFIED_PILLARS = [
   },
 ];
 
-const V215_HIGHLIGHTS = [
+const V216_HIGHLIGHTS = [
   {
-    metric: 'Desktop Vulkan + Dual-GPU',
-    sub: 'bc5_tmu TMU KV (33/33 parity) · 330.9 tok/s pp512 on 1G Maxwell',
-    label: 'Zero-copy mutable views + staging fallback, custom uvec4 laptop shaders & --dual-gpu (dGPU + iGPU) planning',
+    metric: 'Shared Multi-Slot GPU MTP',
+    sub: '-np 2..32 · 59.9 tok/s/stream @ 4x · 326.5-336.2 tok/s @ 16x',
+    label: 'Single shared ctx_mtp, batched GPU argmax drafting, zero-copy Radix CoW MTP prefix sharing & parallel CPU speculative sampling',
   },
   {
-    metric: 'Native Desktop ESE Agent UI',
-    sub: 'Local models or remote LAN multi-GPU rigs over HTTP/OpenAI API',
-    label: 'Built-in coding agent & single-task swarm pane in ESE Studio with bundled ese_agent and tool approvals',
+    metric: 'Zero-Replay SSM Rollback',
+    sub: '0.2 ms GPU commit · +112 MiB/GPU @ -np 32 · F32 & BF16',
+    label: 'Compact deferred DeltaNet/Conv/PLE updates unlock 32/32 ok speculative decoding with zero replay decode & 2.67x faster -np 16 SAM',
   },
   {
-    metric: 'Dedicated Desktop LAN Server',
-    sub: 'CPU · CUDA · Vulkan GPU · Hybrid (dGPU + iGPU) modes',
-    label: 'Cleanly separated from Android AI Hotspot so desktop & mobile each stay tailored to their hardware',
+    metric: 'Fused Multi-Run DeltaNet',
+    sub: '11.6x faster 63-slot fan-out · 587.8 tok/s gen @ -np 64',
+    label: '1-launch multi-run CUDA kernels, batched Radix prompt-tail co-batching & --ese-ple-mode mmap in 23.79 GiB VRAM',
   },
   {
-    metric: '8 Windows Reliability Fixes',
-    sub: '17.8x NTFS FlashKV reload · legacy driver & hybrid MoE fallback',
-    label: 'Clean taskkill process-tree teardown, cp437 console UTF-8 safety, head_dim guard & 256 split inputs',
+    metric: 'Turbo 64x Thought Collapse',
+    sub: '2.95x faster wall time · 491.3 tok/s peak · 1,029 Radix hits',
+    label: 'Radix CoW branch prompt fix, live background early-exit, straggler cutoff & smart qwen4exp auto-planning',
   },
 ];
 
@@ -159,11 +159,11 @@ export function HeroSection({ release, detectedOS }: HeroSectionProps) {
         <div className="hero-header">
           <div className="eyebrow-row">
             <span className="eyebrow-badge mono">
-              {release.tag} · VULKAN + TMU KV · DESKTOP AGENT UI · MIT LICENSE
+              {release.tag} · MULTI-SLOT GPU MTP · 64x THOUGHT COLLAPSE · TMU KV · MIT LICENSE
             </span>
             <span className="eyebrow-sep">·</span>
             <span className="eyebrow-note mono">
-              788.4 TOK/S QWEN4-35B · 330.9 PP512 1G VULKAN · 1M CONTEXT
+              788.4 TOK/S QWEN4-35B · 2.95x FASTER 64x SWARM · 1M CONTEXT
             </span>
           </div>
 
@@ -468,31 +468,32 @@ export function HeroSection({ release, detectedOS }: HeroSectionProps) {
           </div>
         </div>
 
-        {/* What's New in v2.15.0 */}
+        {/* What's New in v2.16.0 */}
         <div className="econ-card">
           <div className="econ-card-header">
             <div>
               <span className="section-kicker mono">
-                NEW IN V2.15.0 · DESKTOP VULKAN, DUAL-GPU, LAN AGENT &amp; WINDOWS QA
+                NEW IN V2.16.0 · MULTI-SLOT GPU MTP, ZERO-REPLAY SSM &amp; TURBO 64x COLLAPSE
               </span>
               <h2 className="econ-card-title">
-                From 1 GiB Legacy Laptops to Remote Multi-GPU Workstations
+                Single-User Multi-Agent Swarms &amp; 64x Parallel Thinking at Full Speed
               </h2>
               <p className="econ-card-subtitle">
-                Run hardware TMU <code className="inline-code">bc5_tmu</code> KV cache and
-                custom laptop matvec kernels over Vulkan, pair dGPU + iGPU hardware, share models
-                through a dedicated Desktop LAN Server, and drive remote multi-GPU rigs from
-                ESE Studio&apos;s built-in Agent &amp; Swarm UI.
+                Run shared multi-slot native GPU MTP (<code className="inline-code">-np 2..32</code>)
+                with zero-replay DeltaNet/Conv/PLE rollback, cut 63-slot Radix fan-out 11.6x with
+                fused 1-launch CUDA kernels, and accelerate 64x Parallel Thought Collapse 2.95x with
+                live early-exit and smart <code className="inline-code">qwen4exp</code>{' '}
+                auto-planning.
               </p>
             </div>
             <div className="econ-hero-badge mono">
-              <span className="econ-hero-num text-emerald">33/33 Parity</span>
-              <span className="econ-hero-cap">Vulkan bc5_tmu · 330.9 tok/s pp512 (1G)</span>
+              <span className="econ-hero-num text-emerald">2.95x Faster</span>
+              <span className="econ-hero-cap">64x Thought Collapse · 587.8 tok/s @ -np 64</span>
             </div>
           </div>
 
           <div className="pillars-grid">
-            {V215_HIGHLIGHTS.map((item) => (
+            {V216_HIGHLIGHTS.map((item) => (
               <div key={item.metric} className="pillar-card">
                 <div className="pillar-metric mono">{item.metric}</div>
                 <div className="pillar-sub mono">{item.sub}</div>
