@@ -1,0 +1,316 @@
+#version 450
+
+// Custom No-DP4A Coalesced uvec4 Laptop Matvec Shader for Q4_K.
+// Targets legacy/laptop GPUs without DP4A (NVIDIA Maxwell/Pascal, Intel Gen9/Xe iGPUs,
+// AMD Vega/RDNA APUs):
+//   - 100% coalesced 128-bit uvec4 loads via block_q4_K_packed128 (9 x uvec4 = 144 B):
+//       1 uvec4 load for (dall, dmin, all 12 scale bytes) + 1 uvec4 load for 16 bytes of qs
+//       across 8 threads/superblock = full 128-byte coalesced cache line per superblock
+//   - Zero Int8 ALU capability required (works on Intel HD 520 where shaderInt8 == false)
+//   - Pre-summed B sub-blocks reduce smin from 16 FMAs to 2 multiplies per row
+//   - Optional native FP16 math (USE_FP16_MATH) with exact power-of-2 prescaling
+//   - Subgroup-aware reduction (USE_SUBGROUP_ADD): 0 barriers when BLOCK_SIZE == gl_SubgroupSize
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#if defined(USE_FP16_MATH)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VEC4_T f16vec4
+#define SCALAR_T float16_t
+#else
+#define VEC4_T vec4
+#define SCALAR_T float
+#endif
+#if defined(USE_SUBGROUP_ADD)
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+struct block_q4_K_p128 {
+    uvec4 q4k[9];
+};
+
+layout (binding = 0) readonly buffer A_P128 { block_q4_K_p128 data_a_p128[]; };
+layout (binding = 1) readonly buffer BV4    { B_TYPE_VEC4     data_b_v4[];   };
+layout (binding = 2) writeonly buffer D     { D_TYPE          data_d[];      };
+#ifdef MUL_MAT_ID
+layout (binding = 3) readonly buffer IDS    { int             data_ids[];    };
+#endif
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+#ifdef MUL_MAT_ID
+    uint nei0;
+    uint ne11;
+#else
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+#endif
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint NUM_ROWS   = 4;
+layout (constant_id = 2) const uint NUM_COLS   = 1;
+
+shared float tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+
+void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+#ifdef MUL_MAT_ID
+    const uint expert_idx = gl_GlobalInvocationID.y;
+    const uint expert_id  = data_ids[expert_idx];
+    a_offset = expert_id * p.batch_stride_a;
+    b_offset = (expert_idx % p.ne11) * p.stride_b;
+    d_offset = expert_idx * p.stride_d;
+#else
+    const uint batch_idx = gl_GlobalInvocationID.y;
+    uint batch_idx_a = 0u;
+    if (batch_idx != 0u) {
+        const uint i13 = batch_idx / p.ne12;
+        const uint i12 = batch_idx % p.ne12;
+        const uint i03 = i13 / p.broadcast3;
+        const uint i02 = i12 / p.broadcast2;
+        batch_idx_a = i03 * p.ne02 + i02;
+    }
+    a_offset = batch_idx_a * p.batch_stride_a;
+    b_offset = batch_idx * p.batch_stride_b;
+    d_offset = batch_idx * p.batch_stride_d;
+#endif
+}
+
+VEC4_T unpack_lo4(uint u) {
+    return VEC4_T(
+        SCALAR_T(u & 0xFu),
+        SCALAR_T((u >> 8) & 0xFu),
+        SCALAR_T((u >> 16) & 0xFu),
+        SCALAR_T((u >> 24) & 0xFu)
+    );
+}
+
+VEC4_T unpack_hi4(uint u) {
+    return VEC4_T(
+        SCALAR_T((u >> 4) & 0xFu),
+        SCALAR_T((u >> 12) & 0xFu),
+        SCALAR_T((u >> 20) & 0xFu),
+        SCALAR_T((u >> 28) & 0xFu)
+    );
+}
+
+void reduce_and_store(const in float temp[NUM_COLS][NUM_ROWS], const uint d_offset, const uint first_row, const uint num_rows, const uint tid) {
+#if defined(USE_SUBGROUP_ADD)
+    if (gl_NumSubgroups == 1u) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const float s = subgroupAdd(temp[j][n]);
+                if (tid == 0u) {
+                    data_d[j * p.batch_stride_d + d_offset + first_row + n] = D_TYPE(s);
+                }
+            }
+        }
+        return;
+    } else {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const float s = subgroupAdd(temp[j][n]);
+                if (gl_SubgroupInvocationID == 0u) {
+                    tmpsh[j][n][gl_SubgroupID] = s;
+                }
+            }
+        }
+        barrier();
+        if (tid == 0u) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    float total = 0.0f;
+                    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+                        total += tmpsh[j][n][sg];
+                    }
+                    data_d[j * p.batch_stride_d + d_offset + first_row + n] = D_TYPE(total);
+                }
+            }
+        }
+        return;
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            tmpsh[j][n][tid] = temp[j][n];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    tmpsh[j][n][tid] += tmpsh[j][n][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                data_d[j * p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+            }
+        }
+    }
+#endif
+}
+
+void compute_outputs(const uint first_row, const uint num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid & 7u;      // 0..7 -> 8 threads per 256-elem Q4_K superblock
+    const uint sb_lane = tid >> 3;   // superblock lane within workgroup
+    const uint sb_stride = BLOCK_SIZE >> 3;
+
+    const uint c = itid >> 1;        // 0..3 -> 64-element chunk
+    const uint half_c = itid & 1u;   // 0 or 1 -> 16-byte uvec4 within chunk
+    const uint y_rel_lo = c * 64u + half_c * 16u;
+    const uint y_rel_hi = y_rel_lo + 32u;
+    const uint sc_shift = (c & 1u) * 16u;
+    const bool high_chunks = (c >= 2u);
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint a_offset_blk = a_offset >> 8; // / 256
+    const uint num_blocks_per_row = p.ncols >> 8;
+
+    float temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = 0.0f;
+        }
+    }
+
+    for (uint sb = sb_lane; sb < num_blocks_per_row; sb += sb_stride) {
+        const uint y_lo = sb * 256u + y_rel_lo;
+        const uint y_hi = sb * 256u + y_rel_hi;
+
+        VEC4_T bv_lo0[NUM_COLS], bv_lo1[NUM_COLS], bv_lo2[NUM_COLS], bv_lo3[NUM_COLS];
+        VEC4_T bv_hi0[NUM_COLS], bv_hi1[NUM_COLS], bv_hi2[NUM_COLS], bv_hi3[NUM_COLS];
+        float sum_b_lo[NUM_COLS];
+        float sum_b_hi[NUM_COLS];
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint base_b = j * p.batch_stride_b + b_offset;
+            const uint b_lo_v4 = (base_b + y_lo) >> 2;
+            const uint b_hi_v4 = (base_b + y_hi) >> 2;
+
+            const vec4 fl0 = vec4(data_b_v4[b_lo_v4 + 0u]);
+            const vec4 fl1 = vec4(data_b_v4[b_lo_v4 + 1u]);
+            const vec4 fl2 = vec4(data_b_v4[b_lo_v4 + 2u]);
+            const vec4 fl3 = vec4(data_b_v4[b_lo_v4 + 3u]);
+
+            const vec4 fh0 = vec4(data_b_v4[b_hi_v4 + 0u]);
+            const vec4 fh1 = vec4(data_b_v4[b_hi_v4 + 1u]);
+            const vec4 fh2 = vec4(data_b_v4[b_hi_v4 + 2u]);
+            const vec4 fh3 = vec4(data_b_v4[b_hi_v4 + 3u]);
+
+            const vec4 sl = (fl0 + fl1) + (fl2 + fl3);
+            const vec4 sh = (fh0 + fh1) + (fh2 + fh3);
+            sum_b_lo[j] = (sl.x + sl.y) + (sl.z + sl.w);
+            sum_b_hi[j] = (sh.x + sh.y) + (sh.z + sh.w);
+
+#if defined(USE_FP16_MATH)
+            const float16_t kPre = float16_t(0.0625);
+            bv_lo0[j] = f16vec4(fl0) * kPre;
+            bv_lo1[j] = f16vec4(fl1) * kPre;
+            bv_lo2[j] = f16vec4(fl2) * kPre;
+            bv_lo3[j] = f16vec4(fl3) * kPre;
+            bv_hi0[j] = f16vec4(fh0) * kPre;
+            bv_hi1[j] = f16vec4(fh1) * kPre;
+            bv_hi2[j] = f16vec4(fh2) * kPre;
+            bv_hi3[j] = f16vec4(fh3) * kPre;
+#else
+            bv_lo0[j] = fl0; bv_lo1[j] = fl1; bv_lo2[j] = fl2; bv_lo3[j] = fl3;
+            bv_hi0[j] = fh0; bv_hi1[j] = fh1; bv_hi2[j] = fh2; bv_hi3[j] = fh3;
+#endif
+        }
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (n >= num_rows) {
+                break;
+            }
+            const uint ib_abs = a_offset_blk + (first_row + n) * num_blocks_per_row + sb;
+            const uvec4 hdr  = data_a_p128[ib_abs].q4k[0];
+            const uvec4 q128 = data_a_p128[ib_abs].q4k[1u + itid];
+
+            const vec2 dm = unpackHalf2x16(hdr.x);
+            const float dall = dm.x;
+            const float dmin = dm.y;
+
+            const uint y16 = hdr.y >> sc_shift;
+            const uint z16 = hdr.z >> sc_shift;
+            float sc_lo, sc_hi, m_lo, m_hi;
+            if (!high_chunks) {
+                sc_lo = float(y16 & 0x3Fu);
+                sc_hi = float((y16 >> 8) & 0x3Fu);
+                m_lo  = float(z16 & 0x3Fu);
+                m_hi  = float((z16 >> 8) & 0x3Fu);
+            } else {
+                const uint w16 = hdr.w >> sc_shift;
+                sc_lo = float((w16 & 0xFu)         | ((y16 >> 2)  & 0x30u));
+                sc_hi = float(((w16 >> 8) & 0xFu)  | ((y16 >> 10) & 0x30u));
+                m_lo  = float(((w16 >> 4) & 0xFu)  | ((z16 >> 2)  & 0x30u));
+                m_hi  = float(((w16 >> 12) & 0xFu) | ((z16 >> 10) & 0x30u));
+            }
+
+            const VEC4_T ql0 = unpack_lo4(q128.x);
+            const VEC4_T ql1 = unpack_lo4(q128.y);
+            const VEC4_T ql2 = unpack_lo4(q128.z);
+            const VEC4_T ql3 = unpack_lo4(q128.w);
+
+            const VEC4_T qh0 = unpack_hi4(q128.x);
+            const VEC4_T qh1 = unpack_hi4(q128.y);
+            const VEC4_T qh2 = unpack_hi4(q128.z);
+            const VEC4_T qh3 = unpack_hi4(q128.w);
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const SCALAR_T dl0 = dot(ql0, bv_lo0[j]) + dot(ql1, bv_lo1[j]);
+                const SCALAR_T dl1 = dot(ql2, bv_lo2[j]) + dot(ql3, bv_lo3[j]);
+                const SCALAR_T dh0 = dot(qh0, bv_hi0[j]) + dot(qh1, bv_hi1[j]);
+                const SCALAR_T dh1 = dot(qh2, bv_hi2[j]) + dot(qh3, bv_hi3[j]);
+#if defined(USE_FP16_MATH)
+                const float acc_lo = float(dl0 + dl1) * 16.0f;
+                const float acc_hi = float(dh0 + dh1) * 16.0f;
+#else
+                const float acc_lo = dl0 + dl1;
+                const float acc_hi = dh0 + dh1;
+#endif
+                const float smin = fma(sum_b_lo[j], m_lo, sum_b_hi[j] * m_hi);
+                temp[j][n] = fma(dall, fma(acc_lo, sc_lo, acc_hi * sc_hi), fma(-dmin, smin, temp[j][n]));
+            }
+        }
+    }
+
+    reduce_and_store(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

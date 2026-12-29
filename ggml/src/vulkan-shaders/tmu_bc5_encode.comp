@@ -1,0 +1,241 @@
+#version 450
+
+// Vulkan Hardware TMU BC5_TMU Encoder Shader (CPY & SET_ROWS):
+//   - 1 workgroup (128 threads) encodes one 128-element block via FWHT-128 + FP16 block scale
+//     + 4x 16-byte BC5_SNORM blocks using the exact 36/72/144 hardware silicon palette.
+//   - Zero-copy path (ZERO_COPY=1): writes uvec4 directly via imageStore into a
+//     VK_FORMAT_R32G32B32A32_UINT mutable view of the VK_FORMAT_BC5_SNORM_BLOCK image.
+//   - Staging fallback path (!ZERO_COPY): writes uvec4 into a linear staging buffer uploaded
+//     via vkCmdCopyBufferToImage on drivers lacking extended block-texel storage views.
+//   - Subgroup-size agnostic & zero Int8/Int64/Float16 ALU requirements.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#include "tmu_bc5_common.comp"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Src0   { float    d_src0[];   };
+#if defined(SET_ROWS_I64)
+layout(binding = 1) readonly buffer Src1   { uvec2    d_src1[];   };
+#else
+layout(binding = 1) readonly buffer Src1   { int      d_src1[];   };
+#endif
+layout(binding = 2) writeonly buffer Scales { uint16_t d_scales[]; };
+layout(binding = 3) writeonly buffer StageU4 { uvec4   d_stage[];  };
+#if defined(ZERO_COPY)
+layout(binding = 4, rgba32ui) writeonly uniform uimage2D u_img;
+#endif
+
+layout(push_constant) uniform parameter {
+    uint ne00; uint ne01; uint ne02; uint ne03;
+    uint ne11; uint ne12;
+    uint s01;  uint s02;  uint s03;
+    uint s10;  uint s11;  uint s12;
+    uint nb1_blk; uint nb2_blk; uint nb3_blk;
+    uint base_blk;
+    uint width_shift;
+    uint width_mask;
+    uint total_blocks;
+} p;
+
+shared float s_val[128];
+shared float s_min[128];
+shared float s_max[128];
+shared uint  s_lo[128];
+shared uint  s_hi[128];
+shared float s_inv_scale;
+shared uint  s_scale_bits;
+
+void fwht_128_shared(uint tid) {
+    [[unroll]] for (uint stride = 1u; stride < 128u; stride <<= 1u) {
+        const uint pair = tid ^ stride;
+        const float a = s_val[tid];
+        const float b = s_val[pair];
+        barrier();
+        s_val[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
+        barrier();
+    }
+}
+
+void main() {
+    const uint block_index = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+    if (block_index >= p.total_blocks) {
+        return;
+    }
+
+    const uint base = block_index * 128u;
+    const uint ne00_01 = p.ne00 * p.ne01;
+    const uint ne00_01_02 = ne00_01 * p.ne02;
+    const uint i03 = base / ne00_01_02;
+    const uint rem3 = base - i03 * ne00_01_02;
+    const uint i02 = rem3 / ne00_01;
+    const uint rem2 = rem3 - i02 * ne00_01;
+    const uint i01 = rem2 / p.ne00;
+    const uint i00 = rem2 - i01 * p.ne00;
+
+#if defined(SET_ROWS_I32)
+    const int dst_row_i = d_src1[i01 * p.s10 + (i02 % p.ne11) * p.s11 + (i03 % p.ne12) * p.s12];
+    if (dst_row_i < 0) {
+        return;
+    }
+    const uint dst_row = uint(dst_row_i);
+#elif defined(SET_ROWS_I64)
+    const uvec2 idx64 = d_src1[i01 * p.s10 + (i02 % p.ne11) * p.s11 + (i03 % p.ne12) * p.s12];
+    if ((idx64.y & 0x80000000u) != 0u) {
+        return;
+    }
+    const uint dst_row = idx64.x;
+#else
+    const uint dst_row = i01;
+#endif
+
+    const uint tid    = gl_LocalInvocationID.x; // 0..127
+    const uint sub    = tid >> 5;               // 0..3 (BC5 sub-block)
+    const uint lane   = tid & 31u;              // 0..31 (0..15=R, 16..31=G)
+    const uint lane16 = tid & 15u;              // 0..15 (texel index within BC4 channel)
+    const uint ch_base = tid & ~15u;            // 0, 16, 32, ..., 112
+
+    const uint src_idx = i01 * p.s01 + i02 * p.s02 + i03 * p.s03 + i00 + tid;
+    const uint blk_idx = p.base_blk + dst_row * p.nb1_blk + i02 * p.nb2_blk + i03 * p.nb3_blk + (i00 >> 7);
+
+    // 1. Forward FWHT-128 orthogonal rotation
+    s_val[tid] = d_src0[src_idx] * tmu_sign1(tid);
+    barrier();
+    fwht_128_shared(tid);
+
+    const float y = s_val[tid] * (kTmuInvSqrt128 * tmu_sign2(tid));
+
+    // 2. Block-wide abs-max reduction across all 128 lanes -> FP16 scale
+    s_max[tid] = abs(y);
+    barrier();
+    [[unroll]] for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_max[tid] = max(s_max[tid], s_max[tid + s]);
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        const float amax = s_max[0];
+        if (amax > 0.0f && !isinf(amax) && !isnan(amax)) {
+            const uint sc_bits = packHalf2x16(vec2(amax, 0.0f)) & 0xFFFFu;
+            const float sc_f = unpackHalf2x16(sc_bits).x;
+            s_scale_bits = sc_bits;
+            s_inv_scale  = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        } else {
+            s_scale_bits = 0u;
+            s_inv_scale  = 0.0f;
+        }
+    }
+    barrier();
+
+    // 3. Per-16-element BC4_SNORM encoding using exact NVIDIA 36/72/144 silicon palette
+    const float inv_scale = s_inv_scale;
+    uint lo32 = 0u;
+    uint hi32 = 0u;
+
+    if (inv_scale == 0.0f) {
+        lo32 = kTmuBc5ZeroBlock.x;
+        hi32 = kTmuBc5ZeroBlock.y;
+        s_lo[tid] = lo32;
+        s_hi[tid] = hi32;
+        barrier();
+    } else {
+        const float nv = clamp(y * inv_scale, -1.0f, 1.0f);
+        s_min[tid] = nv;
+        s_max[tid] = nv;
+        barrier();
+
+        [[unroll]] for (uint s = 8u; s > 0u; s >>= 1u) {
+            if (lane16 < s) {
+                s_min[tid] = min(s_min[tid], s_min[tid + s]);
+                s_max[tid] = max(s_max[tid], s_max[tid + s]);
+            }
+            barrier();
+        }
+
+        const float vmin = s_min[ch_base];
+        const float vmax = s_max[ch_base];
+
+        int e0 = clamp(tmu_round_away_zero(vmax * 127.0f), -127, 127);
+        int e1 = clamp(tmu_round_away_zero(vmin * 127.0f), -127, 127);
+        if (e0 <= e1) {
+            if (e0 < 127) e0 = e1 + 1;
+            else          e1 = e0 - 1;
+        }
+
+        const int a = tmu_bc4_expand15(e0);
+        const int c = tmu_bc4_expand15(e1);
+        const int d = e0 - e1;
+
+        float pal[8];
+        pal[0] = float(a)            / 32767.0f;
+        pal[1] = float(c)            / 32767.0f;
+        pal[2] = float(a - d * 36)   / 32767.0f;
+        pal[3] = float(a - d * 72)   / 32767.0f;
+        pal[4] = float(c + d * 144)  / 32767.0f;
+        pal[5] = float(a - d * 144)  / 32767.0f;
+        pal[6] = float(c + d * 72)   / 32767.0f;
+        pal[7] = float(c + d * 36)   / 32767.0f;
+
+        float best_d = 1.0e30f;
+        uint best_k = 0u;
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            const float dist = abs(nv - pal[k]);
+            if (dist < best_d) {
+                best_d = dist;
+                best_k = k;
+            }
+        }
+
+        // Pack 3-bit index into (lo32, hi32) using pure 32-bit shifts (zero uint64_t!)
+        const uint bit_pos = 16u + 3u * lane16;
+        uint my_lo = 0u;
+        uint my_hi = 0u;
+        if (bit_pos < 32u) {
+            my_lo = best_k << bit_pos;
+            if (bit_pos + 3u > 32u) {
+                my_hi = best_k >> (32u - bit_pos);
+            }
+        } else {
+            my_hi = best_k << (bit_pos - 32u);
+        }
+
+        s_lo[tid] = my_lo;
+        s_hi[tid] = my_hi;
+        barrier();
+
+        [[unroll]] for (uint s = 8u; s > 0u; s >>= 1u) {
+            if (lane16 < s) {
+                s_lo[tid] |= s_lo[tid + s];
+                s_hi[tid] |= s_hi[tid + s];
+            }
+            barrier();
+        }
+
+        if (lane16 == 0u) {
+            const uint hdr = (uint(e0) & 0xFFu) | ((uint(e1) & 0xFFu) << 8);
+            s_lo[ch_base] |= hdr;
+        }
+        barrier();
+    }
+
+    // 4. Lane 0 of each 32-lane sub-block combines R (ch_base) + G (ch_base+16) -> uvec4
+    if (lane == 0u) {
+        const uvec4 u4 = uvec4(s_lo[sub * 32u], s_hi[sub * 32u], s_lo[sub * 32u + 16u], s_hi[sub * 32u + 16u]);
+        const uint u4_idx = blk_idx * 4u + sub;
+        const uint bx = u4_idx & p.width_mask;
+        const uint by = u4_idx >> p.width_shift;
+#if defined(ZERO_COPY)
+        imageStore(u_img, ivec2(int(bx), int(by)), u4);
+#else
+        d_stage[(by << p.width_shift) | bx] = u4;
+#endif
+        if (sub == 0u) {
+            d_scales[blk_idx] = uint16_t(s_scale_bits);
+        }
+    }
+}

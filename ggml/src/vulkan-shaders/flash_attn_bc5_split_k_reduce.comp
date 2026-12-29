@@ -1,0 +1,94 @@
+#version 450
+
+// Split-K Reduction + Optional Inverse FWHT-128 for Vulkan BC5_TMU FlashAttention.
+// 1 workgroup (128 threads) reduces one (sequence, query, head) output row across n_splits.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "tmu_bc5_common.comp"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Partial { float d_partial[]; };
+layout(binding = 1) writeonly buffer Dst    { float d_dst[];     };
+
+layout(push_constant) uniform parameter {
+    uint total_qh;
+    uint n_blk;
+    uint n_splits;
+    uint v_is_bc5;
+    uint d_v_elems;
+} p;
+
+shared float s_buf[128];
+
+void fwht_128_buf(uint tid) {
+    [[unroll]] for (uint stride = 1u; stride < 128u; stride <<= 1u) {
+        const uint pair = tid ^ stride;
+        const float a = s_buf[tid];
+        const float b = s_buf[pair];
+        barrier();
+        s_buf[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
+        barrier();
+    }
+}
+
+void main() {
+    const uint qh_idx = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+    if (qh_idx >= p.total_qh) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint D = p.n_blk * 128u;
+    const uint ml_offset = p.total_qh * p.n_splits * D;
+
+    float m_tot = -1.0e30f;
+    for (uint s = 0u; s < p.n_splits; ++s) {
+        const uint sp = qh_idx * p.n_splits + s;
+        const float m = d_partial[ml_offset + sp * 2u + 0u];
+        const float l = d_partial[ml_offset + sp * 2u + 1u];
+        if (l > 0.0f) {
+            m_tot = max(m_tot, m);
+        }
+    }
+
+    float l_tot = 0.0f;
+    for (uint s = 0u; s < p.n_splits; ++s) {
+        const uint sp = qh_idx * p.n_splits + s;
+        const float m = d_partial[ml_offset + sp * 2u + 0u];
+        const float l = d_partial[ml_offset + sp * 2u + 1u];
+        if (l > 0.0f) {
+            l_tot = fma(l, exp(m - m_tot), l_tot);
+        }
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const uint out_base = qh_idx * p.d_v_elems;
+
+    for (uint blk = 0u; blk < p.n_blk; ++blk) {
+        const uint d = blk * 128u + tid;
+        float acc = 0.0f;
+        for (uint s = 0u; s < p.n_splits; ++s) {
+            const uint sp = qh_idx * p.n_splits + s;
+            const float m = d_partial[ml_offset + sp * 2u + 0u];
+            const float l = d_partial[ml_offset + sp * 2u + 1u];
+            if (l > 0.0f) {
+                acc = fma(d_partial[sp * D + d], exp(m - m_tot), acc);
+            }
+        }
+        const float merged = acc * inv_l;
+        if (p.v_is_bc5 != 0u) {
+            s_buf[tid] = merged * tmu_sign2(tid);
+            barrier();
+            fwht_128_buf(tid);
+            d_dst[out_base + d] = s_buf[tid] * (kTmuInvSqrt128 * tmu_sign1(tid));
+            barrier();
+        } else {
+            if (d < p.d_v_elems) {
+                d_dst[out_base + d] = merged;
+            }
+        }
+    }
+}

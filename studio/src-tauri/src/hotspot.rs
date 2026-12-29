@@ -414,6 +414,40 @@ fn detect_nvidia_gpu() -> bool {
     }
 }
 
+fn detect_vulkan_gpu() -> bool {
+    if let Ok(vis) = std::env::var("GGML_VK_VISIBLE_DEVICES") {
+        if vis.trim().is_empty() {
+            return false;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        sys_root.join("System32").join("vulkan-1.dll").is_file()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_loader = [
+            "/usr/lib64/libvulkan.so.1",
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+            "/lib/x86_64-linux-gnu/libvulkan.so.1",
+        ]
+        .iter()
+        .any(|p| Path::new(p).is_file());
+        let has_drm_render =
+            Path::new("/dev/dri/renderD128").exists() || Path::new("/dev/nvidia0").exists();
+        has_loader && has_drm_render
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 #[allow(dead_code)]
 pub fn locate_server_binary(ese_binary: Option<&Path>) -> Option<PathBuf> {
     locate_server_binary_for_backend(ese_binary, "auto")
@@ -423,13 +457,28 @@ pub fn locate_server_binary_for_backend(
     ese_binary: Option<&Path>,
     backend: &str,
 ) -> Option<PathBuf> {
-    locate_server_binary_with_gpu_hint(ese_binary, backend, detect_nvidia_gpu())
+    locate_server_binary_with_gpu_hints(
+        ese_binary,
+        backend,
+        detect_nvidia_gpu(),
+        detect_vulkan_gpu(),
+    )
 }
 
+#[allow(dead_code)]
 pub(crate) fn locate_server_binary_with_gpu_hint(
     ese_binary: Option<&Path>,
     backend: &str,
     has_nvidia_gpu: bool,
+) -> Option<PathBuf> {
+    locate_server_binary_with_gpu_hints(ese_binary, backend, has_nvidia_gpu, false)
+}
+
+pub(crate) fn locate_server_binary_with_gpu_hints(
+    ese_binary: Option<&Path>,
+    backend: &str,
+    has_nvidia_gpu: bool,
+    has_vulkan_gpu: bool,
 ) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(explicit) = std::env::var_os("ESE_SERVER_BIN") {
@@ -452,26 +501,57 @@ pub(crate) fn locate_server_binary_with_gpu_hint(
         } else {
             &["llama-server"]
         };
-        let prefer_cpu = backend == "cpu" || !has_nvidia_gpu;
 
         if let Some(parent) = ese.parent() {
             let cpu_dir = parent.join("build").join("cpu").join("bin");
+            let vulkan_dir = parent.join("build").join("vulkan").join("bin");
             let primary_dir = parent.join("build").join("bin");
             let release_dir = primary_dir.join("Release");
             let flat_bin_dir = parent.join("bin");
 
-            let ordered_dirs: [&Path; 5] = if prefer_cpu {
+            let ordered_dirs: [&Path; 6] = if backend == "cpu" {
                 [
                     cpu_dir.as_path(),
                     primary_dir.as_path(),
                     release_dir.as_path(),
+                    vulkan_dir.as_path(),
                     flat_bin_dir.as_path(),
                     parent,
                 ]
+            } else if backend == "vulkan" || (backend == "dual_gpu" && !has_nvidia_gpu) {
+                [
+                    vulkan_dir.as_path(),
+                    primary_dir.as_path(),
+                    release_dir.as_path(),
+                    cpu_dir.as_path(),
+                    flat_bin_dir.as_path(),
+                    parent,
+                ]
+            } else if !has_nvidia_gpu {
+                if has_vulkan_gpu {
+                    [
+                        vulkan_dir.as_path(),
+                        cpu_dir.as_path(),
+                        primary_dir.as_path(),
+                        release_dir.as_path(),
+                        flat_bin_dir.as_path(),
+                        parent,
+                    ]
+                } else {
+                    [
+                        cpu_dir.as_path(),
+                        vulkan_dir.as_path(),
+                        primary_dir.as_path(),
+                        release_dir.as_path(),
+                        flat_bin_dir.as_path(),
+                        parent,
+                    ]
+                }
             } else {
                 [
                     primary_dir.as_path(),
                     release_dir.as_path(),
+                    vulkan_dir.as_path(),
                     cpu_dir.as_path(),
                     flat_bin_dir.as_path(),
                     parent,
@@ -1412,6 +1492,18 @@ pub(crate) fn build_server_launch_args_and_env(
                 envs.push(("GGML_VK_VISIBLE_DEVICES".into(), String::new()));
                 envs.push(("CUDA_VISIBLE_DEVICES".into(), String::new()));
             }
+            "vulkan" => {
+                args.push("-ngl".into());
+                args.push("99".into());
+                envs.push(("CUDA_VISIBLE_DEVICES".into(), String::new()));
+            }
+            "dual_gpu" => {
+                args.push("-ngl".into());
+                args.push("99".into());
+                args.push("--split-mode".into());
+                args.push("layer".into());
+                envs.push(("ESE_DUAL_GPU".into(), "1".into()));
+            }
             // "auto", "gpu", or legacy saved Android profiles ("tri", "npu") on desktop:
             // offload layers to CUDA / Vulkan GPU when available; CPU-only builds safely ignore -ngl.
             _ => {
@@ -1597,6 +1689,23 @@ mod tests {
             .any(|(k, v)| k == "CUDA_VISIBLE_DEVICES" && v.is_empty()));
         assert!(!envs.iter().any(|(k, _)| k == "ESE_USE_QNN_HTP"));
 
+        // 3b. "vulkan" -> -ngl 99 + hides CUDA devices so Vulkan compute is used directly.
+        let req_vk = sample_desktop_request("vulkan", "bc5_tmu");
+        let (args, envs) = build_server_launch_args_and_env(&req_vk, model, None, None, false);
+        assert_eq!(arg_value(&args, "-ngl"), Some("99"));
+        assert_eq!(arg_value(&args, "-ctk"), Some("bc5_tmu"));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "CUDA_VISIBLE_DEVICES" && v.is_empty()));
+        assert!(!envs.iter().any(|(k, _)| k == "GGML_VK_VISIBLE_DEVICES"));
+
+        // 3c. "dual_gpu" -> -ngl 99 + --split-mode layer + ESE_DUAL_GPU=1.
+        let req_dual = sample_desktop_request("dual_gpu", "turbo4_0");
+        let (args, envs) = build_server_launch_args_and_env(&req_dual, model, None, None, false);
+        assert_eq!(arg_value(&args, "-ngl"), Some("99"));
+        assert_eq!(arg_value(&args, "--split-mode"), Some("layer"));
+        assert!(envs.iter().any(|(k, v)| k == "ESE_DUAL_GPU" && v == "1"));
+
         // 4. Legacy saved profiles ("tri" / "npu") fall back to desktop "auto" (-ngl 99)
         //    and unknown KV types default to "turbo4_0" (never Android turbo3_tcq/QNN/Vulkan0).
         for legacy in ["tri", "npu"] {
@@ -1657,6 +1766,30 @@ mod tests {
             locate_server_binary_with_gpu_hint(Some(&ese_exe), "gpu", true),
             Some(cuda_server.clone())
         );
+
+        // Packaged Vulkan build (build/vulkan/bin) is chosen on non-CUDA Vulkan machines
+        // (e.g. Surface Book Maxwell sm_50, AMD Radeon, Intel Arc) before pure CPU fallback.
+        let vulkan_bin = ese_dir.join("build").join("vulkan").join("bin");
+        fs::create_dir_all(&vulkan_bin).unwrap();
+        let vulkan_server = vulkan_bin.join("llama-server.exe");
+        fs::write(&vulkan_server, b"vulkan").unwrap();
+        assert_eq!(
+            locate_server_binary_with_gpu_hints(Some(&ese_exe), "auto", false, true),
+            Some(vulkan_server.clone())
+        );
+        assert_eq!(
+            locate_server_binary_with_gpu_hints(Some(&ese_exe), "vulkan", true, true),
+            Some(vulkan_server.clone())
+        );
+        assert_eq!(
+            locate_server_binary_with_gpu_hints(Some(&ese_exe), "dual_gpu", false, true),
+            Some(vulkan_server.clone())
+        );
+        assert_eq!(
+            locate_server_binary_with_gpu_hints(Some(&ese_exe), "cpu", false, true),
+            Some(cpu_server.clone())
+        );
+        fs::remove_file(&vulkan_server).unwrap();
 
         // Removing CPU fallback cleanly falls back to build/bin/llama-server.exe.
         fs::remove_file(&cpu_server).unwrap();

@@ -97,7 +97,13 @@ export function normalizeHotspotBackend(platform: string, backend: string | unde
     }
     return "tri";
   }
-  if (backend === "auto" || backend === "gpu" || backend === "cpu") {
+  if (
+    backend === "auto"
+    || backend === "gpu"
+    || backend === "vulkan"
+    || backend === "dual_gpu"
+    || backend === "cpu"
+  ) {
     return backend;
   }
   // Legacy Android/saved desktop profiles ("tri", "npu", or unknown) normalize cleanly to "auto".
@@ -116,6 +122,8 @@ export function getHotspotBackendOptions(platform: string): readonly HotspotBack
   return [
     { id: "auto", title: "Auto (GPU + CPU)", subtitle: "Auto-offload layers to CUDA / Vulkan GPU, fallback to CPU" },
     { id: "gpu", title: "GPU Offload", subtitle: "Offload layers to CUDA / Vulkan GPU (-ngl 99)" },
+    { id: "vulkan", title: "Vulkan GPU", subtitle: "Cross-vendor Vulkan GPU compute (Intel / AMD / NVIDIA)" },
+    { id: "dual_gpu", title: "Hybrid (dGPU + iGPU)", subtitle: "Pin hot dense layers & KV to dGPU, overflow across iGPU" },
     { id: "cpu", title: "CPU Only", subtitle: "Pure CPU inference (-ngl 0, great for low-spec laptops)" },
   ];
 }
@@ -154,7 +162,7 @@ export function getHotspotKvOptions(platform: string): readonly HotspotKvOption[
   }
   return [
     { value: "turbo4_0", label: "TurboKV 4-bit (3.88× smaller, Recommended)" },
-    { value: "bc5_tmu", label: "BC5 TMU Hardware Texture (NVIDIA CUDA, ~4.1-bit)" },
+    { value: "bc5_tmu", label: "BC5 TMU Hardware Texture (CUDA / Vulkan GPU, ~4.1-bit)" },
     { value: "q4_0", label: "Q4_0 (4-bit Quantized)" },
     { value: "q8_0", label: "Q8_0 (Near-Lossless 8-bit)" },
     { value: "f16", label: "FP16 (Uncompressed)" },

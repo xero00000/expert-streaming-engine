@@ -1,0 +1,100 @@
+#version 450
+
+// Vulkan Hardware TMU BC5_TMU Linear <-> Image/Staging Sync & Zero-Fill Shader.
+// Handles:
+//   - MODE_LINEAR_TO_TMU: 66-byte linear ggml_bc5_tmu_block -> d_scales + (uimage2D or d_stage)
+//   - MODE_TMU_TO_LINEAR: d_scales + (uimage2D or d_stage) -> 66-byte linear ggml_bc5_tmu_block
+//   - MODE_FILL_ZERO:     fills uimage2D or d_stage with BC5 zero block + zeroes d_scales
+// Uses uint16_t buffer access (66 bytes = 33 uint16_t -> exact 2-byte alignment, zero Int8!).
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#include "tmu_bc5_common.comp"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) buffer LinearU16 { uint16_t d_lin[];    };
+layout(binding = 1) readonly buffer Dummy { uint d_dummy[]; };
+layout(binding = 2) buffer Scales    { uint16_t d_scales[]; };
+layout(binding = 3) buffer StageU4   { uvec4    d_stage[];  };
+#if defined(ZERO_COPY)
+layout(binding = 4, rgba32ui) uniform uimage2D u_img;
+#endif
+
+layout(push_constant) uniform parameter {
+    uint blk_start;
+    uint n_blocks;
+    uint width_u4;
+    uint height_u4;
+    uint width_shift;
+    uint width_mask;
+} p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+
+#if defined(MODE_FILL_ZERO)
+    const uint total_u4 = p.width_u4 * p.height_u4;
+    if (idx < total_u4) {
+        const uint bx = idx & p.width_mask;
+        const uint by = idx >> p.width_shift;
+#if defined(ZERO_COPY)
+        imageStore(u_img, ivec2(int(bx), int(by)), kTmuBc5ZeroBlock);
+#else
+        d_stage[idx] = kTmuBc5ZeroBlock;
+#endif
+    }
+    return;
+#endif
+
+    if (idx >= p.n_blocks) {
+        return;
+    }
+
+    const uint blk = p.blk_start + idx;
+    const uint lin_u16 = blk * 33u; // 66 bytes = 33 uint16_t
+
+#if defined(MODE_LINEAR_TO_TMU)
+    d_scales[blk] = d_lin[lin_u16];
+    [[unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
+        const uint b16 = lin_u16 + 1u + sub * 8u;
+        const uint w0 = uint(d_lin[b16 + 0u]) | (uint(d_lin[b16 + 1u]) << 16);
+        const uint w1 = uint(d_lin[b16 + 2u]) | (uint(d_lin[b16 + 3u]) << 16);
+        const uint w2 = uint(d_lin[b16 + 4u]) | (uint(d_lin[b16 + 5u]) << 16);
+        const uint w3 = uint(d_lin[b16 + 6u]) | (uint(d_lin[b16 + 7u]) << 16);
+        const uvec4 u4 = uvec4(w0, w1, w2, w3);
+        const uint u4_idx = blk * 4u + sub;
+        const uint bx = u4_idx & p.width_mask;
+        const uint by = u4_idx >> p.width_shift;
+#if defined(ZERO_COPY)
+        imageStore(u_img, ivec2(int(bx), int(by)), u4);
+#else
+        d_stage[(by << p.width_shift) | bx] = u4;
+#endif
+    }
+#elif defined(MODE_TMU_TO_LINEAR)
+    d_lin[lin_u16] = d_scales[blk];
+    [[unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
+        const uint u4_idx = blk * 4u + sub;
+        const uint bx = u4_idx & p.width_mask;
+        const uint by = u4_idx >> p.width_shift;
+#if defined(ZERO_COPY)
+        const uvec4 u4 = imageLoad(u_img, ivec2(int(bx), int(by)));
+#else
+        const uvec4 u4 = d_stage[(by << p.width_shift) | bx];
+#endif
+        const uint b16 = lin_u16 + 1u + sub * 8u;
+        d_lin[b16 + 0u] = uint16_t(u4.x & 0xFFFFu);
+        d_lin[b16 + 1u] = uint16_t(u4.x >> 16);
+        d_lin[b16 + 2u] = uint16_t(u4.y & 0xFFFFu);
+        d_lin[b16 + 3u] = uint16_t(u4.y >> 16);
+        d_lin[b16 + 4u] = uint16_t(u4.z & 0xFFFFu);
+        d_lin[b16 + 5u] = uint16_t(u4.z >> 16);
+        d_lin[b16 + 6u] = uint16_t(u4.w & 0xFFFFu);
+        d_lin[b16 + 7u] = uint16_t(u4.w >> 16);
+    }
+#endif
+}

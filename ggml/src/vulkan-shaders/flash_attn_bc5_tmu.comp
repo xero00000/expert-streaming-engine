@@ -1,0 +1,594 @@
+#version 450
+
+// Fused Hardware-TMU FlashAttention Shader for BC5_TMU KV Cache (Vulkan).
+// Supports:
+//   - Independent K_MODE & V_MODE: 1 = BC5_TMU (hardware TMU texelFetch), 2 = F16, 3 = Q4_0, 4 = Q8_0
+//   - Head dimensions D = 128 * N_BLK (N_BLK in {1, 2, 4} -> D = 128, 256, 512; covers head_dim 64 padded to 128)
+//   - GQA head sharing (up to G_MAX query heads per workgroup)
+//   - Orthogonal domain shortcut: forward-rotate Q ONCE, dot directly against TMU-fetched
+//     rotated K, accumulate weighted TMU-fetched rotated V, inverse-rotate O ONCE!
+//   - Split-K FlashDecoding, causal F16 mask, ALiBi slopes, logit softcap
+//   - Optional 32-lane subgroupShuffleXor (USE_SUBGROUP_SHUFFLE32) for zero-barrier KV scan,
+//     plus clean subgroup-agnostic shared-memory fallback for any subgroup size (8/16/32/64)
+//   - Zero Int8 / Int64 / Float16 ALU capabilities required.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#if defined(USE_SUBGROUP_SHUFFLE32)
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#endif
+
+#include "tmu_bc5_common.comp"
+
+#ifndef K_MODE
+#define K_MODE 1
+#endif
+#ifndef V_MODE
+#define V_MODE 1
+#endif
+#ifndef N_BLK
+#define N_BLK 1
+#endif
+#ifndef G_MAX
+#define G_MAX 8
+#endif
+
+#define D_HEAD (128 * N_BLK)
+#define N_WARPS 4
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer BufQ    { float    d_q[];    };
+layout(binding = 1) readonly buffer BufK    { uint16_t d_k[];    }; // BC5 scales or linear F16/Q4_0/Q8_0
+layout(binding = 2) readonly buffer BufV    { uint16_t d_v[];    }; // BC5 scales or linear F16/Q4_0/Q8_0
+layout(binding = 3) readonly buffer BufMask { uint16_t d_mask[]; };
+layout(binding = 4) writeonly buffer BufDst { float    d_dst[];  };
+layout(binding = 5) readonly buffer BufPad  { uint     d_pad[];  };
+layout(binding = 6) uniform sampler2D u_tex_k;
+layout(binding = 7) uniform sampler2D u_tex_v;
+
+layout(push_constant) uniform parameter {
+    uint ne01; uint ne02; uint ne03;          // Q: N, n_head_q, batch
+    uint ne11; uint ne12;                     // KV, n_head_kv
+    uint nb01; uint nb02; uint nb03;          // Q strides in floats
+    uint k_base; uint k_nb1; uint k_nb2; uint k_nb3; // K strides (BC5 blocks or uint16 units)
+    uint v_base; uint v_nb1; uint v_nb2; uint v_nb3; // V strides (BC5 blocks or uint16 units)
+    uint k_wpack;                             // low 8 bits = wshift, bits 8..23 = wmask
+    uint v_wpack;                             // low 8 bits = wshift, bits 8..23 = wmask
+    uint nem2; uint nem3; uint nb31; uint nb32; uint nb33; // mask strides in uint16 units
+    float scale;
+    float max_bias;
+    float logit_softcap;
+    float m0;
+    float m1;
+    uint flags_n_head_log2;                   // bit 16 = has_mask, low 16 bits = n_head_log2
+    uint n_splits;
+    uint dk_dv_pack;                          // low 16 bits = k->ne[0], high 16 bits = v->ne[0]
+} p;
+
+shared float s_buf[128];
+shared float s_q[G_MAX][N_BLK * 4][32];
+shared float s_wm[N_WARPS];
+shared float s_wl[N_WARPS];
+shared float s_wv[N_WARPS][D_HEAD];
+#if !defined(USE_SUBGROUP_SHUFFLE32)
+shared float s_dot[N_WARPS][32];
+#endif
+
+void fwht_128_buf(uint tid) {
+    [[unroll]] for (uint stride = 1u; stride < 128u; stride <<= 1u) {
+        const uint pair = tid ^ stride;
+        const float a = s_buf[tid];
+        const float b = s_buf[pair];
+        barrier();
+        s_buf[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
+        barrier();
+    }
+}
+
+void rotate_forward_128(uint tid) {
+    s_buf[tid] *= tmu_sign1(tid);
+    barrier();
+    fwht_128_buf(tid);
+    s_buf[tid] *= kTmuInvSqrt128 * tmu_sign2(tid);
+    barrier();
+}
+
+float rotate_inverse_128(uint tid) {
+    s_buf[tid] *= tmu_sign2(tid);
+    barrier();
+    fwht_128_buf(tid);
+    return s_buf[tid] * (kTmuInvSqrt128 * tmu_sign1(tid));
+}
+
+float alibi_slope(uint h, float max_bias, float m0, float m1, uint n_head_log2) {
+    if (max_bias <= 0.0f) {
+        return 1.0f;
+    }
+    const float base = (h < n_head_log2) ? m0 : m1;
+    const float expn = (h < n_head_log2) ? float(h + 1u) : float(2u * (h - n_head_log2) + 1u);
+    return pow(base, expn);
+}
+
+// Linear readers via uint16_t buffer (zero Int8 / Float16 ALU required!)
+float read_linear_k(uint row_u16, uint elem, uint d_limit) {
+    if (elem >= d_limit) {
+        return 0.0f;
+    }
+#if K_MODE == 2
+    // F16
+    return unpackHalf2x16(uint(d_k[row_u16 + elem])).x;
+#elif K_MODE == 3
+    // Q4_0: 18 bytes = 9 uint16_t per 32 elems (u16[0] = d, u16[1..8] = 16 bytes qs)
+    const uint blk = elem >> 5;
+    const uint j   = elem & 31u;
+    const uint b16 = row_u16 + blk * 9u;
+    const float d  = unpackHalf2x16(uint(d_k[b16])).x;
+    const uint byte_idx = (j < 16u) ? j : (j - 16u);
+    const uint word16   = uint(d_k[b16 + 1u + (byte_idx >> 1)]);
+    const uint byte_val = (word16 >> ((byte_idx & 1u) * 8u)) & 0xFFu;
+    const uint q = (j < 16u) ? (byte_val & 0xFu) : (byte_val >> 4);
+    return d * (float(q) - 8.0f);
+#elif K_MODE == 4
+    // Q8_0: 34 bytes = 17 uint16_t per 32 elems (u16[0] = d, u16[1..16] = 32 int8 qs)
+    const uint blk = elem >> 5;
+    const uint j   = elem & 31u;
+    const uint b16 = row_u16 + blk * 17u;
+    const float d  = unpackHalf2x16(uint(d_k[b16])).x;
+    const uint word16   = uint(d_k[b16 + 1u + (j >> 1)]);
+    const uint byte_val = (word16 >> ((j & 1u) * 8u)) & 0xFFu;
+    const int  q = (byte_val >= 128u) ? (int(byte_val) - 256) : int(byte_val);
+    return d * float(q);
+#else
+    return 0.0f;
+#endif
+}
+
+float read_linear_v(uint row_u16, uint elem, uint d_limit) {
+    if (elem >= d_limit) {
+        return 0.0f;
+    }
+#if V_MODE == 2
+    return unpackHalf2x16(uint(d_v[row_u16 + elem])).x;
+#elif V_MODE == 3
+    const uint blk = elem >> 5;
+    const uint j   = elem & 31u;
+    const uint b16 = row_u16 + blk * 9u;
+    const float d  = unpackHalf2x16(uint(d_v[b16])).x;
+    const uint byte_idx = (j < 16u) ? j : (j - 16u);
+    const uint word16   = uint(d_v[b16 + 1u + (byte_idx >> 1)]);
+    const uint byte_val = (word16 >> ((byte_idx & 1u) * 8u)) & 0xFFu;
+    const uint q = (j < 16u) ? (byte_val & 0xFu) : (byte_val >> 4);
+    return d * (float(q) - 8.0f);
+#elif V_MODE == 4
+    const uint blk = elem >> 5;
+    const uint j   = elem & 31u;
+    const uint b16 = row_u16 + blk * 17u;
+    const float d  = unpackHalf2x16(uint(d_v[b16])).x;
+    const uint word16   = uint(d_v[b16 + 1u + (j >> 1)]);
+    const uint byte_val = (word16 >> ((j & 1u) * 8u)) & 0xFFu;
+    const int  q = (byte_val >= 128u) ? (int(byte_val) - 256) : int(byte_val);
+    return d * float(q);
+#else
+    return 0.0f;
+#endif
+}
+
+float reduce_sum32(float v, uint grp, uint lane) {
+#if defined(USE_SUBGROUP_SHUFFLE32)
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v,  8u);
+    v += subgroupShuffleXor(v,  4u);
+    v += subgroupShuffleXor(v,  2u);
+    v += subgroupShuffleXor(v,  1u);
+    return v;
+#else
+    s_dot[grp][lane] = v;
+    barrier();
+    [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            s_dot[grp][lane] += s_dot[grp][lane + s];
+        }
+        barrier();
+    }
+    const float res = s_dot[grp][0];
+    barrier();
+    return res;
+#endif
+}
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x; // 0..127
+    const uint grp     = tid >> 5;               // 0..3
+    const uint lane    = tid & 31u;              // 0..31
+    const uint b_half  = lane >> 4;              // 0 or 1
+    const uint ti      = lane & 15u;             // 0..15
+    const uint tx      = ti & 3u;
+    const uint ty      = ti >> 2;
+    const uint e_off0  = b_half * 64u +  0u + ti;
+    const uint e_off1  = b_half * 64u + 16u + ti;
+    const uint e_off2  = b_half * 64u + 32u + ti;
+    const uint e_off3  = b_half * 64u + 48u + ti;
+
+    const uint query           = gl_WorkGroupID.x;
+    const uint gqa_ratio       = p.ne02 / p.ne12;
+    const uint n_groups_per_kv = (gqa_ratio + uint(G_MAX) - 1u) / uint(G_MAX);
+    const uint groups_per_seq  = p.ne12 * n_groups_per_kv;
+    const uint sequence        = gl_WorkGroupID.y / groups_per_seq;
+    const uint group_flat      = gl_WorkGroupID.y - sequence * groups_per_seq;
+    const uint kv_head         = group_flat / n_groups_per_kv;
+    const uint local_g         = group_flat - kv_head * n_groups_per_kv;
+    const uint h0              = kv_head * gqa_ratio + local_g * uint(G_MAX);
+    const uint g_cnt           = min(uint(G_MAX), (kv_head + 1u) * gqa_ratio - h0);
+    const uint split_idx       = gl_WorkGroupID.z;
+
+    if (query >= p.ne01 || sequence >= p.ne03 || g_cnt == 0u) {
+        return;
+    }
+
+    const bool has_mask     = ((p.flags_n_head_log2 >> 16) & 1u) != 0u;
+    const uint n_head_log2  = p.flags_n_head_log2 & 0xFFFFu;
+    const uint k_wshift     = p.k_wpack & 0xFFu;
+    const uint k_wmask      = (p.k_wpack >> 8) & 0xFFFFu;
+    const uint v_wshift     = p.v_wpack & 0xFFu;
+    const uint v_wmask      = (p.v_wpack >> 8) & 0xFFFFu;
+    const uint d_k_elems    = p.dk_dv_pack & 0xFFFFu;
+    const uint d_v_elems    = (p.dk_dv_pack >> 16) & 0xFFFFu;
+
+    // 1. Load Q (and forward-rotate ONCE per 128-block if K_MODE == BC5_TMU), folding scale
+    float slope[G_MAX];
+    for (uint g = 0u; g < g_cnt; ++g) {
+        const uint head = h0 + g;
+        const uint q_off = sequence * p.nb03 + head * p.nb02 + query * p.nb01;
+        slope[g] = alibi_slope(head, p.max_bias, p.m0, p.m1, n_head_log2);
+
+        [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+#if K_MODE == 1
+            s_buf[tid] = d_q[q_off + blk * 128u + tid];
+            barrier();
+            rotate_forward_128(tid);
+            if (grp == 0u) {
+                s_q[g][blk * 4u + 0u][lane] = s_buf[e_off0] * p.scale;
+                s_q[g][blk * 4u + 1u][lane] = s_buf[e_off1] * p.scale;
+                s_q[g][blk * 4u + 2u][lane] = s_buf[e_off2] * p.scale;
+                s_q[g][blk * 4u + 3u][lane] = s_buf[e_off3] * p.scale;
+            }
+            barrier();
+#else
+            if (grp == 0u) {
+                const uint base_e = blk * 128u;
+                const uint qb = q_off + base_e;
+                s_q[g][blk * 4u + 0u][lane] = (base_e + e_off0 < d_k_elems) ? (d_q[qb + e_off0] * p.scale) : 0.0f;
+                s_q[g][blk * 4u + 1u][lane] = (base_e + e_off1 < d_k_elems) ? (d_q[qb + e_off1] * p.scale) : 0.0f;
+                s_q[g][blk * 4u + 2u][lane] = (base_e + e_off2 < d_k_elems) ? (d_q[qb + e_off2] * p.scale) : 0.0f;
+                s_q[g][blk * 4u + 3u][lane] = (base_e + e_off3 < d_k_elems) ? (d_q[qb + e_off3] * p.scale) : 0.0f;
+            }
+#endif
+        }
+    }
+#if K_MODE != 1
+    barrier();
+#endif
+
+    const uint k_head_base = p.k_base + sequence * p.k_nb3 + kv_head * p.k_nb2;
+    const uint v_head_base = p.v_base + sequence * p.v_nb3 + kv_head * p.v_nb2;
+    const uint m_seq_off   = has_mask ? ((sequence % p.nem3) * p.nb33 + query * p.nb31) : 0u;
+    const bool shared_mask = (p.nem2 <= 1u);
+
+    const uint keys_per_split = (p.ne11 + p.n_splits - 1u) / p.n_splits;
+    const uint k_begin = split_idx * keys_per_split;
+    const uint k_end   = min(p.ne11, k_begin + keys_per_split);
+
+    float m[G_MAX];
+    float l[G_MAX];
+    float v_acc[G_MAX][N_BLK * 4];
+    [[unroll]] for (uint g = 0u; g < uint(G_MAX); ++g) {
+        m[g] = -1.0e30f;
+        l[g] = 0.0f;
+        [[unroll]] for (uint j = 0u; j < uint(N_BLK * 4); ++j) {
+            v_acc[g][j] = 0.0f;
+        }
+    }
+
+    // 2. Hardware TMU KV scan
+#if defined(USE_SUBGROUP_SHUFFLE32)
+    for (uint key = k_begin + grp; key < k_end; key += uint(N_WARPS)) {
+        const float m_shared = (has_mask && shared_mask) ? unpackHalf2x16(uint(d_mask[m_seq_off + key])).x : 0.0f;
+        if (has_mask && shared_mask && isinf(m_shared) && m_shared < 0.0f) {
+            continue;
+        }
+
+        float kv[N_BLK * 4];
+        float k_sc[N_BLK];
+#if K_MODE == 1
+        const uint k_row_blk = k_head_base + key * p.k_nb1;
+        [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+            const uint kb = k_row_blk + blk;
+            k_sc[blk] = unpackHalf2x16(uint(d_k[kb])).x;
+            const uint u4_0 = kb * 4u + b_half * 2u;
+            const int px = int(((u4_0 & k_wmask) << 2) + tx);
+            const int py = int(((u4_0 >> k_wshift) << 2) + ty);
+            const vec2 t0 = texelFetch(u_tex_k, ivec2(px,      py), 0).rg;
+            const vec2 t1 = texelFetch(u_tex_k, ivec2(px + 4,  py), 0).rg;
+            kv[blk * 4u + 0u] = t0.x;
+            kv[blk * 4u + 1u] = t0.y;
+            kv[blk * 4u + 2u] = t1.x;
+            kv[blk * 4u + 3u] = t1.y;
+        }
+#else
+        const uint k_row_u16 = k_head_base + key * p.k_nb1;
+        [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+            k_sc[blk] = 1.0f;
+            kv[blk * 4u + 0u] = read_linear_k(k_row_u16, blk * 128u + e_off0, d_k_elems);
+            kv[blk * 4u + 1u] = read_linear_k(k_row_u16, blk * 128u + e_off1, d_k_elems);
+            kv[blk * 4u + 2u] = read_linear_k(k_row_u16, blk * 128u + e_off2, d_k_elems);
+            kv[blk * 4u + 3u] = read_linear_k(k_row_u16, blk * 128u + e_off3, d_k_elems);
+        }
+#endif
+
+        float vv[N_BLK * 4];
+        float v_sc[N_BLK];
+#if V_MODE == 1
+        const uint v_row_blk = v_head_base + key * p.v_nb1;
+        [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+            const uint vb = v_row_blk + blk;
+            v_sc[blk] = unpackHalf2x16(uint(d_v[vb])).x;
+            const uint u4_0 = vb * 4u + b_half * 2u;
+            const int px = int(((u4_0 & v_wmask) << 2) + tx);
+            const int py = int(((u4_0 >> v_wshift) << 2) + ty);
+            const vec2 t0 = texelFetch(u_tex_v, ivec2(px,      py), 0).rg;
+            const vec2 t1 = texelFetch(u_tex_v, ivec2(px + 4,  py), 0).rg;
+            vv[blk * 4u + 0u] = t0.x;
+            vv[blk * 4u + 1u] = t0.y;
+            vv[blk * 4u + 2u] = t1.x;
+            vv[blk * 4u + 3u] = t1.y;
+        }
+#else
+        const uint v_row_u16 = v_head_base + key * p.v_nb1;
+        [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+            v_sc[blk] = 1.0f;
+            vv[blk * 4u + 0u] = read_linear_v(v_row_u16, blk * 128u + e_off0, d_v_elems);
+            vv[blk * 4u + 1u] = read_linear_v(v_row_u16, blk * 128u + e_off1, d_v_elems);
+            vv[blk * 4u + 2u] = read_linear_v(v_row_u16, blk * 128u + e_off2, d_v_elems);
+            vv[blk * 4u + 3u] = read_linear_v(v_row_u16, blk * 128u + e_off3, d_v_elems);
+        }
+#endif
+
+        [[unroll]] for (uint g = 0u; g < uint(G_MAX); ++g) {
+            if (g >= g_cnt) break;
+            const float m_raw = has_mask
+                ? (shared_mask ? m_shared : unpackHalf2x16(uint(d_mask[m_seq_off + ((h0 + g) % p.nem2) * p.nb32 + key])).x)
+                : 0.0f;
+            if (has_mask && isinf(m_raw) && m_raw < 0.0f) continue;
+
+            float dot_val = 0.0f;
+            [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                const float bdot = fma(s_q[g][blk * 4u + 0u][lane], kv[blk * 4u + 0u],
+                                   fma(s_q[g][blk * 4u + 1u][lane], kv[blk * 4u + 1u],
+                                   fma(s_q[g][blk * 4u + 2u][lane], kv[blk * 4u + 2u],
+                                       s_q[g][blk * 4u + 3u][lane] * kv[blk * 4u + 3u])));
+#if K_MODE == 1
+                dot_val = fma(bdot, k_sc[blk], dot_val);
+#else
+                dot_val += bdot;
+#endif
+            }
+            float score = reduce_sum32(dot_val, grp, lane);
+            if (p.logit_softcap != 0.0f) {
+                score = p.logit_softcap * tanh(score / p.logit_softcap);
+            }
+            if (has_mask) {
+                score += slope[g] * m_raw;
+            }
+
+            if (score > m[g]) {
+                const float rescale = (l[g] > 0.0f) ? exp(m[g] - score) : 0.0f;
+                m[g] = score;
+                l[g] = fma(l[g], rescale, 1.0f);
+                [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                    const float vs = v_sc[blk];
+                    v_acc[g][blk * 4u + 0u] = fma(v_acc[g][blk * 4u + 0u], rescale, vv[blk * 4u + 0u] * vs);
+                    v_acc[g][blk * 4u + 1u] = fma(v_acc[g][blk * 4u + 1u], rescale, vv[blk * 4u + 1u] * vs);
+                    v_acc[g][blk * 4u + 2u] = fma(v_acc[g][blk * 4u + 2u], rescale, vv[blk * 4u + 2u] * vs);
+                    v_acc[g][blk * 4u + 3u] = fma(v_acc[g][blk * 4u + 3u], rescale, vv[blk * 4u + 3u] * vs);
+                }
+            } else {
+                const float weight = exp(score - m[g]);
+                l[g] += weight;
+                [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                    const float ws = weight * v_sc[blk];
+                    v_acc[g][blk * 4u + 0u] = fma(vv[blk * 4u + 0u], ws, v_acc[g][blk * 4u + 0u]);
+                    v_acc[g][blk * 4u + 1u] = fma(vv[blk * 4u + 1u], ws, v_acc[g][blk * 4u + 1u]);
+                    v_acc[g][blk * 4u + 2u] = fma(vv[blk * 4u + 2u], ws, v_acc[g][blk * 4u + 2u]);
+                    v_acc[g][blk * 4u + 3u] = fma(vv[blk * 4u + 3u], ws, v_acc[g][blk * 4u + 3u]);
+                }
+            }
+        }
+    }
+#else
+    // Subgroup-agnostic lockstep loop so all 128 threads reach barrier() uniformly
+    for (uint k_base = k_begin; k_base < k_end; k_base += uint(N_WARPS)) {
+        const uint key = k_base + grp;
+        const bool valid_key = (key < k_end);
+        const float m_shared = (valid_key && has_mask && shared_mask)
+            ? unpackHalf2x16(uint(d_mask[m_seq_off + key])).x : 0.0f;
+        const bool active_key = valid_key && !(has_mask && shared_mask && isinf(m_shared) && m_shared < 0.0f);
+
+        float kv[N_BLK * 4];
+        float k_sc[N_BLK];
+        float vv[N_BLK * 4];
+        float v_sc[N_BLK];
+
+        if (active_key) {
+#if K_MODE == 1
+            const uint k_row_blk = k_head_base + key * p.k_nb1;
+            [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                const uint kb = k_row_blk + blk;
+                k_sc[blk] = unpackHalf2x16(uint(d_k[kb])).x;
+                const uint u4_0 = kb * 4u + b_half * 2u;
+                const int px = int(((u4_0 & k_wmask) << 2) + tx);
+                const int py = int(((u4_0 >> k_wshift) << 2) + ty);
+                const vec2 t0 = texelFetch(u_tex_k, ivec2(px,     py), 0).rg;
+                const vec2 t1 = texelFetch(u_tex_k, ivec2(px + 4, py), 0).rg;
+                kv[blk * 4u + 0u] = t0.x; kv[blk * 4u + 1u] = t0.y;
+                kv[blk * 4u + 2u] = t1.x; kv[blk * 4u + 3u] = t1.y;
+            }
+#else
+            const uint k_row_u16 = k_head_base + key * p.k_nb1;
+            [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                k_sc[blk] = 1.0f;
+                kv[blk * 4u + 0u] = read_linear_k(k_row_u16, blk * 128u + e_off0, d_k_elems);
+                kv[blk * 4u + 1u] = read_linear_k(k_row_u16, blk * 128u + e_off1, d_k_elems);
+                kv[blk * 4u + 2u] = read_linear_k(k_row_u16, blk * 128u + e_off2, d_k_elems);
+                kv[blk * 4u + 3u] = read_linear_k(k_row_u16, blk * 128u + e_off3, d_k_elems);
+            }
+#endif
+#if V_MODE == 1
+            const uint v_row_blk = v_head_base + key * p.v_nb1;
+            [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                const uint vb = v_row_blk + blk;
+                v_sc[blk] = unpackHalf2x16(uint(d_v[vb])).x;
+                const uint u4_0 = vb * 4u + b_half * 2u;
+                const int px = int(((u4_0 & v_wmask) << 2) + tx);
+                const int py = int(((u4_0 >> v_wshift) << 2) + ty);
+                const vec2 t0 = texelFetch(u_tex_v, ivec2(px,     py), 0).rg;
+                const vec2 t1 = texelFetch(u_tex_v, ivec2(px + 4, py), 0).rg;
+                vv[blk * 4u + 0u] = t0.x; vv[blk * 4u + 1u] = t0.y;
+                vv[blk * 4u + 2u] = t1.x; vv[blk * 4u + 3u] = t1.y;
+            }
+#else
+            const uint v_row_u16 = v_head_base + key * p.v_nb1;
+            [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                v_sc[blk] = 1.0f;
+                vv[blk * 4u + 0u] = read_linear_v(v_row_u16, blk * 128u + e_off0, d_v_elems);
+                vv[blk * 4u + 1u] = read_linear_v(v_row_u16, blk * 128u + e_off1, d_v_elems);
+                vv[blk * 4u + 2u] = read_linear_v(v_row_u16, blk * 128u + e_off2, d_v_elems);
+                vv[blk * 4u + 3u] = read_linear_v(v_row_u16, blk * 128u + e_off3, d_v_elems);
+            }
+#endif
+        }
+
+        for (uint g = 0u; g < g_cnt; ++g) {
+            float dot_val = 0.0f;
+            float m_raw = 0.0f;
+            bool take = active_key;
+            if (take && has_mask) {
+                m_raw = shared_mask ? m_shared : unpackHalf2x16(uint(d_mask[m_seq_off + ((h0 + g) % p.nem2) * p.nb32 + key])).x;
+                if (isinf(m_raw) && m_raw < 0.0f) {
+                    take = false;
+                }
+            }
+            if (take) {
+                [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                    const float bdot = fma(s_q[g][blk * 4u + 0u][lane], kv[blk * 4u + 0u],
+                                       fma(s_q[g][blk * 4u + 1u][lane], kv[blk * 4u + 1u],
+                                       fma(s_q[g][blk * 4u + 2u][lane], kv[blk * 4u + 2u],
+                                           s_q[g][blk * 4u + 3u][lane] * kv[blk * 4u + 3u])));
+#if K_MODE == 1
+                    dot_val = fma(bdot, k_sc[blk], dot_val);
+#else
+                    dot_val += bdot;
+#endif
+                }
+            }
+            float score = reduce_sum32(dot_val, grp, lane);
+            if (take) {
+                if (p.logit_softcap != 0.0f) {
+                    score = p.logit_softcap * tanh(score / p.logit_softcap);
+                }
+                if (has_mask) {
+                    score += slope[g] * m_raw;
+                }
+                if (score > m[g]) {
+                    const float rescale = (l[g] > 0.0f) ? exp(m[g] - score) : 0.0f;
+                    m[g] = score;
+                    l[g] = fma(l[g], rescale, 1.0f);
+                    [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                        const float vs = v_sc[blk];
+                        v_acc[g][blk * 4u + 0u] = fma(v_acc[g][blk * 4u + 0u], rescale, vv[blk * 4u + 0u] * vs);
+                        v_acc[g][blk * 4u + 1u] = fma(v_acc[g][blk * 4u + 1u], rescale, vv[blk * 4u + 1u] * vs);
+                        v_acc[g][blk * 4u + 2u] = fma(v_acc[g][blk * 4u + 2u], rescale, vv[blk * 4u + 2u] * vs);
+                        v_acc[g][blk * 4u + 3u] = fma(v_acc[g][blk * 4u + 3u], rescale, vv[blk * 4u + 3u] * vs);
+                    }
+                } else {
+                    const float weight = exp(score - m[g]);
+                    l[g] += weight;
+                    [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                        const float ws = weight * v_sc[blk];
+                        v_acc[g][blk * 4u + 0u] = fma(vv[blk * 4u + 0u], ws, v_acc[g][blk * 4u + 0u]);
+                        v_acc[g][blk * 4u + 1u] = fma(vv[blk * 4u + 1u], ws, v_acc[g][blk * 4u + 1u]);
+                        v_acc[g][blk * 4u + 2u] = fma(vv[blk * 4u + 2u], ws, v_acc[g][blk * 4u + 2u]);
+                        v_acc[g][blk * 4u + 3u] = fma(vv[blk * 4u + 3u], ws, v_acc[g][blk * 4u + 3u]);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    // 3. Cross-warp softmax merge + Split-K partial store OR final inverse FWHT-128
+    const uint total_qh = p.ne03 * p.ne01 * p.ne02;
+    for (uint g = 0u; g < g_cnt; ++g) {
+        const uint head = h0 + g;
+        if (lane == 0u) {
+            s_wm[grp] = m[g];
+            s_wl[grp] = l[g];
+        }
+        [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+            s_wv[grp][blk * 128u + e_off0] = v_acc[g][blk * 4u + 0u];
+            s_wv[grp][blk * 128u + e_off1] = v_acc[g][blk * 4u + 1u];
+            s_wv[grp][blk * 128u + e_off2] = v_acc[g][blk * 4u + 2u];
+            s_wv[grp][blk * 128u + e_off3] = v_acc[g][blk * 4u + 3u];
+        }
+        barrier();
+
+        float m_tot = -1.0e30f;
+        [[unroll]] for (uint w = 0u; w < uint(N_WARPS); ++w) {
+            if (s_wl[w] > 0.0f) {
+                m_tot = max(m_tot, s_wm[w]);
+            }
+        }
+        float ws[N_WARPS];
+        float l_tot = 0.0f;
+        [[unroll]] for (uint w = 0u; w < uint(N_WARPS); ++w) {
+            ws[w] = (s_wl[w] > 0.0f) ? exp(s_wm[w] - m_tot) : 0.0f;
+            l_tot = fma(s_wl[w], ws[w], l_tot);
+        }
+
+        const uint qh_idx = (sequence * p.ne01 + query) * p.ne02 + head;
+        if (p.n_splits > 1u) {
+            const uint sp_idx = qh_idx * p.n_splits + split_idx;
+            const uint pv_off = sp_idx * uint(D_HEAD);
+            [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                const uint d = blk * 128u + tid;
+                d_dst[pv_off + d] = ws[0] * s_wv[0][d] + ws[1] * s_wv[1][d] + ws[2] * s_wv[2][d] + ws[3] * s_wv[3][d];
+            }
+            if (tid == 0u) {
+                const uint ml_base = total_qh * p.n_splits * uint(D_HEAD) + sp_idx * 2u;
+                d_dst[ml_base + 0u] = m_tot;
+                d_dst[ml_base + 1u] = l_tot;
+            }
+        } else {
+            const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            const uint out_off = qh_idx * d_v_elems;
+            [[unroll]] for (uint blk = 0u; blk < uint(N_BLK); ++blk) {
+                const uint d = blk * 128u + tid;
+                const float merged = inv_l * (ws[0] * s_wv[0][d] + ws[1] * s_wv[1][d] + ws[2] * s_wv[2][d] + ws[3] * s_wv[3][d]);
+#if V_MODE == 1
+                s_buf[tid] = merged;
+                barrier();
+                d_dst[out_off + d] = rotate_inverse_128(tid);
+                barrier();
+#else
+                if (d < d_v_elems) {
+                    d_dst[out_off + d] = merged;
+                }
+#endif
+            }
+        }
+        barrier();
+    }
+}

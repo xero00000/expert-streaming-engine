@@ -684,6 +684,68 @@ void process_shaders() {
     string_to_spv("fused_mul_relu_f32",   "fused_mul_relu.comp",   {{"A_TYPE", "float"},       {"B_TYPE", "float"},     {"D_TYPE", "float"}});
 
     string_to_spv("multi_add_f32", "multi_add.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+
+    // Custom laptop & non-DP4A coalesced uvec4 matvec kernels (Q4_0, Q4_K, IQ4_XS)
+    for (const std::string& tname : {"q4_0", "q4_k", "iq4_xs"}) {
+        const std::string shader = "mul_mat_vec_" + tname + "_laptop.comp";
+        string_to_spv("mul_mat_vec_" + tname + "_laptop_f32_f32",            shader, {{"B_TYPE_VEC4", "vec4"},    {"D_TYPE", "float"}});
+        string_to_spv("mul_mat_vec_" + tname + "_laptop_f32_f32_sg",         shader, {{"B_TYPE_VEC4", "vec4"},    {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
+        string_to_spv("mul_mat_vec_" + tname + "_laptop_f32_f32_f16math_sg", shader, {{"B_TYPE_VEC4", "vec4"},    {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_FP16_MATH", "1"}});
+        string_to_spv("mul_mat_vec_" + tname + "_laptop_f16_f32",            shader, {{"B_TYPE_VEC4", "f16vec4"}, {"D_TYPE", "float"}});
+        string_to_spv("mul_mat_vec_" + tname + "_laptop_f16_f32_sg",         shader, {{"B_TYPE_VEC4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
+        string_to_spv("mul_mat_vec_" + tname + "_laptop_f16_f32_f16math_sg", shader, {{"B_TYPE_VEC4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_FP16_MATH", "1"}});
+        string_to_spv("mul_mat_vec_id_" + tname + "_laptop_f32",             shader, {{"MUL_MAT_ID", "1"}, {"B_TYPE_VEC4", "vec4"}, {"D_TYPE", "float"}});
+        string_to_spv("mul_mat_vec_id_" + tname + "_laptop_f32_sg",          shader, {{"MUL_MAT_ID", "1"}, {"B_TYPE_VEC4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
+        string_to_spv("mul_mat_vec_id_" + tname + "_laptop_f32_f16math_sg",  shader, {{"MUL_MAT_ID", "1"}, {"B_TYPE_VEC4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_FP16_MATH", "1"}});
+    }
+
+    // Hardware TMU BC5_TMU KV cache shaders (zero-copy mutable block-texel view + staging fallback)
+    string_to_spv("tmu_bc5_encode_cpy_zc",            "tmu_bc5_encode.comp", {{"ZERO_COPY", "1"}});
+    string_to_spv("tmu_bc5_encode_cpy_stage",         "tmu_bc5_encode.comp", {});
+    string_to_spv("tmu_bc5_encode_set_rows_i32_zc",   "tmu_bc5_encode.comp", {{"ZERO_COPY", "1"}, {"SET_ROWS_I32", "1"}});
+    string_to_spv("tmu_bc5_encode_set_rows_i32_stage","tmu_bc5_encode.comp", {{"SET_ROWS_I32", "1"}});
+    string_to_spv("tmu_bc5_encode_set_rows_i64_zc",   "tmu_bc5_encode.comp", {{"ZERO_COPY", "1"}, {"SET_ROWS_I64", "1"}});
+    string_to_spv("tmu_bc5_encode_set_rows_i64_stage","tmu_bc5_encode.comp", {{"SET_ROWS_I64", "1"}});
+
+    string_to_spv("tmu_bc5_linear_to_tmu_zc",         "tmu_bc5_sync.comp",   {{"ZERO_COPY", "1"}, {"MODE_LINEAR_TO_TMU", "1"}});
+    string_to_spv("tmu_bc5_linear_to_tmu_stage",      "tmu_bc5_sync.comp",   {{"MODE_LINEAR_TO_TMU", "1"}});
+    string_to_spv("tmu_bc5_tmu_to_linear_zc",         "tmu_bc5_sync.comp",   {{"ZERO_COPY", "1"}, {"MODE_TMU_TO_LINEAR", "1"}});
+    string_to_spv("tmu_bc5_tmu_to_linear_stage",      "tmu_bc5_sync.comp",   {{"MODE_TMU_TO_LINEAR", "1"}});
+    string_to_spv("tmu_bc5_fill_zero_zc",             "tmu_bc5_sync.comp",   {{"ZERO_COPY", "1"}, {"MODE_FILL_ZERO", "1"}});
+    string_to_spv("tmu_bc5_fill_zero_stage",          "tmu_bc5_sync.comp",   {{"MODE_FILL_ZERO", "1"}});
+
+    string_to_spv("tmu_bc5_get_rows",                 "tmu_bc5_decode.comp", {{"MODE_GET_ROWS", "1"}});
+    string_to_spv("tmu_bc5_cpy_to_f32",               "tmu_bc5_decode.comp", {});
+
+    struct tmu_fa_mode_pair { const char* k_name; const char* k_mode; const char* v_name; const char* v_mode; };
+    const tmu_fa_mode_pair tmu_fa_modes[] = {
+        {"bc5",  "1", "bc5",  "1"},
+        {"bc5",  "1", "f16",  "2"},
+        {"f16",  "2", "bc5",  "1"},
+        {"bc5",  "1", "q4_0", "3"},
+        {"q4_0", "3", "bc5",  "1"},
+        {"bc5",  "1", "q8_0", "4"},
+        {"q8_0", "4", "bc5",  "1"},
+    };
+    struct tmu_fa_dim_cfg { const char* n_blk; const char* d_str; const char* g_max; };
+    const tmu_fa_dim_cfg tmu_fa_dims[] = {
+        {"1", "128", "8"},
+        {"2", "256", "4"},
+        {"4", "512", "2"},
+    };
+    for (const auto& mp : tmu_fa_modes) {
+        for (const auto& dc : tmu_fa_dims) {
+            std::map<std::string, std::string> defs = {
+                {"K_MODE", mp.k_mode}, {"V_MODE", mp.v_mode},
+                {"N_BLK", dc.n_blk}, {"G_MAX", dc.g_max},
+            };
+            const std::string base_name = std::string("flash_attn_bc5_") + mp.k_name + "_" + mp.v_name + "_d" + dc.d_str;
+            string_to_spv(base_name, "flash_attn_bc5_tmu.comp", defs);
+            defs["USE_SUBGROUP_SHUFFLE32"] = "1";
+            string_to_spv(base_name + "_shfl32", "flash_attn_bc5_tmu.comp", defs);
+        }
+    }
+    string_to_spv("flash_attn_bc5_split_k_reduce", "flash_attn_bc5_split_k_reduce.comp", {});
     //
     // ============================== end ik_llama.cpp
 

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { stageWindowsCpuRuntime } from "../scripts/windows-cpu-runtime.mjs";
+import { stageVulkanRuntime, stageWindowsCpuRuntime } from "../scripts/windows-cpu-runtime.mjs";
 
 function fixture(callback) {
   const root = mkdtempSync(join(tmpdir(), "ese-windows-cpu-runtime-"));
@@ -56,4 +56,37 @@ test("Absent optional CPU bundle preserves existing staging; explicit missing bu
     assert.equal(stageWindowsCpuRuntime({ repoRoot, destination }), false);
     assert.throws(() => stageWindowsCpuRuntime({ repoRoot, destination, buildDirectory: build }), /missing llama-server/);
   });
+});
+
+test("Optional Vulkan runtime staging writes vulkan marker and isolates CUDA DLLs", () => {
+  const root = mkdtempSync(join(tmpdir(), "ese-vulkan-runtime-"));
+  try {
+    const repoRoot = join(root, "repo");
+    const destination = join(root, "runtime");
+    const vkBuild = join(repoRoot, "build-package-vulkan");
+    const release = join(vkBuild, "bin", "Release");
+    mkdirSync(release, { recursive: true });
+    writeFileSync(join(vkBuild, "CMakeCache.txt"), "GGML_CUDA:BOOL=OFF\nGGML_VULKAN:BOOL=ON\n");
+    writeFileSync(join(release, "llama-server.exe"), "Vulkan server");
+    writeFileSync(join(release, "ggml.dll"), "Vulkan ggml");
+
+    assert.equal(stageVulkanRuntime({ repoRoot, destination, platform: "win32" }), true);
+    const target = join(destination, "build", "vulkan", "bin");
+    const marker = JSON.parse(readFileSync(join(target, "ese-runtime.json"), "utf8"));
+    assert.deepEqual(marker, { cuda: false, vulkan: true });
+    assert.ok(existsSync(join(target, "llama-server.exe")));
+
+    // Rejects CUDA-contaminated Vulkan build
+    writeFileSync(join(release, "cudart64_12.dll"), "cuda");
+    assert.throws(
+      () => stageVulkanRuntime({ repoRoot, destination, platform: "win32" }),
+      /CUDA runtime library cannot be staged/,
+    );
+
+    // Absent optional Vulkan bundle returns false cleanly
+    rmSync(vkBuild, { recursive: true });
+    assert.equal(stageVulkanRuntime({ repoRoot, destination, platform: "win32" }), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

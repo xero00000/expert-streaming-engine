@@ -111,6 +111,7 @@ jobs:
         run: >-
           sudo apt-get update && sudo apt-get install -y
           gcc-12 g++-12 ninja-build ccache
+          libvulkan-dev glslc
           libwebkit2gtk-4.1-dev
           libayatana-appindicator3-dev
           librsvg2-dev
@@ -218,6 +219,22 @@ jobs:
         with:
           path: build-release-runtime
           key: ${{ steps.linux-native-key.outputs.key }}
+
+      - name: Build optional Linux Vulkan fallback runtime
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ese-ccache-${{ matrix.variant }}
+        run: |
+          if command -v glslc >/dev/null 2>&1; then
+            cmake -S . -B build-release-runtime-vulkan -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DGGML_CUDA=OFF -DGGML_VULKAN=ON \
+              -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
+            cmake --build build-release-runtime-vulkan --target llama-server --parallel 4
+          else
+            echo "glslc unavailable; skipping optional Linux Vulkan runtime"
+          fi
 
       - name: Build packages
         working-directory: studio
@@ -354,6 +371,19 @@ jobs:
           cmake -S . -B build-package-cpu -G "Ninja Multi-Config" -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON || exit /b 1
           cmake --build build-package-cpu --config Release --target llama-server -j 4 || exit /b 1
           python .github\scripts\prepare-restored-build.py --build-root build-package-cpu --record || exit /b 1
+
+      - name: Build optional Windows Vulkan fallback runtime (when Vulkan SDK is present)
+        working-directory: .
+        shell: pwsh
+        run: |
+          if ($env:VULKAN_SDK -and (Test-Path (Join-Path $env:VULKAN_SDK "Bin\glslc.exe"))) {
+            cmake -S . -B build-package-vulkan -G "Ninja Multi-Config" -DGGML_CUDA=OFF -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build build-package-vulkan --config Release --target llama-server -j 4
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "VULKAN_SDK not installed on runner; skipping optional Windows Vulkan fallback runtime."
+          }
 
       - name: Build standalone Windows ESE launcher
         shell: pwsh

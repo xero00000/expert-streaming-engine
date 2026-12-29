@@ -17,14 +17,18 @@ from unittest import mock
 from tools.ese import (
     ESEError,
     GIB,
+    MIB,
     GPUInfo,
     HardwareInfo,
     HostMemory,
     ModelInfo,
     inspect_model,
     auto_tensor_split,
+    deduplicate_vulkan_visible_devices,
     detect_nvidia_gpus,
+    detect_vulkan_gpus,
     build_launch_plan,
+    plan_dual_gpu_placement,
     discover_model_shards,
     discover_sibling_engram_file,
     estimate_kv_bytes,
@@ -2090,6 +2094,125 @@ class LauncherTests(unittest.TestCase):
         cmd_script = (Path(__file__).resolve().parents[1] / "ese.cmd").read_text(encoding="utf-8")
         self.assertIn('if exist "%~dp0ese.exe"', cmd_script)
         self.assertLess(cmd_script.index("ese.exe"), cmd_script.index("py.exe"))
+
+    def test_deduplicate_vulkan_visible_devices_excludes_cuda_nvidia_gpus(self) -> None:
+        vk_devs = [
+            {"index": 0, "name": "NVIDIA GeForce RTX 4060", "vendor": "nvidia", "device_type": "discrete"},
+            {"index": 1, "name": "AMD Radeon 780M Graphics", "vendor": "amd", "device_type": "integrated"},
+            {"index": 2, "name": "llvmpipe", "vendor": "other", "device_type": "cpu"},
+        ]
+        self.assertEqual(
+            deduplicate_vulkan_visible_devices(vk_devs, cuda_active=True, cuda_gpu_names=("NVIDIA GeForce RTX 4060",)),
+            "1",
+        )
+        self.assertIsNone(deduplicate_vulkan_visible_devices(vk_devs, cuda_active=False))
+        self.assertEqual(
+            deduplicate_vulkan_visible_devices([vk_devs[0]], cuda_active=True),
+            "",
+        )
+
+    def test_packaged_vulkan_fallback_selected_before_cpu_on_non_cuda_vulkan_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "build"
+            cuda = root / "bin" / "llama-server.exe"
+            vulkan = root / "vulkan" / "bin" / "llama-server.exe"
+            cpu = root / "cpu" / "bin" / "llama-server.exe"
+            for path, payload in (
+                (cuda, {"cuda": True, "min_driver_cuda_version": 12000, "min_compute_capability": [7, 5]}),
+                (vulkan, {"cuda": False, "vulkan": True}),
+                (cpu, {"cuda": False}),
+            ):
+                path.parent.mkdir(parents=True)
+                path.touch()
+                path.with_name("ese-runtime.json").write_text(json.dumps(payload))
+
+            maxwell_vk = (
+                GPUInfo(
+                    index=0,
+                    name="NVIDIA GeForce GPU",
+                    total_bytes=1 * GIB,
+                    free_bytes=900 * MIB,
+                    backend="vulkan",
+                    device_type="discrete",
+                    vendor="nvidia",
+                    bc5_tmu_capable=True,
+                ),
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with (
+                    mock.patch("tools.ese.cuda_device_uuids", return_value=("GPU-maxwell",)),
+                    mock.patch("tools.ese.cuda_driver_and_compute_capabilities", return_value=(11040, ((5, 0),))),
+                    mock.patch("tools.ese.detect_vulkan_gpus", return_value=maxwell_vk),
+                ):
+                    self.assertEqual(_select_packaged_windows_binary(cuda, root), vulkan.resolve())
+
+                with (
+                    mock.patch("tools.ese.cuda_device_uuids", return_value=()),
+                    mock.patch("tools.ese.detect_vulkan_gpus", return_value=()),
+                ):
+                    self.assertEqual(_select_packaged_windows_binary(cuda, root), cpu.resolve())
+
+                with mock.patch.dict(os.environ, {"ESE_SERVER_BACKEND": "vulkan"}):
+                    self.assertEqual(_select_packaged_windows_binary(cuda, root), vulkan.resolve())
+
+                vulkan.with_name("ese-runtime.json").write_text(json.dumps({"cuda": True, "vulkan": True}))
+                with self.assertRaisesRegex(ESEError, "Vulkan runtime marker"):
+                    _select_packaged_windows_binary(cuda, root)
+
+    def test_dual_gpu_planner_zero_split_guardrail_and_modern_igpu_proportional_split(self) -> None:
+        model = dense_model(size=10 * GIB)
+        legacy_dgpu = GPUInfo(
+            index=0, name="NVIDIA GeForce GPU", total_bytes=1 * GIB, free_bytes=950 * MIB,
+            backend="vulkan", device_type="discrete", vendor="nvidia",
+            max_storage_buffer_range=2 * GIB, bc5_tmu_capable=True, estimated_bandwidth_gbps=28.0,
+            vulkan_index=0,
+        )
+        legacy_igpu = GPUInfo(
+            index=1, name="Intel(R) HD Graphics 520", total_bytes=7 * GIB, free_bytes=6 * GIB,
+            backend="vulkan", device_type="integrated", vendor="intel",
+            max_storage_buffer_range=128 * MIB, bc5_tmu_capable=True, estimated_bandwidth_gbps=12.0,
+            vulkan_index=1,
+        )
+        legacy_plan = plan_dual_gpu_placement((legacy_dgpu, legacy_igpu), model, dual_gpu=True)
+        self.assertFalse(legacy_plan["active"])
+        self.assertEqual(legacy_plan["device_arg"], "Vulkan0")
+        self.assertIsNone(legacy_plan["tensor_split"])
+        self.assertIn("zero-split guardrail", legacy_plan["reason"])
+        self.assertTrue(legacy_plan["prefer_bc5_tmu"])
+
+        modern_dgpu = GPUInfo(
+            index=0, name="NVIDIA GeForce RTX 4060 Laptop GPU", total_bytes=8 * GIB, free_bytes=7 * GIB,
+            backend="cuda", device_type="discrete", vendor="nvidia",
+            bc5_tmu_capable=True, estimated_bandwidth_gbps=256.0,
+        )
+        modern_igpu = GPUInfo(
+            index=0, name="AMD Radeon 780M Graphics", total_bytes=12 * GIB, free_bytes=10 * GIB,
+            backend="vulkan", device_type="integrated", vendor="amd",
+            max_storage_buffer_range=2 * GIB, bc5_tmu_capable=True, estimated_bandwidth_gbps=64.0,
+            vulkan_index=1,
+        )
+        hw_dual = HardwareInfo(
+            host=HostMemory(32 * GIB, 24 * GIB),
+            gpus=(modern_dgpu, modern_igpu),
+            logical_cpus=16,
+        )
+        plan = build_launch_plan(
+            model=model,
+            hardware=hw_dual,
+            binary=Path("/opt/ese/build/bin/llama-server"),
+            policy="resident",
+            context=8192,
+            dual_gpu=True,
+        )
+        self.assertIn("-dev", plan.arguments)
+        self.assertEqual(plan.arguments[plan.arguments.index("-dev") + 1], "CUDA0,Vulkan0")
+        self.assertIn("--tensor-split", plan.arguments)
+        split_parts = [int(x) for x in plan.arguments[plan.arguments.index("--tensor-split") + 1].split(",")]
+        self.assertEqual(sum(split_parts), 100)
+        self.assertGreater(split_parts[0], split_parts[1])
+        self.assertIn("output\\.weight=CUDA0", plan.arguments)
+        self.assertEqual(plan.environment.get("GGML_VK_VISIBLE_DEVICES"), "1")
+        self.assertIn("hybrid dGPU+iGPU split", plan.dual_gpu_selection)
 
 
 if __name__ == "__main__":

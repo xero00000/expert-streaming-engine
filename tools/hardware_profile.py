@@ -294,6 +294,251 @@ def cuda_driver_and_compute_capabilities() -> tuple[int, tuple[tuple[int, int], 
         return None
 
 
+_VK_VENDOR_NAMES: dict[int, str] = {
+    0x10DE: "nvidia",
+    0x8086: "intel",
+    0x1002: "amd",
+    0x1022: "amd",
+    0x5143: "qualcomm",
+    0x106B: "apple",
+    0x13B5: "arm",
+    0x1414: "microsoft",
+}
+
+_VK_DEVICE_TYPES: dict[int, str] = {
+    0: "other",
+    1: "integrated",
+    2: "discrete",
+    3: "virtual",
+    4: "cpu",
+}
+
+
+def _estimate_vulkan_bandwidth_gbps(
+    *,
+    name: str,
+    device_type: str,
+    vram_bytes: int,
+    max_storage_buffer_range: int,
+) -> float:
+    lower = name.lower()
+    if device_type == "discrete":
+        if vram_bytes <= 2 * 1024**3:
+            return 28.0
+        if vram_bytes <= 4 * 1024**3:
+            return 96.0
+        return 220.0
+    if device_type == "integrated":
+        if 0 < max_storage_buffer_range < 256 * 1024**2:
+            return 12.0
+        if any(
+            token in lower
+            for token in (
+                "hd graphics 4",
+                "hd graphics 5",
+                "hd graphics 6",
+                "uhd graphics 6",
+                "iris graphics 5",
+                "iris plus graphics 6",
+            )
+        ):
+            return 16.0
+        if any(token in lower for token in ("780m", "890m", "8060s", "arc", "iris xe", "apple")):
+            return 64.0
+        return 36.0
+    return 10.0
+
+
+def vulkan_devices() -> tuple[dict[str, Any], ...]:
+    """Enumerate Vulkan physical devices without creating logical devices or allocating VRAM.
+
+    Respects ``GGML_VK_VISIBLE_DEVICES`` (empty string hides all Vulkan devices).
+    Returns an empty tuple when no Vulkan loader or compatible physical device is present.
+    """
+    visible_env = os.environ.get("GGML_VK_VISIBLE_DEVICES")
+    allowed_indices: list[int] | None = None
+    if visible_env is not None:
+        stripped = visible_env.strip()
+        if not stripped:
+            return ()
+        parsed: list[int] = []
+        for token in stripped.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                parsed.append(int(token))
+            except ValueError:
+                return ()
+        if not parsed:
+            return ()
+        allowed_indices = parsed
+
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return ()
+
+    try:
+        vk = ctypes.WinDLL("vulkan-1.dll") if os.name == "nt" else ctypes.CDLL("libvulkan.so.1")
+    except OSError:
+        return ()
+
+    try:
+        vk_create_instance = vk.vkCreateInstance
+        vk_create_instance.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        vk_create_instance.restype = ctypes.c_int32
+
+        vk_destroy_instance = vk.vkDestroyInstance
+        vk_destroy_instance.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        vk_destroy_instance.restype = None
+
+        vk_enum_phys = vk.vkEnumeratePhysicalDevices
+        vk_enum_phys.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+        vk_enum_phys.restype = ctypes.c_int32
+
+        vk_get_props = vk.vkGetPhysicalDeviceProperties
+        vk_get_props.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        vk_get_props.restype = None
+
+        vk_get_mem = vk.vkGetPhysicalDeviceMemoryProperties
+        vk_get_mem.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        vk_get_mem.restype = None
+
+        vk_get_feats = vk.vkGetPhysicalDeviceFeatures
+        vk_get_feats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        vk_get_feats.restype = None
+    except AttributeError:
+        return ()
+
+    class _VkApplicationInfo(ctypes.Structure):
+        _fields_ = [
+            ("sType", ctypes.c_uint32),
+            ("_pad0", ctypes.c_uint32),
+            ("pNext", ctypes.c_void_p),
+            ("pApplicationName", ctypes.c_char_p),
+            ("applicationVersion", ctypes.c_uint32),
+            ("_pad1", ctypes.c_uint32),
+            ("pEngineName", ctypes.c_char_p),
+            ("engineVersion", ctypes.c_uint32),
+            ("apiVersion", ctypes.c_uint32),
+        ]
+
+    class _VkInstanceCreateInfo(ctypes.Structure):
+        _fields_ = [
+            ("sType", ctypes.c_uint32),
+            ("_pad0", ctypes.c_uint32),
+            ("pNext", ctypes.c_void_p),
+            ("flags", ctypes.c_uint32),
+            ("_pad1", ctypes.c_uint32),
+            ("pApplicationInfo", ctypes.c_void_p),
+            ("enabledLayerCount", ctypes.c_uint32),
+            ("_pad2", ctypes.c_uint32),
+            ("ppEnabledLayerNames", ctypes.c_void_p),
+            ("enabledExtensionCount", ctypes.c_uint32),
+            ("_pad3", ctypes.c_uint32),
+            ("ppEnabledExtensionNames", ctypes.c_void_p),
+        ]
+
+    app_info = _VkApplicationInfo()
+    app_info.sType = 0  # VK_STRUCTURE_TYPE_APPLICATION_INFO
+    app_info.pApplicationName = b"ese-probe"
+    app_info.pEngineName = b"ese"
+    app_info.apiVersion = (1 << 22) | (2 << 12)  # Vulkan 1.2
+
+    ci = _VkInstanceCreateInfo()
+    ci.sType = 1  # VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+    ci.pApplicationInfo = ctypes.addressof(app_info)
+
+    instance = ctypes.c_void_p(0)
+    res = vk_create_instance(ctypes.byref(ci), None, ctypes.byref(instance))
+    if res != 0 or not instance.value:
+        # Retry with Vulkan 1.0 instance version for older drivers.
+        app_info.apiVersion = (1 << 22)
+        res = vk_create_instance(ctypes.byref(ci), None, ctypes.byref(instance))
+        if res != 0 or not instance.value:
+            return ()
+
+    try:
+        count = ctypes.c_uint32(0)
+        if vk_enum_phys(instance, ctypes.byref(count), None) != 0 or count.value == 0:
+            return ()
+        phys_array = (ctypes.c_void_p * count.value)()
+        if vk_enum_phys(instance, ctypes.byref(count), phys_array) != 0:
+            return ()
+
+        all_devices: list[dict[str, Any]] = []
+        props_buf = ctypes.create_string_buffer(1024)
+        mem_buf = ctypes.create_string_buffer(1024)
+        feats_buf = ctypes.create_string_buffer(512)
+        for phys_idx in range(count.value):
+            phys = phys_array[phys_idx]
+            ctypes.memset(props_buf, 0, len(props_buf))
+            ctypes.memset(mem_buf, 0, len(mem_buf))
+            ctypes.memset(feats_buf, 0, len(feats_buf))
+            vk_get_props(phys, props_buf)
+            vk_get_mem(phys, mem_buf)
+            vk_get_feats(phys, feats_buf)
+
+            raw_props = props_buf.raw
+            api_ver = int.from_bytes(raw_props[0:4], "little")
+            driver_ver = int.from_bytes(raw_props[4:8], "little")
+            vendor_id = int.from_bytes(raw_props[8:12], "little")
+            device_id = int.from_bytes(raw_props[12:16], "little")
+            dev_type_id = int.from_bytes(raw_props[16:20], "little")
+            name = raw_props[20:276].split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+            max_storage_buf = int.from_bytes(raw_props[324:328], "little")
+
+            raw_mem = mem_buf.raw
+            heap_count = min(16, int.from_bytes(raw_mem[260:264], "little"))
+            dev_local_bytes = 0
+            max_heap_bytes = 0
+            for h in range(heap_count):
+                off = 264 + h * 16
+                h_size = int.from_bytes(raw_mem[off : off + 8], "little")
+                h_flags = int.from_bytes(raw_mem[off + 8 : off + 12], "little")
+                if h_size > max_heap_bytes:
+                    max_heap_bytes = h_size
+                if h_flags & 1:  # VK_MEMORY_HEAP_DEVICE_LOCAL_BIT
+                    dev_local_bytes += h_size
+            vram_bytes = dev_local_bytes if dev_local_bytes > 0 else max_heap_bytes
+
+            bc5_capable = int.from_bytes(feats_buf.raw[88:92], "little") != 0
+            dev_type = _VK_DEVICE_TYPES.get(dev_type_id, "other")
+            vendor = _VK_VENDOR_NAMES.get(vendor_id, "other")
+            api_str = f"{(api_ver >> 22) & 0x7F}.{(api_ver >> 12) & 0x3FF}.{api_ver & 0xFFF}"
+
+            all_devices.append(
+                {
+                    "index": phys_idx,
+                    "name": name or f"Vulkan GPU {phys_idx}",
+                    "vendor_id": vendor_id,
+                    "vendor": vendor,
+                    "device_id": device_id,
+                    "device_type": dev_type,
+                    "api_version": api_str,
+                    "driver_version": driver_ver,
+                    "vram_bytes": vram_bytes,
+                    "max_storage_buffer_range": max_storage_buf,
+                    "bc5_tmu_capable": bc5_capable,
+                    "estimated_bandwidth_gbps": _estimate_vulkan_bandwidth_gbps(
+                        name=name,
+                        device_type=dev_type,
+                        vram_bytes=vram_bytes,
+                        max_storage_buffer_range=max_storage_buf,
+                    ),
+                }
+            )
+
+        if allowed_indices is not None:
+            filtered: list[dict[str, Any]] = []
+            for idx in allowed_indices:
+                if 0 <= idx < len(all_devices):
+                    filtered.append(all_devices[idx])
+            return tuple(filtered)
+        return tuple(all_devices)
+    finally:
+        vk_destroy_instance(instance, None)
+
+
 def collect_hardware_identity(
     capture: Callable[[Sequence[str]], str | None] = _capture,
 ) -> dict[str, Any]:

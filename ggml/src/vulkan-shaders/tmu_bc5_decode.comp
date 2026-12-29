@@ -1,0 +1,98 @@
+#version 450
+
+// Vulkan Hardware TMU BC5_TMU Decoder Shader (GET_ROWS & CPY BC5_TMU -> F32).
+// Reads compressed BC5_SNORM_BLOCK texels directly via the GPU Texture Mapping Unit
+// (texelFetch on sampler2D), scales by FP16 block scale, and applies inverse FWHT-128.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#include "tmu_bc5_common.comp"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Scales  { uint16_t d_scales[]; };
+layout(binding = 1) readonly buffer RowIds  { int      d_ids[];    };
+layout(binding = 2) writeonly buffer Dst    { float    d_dst[];    };
+layout(binding = 3) readonly buffer Dummy3  { uint     d_dummy3[]; };
+layout(binding = 4) readonly buffer Dummy4  { uint     d_dummy4[]; };
+layout(binding = 5) readonly buffer Dummy5  { uint     d_dummy5[]; };
+layout(binding = 6) uniform sampler2D u_tex;
+layout(binding = 7) uniform sampler2D u_tex_dummy;
+
+layout(push_constant) uniform parameter {
+    uint ne00; uint ne01;
+    uint ne10; uint ne11; uint ne12;
+    uint nb01_blk; uint nb02_blk; uint nb03_blk;
+    uint dst_s1;   uint dst_s2;   uint dst_s3;
+    uint idx_s0;   uint idx_s1;   uint idx_s2;
+    uint base_blk;
+    uint width_shift;
+    uint width_mask;
+} p;
+
+shared float s_val[128];
+
+void fwht_128_shared(uint tid) {
+    [[unroll]] for (uint stride = 1u; stride < 128u; stride <<= 1u) {
+        const uint pair = tid ^ stride;
+        const float a = s_val[tid];
+        const float b = s_val[pair];
+        barrier();
+        s_val[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
+        barrier();
+    }
+}
+
+void main() {
+    const uint blk  = gl_WorkGroupID.x;
+    const uint i10  = gl_WorkGroupID.y;
+    const uint flat_z = gl_WorkGroupID.z;
+    const uint i11    = flat_z / p.ne12;
+    const uint i12    = flat_z - i11 * p.ne12;
+    const uint tid  = gl_LocalInvocationID.x;
+
+    const uint i00 = blk * 128u + tid;
+    if (i00 >= p.ne00 || i10 >= p.ne10 || i11 >= p.ne11) {
+        return;
+    }
+
+    const uint dst_row_off = i10 * p.dst_s1 + i11 * p.dst_s2 + i12 * p.dst_s3;
+
+#if defined(MODE_GET_ROWS)
+    const int i01_signed = d_ids[i10 * p.idx_s0 + i11 * p.idx_s1 + i12 * p.idx_s2];
+    if (i01_signed < 0 || uint(i01_signed) >= p.ne01) {
+        d_dst[dst_row_off + i00] = 0.0f;
+        return;
+    }
+    const uint i01 = uint(i01_signed);
+#else
+    // MODE_CPY_TO_F32: ne10 = src->ne[1], ne11 = src->ne[2], ne12 = src->ne[3]
+    const uint i01 = i10;
+#endif
+
+    const uint blk_idx = p.base_blk + i01 * p.nb01_blk + i11 * p.nb02_blk + i12 * p.nb03_blk + blk;
+    const float sc = unpackHalf2x16(uint(d_scales[blk_idx])).x;
+
+    if (tid < 64u) {
+        const uint sub = tid >> 4; // 0..3
+        const uint ti  = tid & 15u;
+        const uint tx  = ti & 3u;
+        const uint ty  = ti >> 2;
+        const uint u4_idx = blk_idx * 4u + sub;
+        const int px = int(((u4_idx & p.width_mask) << 2) + tx);
+        const int py = int(((u4_idx >> p.width_shift) << 2) + ty);
+        const vec2 v = texelFetch(u_tex, ivec2(px, py), 0).rg;
+        s_val[sub * 32u + ti]       = v.x * sc;
+        s_val[sub * 32u + 16u + ti] = v.y * sc;
+    }
+    barrier();
+
+    // Inverse FWHT-128 rotation
+    s_val[tid] *= tmu_sign2(tid);
+    barrier();
+    fwht_128_shared(tid);
+    d_dst[dst_row_off + i00] = s_val[tid] * (kTmuInvSqrt128 * tmu_sign1(tid));
+}

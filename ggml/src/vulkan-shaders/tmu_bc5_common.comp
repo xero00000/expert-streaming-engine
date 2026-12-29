@@ -1,0 +1,38 @@
+// Shared FWHT-128 orthogonal rotation & NVIDIA silicon BC4/BC5_SNORM math for Vulkan BC5_TMU.
+// Exact bit-for-bit parity with ggml/src/ggml-tmu-kv.cpp and ggml/src/ggml-cuda/tmu-kv.cu.
+// Zero Int8 / Int64 / Float16 ALU capabilities required.
+
+#ifndef GGML_TMU_BC5_COMMON_COMP
+#define GGML_TMU_BC5_COMMON_COMP
+
+const float kTmuInvSqrt128 = 0.08838834764831845f;
+
+// Packed deterministic FWHT-128 sign vectors from ggml/src/ggml-turbo-tcq-codebooks.inc
+const uint kTcqSigns1Mask[4] = uint[4](0x1b95fca6u, 0xbd07a6b6u, 0x5b39c444u, 0xb60daf56u);
+const uint kTcqSigns2Mask[4] = uint[4](0xe953116fu, 0xc09d7023u, 0x485aca85u, 0x415a9a9du);
+
+float tmu_sign1(uint idx) {
+    return (((kTcqSigns1Mask[idx >> 5] >> (idx & 31u)) & 1u) != 0u) ? 1.0f : -1.0f;
+}
+
+float tmu_sign2(uint idx) {
+    return (((kTcqSigns2Mask[idx >> 5] >> (idx & 31u)) & 1u) != 0u) ? 1.0f : -1.0f;
+}
+
+int tmu_bc4_expand15(int e) {
+    if (e == -128) e = -127;
+    const bool neg = (e < 0);
+    const int m = neg ? -e : e;
+    const int r = (m << 8) + (m << 1) + (m >> 6);
+    return neg ? -r : r;
+}
+
+// Match C++ std::llroundf (round halfway away from zero)
+int tmu_round_away_zero(float x) {
+    return (x >= 0.0f) ? int(floor(x + 0.5f)) : -int(floor(-x + 0.5f));
+}
+
+// BC5 zero block: e0=1, e1=0, all 16 3-bit indices=1 -> decodes to exact 0.0f in 8-point mode
+const uvec4 kTmuBc5ZeroBlock = uvec4(0x92490001u, 0x24924924u, 0x92490001u, 0x24924924u);
+
+#endif // GGML_TMU_BC5_COMMON_COMP

@@ -445,6 +445,18 @@ static ggml_type ggml_type_from_name(const std::string & s) {
     if (s == "q8_KV") {
         return GGML_TYPE_Q8_KV;
     }
+    if (s == "turbo4_0") {
+        return GGML_TYPE_TURBO4_0;
+    }
+    if (s == "turbo3_tcq") {
+        return GGML_TYPE_TURBO3_TCQ;
+    }
+    if (s == "bc5_tmu") {
+        return GGML_TYPE_BC5_TMU;
+    }
+    if (s == "bc6h") {
+        return GGML_TYPE_BC6H;
+    }
 
     return GGML_TYPE_COUNT;
 }

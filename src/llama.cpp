@@ -17219,9 +17219,17 @@ static struct llama_context * llama_init_from_model(
 
     // Qwen's effective per-layer types/widths are checked by cache initialization,
     // including mixed-tier overrides, before any cache tensors are allocated.
+    // Hardware TMU KV types (bc5_tmu / bc6h) transparently pad head dims via
+    // llama_kv_head_dim_for_type() in KV allocation and attention graphs.
     if (model->arch != LLM_ARCH_QWEN4EXP) {
-        GGML_ASSERT(hparams.n_embd_head_k(0) % ggml_blck_size(type_k) == 0);
-        GGML_ASSERT(hparams.n_embd_head_v(0) % ggml_blck_size(type_v) == 0);
+        const uint32_t head_k_check = llama_kv_type_is_tmu(type_k)
+            ? llama_kv_head_dim_for_type(type_k, hparams.n_embd_head_k(0))
+            : hparams.n_embd_head_k(0);
+        const uint32_t head_v_check = llama_kv_type_is_tmu(type_v)
+            ? llama_kv_head_dim_for_type(type_v, hparams.n_embd_head_v(0))
+            : hparams.n_embd_head_v(0);
+        GGML_ASSERT(head_k_check % ggml_blck_size(type_k) == 0);
+        GGML_ASSERT(head_v_check % ggml_blck_size(type_v) == 0);
     }
     if (!hparams.vocab_only) {
         // initialize backends

@@ -1,6 +1,6 @@
 export type View = "models" | "chat" | "hotspot" | "telemetry" | "hub" | "apps" | "sweeper" | "settings";
 
-export type HotspotBackend = "auto" | "cpu" | "gpu" | "npu" | "tri";
+export type HotspotBackend = "auto" | "cpu" | "gpu" | "vulkan" | "dual_gpu" | "npu" | "tri";
 export type HotspotKvCacheType = "turbo4_0" | "bc5_tmu" | "q4_0" | "q8_0" | "f16" | "turbo3_tcq";
 
 export interface HotspotStartRequest {

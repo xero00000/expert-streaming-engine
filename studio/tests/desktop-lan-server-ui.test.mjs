@@ -84,12 +84,14 @@ test("Desktop vs Android view metadata, backend normalization, KV defaults, and 
     assert.equal(normalizeHotspotBackend(platform, "tri"), "auto");
     assert.equal(normalizeHotspotBackend(platform, "npu"), "auto");
     assert.equal(normalizeHotspotBackend(platform, "gpu"), "gpu");
+    assert.equal(normalizeHotspotBackend(platform, "vulkan"), "vulkan");
+    assert.equal(normalizeHotspotBackend(platform, "dual_gpu"), "dual_gpu");
     assert.equal(normalizeHotspotBackend(platform, "cpu"), "cpu");
     assert.equal(defaultHotspotKvCacheType(platform), "turbo4_0");
     assert.equal(normalizeHotspotKvCacheType(platform, "bc5_tmu"), "bc5_tmu");
     assert.deepEqual(
       getHotspotBackendOptions(platform).map((o) => o.id),
-      ["auto", "gpu", "cpu"],
+      ["auto", "gpu", "vulkan", "dual_gpu", "cpu"],
     );
     assert.ok(getHotspotKvOptions(platform).some((o) => o.value === "turbo4_0"));
     assert.ok(getHotspotKvOptions(platform).some((o) => o.value === "bc5_tmu"));
@@ -148,9 +150,11 @@ test("HotspotPane and MissionControlPane render cleanly separated Desktop vs And
       assert.match(html, /Start LAN Server/);
       assert.match(html, /Auto \(GPU \+ CPU\)/);
       assert.match(html, /GPU Offload/);
+      assert.match(html, /Vulkan GPU/);
+      assert.match(html, /Hybrid \(dGPU \+ iGPU\)/);
       assert.match(html, /CPU Only/);
       assert.match(html, /TurboKV 4-bit \(3\.88× smaller, Recommended\)/);
-      assert.match(html, /BC5 TMU Hardware Texture \(NVIDIA CUDA, ~4\.1-bit\)/);
+      assert.match(html, /BC5 TMU Hardware Texture \(CUDA \/ Vulkan GPU, ~4\.1-bit\)/);
       assert.match(html, /Fast Memory-Mapped Streaming \(Recommended\)/);
       assert.match(html, /Hard-Capped Expert RAM Cache \(SSD \+ LFU\)/);
       assert.match(html, /FlashKV SSD Prefix Cache/);

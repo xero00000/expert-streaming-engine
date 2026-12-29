@@ -479,6 +479,12 @@ if (GGML_CUDA)
     set_tests_properties(test-iq3-cuda-dot PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+if (GGML_VULKAN)
+    llama_build(test-tmu-kv-vulkan.cpp)
+    llama_test(test-tmu-kv-vulkan)
+    set_tests_properties(test-tmu-kv-vulkan PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 llama_build(test-get-rows-bf16.cpp)
 llama_build(test-expert-f32.cpp)
 llama_build(test-expert-iq-formats.cpp)

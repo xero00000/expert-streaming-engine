@@ -2,7 +2,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, re
 import { spawnSync } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageWindowsCpuRuntime } from "./windows-cpu-runtime.mjs";
+import { stageVulkanRuntime, stageWindowsCpuRuntime } from "./windows-cpu-runtime.mjs";
 
 const studioRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(studioRoot, "..");
@@ -30,9 +30,11 @@ if (!server) {
 
 const serverBuildRoot = buildRoots.find((root) => within(server, root));
 const cache = join(serverBuildRoot, "CMakeCache.txt");
-const configuredCuda = existsSync(cache) && readFileSync(cache, "utf8").match(/^GGML_CUDA:BOOL=(ON|OFF)\s*$/m);
+const cacheText = existsSync(cache) ? readFileSync(cache, "utf8") : "";
+const configuredCuda = cacheText.match(/^GGML_CUDA:BOOL=(ON|OFF)\s*$/m);
 if (!configuredCuda) throw new Error("Runtime staging requires an explicit GGML_CUDA build configuration.");
 const runtimeCuda = configuredCuda[1] === "ON";
+const runtimeVulkan = /^GGML_VULKAN:BOOL=ON\s*$/m.test(cacheText);
 const packageVariant = runtimeCuda ? "cuda" : "cpu";
 if (process.env.ESE_PACKAGE_VARIANT && process.env.ESE_PACKAGE_VARIANT !== packageVariant) {
   throw new Error(`Requested ${process.env.ESE_PACKAGE_VARIANT} package does not match the ${packageVariant} runtime build.`);
@@ -96,10 +98,9 @@ if (serverBuildRoot) {
     }
   }
 
-  const runtimeManifest = { cuda: runtimeCuda, package_variant: packageVariant };
+  const runtimeManifest = { cuda: runtimeCuda, vulkan: runtimeVulkan, package_variant: packageVariant };
   if (runtimeCuda) {
     let minComputeCapability = [7, 5];
-    const cacheText = readFileSync(cache, "utf8");
     const archMatch = cacheText.match(/^CMAKE_CUDA_ARCHITECTURES:[^=]*=(.+)$/m);
     if (archMatch) {
       const parsed = [...archMatch[1].matchAll(/(\d{2,3})/g)]
@@ -138,10 +139,18 @@ if (process.platform === "win32" && runtimeCuda) {
   });
 }
 
+const stagedVulkan = stageVulkanRuntime({
+  repoRoot,
+  destination,
+  buildDirectory: process.env.ESE_RUNTIME_VULKAN_BUILD_DIR,
+});
+
 if (process.platform === "win32") {
   const nativeBins = [join(destination, "build", "bin")];
   const cpuBin = join(destination, "build", "cpu", "bin");
   if (existsSync(cpuBin)) nativeBins.push(cpuBin);
+  const vulkanBin = join(destination, "build", "vulkan", "bin");
+  if (stagedVulkan && existsSync(vulkanBin)) nativeBins.push(vulkanBin);
   const args = [
     join(repoRoot, ".github", "scripts", "stage-windows-msvc-runtime.py"),
     ...nativeBins.flatMap((bin) => ["--runtime-bin", bin]),
@@ -188,6 +197,15 @@ if (process.platform === "linux") {
   for (const entry of projectElfs) {
     const patched = spawnSync("patchelf", ["--set-rpath", "$ORIGIN", join(runtimeBin, entry)]);
     if (patched.status !== 0) throw new Error(`Could not make ${entry} relocatable.`);
+  }
+  if (stagedVulkan) {
+    const vulkanBin = join(destination, "build", "vulkan", "bin");
+    chmodSync(join(vulkanBin, serverName), 0o755);
+    const vulkanElfs = readdirSync(vulkanBin).filter((entry) => entry === serverName || entry.includes(".so"));
+    for (const entry of vulkanElfs) {
+      const patched = spawnSync("patchelf", ["--set-rpath", "$ORIGIN", join(vulkanBin, entry)]);
+      if (patched.status !== 0) throw new Error(`Could not make Vulkan ${entry} relocatable.`);
+    }
   }
 }
 

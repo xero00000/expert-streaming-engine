@@ -55,6 +55,7 @@ from tools.hardware_profile import (
     planner_profile_reasons,
     save_hardware_profile,
     stale_profile_reasons,
+    vulkan_devices,
 )
 
 GIB = 1024**3
@@ -88,6 +89,18 @@ class GPUInfo:
     free_bytes: int
     uuid: str = ""
     nvml_index: int | None = None
+    backend: str = "cuda"
+    device_type: str = "discrete"
+    vendor: str = "nvidia"
+    max_storage_buffer_range: int = 0
+    bc5_tmu_capable: bool = False
+    estimated_bandwidth_gbps: float = 0.0
+    vulkan_index: int | None = None
+
+    @property
+    def ggml_device_name(self) -> str:
+        prefix = "Vulkan" if self.backend == "vulkan" else "CUDA"
+        return f"{prefix}{self.index}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -399,6 +412,7 @@ class LaunchPlan:
     flash_kv_host_mib: int | None = None
     estimated_kv_bytes: int | None = None
     flash_kv_selection: str = "not evaluated"
+    dual_gpu_selection: str = "single-tier GPU placement"
 
     def command(self) -> tuple[str, ...]:
         return (str(self.binary), *self.arguments)
@@ -466,6 +480,9 @@ class LaunchPlan:
                     else None
                 ),
                 "selection": self.flash_kv_selection,
+            },
+            "dual_gpu": {
+                "selection": self.dual_gpu_selection,
             },
             "arguments": list(self.arguments),
             "command": list(self.command()),
@@ -844,9 +861,225 @@ def detect_hardware() -> HardwareInfo:
     )
 
 
+def deduplicate_vulkan_visible_devices(
+    vk_devs: Sequence[dict[str, Any]],
+    *,
+    cuda_active: bool,
+    cuda_gpu_names: Sequence[str] = (),
+) -> str | None:
+    """Return a deduplicated ``GGML_VK_VISIBLE_DEVICES`` value for CUDA+Vulkan hybrid runs.
+
+    When CUDA is already exposing NVIDIA dGPUs, excludes NVIDIA Vulkan adapters (or
+    adapters matching an exposed CUDA GPU name) so the same dGPU is never double-counted
+    as both ``CUDA0`` and ``Vulkan0``. Returns ``None`` when no filtering is needed.
+    """
+    if not cuda_active or not vk_devs:
+        return None
+    cuda_names_lower = {name.strip().lower() for name in cuda_gpu_names if name and name.strip()}
+    kept_indices: list[str] = []
+    removed_any = False
+    for entry in vk_devs:
+        dev_type = str(entry.get("device_type", "")).lower()
+        if dev_type == "cpu":
+            removed_any = True
+            continue
+        vendor = str(entry.get("vendor", "")).lower()
+        name = str(entry.get("name", "")).strip().lower()
+        if vendor == "nvidia" or (name and name in cuda_names_lower):
+            removed_any = True
+            continue
+        kept_indices.append(str(int(entry.get("index", len(kept_indices)))))
+    if not removed_any:
+        return None
+    return ",".join(kept_indices)
+
+
+def detect_vulkan_gpus(
+    vk_devs: Sequence[dict[str, Any]] | None = None,
+    *,
+    exclude_nvidia: bool = False,
+) -> tuple[GPUInfo, ...]:
+    raw = vulkan_devices() if vk_devs is None else vk_devs
+    if not raw:
+        return ()
+    result: list[GPUInfo] = []
+    for entry in raw:
+        dev_type = str(entry.get("device_type", "other")).lower()
+        if dev_type == "cpu":
+            continue
+        vendor = str(entry.get("vendor", "other")).lower()
+        if exclude_nvidia and vendor == "nvidia":
+            continue
+        vram = max(0, int(entry.get("vram_bytes") or 0))
+        # Reserve conservative headroom (~10%) since Vulkan memory properties report heap totals.
+        est_free = int(vram * 0.90) if vram > 0 else 0
+        vk_idx = int(entry.get("index", len(result)))
+        result.append(
+            GPUInfo(
+                index=len(result),
+                name=str(entry.get("name") or f"Vulkan GPU {vk_idx}"),
+                total_bytes=vram,
+                free_bytes=est_free,
+                backend="vulkan",
+                device_type=dev_type,
+                vendor=vendor,
+                max_storage_buffer_range=int(entry.get("max_storage_buffer_range") or 0),
+                bc5_tmu_capable=bool(entry.get("bc5_tmu_capable", False)),
+                estimated_bandwidth_gbps=float(entry.get("estimated_bandwidth_gbps") or 0.0),
+                vulkan_index=vk_idx,
+            )
+        )
+    return tuple(result)
+
+
+def _is_low_bandwidth_legacy_igpu(gpu: GPUInfo) -> bool:
+    if gpu.device_type != "integrated":
+        return False
+    if 0 < gpu.max_storage_buffer_range < 256 * MIB:
+        return True
+    if 0.0 < gpu.estimated_bandwidth_gbps <= 20.0:
+        return True
+    lower = gpu.name.lower()
+    legacy_tokens = (
+        "hd graphics 4",
+        "hd graphics 5",
+        "hd graphics 6",
+        "uhd graphics 6",
+        "iris graphics 5",
+        "iris plus graphics 6",
+        "vega 3",
+        "vega 6",
+        "vega 8",
+    )
+    return any(token in lower for token in legacy_tokens)
+
+
+def plan_dual_gpu_placement(
+    gpus: Sequence[GPUInfo],
+    model: ModelInfo,
+    *,
+    dual_gpu: bool = False,
+    reserve_vram: int = GIB,
+) -> dict[str, Any]:
+    """Compute a dGPU + iGPU placement plan with zero-split legacy iGPU guardrails."""
+    discrete = [g for g in gpus if g.device_type == "discrete"]
+    integrated = [g for g in gpus if g.device_type == "integrated"]
+
+    if not dual_gpu:
+        if discrete and integrated:
+            # Default safe behavior when both dGPU and iGPU exist: avoid unintentional
+            # ping-pong across a low-bandwidth legacy iGPU unless --dual-gpu is requested.
+            legacy_igpus = [g for g in integrated if _is_low_bandwidth_legacy_igpu(g)]
+            if legacy_igpus:
+                primary = discrete[0]
+                return {
+                    "active": False,
+                    "device_arg": primary.ggml_device_name,
+                    "tensor_split": None,
+                    "override_tensors": (),
+                    "prefer_bc5_tmu": False,
+                    "reason": (
+                        f"zero-split guardrail: pinned to discrete GPU {primary.name} "
+                        f"({primary.ggml_device_name}); skipped low-bandwidth legacy iGPU "
+                        f"{legacy_igpus[0].name} for decode"
+                    ),
+                }
+        return {
+            "active": False,
+            "device_arg": None,
+            "tensor_split": None,
+            "override_tensors": (),
+            "prefer_bc5_tmu": False,
+            "reason": "single-tier GPU placement",
+        }
+
+    if not discrete or not integrated:
+        if len(gpus) >= 2:
+            return {
+                "active": True,
+                "device_arg": ",".join(g.ggml_device_name for g in gpus),
+                "tensor_split": auto_tensor_split(gpus),
+                "override_tensors": (),
+                "prefer_bc5_tmu": False,
+                "reason": (
+                    f"multi-GPU placement across {len(gpus)} homogeneous GPUs "
+                    f"({', '.join(g.ggml_device_name for g in gpus)})"
+                ),
+            }
+        return {
+            "active": False,
+            "device_arg": gpus[0].ggml_device_name if gpus else None,
+            "tensor_split": None,
+            "override_tensors": (),
+            "prefer_bc5_tmu": False,
+            "reason": "dual-GPU requested, but only one GPU tier was detected",
+        }
+
+    dgpu = max(discrete, key=lambda g: (g.free_bytes, g.total_bytes))
+    igpu = max(integrated, key=lambda g: (g.free_bytes, g.total_bytes))
+
+    # Zero-split guardrail: never split decode layers onto a legacy low-bandwidth iGPU
+    # (e.g., Intel HD 520 Skylake Gen9 with 128 MiB maxStorageBufferRange), which
+    # regresses token generation via system-RAM ping-pong.
+    if _is_low_bandwidth_legacy_igpu(igpu):
+        return {
+            "active": False,
+            "device_arg": dgpu.ggml_device_name,
+            "tensor_split": None,
+            "override_tensors": (f"output\\.weight={dgpu.ggml_device_name}",),
+            "prefer_bc5_tmu": dgpu.bc5_tmu_capable and dgpu.free_bytes < 4 * GIB,
+            "reason": (
+                f"zero-split guardrail: pinned hot dense layers, output.weight, and KV cache to "
+                f"{dgpu.name} ({dgpu.ggml_device_name}); excluded low-bandwidth legacy iGPU "
+                f"{igpu.name} to prevent decode ping-pong regression"
+            ),
+        }
+
+    # Dedicated dGPU + modern UMA iGPU (e.g. Intel Arc/Iris Xe, AMD 780M/890M):
+    # weight proportional split by bandwidth * usable VRAM budget so dGPU holds
+    # hot dense layers / output.weight / KV while iGPU assists overflow layers.
+    d_usable = max(256 * MIB, dgpu.free_bytes - min(reserve_vram, dgpu.free_bytes // 4))
+    i_usable = max(256 * MIB, igpu.free_bytes - min(reserve_vram, igpu.free_bytes // 4))
+    d_bw = dgpu.estimated_bandwidth_gbps if dgpu.estimated_bandwidth_gbps > 0 else 160.0
+    i_bw = igpu.estimated_bandwidth_gbps if igpu.estimated_bandwidth_gbps > 0 else 48.0
+
+    # Blend capacity (65%) and bandwidth advantage (35%), while capping iGPU share if dGPU fits model.
+    if model.total_bytes > 0 and model.total_bytes <= int(d_usable * 0.85):
+        return {
+            "active": False,
+            "device_arg": dgpu.ggml_device_name,
+            "tensor_split": None,
+            "override_tensors": (f"output\\.weight={dgpu.ggml_device_name}",),
+            "prefer_bc5_tmu": False,
+            "reason": (
+                f"model ({human_bytes(model.total_bytes)}) fits within dedicated dGPU "
+                f"{dgpu.name} ({dgpu.ggml_device_name}); avoiding unnecessary iGPU split"
+            ),
+        }
+
+    d_score = (d_usable / GIB) * (0.65 + 0.35 * (d_bw / max(1.0, i_bw)))
+    i_score = (i_usable / GIB) * 0.65
+    total_score = max(1e-6, d_score + i_score)
+    d_pct = max(25, min(90, round(d_score * 100.0 / total_score)))
+    i_pct = 100 - d_pct
+    dev_arg = f"{dgpu.ggml_device_name},{igpu.ggml_device_name}"
+    split_arg = f"{d_pct},{i_pct}"
+    return {
+        "active": True,
+        "device_arg": dev_arg,
+        "tensor_split": split_arg,
+        "override_tensors": (f"output\\.weight={dgpu.ggml_device_name}",),
+        "prefer_bc5_tmu": dgpu.bc5_tmu_capable and dgpu.free_bytes < 4 * GIB,
+        "reason": (
+            f"hybrid dGPU+iGPU split {split_arg} across {dgpu.name} ({dgpu.ggml_device_name}) "
+            f"and {igpu.name} ({igpu.ggml_device_name}); output.weight & KV pinned to dGPU"
+        ),
+    }
+
+
 def _server_supports_cuda(binary: Path) -> bool:
     override = os.environ.get("ESE_SERVER_BACKEND", "").strip().lower()
-    if override in {"cuda", "cpu"}:
+    if override in {"cuda", "cpu", "vulkan"}:
         return override == "cuda"
 
     marker = binary.parent / "ese-runtime.json"
@@ -866,12 +1099,52 @@ def _server_supports_cuda(binary: Path) -> bool:
         return False
 
 
-def _hardware_for_server(binary: Path) -> HardwareInfo:
-    if not _server_supports_cuda(binary):
-        return HardwareInfo(
-            host=detect_host_memory(), gpus=(), logical_cpus=max(1, os.cpu_count() or 1)
+def _server_supports_vulkan(binary: Path) -> bool:
+    override = os.environ.get("ESE_SERVER_BACKEND", "").strip().lower()
+    if override in {"vulkan", "dual_gpu"}:
+        return True
+    if override in {"cpu", "cuda"}:
+        return False
+
+    marker = binary.parent / "ese-runtime.json"
+    try:
+        value = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(value.get("vulkan"), bool):
+            return value["vulkan"]
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    cache = binary.parent.parent / "CMakeCache.txt"
+    try:
+        return bool(
+            re.search(r"^GGML_VULKAN:BOOL=ON\s*$", cache.read_text(encoding="utf-8"), re.MULTILINE)
         )
-    return detect_hardware()
+    except OSError:
+        return False
+
+
+def _hardware_for_server(binary: Path) -> HardwareInfo:
+    has_cuda = _server_supports_cuda(binary)
+    has_vulkan = _server_supports_vulkan(binary)
+    if has_cuda and has_vulkan:
+        cuda_hw = detect_hardware()
+        vk_gpus = detect_vulkan_gpus(exclude_nvidia=bool(cuda_hw.gpus))
+        return HardwareInfo(
+            host=cuda_hw.host,
+            gpus=(*cuda_hw.gpus, *vk_gpus),
+            logical_cpus=cuda_hw.logical_cpus,
+        )
+    if has_cuda:
+        return detect_hardware()
+    if has_vulkan:
+        return HardwareInfo(
+            host=detect_host_memory(),
+            gpus=detect_vulkan_gpus(),
+            logical_cpus=max(1, os.cpu_count() or 1),
+        )
+    return HardwareInfo(
+        host=detect_host_memory(), gpus=(), logical_cpus=max(1, os.cpu_count() or 1)
+    )
 
 
 _SPLIT_RE = re.compile(
@@ -1750,6 +2023,7 @@ def build_launch_plan(
     flash_kv_top_k_pages: int | None = None,
     flash_kv_stream: bool = False,
     auto_flash_kv: bool = True,
+    dual_gpu: bool = False,
     jinja: bool | None = None,
     extra_args: Sequence[str] = (),
 ) -> LaunchPlan:
@@ -1791,9 +2065,22 @@ def build_launch_plan(
     decode_default, batch_default = _default_threads(hardware.logical_cpus)
     threads = threads or decode_default
     batch_threads = batch_threads or batch_default
-    kv = choose_kv_type(kv_type, context, hardware, reserve_vram, model=model)
+    dual_plan = plan_dual_gpu_placement(
+        hardware.gpus,
+        model,
+        dual_gpu=dual_gpu,
+        reserve_vram=reserve_vram,
+    )
+    effective_kv_request = kv_type
+    if effective_kv_request == "auto" and dual_plan.get("prefer_bc5_tmu"):
+        head_dims = _model_head_dims(model)
+        if head_dims is None or (head_dims[0] % 128 == 0 and head_dims[1] % 128 == 0):
+            effective_kv_request = "bc5_tmu"
+    kv = choose_kv_type(effective_kv_request, context, hardware, reserve_vram, model=model)
     split = tensor_split or (
-        None if placement.split_mode == "none" else auto_tensor_split(hardware.gpus)
+        None
+        if placement.split_mode == "none"
+        else (dual_plan.get("tensor_split") or auto_tensor_split(hardware.gpus))
     )
     if expert_storage_backend not in (None, "mmap", "pread", "io_uring"):
         raise ESEError("--expert-storage-backend must be mmap, pread, or io_uring")
@@ -1881,6 +2168,24 @@ def build_launch_plan(
         elif model.architecture == "gemma4" or model.has_chat_template:
             args.append("--jinja")
     env: dict[str, str] = {}
+    has_explicit_device = any(
+        arg in ("-dev", "--device") or arg.startswith("--device=")
+        for arg in placement.extra_args
+    )
+    if dual_plan.get("device_arg") and not has_explicit_device:
+        args.extend(("-dev", str(dual_plan["device_arg"])))
+    for override_spec in dual_plan.get("override_tensors", ()):
+        if override_spec not in extra_set:
+            args.extend(("--override-tensor", str(override_spec)))
+    cuda_gpus = [g for g in hardware.gpus if g.backend == "cuda"]
+    vk_gpus = [g for g in hardware.gpus if g.backend == "vulkan"]
+    if cuda_gpus and vk_gpus:
+        vk_indices = [
+            str(g.vulkan_index if g.vulkan_index is not None else g.index)
+            for g in vk_gpus
+            if g.vendor != "nvidia"
+        ]
+        env["GGML_VK_VISIBLE_DEVICES"] = ",".join(vk_indices)
     if split:
         args.extend(("--tensor-split", split))
     if expert_prefill_staging is not None:
@@ -2219,6 +2524,7 @@ def build_launch_plan(
         flash_kv_host_mib=resolved_flash_kv_host_mib,
         estimated_kv_bytes=estimated_kv,
         flash_kv_selection=flash_kv_selection,
+        dual_gpu_selection=str(dual_plan.get("reason", "single-tier GPU placement")),
     )
 
 
@@ -2791,28 +3097,53 @@ def _cuda_runtime_is_compatible(binary: Path) -> bool:
     return any(cc >= min_cc for cc in capabilities)
 
 
-def _select_packaged_windows_binary(binary: Path, binary_root: Path) -> Path:
-    """Select a separate packaged CPU server before loading a CUDA-linked PE."""
-    cpu = binary_root / "cpu" / "bin" / "llama-server.exe"
-    if not cpu.is_file():
+def _select_packaged_binary(binary: Path, binary_root: Path, *, server_name: str) -> Path:
+    """Select packaged Vulkan or CPU fallback runtime before loading an incompatible CUDA binary."""
+    vulkan = binary_root / "vulkan" / "bin" / server_name
+    cpu = binary_root / "cpu" / "bin" / server_name
+    has_vulkan_bundle = vulkan.is_file()
+    has_cpu_bundle = cpu.is_file()
+    if not has_vulkan_bundle and not has_cpu_bundle:
         return binary
-    try:
-        marker = json.loads(cpu.with_name("ese-runtime.json").read_text(encoding="utf-8"))
-        valid_cpu = marker.get("cuda") is False
-    except (OSError, ValueError, AttributeError):
-        valid_cpu = False
-    if not valid_cpu:
-        raise ESEError("packaged CPU runtime is missing its CPU-only runtime marker")
+
+    if has_cpu_bundle:
+        try:
+            marker = json.loads(cpu.with_name("ese-runtime.json").read_text(encoding="utf-8"))
+            valid_cpu = marker.get("cuda") is False
+        except (OSError, ValueError, AttributeError):
+            valid_cpu = False
+        if not valid_cpu:
+            raise ESEError("packaged CPU runtime is missing its CPU-only runtime marker")
+
+    if has_vulkan_bundle:
+        try:
+            vk_marker = json.loads(vulkan.with_name("ese-runtime.json").read_text(encoding="utf-8"))
+            valid_vk = vk_marker.get("cuda") is False and vk_marker.get("vulkan") is True
+        except (OSError, ValueError, AttributeError):
+            valid_vk = False
+        if not valid_vk:
+            raise ESEError("packaged Vulkan runtime is missing its Vulkan runtime marker")
+
     backend = os.environ.get("ESE_SERVER_BACKEND", "").strip().lower()
-    if backend == "cpu":
+    if backend == "cpu" and has_cpu_bundle:
         return cpu.resolve()
+    if backend in ("vulkan", "dual_gpu") and has_vulkan_bundle:
+        return vulkan.resolve()
     if backend == "cuda":
         return binary
     if _server_supports_cuda(binary) and (
         not cuda_device_uuids() or not _cuda_runtime_is_compatible(binary)
     ):
-        return cpu.resolve()
+        if has_vulkan_bundle and detect_vulkan_gpus():
+            return vulkan.resolve()
+        if has_cpu_bundle:
+            return cpu.resolve()
     return binary
+
+
+def _select_packaged_windows_binary(binary: Path, binary_root: Path) -> Path:
+    """Select a separate packaged Vulkan or CPU server before loading a CUDA-linked PE."""
+    return _select_packaged_binary(binary, binary_root, server_name="llama-server.exe")
 
 
 def _resolve_binary(value: str | None, build_dir: Path | None = None) -> Path:
@@ -2836,8 +3167,10 @@ def _resolve_binary(value: str | None, build_dir: Path | None = None) -> Path:
         binary_root / "bin" / "Debug" / server_name,
     ]
     binary = next((candidate.resolve() for candidate in candidates if candidate.is_file()), candidates[0].resolve())
-    if os.name == "nt" and build_dir is None:
-        return _select_packaged_windows_binary(binary, binary_root)
+    if build_dir is None:
+        if os.name == "nt":
+            return _select_packaged_windows_binary(binary, binary_root)
+        return _select_packaged_binary(binary, binary_root, server_name=server_name)
     return binary
 
 
@@ -2906,7 +3239,12 @@ def _doctor(as_json: bool) -> int:
     )
     server = _resolve_binary(None)
     server_cuda = _server_supports_cuda(server)
-    hardware = _hardware_for_server(server) if server.is_file() and not server_cuda else detect_hardware()
+    server_vulkan = _server_supports_vulkan(server)
+    hardware = (
+        _hardware_for_server(server)
+        if server.is_file() and (not server_cuda or server_vulkan)
+        else detect_hardware()
+    )
     checks = {
         "platform": platform.platform(),
         "python": sys.version.split()[0],
@@ -2917,6 +3255,7 @@ def _doctor(as_json: bool) -> int:
         "server": str(server),
         "server_exists": server.is_file(),
         "server_cuda": server_cuda,
+        "server_vulkan": server_vulkan,
         "build_ready": bool(cmake and compiler),
         "ram_total": hardware.host.total_bytes,
         "ram_available": hardware.host.available_bytes,
@@ -2971,6 +3310,7 @@ def _build(args: argparse.Namespace) -> int:
         "-DLLAMA_BUILD_EXAMPLES=ON",
         "-DLLAMA_BUILD_SERVER=ON",
         f"-DGGML_CUDA={'ON' if backend == 'cuda' else 'OFF'}",
+        f"-DGGML_VULKAN={'ON' if backend == 'vulkan' else 'OFF'}",
     ]
     if os.name == "nt":
         configure.extend(("-A", "x64"))
@@ -3169,6 +3509,14 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
         help="manual split such as 46,54; default is proportional to free VRAM",
     )
     parser.add_argument(
+        "--dual-gpu",
+        action="store_true",
+        help=(
+            "enable hybrid dGPU + iGPU placement with bandwidth/VRAM proportional split "
+            "and zero-split guardrails on low-bandwidth legacy iGPUs"
+        ),
+    )
+    parser.add_argument(
         "--prefetch-tail",
         type=int,
         default=0,
@@ -3331,7 +3679,7 @@ def _make_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", action="store_true")
 
     build = commands.add_parser("build", help="configure and build llama-server")
-    build.add_argument("--backend", choices=("auto", "cuda", "cpu"), default="auto")
+    build.add_argument("--backend", choices=("auto", "cuda", "vulkan", "cpu"), default="auto")
     build.add_argument("--build-dir", default=str(_repo_root() / "build"))
     build.add_argument("--build-type", default="Release")
     build.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 1))
@@ -3501,6 +3849,7 @@ def _plan_from_args(
         ),
         flash_kv_stream=getattr(args, "flash_kv_stream", False),
         auto_flash_kv=not getattr(args, "no_auto_flash_kv", False),
+        dual_gpu=getattr(args, "dual_gpu", False),
         jinja=getattr(args, "jinja", None),
         extra_args=args.extra,
     )
