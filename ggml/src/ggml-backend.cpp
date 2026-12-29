@@ -1279,8 +1279,8 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #endif
 
 #ifndef GGML_SCHED_MAX_SPLIT_INPUTS
-// Gemma4 with per-layer embeddings and uses up to 32 inputs
-#define GGML_SCHED_MAX_SPLIT_INPUTS 64
+// Gemma4 with per-layer embeddings and multi-slot loop adapters
+#define GGML_SCHED_MAX_SPLIT_INPUTS 256
 #endif
 
 #ifndef GGML_SCHED_MAX_COPIES

@@ -82,6 +82,9 @@ class AgentLoop:
         self._turn_commands: list[dict[str, Any]] = []
         self._last_verify_cmd: str = ""
         self._last_verify_passed: bool | None = None
+        self.current_tool_call_id: str = ""
+        self._tool_call_seq: int = 0
+        self._seen_call_ids: set[str] = set()
 
         self.registry = ToolRegistry(
             config.repo_root,
@@ -231,7 +234,9 @@ class AgentLoop:
         *,
         on_chunk: Callable[[StreamChunk], Any] | None = None,
         on_tool_start: Callable[[str, dict[str, Any]], Any] | None = None,
+        on_tool_approved: Callable[[str, str, dict[str, Any]], Any] | None = None,
         on_tool_end: Callable[[ToolExecutionResult], Any] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> AgentTurnResult:
         """Execute one full user prompt including streaming, tool calls, checkpointing, and auto-learning."""
         t0 = time.perf_counter()
@@ -263,6 +268,8 @@ class AgentLoop:
 
         try:
             for _step in range(self.config.max_turns):
+                if cancel_check is not None and cancel_check():
+                    raise asyncio.CancelledError("Turn cancelled")
                 async with self.slot_pool.acquire(
                     "main", prefix_hash=self.prefix_hash, pin=True
                 ) as sid:
@@ -278,6 +285,8 @@ class AgentLoop:
                         reasoning_effort=self.config.reasoning_effort,
                         on_chunk=on_chunk,
                     )
+                if cancel_check is not None and cancel_check():
+                    raise asyncio.CancelledError("Turn cancelled")
 
                 prompt_toks += resp.prompt_tokens
                 comp_toks += resp.completion_tokens
@@ -324,12 +333,33 @@ class AgentLoop:
                 )
 
                 for tc in tool_calls:
+                    if cancel_check is not None and cancel_check():
+                        raise asyncio.CancelledError("Turn cancelled")
+                    self._tool_call_seq += 1
+                    if tc.id and tc.id not in self._seen_call_ids:
+                        call_id = tc.id
+                    else:
+                        call_id = f"call-{self._tool_call_seq}"
+                    self._seen_call_ids.add(call_id)
+                    self.current_tool_call_id = call_id
                     if on_tool_start is not None:
                         cb = on_tool_start(tc.name, tc.arguments)
                         if asyncio.iscoroutine(cb):
                             await cb
 
-                    res = await self.registry.execute(tc.name, tc.arguments)
+                    async def _before_handler(
+                        t_name: str, t_args: dict[str, Any], cid: str = call_id
+                    ) -> None:
+                        if on_tool_approved is not None:
+                            cb_ok = on_tool_approved(cid, t_name, t_args)
+                            if asyncio.iscoroutine(cb_ok):
+                                await cb_ok
+
+                    res = await self.registry.execute(
+                        tc.name,
+                        tc.arguments,
+                        on_before_handler=_before_handler if on_tool_approved is not None else None,
+                    )
                     executed_tools.append(
                         {
                             "name": tc.name,

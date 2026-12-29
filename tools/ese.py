@@ -3562,6 +3562,7 @@ _AGENT_TRIGGER_FLAGS = frozenset(
         "--no-worktrees",
         "--verify-cmd",
         "--offline",
+        "--studio-json",
     }
 )
 

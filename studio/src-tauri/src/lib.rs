@@ -22,11 +22,13 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+mod agent;
 mod gguf;
 mod hotspot;
 mod hub;
 mod sweep;
 mod telemetry;
+use agent::{AgentBridgeManager, AgentConfigureRequest, RemoteProbeResult};
 use hotspot::{HotspotManager, HotspotStartRequest, HotspotStatus};
 use hub::{DownloadManager, DownloadRequest, DownloadStatus, HubModel, HubModelDetails};
 use sweep::{SweepManager, SweepPlan, SweepRequest, SweepStatus};
@@ -151,6 +153,7 @@ struct ChatStatus {
     ready: bool,
     model_id: Option<String>,
     model_path: Option<PathBuf>,
+    base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,6 +248,7 @@ struct StudioState {
     hotspot: HotspotManager,
     sweep: SweepManager,
     downloads: DownloadManager,
+    agent: AgentBridgeManager,
     chat_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -720,7 +724,7 @@ fn resolve_executable(command: &str) -> Option<PathBuf> {
         .map(clean_windows_path)
 }
 
-fn locate_ese_agent_package_dir() -> Option<PathBuf> {
+pub(crate) fn locate_ese_agent_package_dir() -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(explicit) = std::env::var_os("ESE_BIN") {
         let p = PathBuf::from(explicit);
@@ -757,7 +761,7 @@ fn locate_ese_agent_package_dir() -> Option<PathBuf> {
     None
 }
 
-fn resolve_python_for_ese_agent() -> Option<PathBuf> {
+pub(crate) fn resolve_python_for_ese_agent() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         resolve_python_command()
@@ -1173,7 +1177,7 @@ fn discover_models(config: &StudioConfig) -> Vec<ModelProfile> {
     models
 }
 
-fn locate_ese(app: Option<&AppHandle>) -> Option<PathBuf> {
+pub(crate) fn locate_ese(app: Option<&AppHandle>) -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     {
         let _ = app;
@@ -1594,7 +1598,7 @@ fn get_ese_telemetry(state: State<'_, StudioState>) -> Result<Option<serde_json:
 
 #[tauri::command]
 fn get_chat_status(state: State<'_, StudioState>) -> Result<ChatStatus, String> {
-    let (active, ready, model_id, model_path) = {
+    let (active, ready, model_id, model_path, base_url) = {
         let mut active = state
             .active_model
             .lock()
@@ -1609,6 +1613,7 @@ fn get_chat_status(state: State<'_, StudioState>) -> Result<ChatStatus, String> 
             active
                 .as_ref()
                 .map(|model| model.endpoint.model_path.clone()),
+            active.as_ref().map(|model| model.endpoint.base_url.clone()),
         )
     };
     Ok(ChatStatus {
@@ -1616,6 +1621,7 @@ fn get_chat_status(state: State<'_, StudioState>) -> Result<ChatStatus, String> 
         ready,
         model_id,
         model_path,
+        base_url,
     })
 }
 
@@ -3041,6 +3047,85 @@ fn delete_hotspot_profile(
     hotspot::delete_hotspot_profile_for_app(&app, &model_path)
 }
 
+#[tauri::command]
+fn agent_configure(
+    request: AgentConfigureRequest,
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<(), String> {
+    let command = agent::build_configure_command(&request);
+    state.agent.send_command(&app, &command)
+}
+
+#[tauri::command]
+fn agent_send(
+    id: String,
+    prompt: String,
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<(), String> {
+    if prompt.trim().is_empty() {
+        return Err("Agent prompt cannot be empty.".into());
+    }
+    let command = agent::build_send_command(&id, &prompt);
+    state.agent.send_command(&app, &command)
+}
+
+#[tauri::command]
+fn agent_approve(
+    id: String,
+    allow: bool,
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<(), String> {
+    let command = agent::build_approve_command(&id, allow);
+    state.agent.send_command(&app, &command)
+}
+
+#[tauri::command]
+fn agent_cancel(app: AppHandle, state: State<'_, StudioState>) -> Result<(), String> {
+    let command = agent::build_simple_command("cancel");
+    state.agent.send_command(&app, &command)
+}
+
+#[tauri::command]
+fn agent_clear(app: AppHandle, state: State<'_, StudioState>) -> Result<(), String> {
+    let command = agent::build_simple_command("clear");
+    state.agent.send_command(&app, &command)
+}
+
+#[tauri::command]
+fn agent_list_memory(app: AppHandle, state: State<'_, StudioState>) -> Result<(), String> {
+    let command = agent::build_simple_command("list_memory");
+    state.agent.send_command(&app, &command)
+}
+
+#[tauri::command]
+fn agent_clear_memory(app: AppHandle, state: State<'_, StudioState>) -> Result<(), String> {
+    let command = agent::build_simple_command("clear_memory");
+    state.agent.send_command(&app, &command)
+}
+
+#[tauri::command]
+fn agent_stop(state: State<'_, StudioState>) -> Result<(), String> {
+    state.agent.stop()
+}
+
+#[tauri::command]
+async fn probe_remote_endpoint(
+    base_url: String,
+    api_key: Option<String>,
+) -> Result<RemoteProbeResult, String> {
+    Ok(agent::probe_remote_endpoint_async(base_url, api_key).await)
+}
+
+#[tauri::command]
+async fn pick_agent_workspace() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(agent::pick_workspace_directory_blocking)
+        .await
+        .map_err(|error| format!("Workspace folder picker task failed: {error}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -3093,7 +3178,17 @@ pub fn run() {
             launch_hermes_mobile,
             list_hotspot_profiles,
             save_hotspot_profile,
-            delete_hotspot_profile
+            delete_hotspot_profile,
+            agent_configure,
+            agent_send,
+            agent_approve,
+            agent_cancel,
+            agent_clear,
+            agent_list_memory,
+            agent_clear_memory,
+            agent_stop,
+            probe_remote_endpoint,
+            pick_agent_workspace
         ])
         .build(tauri::generate_context!())
         .expect("error while building ESE Studio")
@@ -3102,6 +3197,7 @@ pub fn run() {
                 let state = app_handle.state::<StudioState>();
                 state.sweep.cancel();
                 let _ = state.hotspot.stop();
+                let _ = state.agent.stop();
                 let ids: Vec<String> = state
                     .terminals
                     .lock()

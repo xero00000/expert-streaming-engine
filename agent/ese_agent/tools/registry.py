@@ -124,6 +124,8 @@ class ToolRegistry:
         return resolved
 
     def _needs_confirmation(self, tool: ToolDef) -> bool:
+        if self.mode == "ask-all":
+            return True
         if tool.permission == "read":
             return False
         if self.mode == "yolo":
@@ -139,6 +141,7 @@ class ToolRegistry:
         arguments: dict[str, Any],
         *,
         allowed_names: set[str] | None = None,
+        on_before_handler: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> ToolExecutionResult:
         tool = self._tools.get(name)
         if tool is None:
@@ -177,6 +180,11 @@ class ToolRegistry:
                     blocked=True,
                     output=f"User declined tool execution: {name}",
                 )
+
+        if on_before_handler is not None:
+            pre = on_before_handler(name, arguments)
+            if inspect.isawaitable(pre):
+                await pre
 
         try:
             res = tool.handler(**arguments)

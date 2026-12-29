@@ -894,6 +894,21 @@ class MemoryStore:
 
         return "\n\n".join(sections).strip()
 
+    def clear_all(self, scope: str | None = None) -> int:
+        """Delete learned skills, error reflexes, episodes, and trajectories for the requested scope(s)."""
+        dbs = (
+            [self._db(scope)]
+            if scope in ("repo", "global")
+            else [self._repo, self._global]
+        )
+        deleted = 0
+        for db in dbs:
+            with db._connect() as conn:
+                for table in ("skills", "error_reflexes", "episodes", "trajectories"):
+                    cur = conn.execute(f"DELETE FROM {table}")
+                    deleted += int(cur.rowcount or 0)
+        return deleted
+
     def stats(self) -> dict[str, Any]:
         counts = {
             "repo_skills": 0,

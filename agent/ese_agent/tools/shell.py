@@ -114,6 +114,9 @@ class ShellExecutor:
         timed_out = False
         try:
             raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.CancelledError:
+            terminate_process_tree(proc)
+            raise
         except asyncio.TimeoutError:
             timed_out = True
             terminate_process_tree(proc)

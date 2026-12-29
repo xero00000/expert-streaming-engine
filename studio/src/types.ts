@@ -185,7 +185,106 @@ export interface ChatStatus {
   ready: boolean;
   modelId?: string;
   modelPath?: string;
+  baseUrl?: string;
 }
+
+export type AgentMode = "agent" | "swarm" | "chat";
+export type AgentApprovalMode = "auto_read" | "ask_all" | "autonomous";
+export type AgentConnectionSource = "local" | "remote";
+
+export interface AgentConfigureRequest {
+  endpoint: string;
+  model?: string;
+  apiKey?: string;
+  workspace?: string;
+  mode: AgentMode;
+  approval: AgentApprovalMode;
+  swarmWorkers?: number;
+}
+
+export interface RemoteProbeResult {
+  reachable: boolean;
+  baseUrl: string;
+  models: string[];
+  activeModel?: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface AgentToolCallEntry {
+  id: string;
+  turnId: string;
+  tool: string;
+  args: Record<string, unknown>;
+  summary: string;
+  risk: "read" | "write" | "exec";
+  status: "pending" | "running" | "done" | "error" | "denied";
+  output?: string;
+  diff?: string;
+  exitCode?: number | null;
+}
+
+export interface AgentSwarmWorker {
+  name: string;
+  role: string;
+  slot_id?: number;
+  status: string;
+  current_task: string;
+  current_tool: string;
+  tok_s: number;
+  tokens: number;
+  last_output: string;
+}
+
+export interface AgentSwarmBoardMessage {
+  id: number;
+  sender: string;
+  recipient: string;
+  body: string;
+  task_id: string;
+  created_at: number;
+}
+
+export interface AgentSwarmTask {
+  id: string;
+  title: string;
+  role: string;
+  owner: string;
+  status: string;
+}
+
+export interface AgentSwarmState {
+  turnId: string;
+  workers: AgentSwarmWorker[];
+  board: AgentSwarmBoardMessage[];
+  tasks: AgentSwarmTask[];
+  progress: number;
+  phase: string;
+}
+
+export interface AgentMemoryItem {
+  id: string;
+  kind: "skill" | "reflex" | "episode";
+  scope: "repo" | "global";
+  title: string;
+  detail: string;
+  confidence: number;
+  hits: number;
+  updated_at: number;
+}
+
+export type AgentBridgeEvent =
+  | { type: "ready"; version: string; workspace: string; endpoint: string; mode: AgentMode; memory_count: number }
+  | { type: "turn_start"; id: string; mode: AgentMode }
+  | { type: "thinking_delta"; id: string; delta: string }
+  | { type: "content_delta"; id: string; delta: string }
+  | { type: "tool_approval_request"; id: string; turn_id: string; tool: string; args: Record<string, unknown>; summary: string; risk: "read" | "write" | "exec" }
+  | { type: "tool_start"; id: string; turn_id: string; tool: string; args: Record<string, unknown> }
+  | { type: "tool_result"; id: string; turn_id: string; tool: string; ok: boolean; output: string; diff: string; exit_code: number | null }
+  | { type: "swarm_status"; turn_id: string; workers: AgentSwarmWorker[]; board: AgentSwarmBoardMessage[]; tasks?: AgentSwarmTask[]; progress: number; phase: string }
+  | { type: "memory_list"; items: AgentMemoryItem[] }
+  | { type: "turn_done"; id: string; tokens: number; tok_per_sec: number; elapsed_s: number; cancelled: boolean }
+  | { type: "error"; id: string; message: string };
 
 export type ModelCapabilityState = "supported" | "experimental" | "validation-pending" | "unsupported";
 

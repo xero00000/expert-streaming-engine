@@ -15,10 +15,6 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from rich.console import Console
-from rich.markdown import Markdown
-from rich.panel import Panel
-
 from ese_agent import __version__
 from ese_agent.config import AgentConfig
 from ese_agent.core.agent import AgentLoop
@@ -31,10 +27,7 @@ from ese_agent.harness.reflector import ExperienceReflector
 from ese_agent.harness.surface import HarnessSurface
 from ese_agent.memory.store import MemoryStore
 from ese_agent.swarm.coordinator import SwarmCoordinator
-from ese_agent.ui.boot import play_boot_sequence, render_boot_panel
-from ese_agent.ui.swarm_view import SwarmDashboard
 from ese_agent.ui.theme import THEMES, get_theme
-from ese_agent.ui.tui import InteractiveTUI
 
 
 ENGINE_SUBCOMMANDS = frozenset(
@@ -90,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--offline", action="store_true", help="Disable outbound web_fetch calls.")
     parser.add_argument("--no-boot", action="store_true", help="Skip the ASCII POST boot screen.")
     parser.add_argument("--demo-boot", action="store_true", help="Render the animated ASCII POST boot screen and exit.")
+    parser.add_argument(
+        "--studio-json",
+        action="store_true",
+        help="Run the NDJSON stdio bridge for ESE Studio.",
+    )
     parser.add_argument("--version", action="version", version=f"ese-agent {__version__}")
     return parser
 
@@ -119,6 +117,14 @@ def main_or_engine(argv: Sequence[str] | None = None) -> int:
 
 
 async def _run_async(args: argparse.Namespace) -> int:
+    from rich.console import Console
+    from rich.markdown import Markdown
+    from rich.panel import Panel
+
+    from ese_agent.ui.boot import play_boot_sequence, render_boot_panel
+    from ese_agent.ui.swarm_view import SwarmDashboard
+    from ese_agent.ui.tui import InteractiveTUI
+
     mode_override: str | None = None
     if args.yolo:
         mode_override = "yolo"
@@ -310,6 +316,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = raw[1:]
     parser = build_parser()
     args = parser.parse_args(raw)
+    if args.studio_json:
+        from ese_agent.studio_bridge import run_studio_bridge
+
+        return run_studio_bridge(
+            endpoint=args.endpoint,
+            model=args.model,
+            api_key=args.api_key,
+        )
     try:
         return asyncio.run(_run_async(args))
     except KeyboardInterrupt:

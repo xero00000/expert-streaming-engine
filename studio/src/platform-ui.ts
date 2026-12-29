@@ -58,6 +58,23 @@ export function getServerViewMeta(platform: string): ServerViewMeta {
   };
 }
 
+export function getChatViewMeta(platform: string): ServerViewMeta {
+  if (isAndroidPlatform(platform)) {
+    return {
+      navLabel: "Chat",
+      shortLabel: "Chat",
+      title: "Chat",
+      subtitle: "Talk directly to the active local model.",
+    };
+  }
+  return {
+    navLabel: "ESE Agent",
+    shortLabel: "Agent",
+    title: "ESE Agent",
+    subtitle: "Local-first coding & swarm agent powered by your active ESE model or a remote LAN workstation.",
+  };
+}
+
 export function defaultHotspotBackend(platform: string): HotspotBackend {
   return isAndroidPlatform(platform) ? "tri" : "auto";
 }

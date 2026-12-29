@@ -9,11 +9,12 @@ import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronU
 import { TerminalPane } from "./components/TerminalPane";
 import { MissionControlPane } from "./components/MissionControlPane";
 import { HotspotPane } from "./components/HotspotPane";
+import { AgentPane } from "./components/AgentPane";
 import { ModelConfigDrawer } from "./components/ModelConfigDrawer";
 import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type JinjaTemplateMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
 import { buildEseLaunchArgs, buildLaunchProfileTxt, DEFAULT_MODEL_LAUNCH_CONFIG, deriveModelLaunchConfig, extractConfiguredContext, type ModelLaunchConfig } from "./launch-config";
 import { privacySafeError } from "./privacy";
-import { formatDisplayPath, getServerViewMeta } from "./platform-ui";
+import { formatDisplayPath, getChatViewMeta, getServerViewMeta } from "./platform-ui";
 import { checkPackageUpdate, manualUpdateInstructions } from "./update-policy";
 import type { AppProfile, ChatStatus, DownloadStatus, HotspotStatus, HubModel, HubModelDetails, LaunchFlagsFile, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
 import "./App.css";
@@ -176,7 +177,7 @@ function EmptyState({ title, detail }: { title: string; detail: string }) {
   return <div className="empty-state"><Box size={22} /><strong>{title}</strong><span>{detail}</span></div>;
 }
 
-function App() {
+function App({ initialPlatform }: { initialPlatform?: string } = {}) {
   const urlParams = useMemo(() => new URLSearchParams(globalThis.location?.search ?? ""), []);
   const initialView = ((): View => {
     const requested = urlParams.get("view");
@@ -187,7 +188,9 @@ function App() {
   const telemetryOverrideUrl = urlParams.get("telemetry") || undefined;
   const telemetryModelLabel = urlParams.get("label") || undefined;
   const [view, setView] = useState<View>(initialView);
-  const [snapshot, setSnapshot] = useState<StudioSnapshot>(demoSnapshot);
+  const [snapshot, setSnapshot] = useState<StudioSnapshot>(() =>
+    initialPlatform ? { ...demoSnapshot, platform: initialPlatform } : demoSnapshot,
+  );
   const [native, setNative] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
@@ -481,7 +484,10 @@ function App() {
 
   useEffect(() => {
     if (!native) return;
-    const update = () => void invoke<ChatStatus>("get_chat_status").then(setChatStatus).catch(() => setChatStatus({ active: false, ready: false }));
+    const update = () => {
+      void invoke<ChatStatus>("get_chat_status").then(setChatStatus).catch(() => setChatStatus({ active: false, ready: false }));
+      void invoke<HotspotStatus>("get_hotspot_status").then(setHotspotStatus).catch(() => undefined);
+    };
     update();
     const interval = window.setInterval(update, 2000);
     return () => window.clearInterval(interval);
@@ -864,9 +870,10 @@ function App() {
 
   const isAndroid = snapshot.platform === "android";
   const serverView = getServerViewMeta(snapshot.platform);
+  const chatView = getChatViewMeta(snapshot.platform);
   const viewTitle =
     view === "models" ? "Models"
-    : view === "chat" ? "Chat"
+    : view === "chat" ? chatView.title
     : view === "hotspot" ? serverView.title
     : view === "telemetry" ? "Mission Control"
     : view === "hub" ? "Hugging Face models"
@@ -875,7 +882,7 @@ function App() {
     : "Settings";
   const viewSubtitle =
     view === "models" ? "Discover, configure, and start local GGUF models."
-    : view === "chat" ? "Talk directly to the active local model."
+    : view === "chat" ? chatView.subtitle
     : view === "hotspot" ? serverView.subtitle
     : view === "telemetry" ? "Live 3-tier VRAM / Pinned-RAM / NVMe telemetry, Radix CoW prefix sharing, and multi-session monitor."
     : view === "hub" ? "Find GGUF models and choose a hardware-matched quantization."
@@ -914,7 +921,17 @@ function App() {
       <aside className="sidebar">
         <div className="brand"><span className="brand-mark">E</span><span><strong>ESE Studio</strong><small>Expert Streaming Engine</small></span></div>
         <nav aria-label="Primary">
-          {nav.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? "active" : ""} onClick={() => navigateTo(id)}><Icon size={16} />{id === "hotspot" ? serverView.navLabel : label}{id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}</button>)}
+          {nav.map(({ id, label, icon: Icon }) => {
+            const NavIcon = id === "chat" && !isAndroid ? Bot : Icon;
+            const navText = id === "hotspot" ? serverView.navLabel : id === "chat" ? chatView.navLabel : label;
+            return (
+              <button key={id} className={view === id ? "active" : ""} onClick={() => navigateTo(id)}>
+                <NavIcon size={16} />
+                {navText}
+                {id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}
+              </button>
+            );
+          })}
         </nav>
         <div className="sidebar-spacer" />
         <div className={`runtime-card ${snapshot.eseBinary ? "ready" : "unavailable"}`}><span><i />{snapshot.eseBinary ? "Runtime ready" : "Runtime unavailable"}</span><small title={snapshot.eseBinary ? formatDisplayPath(snapshot.eseBinary) : undefined}>{snapshot.eseBinary ? formatDisplayPath(snapshot.eseBinary) : "ESE launcher not found"}</small></div>
@@ -943,14 +960,23 @@ function App() {
 
           {view === "hotspot" && <HotspotPane native={native} platform={snapshot.platform} models={snapshot.models} selectedModel={selected} onStatusChange={setHotspotStatus} />}
 
-          {view === "chat" && <div className="chat-layout">
+          {view === "chat" && (isAndroid ? <div className="chat-layout">
             <div className="chat-statusbar"><span className={`chat-model-state ${chatStatus.ready ? "ready" : chatStatus.active ? "starting" : "offline"}`}><i />{chatStatus.ready ? "Model connected" : chatStatus.active ? "Model starting" : "No active model"}</span><code title={chatStatus.modelId}>{chatStatus.modelId ?? "Start a model from Models to begin"}</code><div><button onClick={regenerateChat} disabled={chatRunning || !chatStatus.ready || !chatMessages.some((message) => message.role === "user")} aria-label="Regenerate last response" title="Regenerate last response"><RotateCcw size={14} />Regenerate</button><button onClick={() => setChatMessages([])} disabled={chatRunning || chatMessages.length === 0} aria-label="Clear conversation" title="Clear conversation"><Trash2 size={14} />Clear</button></div></div>
             <div className="chat-transcript" role="log" aria-live="polite" aria-label="Conversation">
               {chatMessages.length ? chatMessages.map((message) => <article className={`chat-message ${message.role}`} key={message.id}><span className="chat-avatar" aria-hidden="true">{message.role === "user" ? <User size={16} /> : <Bot size={16} />}</span><div><strong>{message.role === "user" ? "You" : "ESE"}</strong><ChatMessageBody message={message} /></div></article>) : <div className="chat-empty"><span><MessageSquare size={22} /></span><h2>Chat with your local model</h2><p>{chatStatus.ready ? "Messages stay on this computer and are sent only to the active ESE server." : chatStatus.active ? "The model is starting. Chat will enable when its health check passes." : "Start a model from the Models screen. Chat will connect automatically when it is ready."}</p>{!chatStatus.active && <button className="primary" onClick={() => setView("models")}><Play size={14} />Choose a model</button>}</div>}
               <div ref={chatEnd} />
             </div>
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void sendChat(chatDraft); }}><textarea value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendChat(chatDraft); } }} placeholder={chatStatus.ready ? "Message your local model" : chatStatus.active ? "Waiting for the model to become ready" : "Start a model to enable chat"} aria-label="Chat message" rows={2} disabled={!chatStatus.ready || chatRunning} /><div><small>Enter to send · Shift+Enter for a new line</small>{chatRunning ? <button type="button" className="chat-stop" onClick={() => void stopChat()}><StopCircle size={15} />Stop</button> : <button type="submit" className="primary" disabled={!chatStatus.ready || !chatDraft.trim()}><Send size={15} />Send</button>}</div></form>
-          </div>}
+          </div> : (
+            <AgentPane
+              native={native}
+              platform={snapshot.platform}
+              chatStatus={chatStatus}
+              hotspotStatus={hotspotStatus}
+              onNavigateToModels={() => navigateTo("models")}
+              onNavigateToLanServer={() => navigateTo("hotspot")}
+            />
+          ))}
 
           {view === "telemetry" && <MissionControlPane native={native} platform={snapshot.platform} initialUrl={telemetryOverrideUrl} modelLabel={telemetryModelLabel || chatStatus.modelId} />}
 
@@ -1204,15 +1230,19 @@ function App() {
         {!terminalOpen && tabs.length > 0 && <button className="terminal-restore" onClick={() => setTerminalOpen(true)} aria-label="Show terminal"><SquareTerminal size={14} /><span>{currentTab?.name ?? "Terminal"}</span><i>{tabs.length}</i><ChevronUp size={14} /></button>}
       </main>
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
-        {nav.filter((item) => item.mobilePrimary).map(({ id, shortLabel, icon: Icon }) => (
-          <button key={id} type="button" className={view === id ? "active" : ""} onClick={() => navigateTo(id)}>
-            <span className="mobile-nav-icon">
-              <Icon size={20} />
-              {id === "hotspot" && hotspotStatus?.ready && <i className="nav-live-dot" />}
-            </span>
-            <span>{id === "hotspot" ? serverView.shortLabel : shortLabel}</span>
-          </button>
-        ))}
+        {nav.filter((item) => item.mobilePrimary).map(({ id, shortLabel, icon: Icon }) => {
+          const MobileIcon = id === "chat" && !isAndroid ? Bot : Icon;
+          const mobileText = id === "hotspot" ? serverView.shortLabel : id === "chat" ? chatView.shortLabel : shortLabel;
+          return (
+            <button key={id} type="button" className={view === id ? "active" : ""} onClick={() => navigateTo(id)}>
+              <span className="mobile-nav-icon">
+                <MobileIcon size={20} />
+                {id === "hotspot" && hotspotStatus?.ready && <i className="nav-live-dot" />}
+              </span>
+              <span>{mobileText}</span>
+            </button>
+          );
+        })}
       </nav>
       {native && !loading && !snapshot.onboardingComplete && <div className="consent-backdrop" role="presentation"><section className="consent-dialog" role="dialog" aria-modal="true" aria-labelledby="consent-title" aria-describedby="consent-detail"><span className="consent-icon"><Heart size={20} /></span><div><small>One optional choice</small><h2 id="consent-title">Help improve ESE</h2><p id="consent-detail">Allow ESE Studio to automatically share sanitized benchmark summaries after verified sweeps. Raw submissions remain private; only organized aggregate results are published on GitHub.</p></div><label className="consent-choice"><span><strong>Share verified sweep data</strong><small>No prompts, responses, usernames, hostnames, paths, or raw logs.</small></span><span className="toggle telemetry-toggle"><input type="checkbox" checked={onboardingChoice} onChange={(event) => setOnboardingChoice(event.target.checked)} /><span /></span></label><button className="primary wide consent-continue" onClick={() => void saveHelpImproveEse(onboardingChoice)} disabled={savingConsent}>{savingConsent ? "Saving…" : "Continue"}</button><small className="consent-footnote">Off by default. You can change this anytime in Settings.</small></section></div>}
     </div>

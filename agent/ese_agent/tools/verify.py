@@ -162,6 +162,9 @@ async def run_verifier(
     try:
         raw, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         rc = int(proc.returncode or 0)
+    except asyncio.CancelledError:
+        terminate_process_tree(proc)
+        raise
     except asyncio.TimeoutError:
         terminate_process_tree(proc)
         try:
