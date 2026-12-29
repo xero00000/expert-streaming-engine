@@ -32,6 +32,7 @@ from ese_agent.harness.surface import HARNESS_COMPONENTS, HarnessEdit
 from ese_agent.memory.rlvr_export import export_rlvr_jsonl
 from ese_agent.swarm.coordinator import SwarmCoordinator
 from ese_agent.tools.registry import ToolExecutionResult
+from ese_agent.tools.shell import terminate_process_tree
 from ese_agent.tools.verify import run_verifier
 from ese_agent.ui.boot import play_boot_sequence
 from ese_agent.ui.swarm_view import SwarmDashboard
@@ -911,5 +912,5 @@ class InteractiveTUI:
         finally:
             await self.telemetry.stop()
             if self._server_proc is not None and self._server_proc.poll() is None:
-                self._server_proc.terminate()
+                terminate_process_tree(self._server_proc)
         return 0

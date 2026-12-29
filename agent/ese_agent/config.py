@@ -87,6 +87,23 @@ def find_repo_root(start: Path | None = None) -> Path:
     return current
 
 
+def _default_studio_config_path(home: Path, environ: dict[str, str]) -> Path:
+    explicit = environ.get("ESE_STUDIO_CONFIG")
+    if explicit:
+        return Path(explicit).expanduser()
+    posix_default = home / ".config" / "ese" / "studio.toml"
+    if os.name == "nt":
+        appdata = environ.get("APPDATA")
+        win_default = (
+            Path(appdata) / "xero00000" / "ese" / "config" / "studio.toml"
+            if appdata
+            else home / "AppData" / "Roaming" / "xero00000" / "ese" / "config" / "studio.toml"
+        )
+        if win_default.is_file() or not posix_default.is_file():
+            return win_default
+    return posix_default
+
+
 @dataclass
 class AgentConfig:
     """Resolved runtime configuration for ESE Agent."""
@@ -176,11 +193,10 @@ class AgentConfig:
         work_dir = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
         repo_root = find_repo_root(work_dir)
 
-        home = Path(environ.get("HOME", str(Path.home()))).expanduser()
-        global_dir = Path(environ.get("ESE_AGENT_HOME", str(home / ".ese-agent"))).expanduser()
-        studio_cfg_path = Path(
-            environ.get("ESE_STUDIO_CONFIG", str(home / ".config" / "ese" / "studio.toml"))
-        ).expanduser()
+        home_raw = environ.get("HOME") or environ.get("USERPROFILE") or str(Path.home())
+        home = Path(home_raw).expanduser()
+        global_dir = Path(environ.get("ESE_AGENT_HOME") or str(home / ".ese-agent")).expanduser()
+        studio_cfg_path = _default_studio_config_path(home, environ)
 
         studio_toml = _load_toml(studio_cfg_path)
         user_toml = _load_toml(global_dir / "config.toml")

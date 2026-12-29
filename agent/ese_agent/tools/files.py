@@ -312,13 +312,22 @@ def register_file_tools(
                 cmd.extend(["-g", glob])
             cmd.extend(["--", pattern, str(target)])
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                )
                 if proc.returncode in (0, 1):
                     lines = proc.stdout.splitlines()[:max_results]
                     if not lines:
                         return ToolExecutionResult("grep_search", True, f"No matches for `{pattern}`.")
+                    root_str = str(registry.workspace_root)
                     cleaned = [
-                        ln.replace(str(registry.workspace_root) + "/", "")
+                        ln.replace(root_str + os.sep, "").replace(root_str + "/", "")
                         for ln in lines
                     ]
                     return ToolExecutionResult("grep_search", True, "\n".join(cleaned))

@@ -4,8 +4,6 @@ use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_os = "android"))]
 use serde_json::Value;
-#[cfg(not(target_os = "android"))]
-use std::process::Command;
 use std::{
     collections::BTreeMap,
     env,
@@ -257,10 +255,9 @@ fn hardware(_ese_binary: &Path) -> Result<HardwareSummary, String> {
 
 #[cfg(not(target_os = "android"))]
 fn hardware(ese_binary: &Path) -> Result<HardwareSummary, String> {
-    let mut command = Command::new(ese_binary);
-    crate::sanitize_process_command(&mut command);
+    let ese_str = ese_binary.to_string_lossy();
+    let mut command = crate::process_command(&ese_str, &["doctor", "--json"]);
     let output = command
-        .args(["doctor", "--json"])
         .output()
         .map_err(|error| format!("could not inspect ESE hardware: {error}"))?;
     let doctor: Value = serde_json::from_slice(&output.stdout).map_err(|error| {

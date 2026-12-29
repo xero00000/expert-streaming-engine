@@ -116,3 +116,40 @@ def test_permission_modes_guardrails_and_verifier(tmp_path: Path) -> None:
         assert rep.passed is True and rep.exit_code == 0
 
     asyncio.run(_run())
+
+
+def test_windows_shell_verifier_and_guardrail_compat(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from ese_agent.ese.client import locate_ese_launcher
+    from ese_agent.tools.registry import is_hard_destructive_command
+    from ese_agent.tools.shell import terminate_process_tree
+
+    # Windows catastrophic commands blocked in guardrail
+    assert is_hard_destructive_command(r"rd /s /q C:\ ") is not None
+    assert is_hard_destructive_command("format C: /q") is not None
+    assert is_hard_destructive_command(r"Remove-Item -Recurse -Force C:\ ") is not None
+    assert is_hard_destructive_command("echo hello") is None
+
+    # Verifier quotes executable paths containing spaces on Windows
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    monkeypatch.setattr("ese_agent.tools.verify.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr("ese_agent.tools.verify.sys.executable", r"C:\Program Files\Python312\python.exe")
+    specs = detect_verifiers(tmp_path)
+    pytest_spec = next(s for s in specs if s.name == "pytest")
+    assert pytest_spec.command.startswith('"C:\\Program Files\\Python312\\python.exe"')
+
+    # Frozen exe returns itself from locate_ese_launcher instead of `[ese.exe, tools/ese.py]`
+    monkeypatch.setattr("ese_agent.ese.client.sys.frozen", True, raising=False)
+    monkeypatch.setattr("ese_agent.ese.client.sys.executable", r"C:\ESE Studio\ese\ese.exe")
+    assert locate_ese_launcher(tmp_path) == [r"C:\ESE Studio\ese\ese.exe"]
+
+    # Windows terminate_process_tree invokes taskkill /T /F
+    fake_proc = mock.Mock(pid=4242)
+    monkeypatch.setattr("ese_agent.tools.shell.os", SimpleNamespace(name="nt", environ=os.environ))
+    with mock.patch("ese_agent.tools.shell.subprocess.run") as run_mock:
+        terminate_process_tree(fake_proc)
+    run_mock.assert_called_once()
+    assert run_mock.call_args.args[0] == ["taskkill", "/PID", "4242", "/T", "/F"]

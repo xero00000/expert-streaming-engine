@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ese",
         description=(
-            "ESE Agent — ESE-native autonomous coding & single-task swarm CLI.\n"
+            "ESE Agent - ESE-native autonomous coding & single-task swarm CLI.\n"
             "Run bare `ese` for the interactive TUI, or use engine subcommands "
             "(`ese serve`, `ese plan`, `ese doctor`, `ese build`, `ese calibrate`)."
         ),
@@ -291,7 +291,20 @@ async def _run_async(args: argparse.Namespace) -> int:
         await client.aclose()
 
 
+def _configure_console_io() -> None:
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_console_io()
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] == "agent":
         raw = raw[1:]

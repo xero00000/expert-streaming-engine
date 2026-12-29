@@ -1935,9 +1935,67 @@ pub(crate) fn sanitize_process_command(command: &mut ProcessCommand) {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = command;
+    }
+}
+
+pub(crate) fn kill_process_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = ProcessCommand::new("taskkill.exe");
+        sanitize_process_command(&mut command);
+        let _ = command
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
+pub(crate) fn resolve_nvidia_smi() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                candidates.push(dir.join("nvidia-smi.exe"));
+            }
+        }
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        candidates.push(sys_root.join("System32").join("nvidia-smi.exe"));
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        candidates.push(
+            program_files
+                .join("NVIDIA Corporation")
+                .join("NVSMI")
+                .join("nvidia-smi.exe"),
+        );
+        candidates
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("nvidia-smi"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("nvidia-smi")
     }
 }
 
@@ -2061,12 +2119,13 @@ fn sanitize_pty_command(command: &mut CommandBuilder) {
     }
 }
 
-fn process_command(command: &str, arguments: &[&str]) -> ProcessCommand {
+pub(crate) fn process_command(command: &str, arguments: &[&str]) -> ProcessCommand {
     #[cfg(target_os = "windows")]
     if Path::new(command).extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
     }) {
         let mut process = ProcessCommand::new("cmd.exe");
+        sanitize_process_command(&mut process);
         process.args(["/d", "/s", "/c"]);
         process.arg(windows_command_line(command, arguments.iter().copied()));
         return process;
@@ -2499,7 +2558,17 @@ fn stop_session(session_id: &str, state: &StudioState) -> Result<(), String> {
         .map_err(|_| "terminal state is poisoned")?
         .remove(session_id)
         .ok_or_else(|| "terminal session not found".to_string())?;
-    session.child.kill().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = session.child.process_id() {
+            kill_process_tree(pid);
+        }
+        let _ = session.child.kill();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        session.child.kill().map_err(|error| error.to_string())?;
+    }
     let _ = session.child.wait();
     if let Ok(mut active) = state.active_model.lock() {
         if active
@@ -2794,7 +2863,7 @@ fn parse_gpu_consumers(output: &str) -> Vec<(u32, String, u64)> {
 }
 
 fn external_gpu_consumers() -> Vec<(u32, String, u64)> {
-    let mut command = ProcessCommand::new("nvidia-smi");
+    let mut command = ProcessCommand::new(resolve_nvidia_smi());
     sanitize_process_command(&mut command);
     command
         .args([
@@ -2849,7 +2918,9 @@ fn llama_server_pids() -> Vec<u32> {
 
 #[cfg(target_os = "windows")]
 fn llama_server_pids() -> Vec<u32> {
-    let output = ProcessCommand::new("tasklist.exe")
+    let mut command = ProcessCommand::new("tasklist.exe");
+    sanitize_process_command(&mut command);
+    let output = command
         .args(["/FI", "IMAGENAME eq llama-server.exe", "/FO", "CSV", "/NH"])
         .output();
     let Ok(output) = output else {

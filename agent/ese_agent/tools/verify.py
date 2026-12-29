@@ -6,13 +6,38 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ese_agent.tools.registry import ToolDef, ToolExecutionResult, ToolRegistry
+from ese_agent.tools.shell import _subprocess_group_kwargs, terminate_process_tree
+
+
+def _quote_shell_executable(exe: str) -> str:
+    if os.name == "nt":
+        return subprocess.list2cmdline([exe])
+    return shlex.quote(exe)
+
+
+def _resolve_pytest_command() -> str | None:
+    if not getattr(sys, "frozen", False):
+        return f"{_quote_shell_executable(sys.executable)} -B -m pytest -q"
+    pytest_bin = shutil.which("pytest")
+    if pytest_bin:
+        return f"{_quote_shell_executable(pytest_bin)} -q"
+    for name in ("python3", "python"):
+        candidate = shutil.which(name)
+        if not candidate:
+            continue
+        if os.name == "nt" and "windowsapps" in candidate.lower():
+            continue
+        return f"{_quote_shell_executable(candidate)} -B -m pytest -q"
+    return None
 
 
 @dataclass
@@ -46,14 +71,16 @@ def detect_verifiers(repo_root: Path) -> list[VerifierSpec]:
         or (root / "tests").is_dir()
     )
     if has_python:
-        specs.append(
-            VerifierSpec(
-                name="pytest",
-                command=f"{sys.executable} -B -m pytest -q",
-                cwd=root,
-                kind="test",
+        pytest_cmd = _resolve_pytest_command()
+        if pytest_cmd:
+            specs.append(
+                VerifierSpec(
+                    name="pytest",
+                    command=pytest_cmd,
+                    cwd=root,
+                    kind="test",
+                )
             )
-        )
         if shutil.which("ruff"):
             specs.append(VerifierSpec(name="ruff", command="ruff check .", cwd=root, kind="lint"))
         if shutil.which("mypy") and (root / "pyproject.toml").is_file():
@@ -130,12 +157,17 @@ async def run_verifier(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         env=env,
+        **_subprocess_group_kwargs(),
     )
     try:
         raw, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         rc = int(proc.returncode or 0)
     except asyncio.TimeoutError:
-        proc.kill()
+        terminate_process_tree(proc)
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        except Exception:
+            pass
         raw = b"Verifier timed out."
         rc = -1
 

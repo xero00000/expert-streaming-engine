@@ -119,3 +119,26 @@ def test_tools_ese_py_dispatch_logic() -> None:
     for engine_cmd in ("doctor", "build", "calibrate", "hardware-profile", "validate-hybrid", "plan", "serve", "--help", "--version"):
         dispatched, _ = mod._should_dispatch_agent([engine_cmd])
         assert dispatched is False, f"{engine_cmd} must stay on engine CLI"
+
+
+def test_agent_cli_help_is_cp437_safe_and_windows_config_discovers_studio_toml(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from types import SimpleNamespace
+
+    help_text = build_parser().format_help()
+    help_text.encode("cp437")
+    help_text.encode("cp1252")
+
+    appdata = tmp_path / "AppData" / "Roaming"
+    studio_toml = appdata / "xero00000" / "ese" / "config" / "studio.toml"
+    studio_toml.parent.mkdir(parents=True)
+    studio_toml.write_text('[[models]]\nid = "win-qwen"\ncontext = 16384\n', encoding="utf-8")
+
+    monkeypatch.setattr("ese_agent.config.os", SimpleNamespace(name="nt", environ=os.environ))
+    cfg = AgentConfig.load(
+        cwd=tmp_path,
+        env={"HOME": "", "USERPROFILE": str(tmp_path), "APPDATA": str(appdata)},
+    )
+    assert cfg.studio_config_path == studio_toml
+    assert cfg.model_id == "win-qwen"
+    assert cfg.context_length == 16384

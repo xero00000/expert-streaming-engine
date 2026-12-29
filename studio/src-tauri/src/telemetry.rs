@@ -102,7 +102,7 @@ fn ram_gib() -> Option<u64> {
 }
 
 fn gpus() -> Vec<String> {
-    let mut command = Command::new("nvidia-smi");
+    let mut command = Command::new(crate::resolve_nvidia_smi());
     crate::sanitize_process_command(&mut command);
     let Ok(output) = command
         .args([

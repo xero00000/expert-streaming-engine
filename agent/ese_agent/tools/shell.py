@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,42 @@ from typing import Any, Callable
 
 from ese_agent.memory.store import MemoryStore
 from ese_agent.tools.registry import ToolDef, ToolExecutionResult, ToolRegistry
+
+
+def _subprocess_group_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags} if flags else {}
+    return {"start_new_session": True}
+
+
+def terminate_process_tree(proc: asyncio.subprocess.Process | subprocess.Popen[Any]) -> None:
+    """Terminate a process and all of its descendants across POSIX and Windows."""
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid:
+        kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "timeout": 5.0,
+            "check": False,
+        }
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if no_window:
+            kwargs["creationflags"] = no_window
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], **kwargs)
+        except Exception:
+            pass
+    elif pid and hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
 
 
 def _truncate_output(text: str, max_chars: int = 16000) -> str:
@@ -72,17 +109,14 @@ class ShellExecutor:
             cwd=str(work_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+            **_subprocess_group_kwargs(),
         )
         timed_out = False
         try:
             raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except Exception:
-                proc.kill()
+            terminate_process_tree(proc)
             try:
                 raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
             except Exception:
@@ -105,7 +139,7 @@ class ShellExecutor:
                     if rf.fix_command:
                         line += f" (fix cmd: `{rf.fix_command}`)"
                     hints.append(line)
-                reflex_block = "\n\n[ESE Memory Reflex — Known Fix for Similar Error]\n" + "\n".join(hints)
+                reflex_block = "\n\n[ESE Memory Reflex - Known Fix for Similar Error]\n" + "\n".join(hints)
 
         status_header = (
             f"$ {command}\n[timed out after {timeout:.0f}s]"
@@ -129,7 +163,7 @@ class ShellExecutor:
             cwd=str(work_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+            **_subprocess_group_kwargs(),
         )
         job = BackgroundJob(job_id=jid, command=command, process=proc)
 
@@ -173,14 +207,14 @@ class ShellExecutor:
 
         if action == "stop":
             if job.process.returncode is None:
-                try:
-                    os.killpg(job.process.pid, signal.SIGTERM)
-                except Exception:
-                    job.process.terminate()
+                terminate_process_tree(job.process)
                 try:
                     await asyncio.wait_for(job.process.wait(), timeout=3.0)
                 except asyncio.TimeoutError:
-                    job.process.kill()
+                    try:
+                        job.process.kill()
+                    except Exception:
+                        pass
             if job.reader_task is not None:
                 job.reader_task.cancel()
             return ToolExecutionResult("bg_job", True, f"Stopped background job `{job_id}`.")

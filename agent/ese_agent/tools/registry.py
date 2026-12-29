@@ -18,6 +18,9 @@ _HARD_DESTRUCTIVE_RE = re.compile(
     r"|\bdd\s+[^\n]*\bof=/dev/(?:sd|nvme|hd|vd|mmcblk)"
     r"|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"
     r"|\bchmod\s+-R\s+777\s+/(?:\s|$)"
+    r"|\b(?:rd|rmdir)\s+[^\n]*(?:/s\s+/q|/q\s+/s)\s+['\"]?[a-zA-Z]:\\(?:\s|$|\*|['\"])"
+    r"|\bformat\s+[a-zA-Z]:(?:\s|$|/)"
+    r"|\bRemove-Item\b[^\n]*-Recurse[^\n]*-Force[^\n]*['\"]?[a-zA-Z]:\\(?:\s|$|\*|['\"])"
     r")",
     re.IGNORECASE,
 )

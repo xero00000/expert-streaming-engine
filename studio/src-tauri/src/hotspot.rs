@@ -318,46 +318,88 @@ fn parse_nvidia_smi_cuda_compat(stdout: &str, min_driver_major: u32, min_cc: (u3
     false
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_nvidia_smi_driver_major_at_least(stdout: &str, min_driver_major: u32) -> bool {
+    for line in stdout.lines() {
+        let drv_major = line
+            .trim()
+            .split('.')
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .unwrap_or(0);
+        if drv_major >= min_driver_major {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_nvidia_smi_cuda_compat(
+    primary: Option<(bool, &str, &str)>,
+    driver_fallback: Option<(bool, &str)>,
+    has_nvcuda: bool,
+) -> bool {
+    if let Some((ok, stdout, stderr)) = primary {
+        if ok {
+            // CUDA 12.x requires R525+ driver and CI builds target sm_75+ (Turing+).
+            return parse_nvidia_smi_cuda_compat(stdout, 525, (7, 5));
+        }
+        if let Some((drv_ok, drv_stdout)) = driver_fallback {
+            if drv_ok && !parse_nvidia_smi_driver_major_at_least(drv_stdout, 525) {
+                return false;
+            }
+        }
+        let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+        if combined.contains("not a valid field") {
+            // `compute_cap` has been supported since R495+; older drivers cannot run CUDA 12.x.
+            return false;
+        }
+    }
+    has_nvcuda
+}
+
 fn detect_nvidia_gpu() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let sys_root = std::env::var_os("SystemRoot")
             .or_else(|| std::env::var_os("WINDIR"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let has_nvcuda = sys_root.join("System32").join("nvcuda.dll").is_file();
 
-        let mut smi_candidates = Vec::new();
-        if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                smi_candidates.push(dir.join("nvidia-smi.exe"));
-            }
-        }
-        smi_candidates.push(sys_root.join("System32").join("nvidia-smi.exe"));
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        smi_candidates.push(
-            program_files
-                .join("NVIDIA Corporation")
-                .join("NVSMI")
-                .join("nvidia-smi.exe"),
-        );
-
-        if let Some(smi) = smi_candidates.into_iter().find(|p| p.is_file()) {
-            let mut cmd = Command::new(smi);
-            cmd.creation_flags(CREATE_NO_WINDOW).args([
+        let smi = crate::resolve_nvidia_smi();
+        if smi.is_file() {
+            let mut cmd = Command::new(&smi);
+            crate::sanitize_process_command(&mut cmd);
+            cmd.args([
                 "--query-gpu=compute_cap,driver_version",
                 "--format=csv,noheader,nounits",
             ]);
             if let Ok(out) = cmd.output() {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    // CUDA 12.x requires R525+ driver and CI builds target sm_75+ (Turing+).
-                    return parse_nvidia_smi_cuda_compat(&stdout, 525, (7, 5));
-                }
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let fallback = if !out.status.success() {
+                    let mut drv_cmd = Command::new(&smi);
+                    crate::sanitize_process_command(&mut drv_cmd);
+                    drv_cmd.args([
+                        "--query-gpu=driver_version",
+                        "--format=csv,noheader,nounits",
+                    ]);
+                    drv_cmd.output().ok().map(|o| {
+                        (
+                            o.status.success(),
+                            String::from_utf8_lossy(&o.stdout).into_owned(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                return classify_nvidia_smi_cuda_compat(
+                    Some((out.status.success(), &stdout, &stderr)),
+                    fallback.as_ref().map(|(ok, s)| (*ok, s.as_str())),
+                    has_nvcuda,
+                );
             }
         }
         has_nvcuda
@@ -988,6 +1030,7 @@ impl HotspotManager {
             let mut guard = self.inner.lock().map_err(|_| "hotspot state poisoned")?;
             if let Some(mut proc) = guard.take() {
                 let pid = proc.child.id();
+                crate::kill_process_tree(pid);
                 if proc.child.kill().is_err() {
                     #[cfg(target_os = "android")]
                     {
@@ -1180,12 +1223,7 @@ impl HotspotManager {
         #[cfg(not(target_os = "android"))]
         let mut cmd = {
             let mut c = Command::new(&server_bin);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                c.creation_flags(CREATE_NO_WINDOW);
-            }
+            crate::sanitize_process_command(&mut c);
             c.args(&args);
             for (k, v) in &envs {
                 c.env(k, v);
@@ -1674,5 +1712,42 @@ mod tests {
             (7, 5)
         ));
         assert!(!parse_nvidia_smi_cuda_compat("", 525, (7, 5)));
+    }
+
+    #[test]
+    fn nvidia_smi_cuda_compat_handles_pre_r495_driver_rejecting_compute_cap() {
+        // Real Surface Book Driver 472.12 rejects `compute_cap` with "Field \"compute_cap\" is not a valid field to query."
+        // Must NOT fall through to `has_nvcuda = true`.
+        assert!(!classify_nvidia_smi_cuda_compat(
+            Some((
+                false,
+                "Field \"compute_cap\" is not a valid field to query.\n",
+                ""
+            )),
+            Some((true, "472.12\n")),
+            true
+        ));
+        // Even if driver_version fallback could not run, "not a valid field" alone proves pre-R495 (< 525).
+        assert!(!classify_nvidia_smi_cuda_compat(
+            Some((
+                false,
+                "",
+                "Field \"compute_cap\" is not a valid field to query.\n"
+            )),
+            None,
+            true
+        ));
+        // Modern CUDA 12 driver with Turing/Ampere succeeds on primary query.
+        assert!(classify_nvidia_smi_cuda_compat(
+            Some((true, "8.6, 566.03\n", "")),
+            None,
+            true
+        ));
+        // Modern driver with Maxwell sm_50 fails on primary query -> CPU fallback.
+        assert!(!classify_nvidia_smi_cuda_compat(
+            Some((true, "5.0, 535.98\n", "")),
+            None,
+            true
+        ));
     }
 }

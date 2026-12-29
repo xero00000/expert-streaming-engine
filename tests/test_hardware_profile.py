@@ -376,6 +376,28 @@ class HardwareProfileTests(unittest.TestCase):
             planner_profile_reasons(profile, identity()),
         )
 
+    def test_gpu_identity_falls_back_when_legacy_driver_rejects_compute_cap(self) -> None:
+        def fake_capture(command):
+            cmd_str = " ".join(command)
+            if "compute_cap" in cmd_str:
+                # Simulates NVIDIA Driver 472.12 failing with exit != 0 on compute_cap field.
+                return None
+            if "driver_version,memory.total" in cmd_str:
+                return "0, GPU-00000000-0000-0000-0000-000000000001, NVIDIA GeForce GPU, 00000000:01:00.0, 472.12, 1024"
+            return None
+
+        with (
+            mock.patch("tools.hardware_profile.cuda_device_uuids", return_value=("GPU-00000000-0000-0000-0000-000000000001",)),
+            mock.patch("tools.hardware_profile.cuda_driver_and_compute_capabilities", return_value=(11040, ((5, 0),))),
+        ):
+            ident = collect_hardware_identity(capture=fake_capture)
+        self.assertEqual(len(ident["gpus"]), 1)
+        gpu = ident["gpus"][0]
+        self.assertEqual(gpu["name"], "NVIDIA GeForce GPU")
+        self.assertEqual(gpu["driver_version"], "472.12")
+        self.assertEqual(gpu["compute_capability"], "5.0")
+        self.assertEqual(gpu["total_memory_mib"], 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

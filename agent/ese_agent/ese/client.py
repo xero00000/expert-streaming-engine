@@ -161,22 +161,47 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
     return metrics
 
 
+def _find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if os.name == "nt":
+        system_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+        program_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        for candidate in (
+            system_root / "System32" / "nvidia-smi.exe",
+            program_files / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def probe_gpu_vram() -> list[dict[str, Any]]:
     """Read GPU VRAM usage via `nvidia-smi` or `rocm-smi` without touching compute."""
     gpus: list[dict[str, Any]] = []
-    nvidia_smi = shutil.which("nvidia-smi")
+    nvidia_smi = _find_nvidia_smi()
     if nvidia_smi:
         try:
+            run_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 1.5,
+                "check": False,
+            }
+            if os.name == "nt":
+                no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if no_window:
+                    run_kwargs["creationflags"] = no_window
             proc = subprocess.run(
                 [
                     nvidia_smi,
                     "--query-gpu=name,memory.used,memory.total,utilization.gpu",
                     "--format=csv,noheader,nounits",
                 ],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
+                **run_kwargs,
             )
             if proc.returncode == 0:
                 for line in proc.stdout.splitlines():
@@ -797,9 +822,15 @@ class ESEClient:
 def locate_ese_launcher(repo_root: Path | None = None) -> list[str] | None:
     """Find the local `tools/ese.py` script or `ese` executable for server auto-launch."""
     candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
     if repo_root is not None:
+        if os.name == "nt" and (repo_root / "ese.exe").is_file():
+            return [str(repo_root / "ese.exe")]
         candidates.append(repo_root / "tools" / "ese.py")
     pkg_repo = Path(__file__).resolve().parents[3]
+    if os.name == "nt" and (pkg_repo / "ese.exe").is_file():
+        return [str(pkg_repo / "ese.exe")]
     candidates.append(pkg_repo / "tools" / "ese.py")
     for candidate in candidates:
         if candidate.is_file():
@@ -857,6 +888,19 @@ async def auto_launch_ese_server(
             return proc, client
         await asyncio.sleep(0.5)
 
+    if os.name == "nt" and proc.pid:
+        try:
+            no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+                **({"creationflags": no_window} if no_window else {}),
+            )
+        except Exception:
+            pass
     proc.terminate()
     await client.aclose()
     raise TimeoutError(f"ESE server did not become healthy within {startup_timeout:.0f}s")

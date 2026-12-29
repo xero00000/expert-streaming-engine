@@ -51,15 +51,21 @@ def _capture(command: Sequence[str]) -> str | None:
         resolved = _resolve_windows_nvidia_smi()
         if resolved:
             argv[0] = resolved
+    kwargs: dict[str, Any] = {
+        "check": False,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 10,
+    }
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            kwargs["creationflags"] = creationflags
     try:
-        completed = subprocess.run(
-            argv,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=10,
-        )
+        completed = subprocess.run(argv, **kwargs)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return completed.stdout.strip() if completed.returncode == 0 else None
@@ -124,22 +130,54 @@ def _cpu_topology(capture: Callable[[Sequence[str]], str | None]) -> dict[str, A
 def _gpu_identity(capture: Callable[[Sequence[str]], str | None]) -> list[dict[str, Any]]:
     query = "index,uuid,name,pci.bus_id,compute_cap,driver_version,memory.total"
     raw = capture(("nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"))
-    if not raw:
+    if raw:
+        devices: list[dict[str, Any]] = []
+        for line in raw.splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) != 7:
+                continue
+            devices.append(
+                {
+                    "index": _nonnegative_int(parts[0]),
+                    "uuid": parts[1],
+                    "name": parts[2],
+                    "pci_bus_id": parts[3].lower(),
+                    "compute_capability": parts[4],
+                    "driver_version": parts[5],
+                    "total_memory_mib": _positive_int(parts[6]),
+                }
+            )
+        return sorted(devices, key=lambda device: (device["uuid"], device["pci_bus_id"]))
+
+    # Pre-R495 NVIDIA drivers (e.g. R470/472 on Maxwell/Kepler) do not support
+    # the `compute_cap` query field in nvidia-smi; fall back to the 6-field query
+    # and enrich compute_capability from the CUDA Driver API when available.
+    legacy_query = "index,uuid,name,pci.bus_id,driver_version,memory.total"
+    raw_legacy = capture(("nvidia-smi", f"--query-gpu={legacy_query}", "--format=csv,noheader,nounits"))
+    if not raw_legacy:
         return []
-    devices: list[dict[str, Any]] = []
-    for line in raw.splitlines():
+    driver_caps: tuple[tuple[int, int], ...] = ()
+    driver_info = cuda_driver_and_compute_capabilities()
+    if driver_info is not None:
+        driver_caps = driver_info[1]
+    devices = []
+    for line in raw_legacy.splitlines():
         parts = [part.strip() for part in line.split(",")]
-        if len(parts) != 7:
+        if len(parts) != 6:
             continue
+        idx = _nonnegative_int(parts[0])
+        cc_str = ""
+        if 0 <= idx < len(driver_caps):
+            cc_str = f"{driver_caps[idx][0]}.{driver_caps[idx][1]}"
         devices.append(
             {
-                "index": _nonnegative_int(parts[0]),
+                "index": idx,
                 "uuid": parts[1],
                 "name": parts[2],
                 "pci_bus_id": parts[3].lower(),
-                "compute_capability": parts[4],
-                "driver_version": parts[5],
-                "total_memory_mib": _positive_int(parts[6]),
+                "compute_capability": cc_str,
+                "driver_version": parts[4],
+                "total_memory_mib": _positive_int(parts[5]),
             }
         )
     return sorted(devices, key=lambda device: (device["uuid"], device["pci_bus_id"]))

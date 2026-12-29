@@ -404,6 +404,12 @@ class LaunchPlan:
         return (str(self.binary), *self.arguments)
 
     def shell_command(self) -> str:
+        if os.name == "nt":
+            env_prefix = " && ".join(
+                f'set "{key}={value}"' for key, value in sorted(self.environment.items())
+            )
+            cmd = subprocess.list2cmdline(self.command())
+            return f"{env_prefix} && {cmd}" if env_prefix else cmd
         env = " ".join(
             f"{key}={shlex.quote(value)}" for key, value in sorted(self.environment.items())
         )
@@ -707,15 +713,21 @@ def parse_size(value: str) -> int:
 
 
 def _run_capture(command: Sequence[str]) -> str | None:
+    kwargs: dict[str, Any] = {
+        "check": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 8,
+    }
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            kwargs["creationflags"] = creationflags
     try:
-        completed = subprocess.run(
-            list(command),
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=8,
-        )
+        completed = subprocess.run(list(command), **kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
     return completed.stdout.strip()
@@ -1325,6 +1337,13 @@ def select_policy(
     text = _model_text(model)
 
     if model.is_moe and available_ram and model.total_bytes > int(available_ram * 0.90):
+        if os.name == "nt":
+            return (
+                "hybrid",
+                f"MoE size {human_bytes(model.total_bytes)} exceeds 90% of available RAM "
+                f"({human_bytes(available_ram)}); use CPU-backed hybrid MoE offloading on Windows "
+                "(bounded RAM expert cache requires Linux)",
+            )
         return (
             "stream",
             f"MoE size {human_bytes(model.total_bytes)} exceeds 90% of available RAM "
@@ -1333,11 +1352,23 @@ def select_policy(
     if "gpt-oss" in text and available_ram and model.total_bytes > max(
         free_vram, int(available_ram * 0.70)
     ):
+        if os.name == "nt":
+            return (
+                "hybrid",
+                "GPT-OSS exceeds the safe resident-memory budget; use CPU-backed hybrid MoE offloading on Windows "
+                "(bounded RAM expert cache requires Linux)",
+            )
         return (
             "stream",
             "GPT-OSS exceeds the safe resident-memory budget; use deferred experts",
         )
     if model.is_moe and (not free_vram or model.total_bytes > int(free_vram * 0.85)):
+        if os.name == "nt":
+            return (
+                "hybrid",
+                "MoE weights do not fit safely in free VRAM; use CPU-backed hybrid MoE offloading on Windows "
+                "(bounded RAM expert cache requires Linux)",
+            )
         return (
             "cache",
             "MoE weights do not fit safely in free VRAM; use bounded RAM leases and adaptive VRAM residency",
@@ -1348,6 +1379,12 @@ def select_policy(
             f"model fits within 85% of detected free VRAM ({human_bytes(free_vram)})",
         )
     if model.is_moe:
+        if os.name == "nt":
+            return (
+                "hybrid",
+                "GPU capacity was not detected; use CPU-backed hybrid MoE offloading on Windows "
+                "(bounded RAM expert cache requires Linux)",
+            )
         return "cache", "GPU capacity was not detected; use the bounded RAM expert tier on CPU"
     return "resident", "dense/non-MoE model; use the native resident/auto-fit path"
 
@@ -1570,18 +1607,75 @@ def estimate_kv_bytes(model: ModelInfo, context: int, kv_type: str) -> int | Non
     return int(round(total))
 
 
+_KV_BLOCK_SIZES: dict[str, int] = {
+    "q8_0": 32,
+    "q4_0": 32,
+    "turbo4_0": 128,
+    "turbo3_tcq": 128,
+    "bc5_tmu": 128,
+}
+
+
+def _model_head_dims(model: ModelInfo | None) -> tuple[int, int] | None:
+    if model is None or model.architecture == "qwen4exp":
+        return None
+    arch = model.architecture
+    if not arch:
+        return None
+    k_val = _first_positive_int(
+        model.metadata,
+        (f"{arch}.attention.key_length", "llama.attention.key_length"),
+    )
+    v_val = _first_positive_int(
+        model.metadata,
+        (f"{arch}.attention.value_length", "llama.attention.value_length"),
+    )
+    if k_val is None:
+        embd = _first_positive_int(
+            model.metadata,
+            (f"{arch}.embedding_length", "llama.embedding_length"),
+        )
+        heads = _first_positive_int(
+            model.metadata,
+            (f"{arch}.attention.head_count", "llama.attention.head_count"),
+        )
+        if embd and heads:
+            k_val = embd // heads
+    if k_val is None or k_val <= 0:
+        return None
+    return (k_val, v_val if (v_val and v_val > 0) else k_val)
+
+
 def choose_kv_type(
     requested: str,
     context: int,
     hardware: HardwareInfo,
     reserve_vram: int,
+    model: ModelInfo | None = None,
 ) -> str:
+    head_dims = _model_head_dims(model)
     if requested != "auto":
+        block = _KV_BLOCK_SIZES.get(requested.lower())
+        if block and head_dims is not None:
+            dk, dv = head_dims
+            if dk % block != 0 or dv % block != 0:
+                raise ESEError(
+                    f"--kv {requested} requires attention head_dim divisible by {block} "
+                    f"(model has head_dim_k={dk}, head_dim_v={dv}); use a compatible KV type such as q8_0, q4_0, or f16"
+                )
         return requested
     usable_vram = max(0, hardware.free_vram - reserve_vram)
-    if context > 131_072 or (hardware.gpus and usable_vram < 4 * GIB):
-        return "q4_0"
-    return "q8_0"
+    selected = (
+        "q4_0"
+        if (context > 131_072 or (hardware.gpus and usable_vram < 4 * GIB))
+        else "q8_0"
+    )
+    block = _KV_BLOCK_SIZES.get(selected)
+    if block and head_dims is not None:
+        dk, dv = head_dims
+        if dk % block != 0 or dv % block != 0:
+            return "f16"
+    return selected
 
 
 def _default_threads(logical_cpus: int) -> tuple[int, int]:
@@ -1697,7 +1791,7 @@ def build_launch_plan(
     decode_default, batch_default = _default_threads(hardware.logical_cpus)
     threads = threads or decode_default
     batch_threads = batch_threads or batch_default
-    kv = choose_kv_type(kv_type, context, hardware, reserve_vram)
+    kv = choose_kv_type(kv_type, context, hardware, reserve_vram, model=model)
     split = tensor_split or (
         None if placement.split_mode == "none" else auto_tensor_split(hardware.gpus)
     )
@@ -1830,6 +1924,11 @@ def build_launch_plan(
         args.extend(_default_moe_batch_args(hardware, context, batch_size, ubatch_size))
 
     elif selected_policy in ("cache", "stream"):
+        if os.name == "nt":
+            raise ESEError(
+                f"--policy {selected_policy} uses the bounded expert RAM cache, which currently requires Linux; "
+                "use --policy hybrid or --policy resident on Windows"
+            )
         if gpu_layers is not None:
             raise ESEError("--gpu-layers currently requires --policy resident")
         if not model.is_moe:
@@ -2840,7 +2939,7 @@ def _doctor(as_json: bool) -> int:
         if hardware.gpus:
             for gpu in hardware.gpus:
                 print(
-                    f"  GPU {gpu.index:<2}: {gpu.name} — "
+                    f"  GPU {gpu.index:<2}: {gpu.name} - "
                     f"{human_bytes(gpu.free_bytes)} free / {human_bytes(gpu.total_bytes)}"
                 )
         else:
@@ -3501,7 +3600,20 @@ def _run_ese_agent(agent_args: Sequence[str]) -> int:
     return int(agent_main(list(agent_args)))
 
 
+def _configure_console_io() -> None:
+    if os.name != "nt":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_console_io()
     raw = list(sys.argv[1:] if argv is None else argv)
     dispatch_agent, agent_args = _should_dispatch_agent(raw)
     if dispatch_agent:

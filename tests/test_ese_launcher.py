@@ -1992,6 +1992,105 @@ class LauncherTests(unittest.TestCase):
         self.assertIsNotNone(bc6h_bytes)
         self.assertLess(bc6h_bytes, estimate_kv_bytes(model, 8192, "bc5_tmu"))
 
+    def test_windows_auto_policy_uses_hybrid_for_moe_and_rejects_linux_only_cache_stream(self) -> None:
+        model = moe_model(size=10 * GIB)
+        cpu_only_hw = hardware(ram_available=16)
+        small_gpu_hw = hardware(1, ram_available=16)
+        with mock.patch("tools.ese.os.name", "nt"):
+            for hw in (cpu_only_hw, small_gpu_hw):
+                policy, reason = select_policy(model, hw, "auto")
+                self.assertEqual(policy, "hybrid")
+                self.assertIn("Windows", reason)
+                plan = build_launch_plan(
+                    model=model,
+                    hardware=hw,
+                    binary=Path(r"C:\ESE Studio\ese\build\cpu\bin\llama-server.exe"),
+                    policy="auto",
+                    context=4096,
+                )
+                self.assertEqual(plan.policy, "hybrid")
+                self.assertIn("--cpu-moe", plan.arguments)
+                self.assertNotIn("--expert-ram-cache-mib", plan.arguments)
+                self.assertNotIn("--defer-experts", plan.arguments)
+            for linux_only in ("cache", "stream"):
+                with self.assertRaisesRegex(ESEError, "requires Linux"):
+                    build_launch_plan(
+                        model=model,
+                        hardware=cpu_only_hw,
+                        binary=Path(r"C:\ESE Studio\ese\build\cpu\bin\llama-server.exe"),
+                        policy=linux_only,
+                        context=4096,
+                    )
+
+    def test_kv_type_head_dim_compatibility_guards_against_ggml_assert(self) -> None:
+        # Qwen2.5-0.5B has head_dim=64 -> turbo4_0 / turbo3_tcq (block 128) must fail cleanly
+        qwen05 = ModelInfo(
+            requested_path=Path("/qwen05.gguf"),
+            shards=(Path("/qwen05.gguf"),),
+            total_bytes=1 * GIB,
+            metadata={
+                "general.architecture": "qwen2",
+                "qwen2.block_count": 24,
+                "qwen2.embedding_length": 896,
+                "qwen2.attention.head_count": 14,
+            },
+        )
+        hw = hardware(ram_available=16)
+        for bad_kv in ("turbo4_0", "turbo3_tcq", "bc5_tmu"):
+            with self.subTest(kv=bad_kv), self.assertRaisesRegex(ESEError, "head_dim divisible by 128"):
+                build_launch_plan(model=qwen05, hardware=hw, binary=Path("/server"), kv_type=bad_kv, context=2048)
+        ok_plan = build_launch_plan(model=qwen05, hardware=hw, binary=Path("/server"), kv_type="auto", context=2048)
+        self.assertEqual(ok_plan.arguments[ok_plan.arguments.index("-ctk") + 1], "q8_0")
+
+        # TinyMoE with head_dim=48 (not divisible by 32) -> auto must fall back to f16
+        tiny_moe = ModelInfo(
+            requested_path=Path("/tinymoe.gguf"),
+            shards=(Path("/tinymoe.gguf"),),
+            total_bytes=200 * 1024 * 1024,
+            metadata={
+                "general.architecture": "llama",
+                "llama.block_count": 10,
+                "llama.embedding_length": 384,
+                "llama.attention.head_count": 8,
+                "llama.expert_count": 8,
+            },
+        )
+        tiny_plan = build_launch_plan(model=tiny_moe, hardware=hw, binary=Path("/server"), policy="hybrid", kv_type="auto", context=1024)
+        self.assertEqual(tiny_plan.arguments[tiny_plan.arguments.index("-ctk") + 1], "f16")
+
+    def test_doctor_text_output_is_cp437_safe_with_gpus_and_windows_shell_command_quotes_spaces(self) -> None:
+        buf = StringIO()
+        gpu_hw = hardware(8, ram_available=16)
+        with (
+            mock.patch("tools.ese._resolve_binary", return_value=Path("/server")),
+            mock.patch("tools.ese._server_supports_cuda", return_value=True),
+            mock.patch("tools.ese.detect_hardware", return_value=gpu_hw),
+            redirect_stdout(buf),
+        ):
+            rc = _doctor(as_json=False)
+        self.assertEqual(rc, 0)
+        output = buf.getvalue()
+        self.assertIn("GPU 0", output)
+        # Must encode cleanly in default Windows OEM console codepage cp437 and cp1252.
+        output.encode("cp437")
+        output.encode("cp1252")
+
+        with mock.patch("tools.ese.os.name", "nt"):
+            plan = build_launch_plan(
+                model=dense_model(size=1 * GIB),
+                hardware=hardware(ram_available=16),
+                binary=Path(r"C:\Program Files\ESE Studio\llama-server.exe"),
+                context=2048,
+            )
+            cmd_line = plan.shell_command()
+            self.assertIn('"C:\\Program Files\\ESE Studio\\llama-server.exe"', cmd_line)
+            self.assertNotIn("'C:\\Program Files", cmd_line)
+
+    def test_ese_cmd_prefers_bundled_ese_exe_before_python_lookup(self) -> None:
+        cmd_script = (Path(__file__).resolve().parents[1] / "ese.cmd").read_text(encoding="utf-8")
+        self.assertIn('if exist "%~dp0ese.exe"', cmd_script)
+        self.assertLess(cmd_script.index("ese.exe"), cmd_script.index("py.exe"))
+
 
 if __name__ == "__main__":
     unittest.main()

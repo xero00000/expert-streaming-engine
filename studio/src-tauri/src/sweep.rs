@@ -787,25 +787,38 @@ fn run_trial(
 
     let trial = (|| -> Result<Option<f64>, String> {
         let port = free_port()?;
-        let mut plan_cmd = Command::new(ese_binary);
-        crate::sanitize_process_command(&mut plan_cmd);
-        plan_cmd
-            .arg("plan")
-            .arg(model)
-            .args(["-c", &context.to_string(), "--kv", kv_type])
-            .args(["--batch-size", &batch_size.to_string()])
-            .args(["--ubatch-size", &batch_size.min(512).to_string()])
-            .args(["--slots", &slots.to_string()]);
+        let model_str = model.to_string_lossy().into_owned();
+        let ctx_str = context.to_string();
+        let batch_str = batch_size.to_string();
+        let ubatch_str = batch_size.min(512).to_string();
+        let slots_str = slots.to_string();
+        let port_str = port.to_string();
+        let mut plan_args: Vec<&str> = vec![
+            "plan",
+            &model_str,
+            "-c",
+            &ctx_str,
+            "--kv",
+            kv_type,
+            "--batch-size",
+            &batch_str,
+            "--ubatch-size",
+            &ubatch_str,
+            "--slots",
+            &slots_str,
+        ];
         if flash_kv_mode == "sparse" {
-            plan_cmd.args(["--flash-kv-stream", "--flash-kv-sparse"]);
+            plan_args.extend(["--flash-kv-stream", "--flash-kv-sparse"]);
         }
         if speculative_mode == "sam" {
-            plan_cmd.args(["--spec-type", "sam:n_max=6,n_min=2"]);
+            plan_args.extend(["--spec-type", "sam:n_max=6,n_min=2"]);
         } else if speculative_mode == "ngram-mod" {
-            plan_cmd.args(["--spec-type", "ngram-mod:n_max=6,n_min=2,ngram_size_n=4"]);
+            plan_args.extend(["--spec-type", "ngram-mod:n_max=6,n_min=2,ngram_size_n=4"]);
         }
+        plan_args.extend(["--host", "127.0.0.1", "--port", &port_str, "--json"]);
+        let ese_str = ese_binary.to_string_lossy();
+        let mut plan_cmd = crate::process_command(&ese_str, &plan_args);
         let plan_output = plan_cmd
-            .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--json"])
             .output()
             .map_err(|error| format!("failed to run ESE planner: {error}"))?;
         if !plan_output.status.success() {
@@ -1109,6 +1122,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Resu
 }
 
 fn terminate(child: &mut Child) {
+    crate::kill_process_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
