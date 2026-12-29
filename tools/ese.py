@@ -527,7 +527,7 @@ def _hybrid_plan_signature(plan: LaunchPlan) -> str:
     # decode, but context, KV, batching, threading, cache bounds, and native
     # overrides all remain part of the workload evidence.
     ignored_with_value = {
-        "-m", "--host", "--port", "--max-ram",
+        "-m", "--host", "--port", "--max-ram", "--slot-save-path",
     }
     relevant: list[str] = []
     arguments = list(plan.arguments)
@@ -3937,6 +3937,7 @@ _AGENT_TRIGGER_FLAGS = frozenset(
         "--no-boot",
         "--theme",
         "--resume",
+        "--resume-hibernate",
         "--yolo",
         "--safe",
         "--auto",
@@ -4046,9 +4047,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"server binary not found: {plan.binary}; run './ese build' or pass --binary"
             )
         environment = _execution_environment(plan)
+        cmd = list(plan.command())
+        if (
+            args.command == "serve"
+            and os.environ.get("ESE_DISABLE_SLOT_SAVE", "").strip() != "1"
+            and not any(a == "--slot-save-path" or a.startswith("--slot-save-path=") for a in cmd)
+        ):
+            slot_save_dir = Path(
+                os.environ.get("ESE_SLOT_SAVE_DIR") or str(Path.home() / ".cache" / "ese" / "slot_saves")
+            ).expanduser()
+            try:
+                slot_save_dir.mkdir(parents=True, exist_ok=True)
+                cmd.extend(["--slot-save-path", str(slot_save_dir)])
+            except OSError:
+                pass
         if os.name == "nt":
-            return subprocess.run(list(plan.command()), env=environment, check=False).returncode
-        os.execvpe(str(plan.binary), list(plan.command()), environment)
+            return subprocess.run(cmd, env=environment, check=False).returncode
+        os.execvpe(str(plan.binary), cmd, environment)
         return 0
     except ESEError as exc:
         parser.error(str(exc))

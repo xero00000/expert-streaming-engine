@@ -5375,10 +5375,13 @@ void server_context::process_single_task(server_task&& task) {
         size_t nread = llama_state_seq_load_file(ctx, filepath.c_str(), slot->id, slot->cache_tokens.data(), slot->cache_tokens.size(), &token_count);
         if (nread == 0) {
             slot->cache_tokens.resize(0);
+            slot->n_past = 0;
             send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
             break;
         }
+        slot->cache_tokens.resize(token_count);
         load_server_tokens_from_file(filepath+".tokens.json", slot->cache_tokens);
+        slot->n_past = (int32_t) slot->cache_tokens.size();
         size_t loaded = load_checkpoints_from_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
         const int64_t t_end = ggml_time_us();

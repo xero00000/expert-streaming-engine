@@ -6,6 +6,17 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Local-Teacher GPU Handoff / Self-Hibernate (`agent/ese_agent/ese/hibernate.py`, `agent/ese_agent/tools/gpu_handoff.py`, `agent/ese_agent/ese/client.py`, `agent/ese_agent/{cli.py,ui/tui.py,core/agent.py}`, `tools/ese.py`):**
+  - Lets a locally hosted model safely save its exact KV/SSM cache (`POST /slots/{id}?action=save`), unload weights to `0 MiB` inference VRAM, run GPU training/eval/quantization jobs with full VRAM, reload weights, restore the exact KV/SSM cache (`POST /slots/{id}?action=restore`), and continue directly from the returned logs & `summary_files` (verified live on 3-GPU `Qwen4-35B` `bc5_tmu`: `1,579/1,579` = `100%` `cached_tokens` hit after full unload/reload).
+  - Exposes self-teaching agent tools (`gpu_handoff_run`, `gpu_handoff_status`) + immutable system prompt guidance, TUI commands (`/hibernate`, `/wake`, `/train <cmd>`), CLI subcommands (`ese hibernate`, `ese wake`, `ese gpu-handoff`, `ese --resume-hibernate`), and default `--slot-save-path` on `ese serve`.
+
+### Fixed
+
+- **Slot Restore `n_past` Sync (`examples/server/server-context.cpp`):** Updates `slot->n_past` and resizes `slot->cache_tokens` after `SERVER_TASK_TYPE_SLOT_RESTORE` so restored slots immediately report exact restored token counts and trigger zero-reprefill prompt cache hits.
+- **`-np 1` + `--ssm-state-bf16` + `--spec-ckpt-mode per-step` Init (`src/llama.cpp`):** Routes single-slot BF16 SSM speculative checkpoints through Zero-Replay Deferred Rollback (`llama_qwen4exp_ms_deferred_init`) instead of failing startup preallocation.
+
 ## [2.16.0] - 2026-12-29
 
 ### Added
@@ -64,7 +75,7 @@ authoritative historical record for each tag.
 
 - **Hardware TMU Block-Compressed KV Caches (`--kv bc5_tmu`, `--kv bc6h` Experimental)** (`ggml/include/ggml-tmu-kv.h`, `ggml/src/ggml-tmu-kv.cpp`, `ggml/src/ggml-cuda/tmu-kv.{cu,cuh}`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/{fattn,cpy,getrows,set-rows}.cu`, `tools/ese.py`, `scripts/ese_auto_tuner.py`, `studio/`, `tests/test-tmu-kv-cuda.cpp`):
   - Adds `GGML_TYPE_BC5_TMU` (`4.125 bits/element`, `3.88×` smaller than FP16) backed by persistent `cudaArray` + `surf2Dwrite` + `tex2D<float2>` hardware TMU decoding with single-copy CUDA VMM reservation (`0.00 MiB` duplicate linear DRAM), `FWHT-128` pre-rotation, and bit-exact NVIDIA Turing/Ampere `36/72/144` palette matching.
-  - Verified on `Qwen4-35B-Alembic-v5` (32K context, 3 consumer GPUs): perplexity **`1.3728`** vs. FP16 `1.3755` and `q4_0` `1.3792`, **100% NIAH recall at 26.3K & 34.5K**, and **`71.83 tok/s`** at 26K decode (faster than `q4_0` `70.10` and `+3–5.4%` faster than `turbo4_0` `69.73`).
+  - Verified on `Qwen4-35B-Alembic-v5` (3 consumer GPUs): full `wikitext-2-raw` (`145 × 2048 = 296,960` tokens, paired `--kl-divergence` vs FP16 `6.0083`) **`6.0238`** (`+0.26%`, Mean KLD `0.01257`, `95.05%` same top-1) vs `q4_0` (`6.0123`, KLD `0.00872`) and `turbo4_0` (`6.0154`, KLD `0.00900`), while `bc6h` degrades (`7.4012`, KLD `0.28488`); **100% NIAH recall at 26.3K & 34.5K**, and **`71.83 tok/s`** at 26K decode (faster than `q4_0` `70.10` and `+3–5.4%` faster than `turbo4_0` `69.73`).
   - Exposes `bc5_tmu` as a first-class KV option across CLI (`--kv bc5_tmu`), `ese_auto_tuner.py`, ESE Studio Settings / Model Config Drawer / Config Sweeper, and marks `bc6h` (`5.33×` padded) explicitly experimental.
 - **Qwen4-35B High-Concurrency Serving Overhaul (`64 Streams @ 788.4 tok/s`, `128K` Total Context)** (`ggml/src/ggml-cuda/{delta-net.cu,ssm-conv.cu,indexer_topk.cu,mmvq.cu,mmvq-templates.cuh,mmvq-args.h}`, `src/graphs/build_qwen4exp.cpp`, `src/llama-delta-net.{h,cpp}`, `src/llama.cpp`):
   - Hoists DeltaNet dense projections outside per-sequence loops with 1-launch CUDA-Graph-safe indexed multi-seq `ssm_conv` and `delta_net` kernels, adds direct batched physical-`kv_idx` QSA attention on `bc5_tmu`/quantized KV, upgrades pinned H2D staging to auto-grow up to `8 MiB`, replaces `O(N*kv.n)` scans with `O(1)` incremental row tracking, widens grouped MoE MMVQ (`mmvq_moe_group`) up to `N <= 64`, and adds opt-in `--ssm-state-bf16` (`-47.5%` recurrent slot VRAM).

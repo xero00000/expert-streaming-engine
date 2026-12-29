@@ -20538,7 +20538,7 @@ static bool llama_qwen4exp_ms_deferred_init(llama_context & ctx, int max_tokens)
     auto & ckpt = kv.ckpt;
     const auto & hp = ctx.model.hparams;
     if (disabled || ctx.model.arch != LLM_ARCH_QWEN4EXP || max_tokens < 1 || max_tokens > 16 ||
-            ctx.cparams.n_seq_max <= 1 || hp.ssm_d_state != 128 ||
+            ctx.cparams.n_seq_max < 1 || hp.ssm_d_state != 128 ||
             hp.ssm_d_conv < 2 || hp.ssm_d_conv > 16) {
         return false;
     }
@@ -21447,7 +21447,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, int mode, int max_tokens) {
         if (!is_dsv4 && ctx->model.arch != LLM_ARCH_QWEN4EXP && ctx->cparams.n_seq_max > 1) return false;
         if (ctx->model.arch == LLM_ARCH_QWEN4EXP) {
             try {
-                if (ctx->cparams.n_seq_max > 1) {
+                if (ctx->cparams.n_seq_max > 1 || ctx->cparams.ssm_state_bf16) {
                     return llama_qwen4exp_ms_deferred_init(*ctx, max_tokens);
                 }
                 return llama_qwen4exp_prefix_prepare(*ctx, max_tokens);

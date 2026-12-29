@@ -46,6 +46,9 @@ SLASH_COMMANDS: dict[str, str] = {
     "/harness": "Inspect or rollback Harness² components: /harness [show|edit <comp> <text>|history|diff <id>|rollback <id>]",
     "/evolve": "Harness² recursive self-improvement: /evolve [--k N] [--mode parallel|sequential] <task>",
     "/ese": "Inspect or launch ESE runtime: /ese [status|slots|metrics|lora|launch <gguf>]",
+    "/hibernate": "Save KV/SSM cache & unload weights to free 100% VRAM: /hibernate [name]",
+    "/wake": "Reload weights & restore saved KV/SSM cache: /wake [snapshot_id]",
+    "/train": "Hibernate -> run GPU training/eval cmd -> wake & feed results: /train <cmd>",
     "/learn": "Manage learned rules & RLVR export: /learn [status|add <rule>|export-rlvr [path]]",
     "/memory": "Inspect memory tiers: /memory [list|search <q>|reflexes|forget <id|title>]",
     "/undo": "Rollback recent file edit checkpoints: /undo [steps]",
@@ -348,6 +351,18 @@ class InteractiveTUI:
             await self._cmd_ese(arg)
             return True
 
+        if cmd == "/hibernate":
+            await self._cmd_hibernate(arg)
+            return True
+
+        if cmd == "/wake":
+            await self._cmd_wake(arg)
+            return True
+
+        if cmd == "/train":
+            await self._cmd_train(arg)
+            return True
+
         if cmd == "/learn":
             await self._cmd_learn(arg)
             return True
@@ -464,15 +479,87 @@ class InteractiveTUI:
                     model_path,
                     repo_root=self.config.repo_root,
                     slots=max(2, self.config.concurrent_sessions),
+                    slot_save_dir=self.config.slot_save_dir,
                 )
                 self._server_proc = proc
+                self.agent.gpu_handoff.attach_managed_server(
+                    proc,
+                    model_path=model_path,
+                    slots=max(2, self.config.concurrent_sessions),
+                    slot_save_dir=self.config.slot_save_dir,
+                )
                 await self.telemetry.poll_once()
-                self.console.print(f"[{pal.bright}]ESE server online (pid={proc.pid}).[/]")
+                self.console.print(f"[{pal.bright}]ESE server online (pid={proc.pid}; GPU handoff ready).[/]")
             except Exception as exc:
                 self.console.print(f"[{pal.error}]Failed to launch ESE server: {exc}[/]")
             return
 
         self.console.print("Usage: /ese [status|slots|metrics|lora|launch <gguf>]")
+
+    async def _cmd_hibernate(self, arg: str) -> None:
+        pal = self.theme
+        self.console.print(f"[{pal.telemetry}]Saving KV/SSM cache and unloading local weights...[/]")
+        try:
+            manifest = await self.agent.gpu_handoff.hibernate(
+                snapshot_name=arg,
+                slot_ids=[self.agent.slot_id],
+                session=self.agent.session,
+            )
+            await self.telemetry.poll_once()
+            saved_n = len(manifest.saved_slots)
+            self.console.print(
+                f"[bold {pal.bright}]Hibernated[/] snapshot=`{manifest.snapshot_id}` "
+                f"(backend={manifest.backend}, saved_slots={saved_n}, "
+                f"VRAM {manifest.vram_before_mib} -> {manifest.vram_hibernated_mib} MiB). "
+                f"Run `/wake {manifest.snapshot_id}` when ready."
+            )
+        except Exception as exc:
+            self.console.print(f"[{pal.error}]Hibernate failed: {exc}[/]")
+
+    async def _cmd_wake(self, arg: str) -> None:
+        pal = self.theme
+        self.console.print(f"[{pal.telemetry}]Reloading weights and restoring saved KV/SSM cache...[/]")
+        try:
+            manifest, restored = await self.agent.gpu_handoff.wake(arg)
+            if manifest.session_id and manifest.session_id != self.agent.session.id:
+                self.agent.resume_session(manifest.session_id)
+            await self.telemetry.poll_once()
+            self.console.print(
+                f"[bold {pal.bright}]Awake[/] snapshot=`{manifest.snapshot_id}` "
+                f"(backend={manifest.backend}, restored_slots={len(restored)})."
+            )
+        except Exception as exc:
+            self.console.print(f"[{pal.error}]Wake failed: {exc}[/]")
+
+    async def _cmd_train(self, arg: str) -> None:
+        pal = self.theme
+        if not arg:
+            self.console.print(f"[{pal.warn}]Usage: /train <gpu training or eval command>[/]")
+            return
+        res = await self.agent.gpu_handoff.run_with_handoff(
+            arg,
+            description="tui_train",
+            slot_ids=[self.agent.slot_id],
+            session=self.agent.session,
+            on_status=lambda msg: self.console.print(f"[{pal.telemetry}]  ↳ {msg}[/]"),
+        )
+        await self.telemetry.poll_once()
+        color = pal.bright if res.ok else pal.error
+        self.console.print(
+            Panel(
+                res.format_for_teacher(),
+                title=f"[bold {color}]GPU HANDOFF {'OK' if res.ok else 'FAILED'}[/] · rc={res.job_exit_code}",
+                border_style=color,
+            )
+        )
+        if res.woke:
+            # Feed the structured result right into the teacher's active session so it continues immediately.
+            follow_up = (
+                "The GPU job launched via `/train` has finished and your weights + KV/SSM cache were restored.\n"
+                f"Command: `{arg}`\n\n{res.format_for_teacher()}\n\n"
+                "Briefly analyze these results and propose the next step."
+            )
+            await self._run_agent_turn(follow_up)
 
     async def _cmd_learn(self, arg: str) -> None:
         pal = self.theme

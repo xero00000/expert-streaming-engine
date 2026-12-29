@@ -104,7 +104,7 @@ const ECON_COMPARISON_ROWS = [
   },
   {
     metric: 'Long-Context KV Efficiency',
-    consumer: 'bc5_tmu 3.88x smaller (0 MiB dup, PPL 1.3728 < FP16)',
+    consumer: 'bc5_tmu 3.88x smaller (0 MiB dup, WikiText-2 +0.26% / KLD 0.0126)',
     cloud: 'Standard FP16 / software quantized KV',
   },
 ];

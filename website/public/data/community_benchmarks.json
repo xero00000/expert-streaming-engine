@@ -97,7 +97,7 @@
       "decode_tps": 71.83,
       "peak_tps": 91.94,
       "power_w": null,
-      "verification": "PPL 1.3728 < FP16 (1.3755) & q4_0 (1.3792) · 100% NIAH @ 26.3K & 34.5K · beats q4_0 (70.10) & turbo4_0 (69.73) · 0 MiB dup VRAM",
+      "verification": "Full WikiText-2 (297K tok) 6.0238 vs FP16 6.0083 (KLD 0.01257, 95.05% top-1) · 100% NIAH @ 26.3K & 34.5K · faster than q4_0 (70.10) & turbo4_0 (69.73) · 0 MiB dup VRAM",
       "release": "v2.14.0"
     },
     {

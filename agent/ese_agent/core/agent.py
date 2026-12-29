@@ -13,6 +13,7 @@ from ese_agent.config import AgentConfig
 from ese_agent.core.parser import parse_fallback_tool_calls, split_reasoning_and_content
 from ese_agent.core.session import SessionRecord, SessionStore
 from ese_agent.ese.client import ChatResponse, ESEClient, StreamChunk
+from ese_agent.ese.hibernate import GPUHandoffManager
 from ese_agent.ese.slot_pool import SlotPool, hash_prefix
 from ese_agent.ese.telemetry import TelemetryPoller
 from ese_agent.harness.reflector import ExperienceReflector
@@ -21,6 +22,7 @@ from ese_agent.memory.distiller import DistillReport, MemoryDistiller, TurnTrace
 from ese_agent.memory.store import MemoryStore
 from ese_agent.tools.files import register_file_tools
 from ese_agent.tools.git_tools import CheckpointManager, register_git_tools
+from ese_agent.tools.gpu_handoff import GPU_HANDOFF_SYSTEM_GUIDANCE, register_gpu_handoff_tools
 from ese_agent.tools.registry import ConfirmFn, ToolExecutionResult, ToolRegistry
 from ese_agent.tools.shell import ShellExecutor, register_shell_tools
 from ese_agent.tools.verify import register_verify_tools
@@ -105,6 +107,13 @@ class AgentLoop:
         register_git_tools(self.registry, checkpoints=self.checkpoints)
         register_verify_tools(self.registry)
         register_web_tools(self.registry, offline=config.offline)
+        self.gpu_handoff = GPUHandoffManager(config, client, sessions=self.sessions)
+        register_gpu_handoff_tools(
+            self.registry,
+            self.gpu_handoff,
+            get_session=lambda: getattr(self, "session", None),
+            get_slot_id=lambda: getattr(self, "slot_id", 0),
+        )
 
         # Immutable KV-prefix built ONCE per session from the 8 versioned Harness² components
         # so ESE prompt cache hits stay near 100% throughout the session
@@ -136,6 +145,7 @@ class AgentLoop:
         harness_prefix, h_hash = self.harness.render_immutable_prefix()
         parts = [
             harness_prefix or BASE_SYSTEM_PROMPT,
+            GPU_HANDOFF_SYSTEM_GUIDANCE,
             f"Workspace root: {self.config.repo_root}",
             f"Permission mode: {self.config.mode}",
             f"Harness version hash: {h_hash}",

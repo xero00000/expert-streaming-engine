@@ -153,6 +153,11 @@ class AgentConfig:
     thought_branches: int = 8
     thought_top_k: int = 4
 
+    # Local-teacher GPU handoff / hibernate lifecycle hooks
+    slot_save_dir: str = ""
+    stop_server_cmd: str = ""
+    start_server_cmd: str = ""
+
     @property
     def openai_base_url(self) -> str:
         return f"{self.endpoint.rstrip('/')}/v1"
@@ -339,6 +344,9 @@ class AgentConfig:
             swarm_max_heal_rounds=int(_safe_int(merged_file.get("swarm_max_heal_rounds"), 3) or 3),
             thought_branches=int(_safe_int(merged_file.get("thought_branches"), 8) or 8),
             thought_top_k=int(_safe_int(merged_file.get("thought_top_k"), 4) or 4),
+            slot_save_dir=str(environ.get("ESE_SLOT_SAVE_DIR") or merged_file.get("slot_save_dir") or ""),
+            stop_server_cmd=str(environ.get("ESE_STOP_SERVER_CMD") or merged_file.get("stop_server_cmd") or ""),
+            start_server_cmd=str(environ.get("ESE_START_SERVER_CMD") or merged_file.get("start_server_cmd") or ""),
         )
 
         # Apply explicit CLI overrides

@@ -19,6 +19,7 @@ from ese_agent import __version__
 from ese_agent.config import AgentConfig
 from ese_agent.core.agent import AgentLoop
 from ese_agent.ese.client import ESEClient
+from ese_agent.ese.hibernate import GPUHandoffManager
 from ese_agent.ese.slot_pool import SlotPool
 from ese_agent.ese.telemetry import TelemetryPoller
 from ese_agent.ese.thought_collapse import CollapseConfig, ThoughtCollapseEngine
@@ -76,6 +77,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--slots", type=int, default=None, help="Override ESE parallel slot count.")
     parser.add_argument("--theme", choices=sorted(THEMES.keys()), default=None, help="UI palette (emerald, cyber, amber, minimal).")
     parser.add_argument("--resume", nargs="?", const="latest", default=None, help="Resume last session or specific session ID.")
+    parser.add_argument(
+        "--resume-hibernate",
+        nargs="?",
+        const="latest",
+        default=None,
+        help="Wake a hibernated local teacher snapshot (reload weights + restore KV/SSM) and resume its session.",
+    )
     mode_grp = parser.add_mutually_exclusive_group()
     mode_grp.add_argument("--yolo", action="store_true", help="Auto-approve edits and commands (keeps catastrophic guardrails).")
     mode_grp.add_argument("--safe", action="store_true", help="Confirm every write and command execution.")
@@ -282,6 +290,15 @@ async def _run_async(args: argparse.Namespace) -> int:
         )
         if args.resume:
             agent.resume_session(None if args.resume == "latest" else args.resume)
+        if getattr(args, "resume_hibernate", None):
+            snap_arg = "" if args.resume_hibernate == "latest" else str(args.resume_hibernate)
+            manifest, restored = await agent.gpu_handoff.wake(snap_arg)
+            if manifest.session_id:
+                agent.resume_session(manifest.session_id)
+            console.print(
+                f"[bold {pal.bright}]Woke hibernated teacher[/] snapshot=`{manifest.snapshot_id}` "
+                f"(restored_slots={len(restored)}, session=`{agent.session.id}`)."
+            )
 
         if prompt_text:
             if args.print_prompt is not None:
@@ -312,11 +329,126 @@ def _configure_console_io() -> None:
                 pass
 
 
+HANDOFF_SUBCOMMANDS = frozenset({"hibernate", "wake", "gpu-handoff"})
+
+
+def _build_handoff_parser(subcmd: str) -> argparse.ArgumentParser:
+    if subcmd == "hibernate":
+        p = argparse.ArgumentParser(
+            prog="ese hibernate",
+            description="Save local model KV/SSM cache and unload weights to free 100% GPU VRAM.",
+        )
+        p.add_argument("--name", default="", help="Snapshot name (default: timestamped).")
+        p.add_argument("--slot", type=int, action="append", dest="slots", help="Slot ID(s) to save.")
+        p.add_argument("--endpoint", default=None, help="ESE server or router endpoint URL.")
+        p.add_argument("--api-key", default=None, help="API key override.")
+        p.add_argument("--json", action="store_true", help="Emit JSON output.")
+        return p
+    if subcmd == "wake":
+        p = argparse.ArgumentParser(
+            prog="ese wake",
+            description="Reload hibernated local model weights and restore exact KV/SSM cache.",
+        )
+        p.add_argument("snapshot", nargs="?", default="", help="Snapshot ID (default: latest).")
+        p.add_argument("--name", default="", help="Snapshot ID override.")
+        p.add_argument("--model", default="", help="Optional replacement model slot/GGUF path.")
+        p.add_argument("--no-restore-kv", action="store_true", help="Skip binary KV restore on wake.")
+        p.add_argument("--endpoint", default=None, help="ESE server or router endpoint URL.")
+        p.add_argument("--api-key", default=None, help="API key override.")
+        p.add_argument("--json", action="store_true", help="Emit JSON output.")
+        return p
+    p = argparse.ArgumentParser(
+        prog="ese gpu-handoff",
+        description="Hibernate local model -> run GPU training/eval command -> wake & restore KV/SSM.",
+    )
+    p.add_argument("--name", default="", help="Snapshot description/label.")
+    p.add_argument("--summary", action="append", default=[], help="Result file(s) to read and print after completion.")
+    p.add_argument("--cwd", default="", help="Working directory for the GPU command.")
+    p.add_argument("--timeout", type=float, default=14400.0, help="Job timeout in seconds (default: 14400).")
+    p.add_argument("--reload-model", default="", help="Optional replacement model slot/GGUF path on wake.")
+    p.add_argument("--slot", type=int, action="append", dest="slots", help="Slot ID(s) to save/restore.")
+    p.add_argument("--endpoint", default=None, help="ESE server or router endpoint URL.")
+    p.add_argument("--api-key", default=None, help="API key override.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="GPU command to execute (pass after `--` or as one string).")
+    return p
+
+
+async def _run_handoff_subcommand(subcmd: str, rest: list[str]) -> int:
+    import json
+    import shlex
+
+    parser = _build_handoff_parser(subcmd)
+    args = parser.parse_args(rest)
+    config = AgentConfig.load(overrides={"endpoint": args.endpoint, "api_key": args.api_key})
+    client = ESEClient(
+        config.endpoint,
+        api_key=config.api_key,
+        default_model=config.model_id,
+        telemetry_base_url=config.effective_telemetry_endpoint,
+    )
+    mgr = GPUHandoffManager(config, client)
+    try:
+        if subcmd == "hibernate":
+            manifest = await mgr.hibernate(snapshot_name=args.name, slot_ids=args.slots)
+            if args.json:
+                print(json.dumps(manifest.to_dict(), indent=2))
+            else:
+                print(
+                    f"Hibernated snapshot={manifest.snapshot_id} backend={manifest.backend} "
+                    f"saved_slots={len(manifest.saved_slots)} "
+                    f"vram={manifest.vram_before_mib}->{manifest.vram_hibernated_mib} MiB"
+                )
+            return 0
+        if subcmd == "wake":
+            snap = args.name or args.snapshot
+            manifest, restored = await mgr.wake(
+                snap,
+                model_override=args.model,
+                restore_kv=not args.no_restore_kv,
+            )
+            if args.json:
+                print(json.dumps({"manifest": manifest.to_dict(), "restored_slots": restored}, indent=2))
+            else:
+                print(
+                    f"Awake snapshot={manifest.snapshot_id} backend={manifest.backend} "
+                    f"restored_slots={len(restored)}"
+                )
+            return 0
+        cmd_parts = list(args.command or [])
+        if cmd_parts and cmd_parts[0] == "--":
+            cmd_parts = cmd_parts[1:]
+        if not cmd_parts:
+            parser.error("Provide a command to run, e.g. `ese gpu-handoff -- python3 train.py`")
+        command_str = cmd_parts[0] if len(cmd_parts) == 1 else shlex.join(cmd_parts)
+        res = await mgr.run_with_handoff(
+            command_str,
+            description=args.name,
+            summary_files=list(args.summary or []),
+            cwd=args.cwd or None,
+            timeout_s=float(args.timeout),
+            slot_ids=args.slots,
+            reload_model=args.reload_model,
+        )
+        if args.json:
+            print(json.dumps(res.__dict__, indent=2))
+        else:
+            print(res.format_for_teacher())
+        return 0 if res.ok else int(res.job_exit_code or 1)
+    finally:
+        await client.aclose()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_console_io()
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] == "agent":
         raw = raw[1:]
+    if raw and raw[0] in HANDOFF_SUBCOMMANDS:
+        try:
+            return asyncio.run(_run_handoff_subcommand(raw[0], raw[1:]))
+        except KeyboardInterrupt:
+            return 130
     parser = build_parser()
     args = parser.parse_args(raw)
     if args.studio_json:

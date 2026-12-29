@@ -65,7 +65,8 @@ DEFAULT_COMPONENTS: dict[str, str] = {
     "tool_guidance.md": (
         "- Use `repo_map` and `grep_search` before broad reads to keep context compact.\n"
         "- Prefer `edit_file` or `multi_edit` over full `write_file` rewrites on existing files.\n"
-        "- Use `run_verifier` to execute targeted tests and inspect structured diagnostics."
+        "- Use `run_verifier` to execute targeted tests and inspect structured diagnostics.\n"
+        "- Use `gpu_handoff_run` (NEVER `run_shell`) for local GPU training, fine-tuning, RL, or heavy CUDA benchmarks so your KV/SSM cache is saved and weights are safely unloaded before the job starts."
     ),
     "subagents.toml": (
         "[scout]\n"

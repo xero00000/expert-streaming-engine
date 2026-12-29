@@ -434,6 +434,159 @@ class ESEClient:
                 continue
         return []
 
+    async def save_slot(
+        self,
+        slot_id: int,
+        filename: str,
+        *,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """Persist a slot's exact KV/SSM cache to `--slot-save-path/<filename>`."""
+        client = await self._ensure_client()
+        last_err = "endpoint unreachable"
+        for target in dict.fromkeys((self.telemetry_base_url, self.base_url)):
+            try:
+                resp = await client.post(
+                    f"{target}/slots/{int(slot_id)}",
+                    params={"action": "save"},
+                    json={"filename": filename},
+                    headers=self._headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    if isinstance(data, dict):
+                        return {"ok": True, **data}
+                    return {"ok": True, "raw": data}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+            except Exception as exc:
+                last_err = str(exc)
+        return {"ok": False, "error": last_err}
+
+    async def restore_slot(
+        self,
+        slot_id: int,
+        filename: str,
+        *,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """Restore a previously saved slot KV/SSM snapshot back into VRAM."""
+        client = await self._ensure_client()
+        last_err = "endpoint unreachable"
+        for target in dict.fromkeys((self.telemetry_base_url, self.base_url)):
+            try:
+                resp = await client.post(
+                    f"{target}/slots/{int(slot_id)}",
+                    params={"action": "restore"},
+                    json={"filename": filename},
+                    headers=self._headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    if isinstance(data, dict):
+                        return {"ok": True, **data}
+                    return {"ok": True, "raw": data}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+            except Exception as exc:
+                last_err = str(exc)
+        return {"ok": False, "error": last_err}
+
+    async def erase_slot(self, slot_id: int, *, timeout: float = 15.0) -> dict[str, Any]:
+        """Clear a slot's cached KV/SSM state."""
+        client = await self._ensure_client()
+        for target in dict.fromkeys((self.telemetry_base_url, self.base_url)):
+            try:
+                resp = await client.post(
+                    f"{target}/slots/{int(slot_id)}",
+                    params={"action": "erase"},
+                    headers=self._headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    return {"ok": True, **(data if isinstance(data, dict) else {})}
+            except Exception:
+                continue
+        return {"ok": False}
+
+    async def router_hibernate_status(self, *, timeout: float = 3.0) -> dict[str, Any]:
+        """Query ESE Model Router hibernate status (returns {} if endpoint is not a router)."""
+        client = await self._ensure_client()
+        try:
+            resp = await client.get(
+                f"{self.base_url}/_router/hibernate/status",
+                headers=self._headers(),
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and data.get("router") is True:
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    async def router_hibernate(
+        self,
+        *,
+        slot_ids: list[int] | None = None,
+        snapshot_name: str = "",
+        drain_timeout: float = 10.0,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """Save active slot KV/SSM caches and stop upstream llama-server via ESE Model Router."""
+        client = await self._ensure_client()
+        payload: dict[str, Any] = {
+            "drain_timeout": float(drain_timeout),
+        }
+        if slot_ids is not None:
+            payload["slot_ids"] = [int(s) for s in slot_ids]
+        if snapshot_name:
+            payload["snapshot_name"] = snapshot_name
+        try:
+            resp = await client.post(
+                f"{self.base_url}/_router/hibernate",
+                json=payload,
+                headers=self._headers(),
+                timeout=timeout,
+            )
+            data = resp.json() if resp.content else {}
+            if isinstance(data, dict):
+                return data
+            return {"status": "error", "http_status": resp.status_code}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
+    async def router_wake(
+        self,
+        *,
+        snapshot_name: str = "",
+        model_slot: str = "",
+        restore_kv: bool = True,
+        timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        """Reload the hibernated model slot and restore its saved KV/SSM caches via ESE Model Router."""
+        client = await self._ensure_client()
+        payload: dict[str, Any] = {"restore_kv": bool(restore_kv)}
+        if snapshot_name:
+            payload["snapshot_name"] = snapshot_name
+        if model_slot:
+            payload["model_slot"] = model_slot
+        try:
+            resp = await client.post(
+                f"{self.base_url}/_router/wake",
+                json=payload,
+                headers=self._headers(),
+                timeout=timeout,
+            )
+            data = resp.json() if resp.content else {}
+            if isinstance(data, dict):
+                return data
+            return {"status": "error", "http_status": resp.status_code}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
     async def models(self, timeout: float = 4.0) -> list[dict[str, Any]]:
         client = await self._ensure_client()
         try:
@@ -849,12 +1002,19 @@ async def auto_launch_ese_server(
     port: int = 8080,
     slots: int = 4,
     context: int | None = None,
+    slot_save_dir: str | Path = "",
     startup_timeout: float = 60.0,
 ) -> tuple[subprocess.Popen[Any], ESEClient]:
     """Spawn a local ESE server via `tools/ese.py serve` and wait until `/health` is ready."""
     launcher = locate_ese_launcher(repo_root)
     if not launcher:
         raise RuntimeError("Could not locate `tools/ese.py` or `ese` binary to auto-launch server.")
+
+    save_dir = Path(slot_save_dir).expanduser() if slot_save_dir else (Path.home() / ".cache" / "ese" / "slot_saves")
+    try:
+        save_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 
     cmd = [
         *launcher,
@@ -869,6 +1029,7 @@ async def auto_launch_ese_server(
     ]
     if context is not None:
         cmd.extend(["--context", str(context)])
+    cmd.extend(["--", "--slot-save-path", str(save_dir)])
 
     proc = subprocess.Popen(
         cmd,
