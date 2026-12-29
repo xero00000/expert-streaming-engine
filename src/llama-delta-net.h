@@ -55,6 +55,8 @@ struct delta_net {
     // which recurrent state slot a token owns. Other per-sequence state in the same row shares
     // the slot, so callers read it here rather than resolving the batch again
     bool     batch_shares_one_seq()  const { return all_same_seq; }
+    bool     has_unique_seqs()       const { return has_unique_seq_ids; }
+    bool     has_disjoint_runs()     const { return has_disjoint_seq_runs; }
     uint32_t state_slot(int32_t i)   const { return (uint32_t) token_seq_ids[i]; }
 
     // Qwen4Exp applies its four-stream GR before the recurrent block and its
@@ -88,6 +90,7 @@ private:
     std::vector<llama_seq_id> token_seq_ids;
     bool all_same_seq;
     bool has_unique_seq_ids;
+    bool has_disjoint_seq_runs;
 
     static std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(llama_context & lctx, ggml_context * ctx0,
             ggml_tensor * wqkv, ggml_tensor * wqkv_gate, ggml_tensor * input, int il, const llm_build_cb & cb,

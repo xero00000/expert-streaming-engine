@@ -11383,6 +11383,53 @@ struct ggml_tensor * ggml_delta_net_indexed(
     return result;
 }
 
+struct ggml_tensor * ggml_delta_net_indexed_runs(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * conv_silu,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state_all,
+        struct ggml_tensor  * runs,
+        struct ggml_tensor  * dn_log,
+        int32_t               head_k_dim,
+        int32_t               num_k_heads,
+        int32_t               head_v_dim,
+        int32_t               num_v_heads,
+        int32_t               repeat_type,
+        bool                  qwen4exp_l2,
+        bool                  read_only) {
+    GGML_ASSERT(conv_silu->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->type == GGML_TYPE_F32);
+    GGML_ASSERT(beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(state_all->type == GGML_TYPE_F32 || state_all->type == GGML_TYPE_BF16);
+    GGML_ASSERT(runs->type == GGML_TYPE_I32 && (runs->ne[0] % 3) == 0 && runs->ne[0] >= 3);
+    GGML_ASSERT(dn_log == NULL || dn_log->type == GGML_TYPE_F32);
+    GGML_ASSERT(head_k_dim > 0 && head_k_dim == head_v_dim && num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads) == 0);
+    const int32_t head_dim = head_v_dim;
+    const int64_t conv_dim = (int64_t) head_dim * (2 * num_k_heads + num_v_heads);
+    const int64_t n_tokens = conv_silu->ne[1];
+    GGML_ASSERT(conv_silu->ne[0] == conv_dim);
+    GGML_ASSERT(ggml_nelements(g) == (int64_t) num_v_heads * n_tokens);
+    GGML_ASSERT(ggml_nelements(beta) == (int64_t) num_v_heads * n_tokens);
+    GGML_ASSERT(state_all->ne[0] == head_dim && state_all->ne[1] == (int64_t) head_dim * num_v_heads);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, num_v_heads, n_tokens);
+    result->op     = GGML_OP_DELTA_NET;
+    result->src[0] = conv_silu;
+    result->src[1] = conv_silu;
+    result->src[2] = conv_silu;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = state_all;
+    result->src[6] = runs;
+    result->src[7] = dn_log;
+    result->op_params[0] = repeat_type;
+    result->op_params[1] = (num_k_heads & 0xFFFF) | ((num_v_heads & 0xFFFF) << 16);
+    result->op_params[2] = -2;
+    result->op_params[3] = (read_only ? 1 : 0) | (qwen4exp_l2 ? 2 : 0) | ((head_dim & 0xFFFF) << 16);
+    return result;
+}
+
 struct ggml_tensor * ggml_indexer_topk(
             struct ggml_context * ctx,
             struct ggml_tensor  * k,
@@ -12393,6 +12440,44 @@ struct ggml_tensor * ggml_ssm_conv_indexed(
     result->src[3] = seq_ids;
     result->src[4] = NULL;
     result->op_params[0] = 1;
+    result->op_params[1] = apply_silu ? 1 : 0;
+    result->op_params[2] = read_only  ? 1 : 0;
+    return result;
+}
+
+struct ggml_tensor * ggml_ssm_conv_indexed_runs(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s_all,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * runs,
+        struct ggml_tensor  * conv_log,
+        bool                  apply_silu,
+        bool                  read_only) {
+    GGML_ASSERT(s_all->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(c->type == GGML_TYPE_F32);
+    GGML_ASSERT(runs->type == GGML_TYPE_I32 && (runs->ne[0] % 3) == 0 && runs->ne[0] >= 3);
+    GGML_ASSERT(conv_log == NULL || conv_log->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_3d(s_all));
+    GGML_ASSERT(ggml_is_matrix(x));
+    GGML_ASSERT(ggml_is_matrix(c));
+
+    const int64_t d_conv   = c->ne[0];
+    const int64_t d_inner  = c->ne[1];
+    const int64_t n_tokens = x->ne[1];
+    GGML_ASSERT(s_all->ne[0] == d_conv - 1);
+    GGML_ASSERT(s_all->ne[1] == d_inner);
+    GGML_ASSERT(x->ne[0] == d_inner);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_tokens);
+    result->op     = GGML_OP_SSM_CONV;
+    result->src[0] = s_all;
+    result->src[1] = x;
+    result->src[2] = c;
+    result->src[3] = runs;
+    result->src[4] = conv_log;
+    result->op_params[0] = 2;
     result->op_params[1] = apply_silu ? 1 : 0;
     result->op_params[2] = read_only  ? 1 : 0;
     return result;
@@ -26261,6 +26346,79 @@ static void ggml_compute_forward_ssm_conv_indexed_f32(
     }
 }
 
+static void ggml_compute_forward_ssm_conv_indexed_runs_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * s_all    = dst->src[0];
+    const struct ggml_tensor * x_t      = dst->src[1];
+    const struct ggml_tensor * c_t      = dst->src[2];
+    const struct ggml_tensor * runs_t   = dst->src[3];
+    struct ggml_tensor       * conv_log = dst->src[4];
+    const int64_t d_conv   = c_t->ne[0];
+    const int64_t d_inner  = c_t->ne[1];
+    const int64_t n_runs   = runs_t->ne[0] / 3;
+    const bool    silu     = dst->op_params[1] != 0;
+    const bool    ro       = dst->op_params[2] != 0;
+    const int32_t * runs   = (const int32_t *) runs_t->data;
+    const float * c_data   = (const float *) c_t->data;
+    const int64_t log_max  = conv_log ? conv_log->ne[1] : 0;
+
+    const int64_t total = n_runs * d_inner;
+    const int64_t per_t = (total + params->nth - 1) / params->nth;
+    const int64_t i0    = per_t * params->ith;
+    const int64_t i1    = MIN(i0 + per_t, total);
+
+    float sbuf[16];
+    GGML_ASSERT(d_conv - 1 <= 16);
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t r_i = idx / d_inner;
+        const int64_t ch  = idx % d_inner;
+        const int64_t tok_start = runs[3 * r_i + 0];
+        const int64_t tok_len   = runs[3 * r_i + 1];
+        const uint32_t raw      = (uint32_t) runs[3 * r_i + 2];
+        const bool reset        = (raw & 0x40000000u) != 0u;
+        const bool deferred     = (raw & 0x20000000u) != 0u;
+        const int64_t slot      = (int64_t) (raw & 0x1FFFFFFFu);
+
+        float * st = (float *) ((char *) s_all->data + slot * s_all->nb[2] + ch * s_all->nb[1]);
+        const float * cw = c_data + ch * d_conv;
+
+        for (int64_t k = 0; k < d_conv - 1; ++k) {
+            sbuf[k] = reset ? 0.0f : st[k];
+        }
+        for (int64_t step = 0; step < tok_len; ++step) {
+            const int64_t tok = tok_start + step;
+            const float xv = *(const float *) ((const char *) x_t->data + tok * x_t->nb[1] + ch * x_t->nb[0]);
+            float acc = 0.0f;
+            for (int64_t k = 0; k < d_conv - 1; ++k) {
+                acc += sbuf[k] * cw[k];
+            }
+            acc += xv * cw[d_conv - 1];
+            if (silu) {
+                acc = acc / (1.0f + expf(-acc));
+            }
+            float * out = (float *) ((char *) dst->data + tok * dst->nb[1] + ch * dst->nb[0]);
+            *out = acc;
+            if (deferred && conv_log && step < log_max) {
+                float * lp = (float *) ((char *) conv_log->data + slot * conv_log->nb[2] + step * conv_log->nb[1] + ch * conv_log->nb[0]);
+                *lp = xv;
+            }
+            for (int64_t k = 0; k < d_conv - 2; ++k) {
+                sbuf[k] = sbuf[k + 1];
+            }
+            if (d_conv >= 2) {
+                sbuf[d_conv - 2] = xv;
+            }
+        }
+        if (!ro && !deferred) {
+            for (int64_t k = 0; k < d_conv - 1; ++k) {
+                st[k] = sbuf[k];
+            }
+        }
+    }
+}
+
 static int ggml_compute_forward_ssm_conv(const struct ggml_compute_params * params,
         struct ggml_tensor * dst, int node, const struct ggml_cgraph * cgraph) {
     switch (dst->src[0]->type) {
@@ -26268,6 +26426,10 @@ static int ggml_compute_forward_ssm_conv(const struct ggml_compute_params * para
             {
                 if (dst->op_params[0] == 1) {
                     ggml_compute_forward_ssm_conv_indexed_f32(params, dst);
+                    return node;
+                }
+                if (dst->op_params[0] == 2) {
+                    ggml_compute_forward_ssm_conv_indexed_runs_f32(params, dst);
                     return node;
                 }
                 if (dst->src[3] == NULL) {
@@ -26989,11 +27151,148 @@ static void ggml_compute_forward_delta_net_indexed_f32(
     free(k_buf);
 }
 
+static void ggml_compute_forward_delta_net_indexed_runs_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * src_conv = dst->src[0];
+    const struct ggml_tensor * src_g    = dst->src[3];
+    const struct ggml_tensor * src_beta = dst->src[4];
+    struct ggml_tensor       * src_st   = dst->src[5];
+    const struct ggml_tensor * src_runs = dst->src[6];
+    struct ggml_tensor       * src_log  = dst->src[7];
+
+    const int64_t head_dim    = dst->ne[0];
+    const int64_t num_v_heads = dst->ne[1];
+    const int64_t n_runs      = src_runs->ne[0] / 3;
+    const int     repeat_type = dst->op_params[0];
+    const int     num_k_heads = dst->op_params[1] & 0xFFFF;
+    const int     flags       = dst->op_params[3];
+    const bool    read_only   = (flags & 1) != 0;
+    const bool    qwen4exp_l2 = (flags & 2) != 0;
+    const bool    st_bf16     = src_st->type == GGML_TYPE_BF16;
+    const int     gqa_ratio   = (int) (num_v_heads / num_k_heads);
+    const float   scale       = 1.0f / sqrtf((float) head_dim);
+    const int32_t * runs      = (const int32_t *) src_runs->data;
+    const float   * g_data    = (const float *) src_g->data;
+    const float   * beta_data = (const float *) src_beta->data;
+    float         * out_data  = (float *) dst->data;
+    const int64_t log_max     = src_log ? src_log->ne[1] : 0;
+
+    const int64_t total = n_runs * num_v_heads;
+    const int64_t per_t = (total + params->nth - 1) / params->nth;
+    const int64_t h0    = per_t * params->ith;
+    const int64_t h1    = MIN(h0 + per_t, total);
+
+    float * q_buf = (float *) malloc(head_dim * sizeof(float));
+    float * k_buf = (float *) malloc(head_dim * sizeof(float));
+    float * s_buf = (float *) malloc((size_t) head_dim * head_dim * sizeof(float));
+    GGML_ASSERT(q_buf && k_buf && s_buf);
+
+    for (int64_t idx = h0; idx < h1; ++idx) {
+        const int64_t r_i = idx / num_v_heads;
+        const int64_t hv  = idx % num_v_heads;
+        const int64_t hk  = (repeat_type == 0) ? (hv / gqa_ratio) : (hv % num_k_heads);
+        const int64_t tok_start = runs[3 * r_i + 0];
+        const int64_t tok_len   = runs[3 * r_i + 1];
+        const uint32_t raw      = (uint32_t) runs[3 * r_i + 2];
+        const bool reset        = (raw & 0x40000000u) != 0u;
+        const bool deferred     = (raw & 0x20000000u) != 0u;
+        const int64_t slot      = (int64_t) (raw & 0x1FFFFFFFu);
+
+        char * st_base = (char *) src_st->data + slot * src_st->nb[2] + hv * head_dim * src_st->nb[1];
+        for (int64_t r = 0; r < head_dim; ++r) {
+            char * st_row = st_base + r * src_st->nb[1];
+            for (int64_t c = 0; c < head_dim; ++c) {
+                s_buf[r * head_dim + c] = reset ? 0.0f
+                    : (st_bf16 ? GGML_BF16_TO_FP32(((const ggml_bf16_t *) st_row)[c]) : ((const float *) st_row)[c]);
+            }
+        }
+
+        for (int64_t step = 0; step < tok_len; ++step) {
+            const int64_t tok = tok_start + step;
+            const float * conv_row = (const float *) ((const char *) src_conv->data + tok * src_conv->nb[1]);
+            const float * q_raw = conv_row + hk * head_dim;
+            const float * k_raw = conv_row + (num_k_heads + hk) * head_dim;
+            const float * v_raw = conv_row + (2 * num_k_heads + hv) * head_dim;
+
+            float q_ss = 0.0f, k_ss = 0.0f;
+            for (int64_t c = 0; c < head_dim; ++c) {
+                q_ss += q_raw[c] * q_raw[c];
+                k_ss += k_raw[c] * k_raw[c];
+            }
+            const float q_inv = qwen4exp_l2
+                ? (1.0f / sqrtf(q_ss * (1.0f / (float) head_dim) + (1.0e-6f / (float) head_dim))) * scale
+                : (1.0f / sqrtf(fmaxf(q_ss, 1.0e-12f)));
+            const float k_inv = qwen4exp_l2
+                ? (1.0f / sqrtf(k_ss * (1.0f / (float) head_dim) + (1.0e-6f / (float) head_dim))) * scale
+                : (1.0f / sqrtf(fmaxf(k_ss, 1.0e-12f)));
+            float attn_score = 0.0f;
+            for (int64_t c = 0; c < head_dim; ++c) {
+                q_buf[c] = q_raw[c] * q_inv * scale;
+                k_buf[c] = k_raw[c] * k_inv;
+                attn_score += k_buf[c] * q_buf[c];
+            }
+
+            const float g_val    = g_data[tok * num_v_heads + hv];
+            const float beta_raw = beta_data[tok * num_v_heads + hv];
+            const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
+            const float decay    = expf(fminf(g_val, 50.0f));
+            float * out_t        = out_data + (tok * num_v_heads + hv) * head_dim;
+
+            float * log_head = NULL;
+            if (deferred && src_log && step < log_max && head_dim == 128) {
+                log_head = (float *) ((char *) src_log->data + slot * src_log->nb[2] + step * src_log->nb[1]) + hv * 260;
+                memcpy(log_head, k_buf, 128 * sizeof(float));
+                log_head[256] = decay;
+            }
+
+            for (int64_t r = 0; r < head_dim; ++r) {
+                float * sr = s_buf + r * head_dim;
+                float sum1 = 0.0f, sum2 = 0.0f;
+                for (int64_t c = 0; c < head_dim; ++c) {
+                    sum1 += sr[c] * k_buf[c];
+                    sum2 += sr[c] * q_buf[c];
+                }
+                const float sv_new = beta_val * (v_raw[r] - sum1 * decay);
+                out_t[r] = sum2 * decay + sv_new * attn_score;
+                if (log_head) {
+                    log_head[128 + r] = sv_new;
+                }
+                for (int64_t c = 0; c < head_dim; ++c) {
+                    sr[c] = fminf(fmaxf(decay * sr[c] + sv_new * k_buf[c], -1e6f), 1e6f);
+                }
+            }
+        }
+
+        if (!read_only && !deferred) {
+            for (int64_t r = 0; r < head_dim; ++r) {
+                char * st_row = st_base + r * src_st->nb[1];
+                const float * sr = s_buf + r * head_dim;
+                for (int64_t c = 0; c < head_dim; ++c) {
+                    if (st_bf16) {
+                        ((ggml_bf16_t *) st_row)[c] = GGML_FP32_TO_BF16(sr[c]);
+                    } else {
+                        ((float *) st_row)[c] = sr[c];
+                    }
+                }
+            }
+        }
+    }
+
+    free(s_buf);
+    free(q_buf);
+    free(k_buf);
+}
+
 static void ggml_compute_forward_delta_net_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
     if (dst->op_params[2] == -1) {
         ggml_compute_forward_delta_net_indexed_f32(params, dst);
+        return;
+    }
+    if (dst->op_params[2] == -2) {
+        ggml_compute_forward_delta_net_indexed_runs_f32(params, dst);
         return;
     }
     if (dst->op_params[2] >= 2) {

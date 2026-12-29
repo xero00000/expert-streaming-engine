@@ -110,13 +110,23 @@ delta_net::delta_net(llama_context & _lctx, const llama_batch & _batch) : lctx(_
     all_same_seq = std::all_of(token_seq_ids.begin(), token_seq_ids.end(), [seq_id](llama_seq_id s) { return s == seq_id; });
 
     has_unique_seq_ids = true;
+    has_disjoint_seq_runs = true;
     if (!all_same_seq) {
         std::unordered_set<llama_seq_id> seen;
         seen.reserve(token_seq_ids.size());
-        for (auto s : token_seq_ids) {
-            if (!seen.insert(s).second) {
+        llama_seq_id prev = token_seq_ids[0];
+        seen.insert(prev);
+        for (size_t i = 1; i < token_seq_ids.size(); ++i) {
+            const llama_seq_id s = token_seq_ids[i];
+            if (s == prev) {
                 has_unique_seq_ids = false;
-                break;
+            } else {
+                if (!seen.insert(s).second) {
+                    has_unique_seq_ids = false;
+                    has_disjoint_seq_runs = false;
+                    break;
+                }
+                prev = s;
             }
         }
     }
@@ -1199,13 +1209,6 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
         int             il,
         const llm_build_cb & cb, ggml_tensor * ple_prefix_states, bool read_only) const {
     GGML_ASSERT(lctx.inp_s_seq_qnext != nullptr);
-    if (all_same_seq) {
-        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
-        return build_qwen4exp_attn_linear_core(ctx0, gf, mixed_input, lctx.inp_s_seq_qnext,
-                inp_out_ids, token_seq_ids.front(), reset_state, il, cb, ple_prefix_states, read_only);
-    }
-
-    GGML_ASSERT(has_unique_seq_ids && "Qwen4Exp mixed-sequence batches require unique sequence IDs per token");
     const auto & model   = lctx.model;
     const auto & hparams = model.hparams;
     const auto & layer   = model.layers[il];
@@ -1215,6 +1218,19 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
     const int64_t num_k_heads    = hparams.ssm_n_group;
     const int64_t num_v_heads    = hparams.ssm_dt_rank;
     const int64_t head_v_dim     = hparams.ssm_d_inner / num_v_heads;
+    const bool use_ms_runs = (lctx.inp_delta_net_runs != nullptr) &&
+            head_k_dim == head_v_dim && (head_v_dim == 64 || head_v_dim == 128) &&
+            lctx.cparams.cb_eval == nullptr;
+
+    if (all_same_seq && !use_ms_runs) {
+        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        return build_qwen4exp_attn_linear_core(ctx0, gf, mixed_input, lctx.inp_s_seq_qnext,
+                inp_out_ids, token_seq_ids.front(), reset_state, il, cb, ple_prefix_states, read_only);
+    }
+
+    GGML_ASSERT((has_unique_seq_ids || has_disjoint_seq_runs) &&
+            "Qwen4Exp mixed-sequence batches require unique sequence IDs or disjoint contiguous runs");
+
     const int64_t key_dim        = head_k_dim * num_k_heads;
     const int64_t value_dim      = head_v_dim * num_v_heads;
     const int64_t conv_dim       = key_dim * 2 + value_dim;
@@ -1230,7 +1246,7 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
             layer.ssm_dt, layer.ssm_a, num_k_heads, num_v_heads, 1,
             mixed_input, il, cb, gf);
 
-    if (lctx.inp_delta_net_seq_ids != nullptr && head_k_dim == head_v_dim &&
+    if (has_unique_seq_ids && !use_ms_runs && lctx.inp_delta_net_seq_ids != nullptr && head_k_dim == head_v_dim &&
         (head_v_dim == 64 || head_v_dim == 128) && lctx.cparams.cb_eval == nullptr) {
         // Phase 1b: 1-launch CUDA-Graph-safe indexed conv1d+SiLU + 1-launch indexed DeltaNet.
         ggml_tensor * state_storage = kv_self.s_l[il];
@@ -1276,28 +1292,89 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
         return output;
     }
 
-    // Fallback (e.g. cb_eval tracing): hoisted dense projections with per-seq recurrence + tree concat.
+    if (use_ms_runs) {
+        // Phase 1c: 1-launch fused multi-run conv1d+SiLU + 1-launch fused multi-run DeltaNet!
+        // Handles BOTH multi-slot Radix prompt fan-out AND zero-replay multi-slot speculative verification
+        // in 60 total CUDA launches across 30 layers instead of 1,000+ per-run subgraphs.
+        ggml_tensor * state_storage = kv_self.s_l[il];
+        ggml_tensor * conv_s_all = ggml_view_3d(ctx0, state_storage,
+                hparams.ssm_d_conv - 1, conv_dim, state_slots,
+                (size_t) (hparams.ssm_d_conv - 1) * sizeof(float),
+                state_storage->nb[1], 0);
+        ggml_tensor * qkv_2d = ggml_view_2d(ctx0, qkv_mixed, conv_dim, n_tok, qkv_mixed->nb[1], 0);
+        ggml_tensor * conv_log = (!read_only && kv_self.ckpt.ms_allocated && il < (int) kv_self.ckpt.ms_conv_log.size())
+                ? kv_self.ckpt.ms_conv_log[il] : nullptr;
+        ggml_tensor * conv_silu = ggml_ssm_conv_indexed_runs(ctx0, conv_s_all, qkv_2d,
+                layer.ssm_conv1d, lctx.inp_delta_net_runs, conv_log,
+                /*apply_silu=*/ true, /*read_only=*/ read_only);
+        cb(conv_silu, "conv_output_silu", il);
+        ggml_build_forward_expand(gf, conv_silu);
+
+        ggml_tensor * ssm_src = (il < (int) kv_self.s_ssm_l.size() && kv_self.s_ssm_l[il] != nullptr)
+                ? kv_self.s_ssm_l[il] : nullptr;
+        ggml_tensor * ssm_all = nullptr;
+        if (ssm_src != nullptr) {
+            const size_t elem_sz = ggml_element_size(ssm_src);
+            ssm_all = ggml_view_3d(ctx0, ssm_src,
+                    head_v_dim, head_v_dim * num_v_heads, state_slots,
+                    (size_t) head_v_dim * elem_sz, ssm_src->nb[1], 0);
+        } else {
+            const size_t elem_sz = ggml_element_size(state_storage);
+            ssm_all = ggml_view_3d(ctx0, state_storage,
+                    head_v_dim, head_v_dim * num_v_heads, state_slots,
+                    (size_t) head_v_dim * elem_sz, state_storage->nb[1],
+                    (size_t) conv_state_dim * elem_sz);
+        }
+        ggml_tensor * dn_log = (!read_only && kv_self.ckpt.ms_allocated && il < (int) kv_self.ckpt.ms_dn_log.size())
+                ? kv_self.ckpt.ms_dn_log[il] : nullptr;
+        ggml_tensor * output = ggml_delta_net_indexed_runs(ctx0, conv_silu, gate, beta,
+                ssm_all, lctx.inp_delta_net_runs, dn_log,
+                (int32_t) head_k_dim, (int32_t) num_k_heads, (int32_t) head_v_dim, (int32_t) num_v_heads,
+                qwen4exp_repeat_type, /*qwen4exp_l2=*/ true, /*read_only=*/ read_only);
+        cb(output, "attn_output", il);
+        ggml_build_forward_expand(gf, output);
+
+        output = build_gated_output(lctx, ctx0, layer.ssm_norm, layer.ssm_out,
+                output, z, head_v_dim, num_v_heads, n_tok, il, cb);
+        if (inp_out_ids != nullptr) {
+            output = ggml_get_rows(ctx0, output, inp_out_ids);
+        }
+        cb(output, "qwen4exp_linear_attn_output", il);
+        return output;
+    }
+
+    // Multi-sequence contiguous runs (speculative verification, batched replay) or cb_eval fallback:
+    // dense projections (wqkv+gate, beta+alpha, ssm_out) & MoE weights stay hoisted across all tokens,
+    // while each contiguous sequence run advances its own recurrent state via build_qkv.
     ggml_tensor * ssm_state_storage = (il < (int) kv_self.s_ssm_l.size()) ? kv_self.s_ssm_l[il] : nullptr;
     std::vector<ggml_tensor *> seq_outputs;
     seq_outputs.reserve((size_t) n_tok);
-    for (int64_t i = 0; i < n_tok; ++i) {
-        ggml_tensor * qkv_i = ggml_view_3d(ctx0, qkv_mixed, conv_dim, 1, 1,
+    for (int64_t i = 0; i < n_tok; ) {
+        const llama_seq_id seq_id_run = token_seq_ids[(size_t) i];
+        int64_t run = 1;
+        while (i + run < n_tok &&
+               token_seq_ids[(size_t) (i + run)] == seq_id_run &&
+               (batch.pos == nullptr || batch.pos[i + run] != 0)) {
+            ++run;
+        }
+        ggml_tensor * qkv_i = ggml_view_3d(ctx0, qkv_mixed, conv_dim, run, 1,
                 qkv_mixed->nb[1], qkv_mixed->nb[2], (size_t) i * qkv_mixed->nb[1]);
-        ggml_tensor * seq_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, 1,
+        ggml_tensor * seq_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, run,
                 lctx.inp_s_seq_qnext->nb[1], (size_t) i * lctx.inp_s_seq_qnext->nb[1]);
-        ggml_tensor * beta_i = ggml_view_4d(ctx0, beta, num_v_heads, 1, 1, 1,
+        ggml_tensor * beta_i = ggml_view_4d(ctx0, beta, num_v_heads, 1, run, 1,
                 beta->nb[1], beta->nb[2], beta->nb[3], (size_t) i * beta->nb[2]);
-        ggml_tensor * gate_i = ggml_view_3d(ctx0, gate, num_v_heads, 1, 1,
+        ggml_tensor * gate_i = ggml_view_3d(ctx0, gate, num_v_heads, run, 1,
                 gate->nb[1], gate->nb[2], (size_t) i * gate->nb[1]);
         const bool reset_state = batch.pos != nullptr && batch.pos[i] == 0;
         ggml_tensor * out_i = build_qkv(ctx0, kv_self.s_l[il], layer.ssm_conv1d,
                 qkv_i, seq_i, beta_i, gate_i,
                 head_k_dim, num_k_heads, head_v_dim, num_v_heads, hparams.ssm_d_conv,
-                token_seq_ids[i], state_slots, reset_state, hparams.f_norm_rms_eps,
+                seq_id_run, state_slots, reset_state, hparams.f_norm_rms_eps,
                 qwen4exp_repeat_type, il, cb, gf,
                 nullptr, nullptr, true, nullptr, nullptr, nullptr, nullptr, nullptr,
                 read_only, ssm_state_storage);
         seq_outputs.push_back(out_i);
+        i += run;
     }
     while (seq_outputs.size() > 1) {
         std::vector<ggml_tensor *> next;

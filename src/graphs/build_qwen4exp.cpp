@@ -126,6 +126,45 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         lctx.inp_delta_net_seq_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         cb(lctx.inp_delta_net_seq_ids, "inp_delta_net_seq_ids", -1);
         ggml_set_input(lctx.inp_delta_net_seq_ids);
+
+        bool any_ms_deferred = false;
+        if (kv_self.ckpt.ms_allocated && !kv_self.ckpt.ms_deferred_active.empty()) {
+            const bool explicit_seqs = batch.n_seq_id != nullptr && batch.seq_id != nullptr;
+            for (int32_t j = 0; j < n_tokens; ++j) {
+                const llama_seq_id s = explicit_seqs ? batch.seq_id[j][0] : batch.all_seq_id;
+                if (s >= 0 && (size_t) s < kv_self.ckpt.ms_deferred_active.size() &&
+                        kv_self.ckpt.ms_deferred_active[s] == 1) {
+                    any_ms_deferred = true;
+                    break;
+                }
+            }
+        }
+        const bool want_ms_runs = !is_mtp && !fs_branched_q4 && !mhc_is_split &&
+                lctx.cparams.cb_eval == nullptr &&
+                delta.has_value() && delta->has_disjoint_runs() &&
+                ((!delta->batch_shares_one_seq() && !delta->has_unique_seqs()) || any_ms_deferred);
+        if (want_ms_runs) {
+            const bool explicit_seqs = batch.n_seq_id != nullptr && batch.seq_id != nullptr;
+            int64_t n_runs = 0;
+            for (int32_t j = 0; j < n_tokens; ) {
+                const llama_seq_id s0 = explicit_seqs ? batch.seq_id[j][0] : batch.all_seq_id;
+                int32_t run = 1;
+                while (j + run < n_tokens) {
+                    const llama_seq_id sj = explicit_seqs ? batch.seq_id[j + run][0] : batch.all_seq_id;
+                    if (sj != s0 || (batch.pos != nullptr && batch.pos[j + run] == 0)) {
+                        break;
+                    }
+                    ++run;
+                }
+                ++n_runs;
+                j += run;
+            }
+            if (n_runs > 0) {
+                lctx.inp_delta_net_runs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 3 * n_runs);
+                cb(lctx.inp_delta_net_runs, "inp_delta_net_runs", -1);
+                ggml_set_input(lctx.inp_delta_net_runs);
+            }
+        }
     }
     if (has_ple) {
         lctx.inp_qwen4exp_ple = ggml_new_tensor_2d(
@@ -624,35 +663,68 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                         save_prefixes ? &ple_prefix_states : nullptr,
                         save_prefixes ? lctx.inp_qwen4exp_prefix_columns : nullptr);
                 conv_output = conv.output;
-                if (!mhc_loop_ro_commit) {
+                const bool ms_def_ple = !mhc_loop_ro_commit && !reset_state &&
+                        kv_self.ckpt.ms_allocated &&
+                        il < (int) kv_self.ckpt.ms_ple_log.size() &&
+                        kv_self.ckpt.ms_ple_log[il] != nullptr &&
+                        (size_t) seq_id < kv_self.ckpt.ms_deferred_active.size() &&
+                        kv_self.ckpt.ms_deferred_active[seq_id] == 1 &&
+                        batch.n_tokens <= kv_self.ckpt.ms_max_steps;
+                if (ms_def_ple) {
+                    ggml_tensor * ple_log = kv_self.ckpt.ms_ple_log[il];
+                    ggml_tensor * ple_dst = ggml_view_2d(ctx0, ple_log, stream_width, batch.n_tokens,
+                            ple_log->nb[1], size_t(seq_id) * ple_log->nb[2]);
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, gate.gated_value_normed, ple_dst));
+                } else if (!mhc_loop_ro_commit) {
                     ggml_build_forward_expand(gf,
                             qwen4exp_build_ple_state_write(ctx0, conv.next_state, state.destination));
                 }
             } else {
-                // Batched multi-sequence decode: each token belongs to a distinct seq_id
-                // (guaranteed by mixed-sequence run splitting in llama_decode_internal).
+                // Batched multi-sequence decode / speculative verification: group contiguous
+                // same-seq_id runs so each sequence advances its PLE conv state cleanly.
                 GGML_ASSERT(has_sequence_metadata);
                 std::vector<ggml_tensor *> conv_parts;
                 conv_parts.reserve((size_t) batch.n_tokens);
-                for (int64_t t = 0; t < batch.n_tokens; ++t) {
+                for (int64_t t = 0; t < batch.n_tokens; ) {
                     GGML_ASSERT(batch.n_seq_id[t] > 0 && batch.seq_id[t] != nullptr);
                     const llama_seq_id seq_t = batch.seq_id[t][0];
                     GGML_ASSERT(seq_t >= 0 && (uint64_t) seq_t < kv_self.s_l[il]->ne[1]);
+                    int64_t run = 1;
+                    while (t + run < batch.n_tokens &&
+                           batch.n_seq_id[t + run] > 0 &&
+                           batch.seq_id[t + run] != nullptr &&
+                           batch.seq_id[t + run][0] == seq_t &&
+                           (!batch.pos || batch.pos[t + run] != 0)) {
+                        ++run;
+                    }
                     const bool reset_t = batch.pos && batch.pos[t] == 0;
                     const auto state_t = qwen4exp_build_ple_state(ctx0, kv_self.s_l[il],
                             base_state, seq_t, stream_width, state_length, reset_t);
                     ggml_tensor * norm_t = ggml_view_2d(ctx0, gate.gated_value_normed,
-                            stream_width, 1, gate.gated_value_normed->nb[1],
+                            stream_width, run, gate.gated_value_normed->nb[1],
                             size_t(t) * gate.gated_value_normed->nb[1]);
                     const auto conv_t = qwen4exp_build_ple_dilated_conv(ctx0,
                             norm_t, layer.qwen4exp_ple_conv,
                             state_t.prior_state, hparams.qwen4exp_ple_conv_kernel,
                             hparams.qwen4exp_ple_ngram_size, nullptr, nullptr);
-                    if (!mhc_loop_ro_commit) {
+                    const bool ms_def_ple = !mhc_loop_ro_commit && !reset_t &&
+                            kv_self.ckpt.ms_allocated &&
+                            il < (int) kv_self.ckpt.ms_ple_log.size() &&
+                            kv_self.ckpt.ms_ple_log[il] != nullptr &&
+                            (size_t) seq_t < kv_self.ckpt.ms_deferred_active.size() &&
+                            kv_self.ckpt.ms_deferred_active[seq_t] == 1 &&
+                            run <= kv_self.ckpt.ms_max_steps;
+                    if (ms_def_ple) {
+                        ggml_tensor * ple_log = kv_self.ckpt.ms_ple_log[il];
+                        ggml_tensor * ple_dst = ggml_view_2d(ctx0, ple_log, stream_width, run,
+                                ple_log->nb[1], size_t(seq_t) * ple_log->nb[2]);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, norm_t, ple_dst));
+                    } else if (!mhc_loop_ro_commit) {
                         ggml_build_forward_expand(gf,
                                 qwen4exp_build_ple_state_write(ctx0, conv_t.next_state, state_t.destination));
                     }
                     conv_parts.push_back(conv_t.output);
+                    t += run;
                 }
                 while (conv_parts.size() > 1) {
                     std::vector<ggml_tensor *> next;
@@ -1493,7 +1565,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         return gf;
     }
     ggml_tensor * out_w = model.output;
-    const bool use_mtp_argmax = is_mtp && lctx.mtp_argmax_only && n_outputs == 1;
+    const bool use_mtp_argmax = is_mtp && lctx.mtp_argmax_only && n_outputs >= 1 && n_outputs <= 64;
     bool out_w_has_lora = false;
     if (out_w != nullptr) {
         for (auto & it : lctx.lora_adapters) {

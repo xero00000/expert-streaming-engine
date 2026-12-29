@@ -148,6 +148,7 @@ void llm_build_context::init() {
         lctx.inp_s_seq       = nullptr;
         lctx.inp_s_seq_qnext = nullptr;
         lctx.inp_delta_net_seq_ids = nullptr;
+        lctx.inp_delta_net_runs = nullptr;
         lctx.inp_ssm_ids     = nullptr;
         lctx.inp_pos_bucket    = nullptr;
         lctx.inp_rel_pos       = nullptr;

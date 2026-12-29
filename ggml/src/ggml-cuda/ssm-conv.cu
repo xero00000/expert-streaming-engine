@@ -543,8 +543,199 @@ static __global__ void ssm_conv_indexed_multi_seq_f32(
     dst_x[row + (size_t) t * nr] = sumf;
 }
 
+template <bool fuse_silu, bool read_only>
+static __global__ void ssm_conv_indexed_runs_f32_nc4(
+        char * state_base,
+        const float * __restrict__ src1,
+        const float * __restrict__ src2,
+        const int32_t * __restrict__ runs,
+        float * __restrict__ conv_log,
+        float * __restrict__ dst_x,
+        int nr,
+        int n_runs,
+        size_t state_nb2,
+        size_t src1_s1,
+        size_t log_s1,
+        size_t log_s2,
+        int log_max_steps) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r   = blockIdx.y;
+    if (row >= nr || r >= n_runs) {
+        return;
+    }
+
+    const int tok_start   = runs[3 * r + 0];
+    const int tok_len     = runs[3 * r + 1];
+    const int32_t raw_seq = runs[3 * r + 2];
+    const bool reset      = (raw_seq & 0x40000000) != 0;
+    const bool deferred   = (raw_seq & 0x20000000) != 0;
+    const int32_t slot    = raw_seq & 0x1FFFFFFF;
+
+    float * state_row = reinterpret_cast<float *>(state_base + (size_t) slot * state_nb2) + (size_t) row * 3;
+    float s0 = reset ? 0.0f : state_row[0];
+    float s1 = reset ? 0.0f : state_row[1];
+    float s2 = reset ? 0.0f : state_row[2];
+
+    const float * c_row = src2 + (size_t) row * 4;
+    const float c0 = c_row[0];
+    const float c1 = c_row[1];
+    const float c2 = c_row[2];
+    const float c3 = c_row[3];
+
+    float * log_slot = (deferred && conv_log != nullptr) ? (conv_log + (size_t) slot * log_s2 + row) : nullptr;
+
+    for (int k = 0; k < tok_len; ++k) {
+        const int tok = tok_start + k;
+        const float x = src1[row + (size_t) tok * src1_s1];
+        float sumf = s0 * c0 + s1 * c1 + s2 * c2 + x * c3;
+        if constexpr (fuse_silu) {
+            sumf = sumf / (1.0f + expf(-sumf));
+        }
+        dst_x[row + (size_t) tok * nr] = sumf;
+        if (log_slot != nullptr && k < log_max_steps) {
+            log_slot[(size_t) k * log_s1] = x;
+        }
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+    }
+
+    if constexpr (!read_only) {
+        if (!deferred) {
+            state_row[0] = s0;
+            state_row[1] = s1;
+            state_row[2] = s2;
+        }
+    }
+}
+
+template <bool fuse_silu, bool read_only>
+static __global__ void ssm_conv_indexed_runs_f32(
+        char * state_base,
+        const float * __restrict__ src1,
+        const float * __restrict__ src2,
+        const int32_t * __restrict__ runs,
+        float * __restrict__ conv_log,
+        float * __restrict__ dst_x,
+        int nc,
+        int nr,
+        int n_runs,
+        size_t state_nb2,
+        size_t src1_s1,
+        size_t log_s1,
+        size_t log_s2,
+        int log_max_steps) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r   = blockIdx.y;
+    if (row >= nr || r >= n_runs) {
+        return;
+    }
+
+    const int tok_start   = runs[3 * r + 0];
+    const int tok_len     = runs[3 * r + 1];
+    const int32_t raw_seq = runs[3 * r + 2];
+    const bool reset      = (raw_seq & 0x40000000) != 0;
+    const bool deferred   = (raw_seq & 0x20000000) != 0;
+    const int32_t slot    = raw_seq & 0x1FFFFFFF;
+
+    float * state_row = reinterpret_cast<float *>(state_base + (size_t) slot * state_nb2) + (size_t) row * (nc - 1);
+    const float * c_row = src2 + (size_t) row * nc;
+    float sbuf[16];
+    for (int j = 0; j < nc - 1; ++j) {
+        sbuf[j] = reset ? 0.0f : state_row[j];
+    }
+
+    float * log_slot = (deferred && conv_log != nullptr) ? (conv_log + (size_t) slot * log_s2 + row) : nullptr;
+
+    for (int k = 0; k < tok_len; ++k) {
+        const int tok = tok_start + k;
+        const float x = src1[row + (size_t) tok * src1_s1];
+        float sumf = 0.0f;
+        for (int j = 0; j < nc - 1; ++j) {
+            sumf += sbuf[j] * c_row[j];
+        }
+        sumf += x * c_row[nc - 1];
+        if constexpr (fuse_silu) {
+            sumf = sumf / (1.0f + expf(-sumf));
+        }
+        dst_x[row + (size_t) tok * nr] = sumf;
+        if (log_slot != nullptr && k < log_max_steps) {
+            log_slot[(size_t) k * log_s1] = x;
+        }
+        for (int j = 0; j < nc - 2; ++j) {
+            sbuf[j] = sbuf[j + 1];
+        }
+        if (nc >= 2) {
+            sbuf[nc - 2] = x;
+        }
+    }
+
+    if constexpr (!read_only) {
+        if (!deferred) {
+            for (int j = 0; j < nc - 1; ++j) {
+                state_row[j] = sbuf[j];
+            }
+        }
+    }
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         ggml_tensor * silu_dst, ggml_tensor * state_cpy_dst) {
+    if (dst->op_params[0] == 2) {
+        // 1-launch indexed multi-run depthwise conv1d + optional SiLU + optional deferred input log.
+        GGML_ASSERT(silu_dst == nullptr && state_cpy_dst == nullptr);
+        ggml_tensor * src0       = dst->src[0]; // s_all: [d_conv - 1, d_inner, n_slots]
+        const ggml_tensor * src1 = dst->src[1]; // x: [d_inner, n_t]
+        const ggml_tensor * src2 = dst->src[2]; // c: [d_conv, d_inner]
+        const ggml_tensor * src3 = dst->src[3]; // runs: [3 * n_runs]
+        ggml_tensor * src4       = dst->src[4]; // optional conv_log: [d_inner, max_steps, n_slots]
+
+        const int nc     = (int) src2->ne[0];
+        const int nr     = (int) src2->ne[1];
+        const int n_runs = (int) (src3->ne[0] / 3);
+        const bool fuse_silu = dst->op_params[1] != 0;
+        const bool read_only = dst->op_params[2] != 0;
+
+        GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                    src2->type == GGML_TYPE_F32 && src3->type == GGML_TYPE_I32 &&
+                    dst->type  == GGML_TYPE_F32);
+        GGML_ASSERT(src4 == nullptr || src4->type == GGML_TYPE_F32);
+        GGML_ASSERT(src0->ne[0] == nc - 1 && src0->ne[1] == nr && src1->ne[0] == nr && n_runs > 0);
+        GGML_ASSERT(dst->ne[0] == nr && dst->ne[1] == src1->ne[1]);
+
+        const dim3 block_dims(CUDA_SSM_CONV_BLOCK_SIZE, 1, 1);
+        const dim3 grid_dims((nr + CUDA_SSM_CONV_BLOCK_SIZE - 1) / CUDA_SSM_CONV_BLOCK_SIZE, n_runs, 1);
+        const size_t src1_s1   = src1->nb[1] / sizeof(float);
+        const size_t log_s1    = src4 ? (src4->nb[1] / sizeof(float)) : 0;
+        const size_t log_s2    = src4 ? (src4->nb[2] / sizeof(float)) : 0;
+        const int log_max_step = src4 ? (int) src4->ne[1] : 0;
+        float * log_ptr        = src4 ? (float *) src4->data : nullptr;
+
+        auto launch = [&](auto silu_tag, auto ro_tag) {
+            constexpr bool FS = decltype(silu_tag)::value;
+            constexpr bool RO = decltype(ro_tag)::value;
+            if (nc == 4) {
+                ssm_conv_indexed_runs_f32_nc4<FS, RO><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+                        (char *) src0->data, (const float *) src1->data, (const float *) src2->data,
+                        (const int32_t *) src3->data, log_ptr, (float *) dst->data,
+                        nr, n_runs, src0->nb[2], src1_s1, log_s1, log_s2, log_max_step);
+            } else {
+                ssm_conv_indexed_runs_f32<FS, RO><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+                        (char *) src0->data, (const float *) src1->data, (const float *) src2->data,
+                        (const int32_t *) src3->data, log_ptr, (float *) dst->data,
+                        nc, nr, n_runs, src0->nb[2], src1_s1, log_s1, log_s2, log_max_step);
+            }
+        };
+        if (fuse_silu) {
+            if (read_only) launch(std::true_type{}, std::true_type{});
+            else           launch(std::true_type{}, std::false_type{});
+        } else {
+            if (read_only) launch(std::false_type{}, std::true_type{});
+            else           launch(std::false_type{}, std::false_type{});
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (dst->op_params[0] == 1) {
         // 1-launch CUDA-Graph-safe indexed multi-sequence depthwise conv1d + optional SiLU + in-place state update.
         GGML_ASSERT(silu_dst == nullptr && state_cpy_dst == nullptr);

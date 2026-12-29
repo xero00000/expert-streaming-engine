@@ -586,6 +586,7 @@ class InteractiveTUI:
                 n_branches=n_branches,
                 top_k=self.config.thought_top_k,
                 reasoning_effort=self.config.reasoning_effort,
+                straggler_cutoff_frac=0.75 if n_branches >= 16 else 0.0,
             ),
             slot_pool=self.slot_pool,
         )

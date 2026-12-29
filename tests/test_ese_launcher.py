@@ -1957,6 +1957,50 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("--ngram-file", plan_split.arguments)
             self.assertNotIn("--defer-ple", plan_split.arguments)
 
+    def test_qwen4exp_swarm_mmap_ple_bf16_ssm_and_mtp_d1_auto_selection(self) -> None:
+        model = ModelInfo(
+            requested_path=Path("/qwen4.gguf"),
+            shards=(Path("/qwen4.gguf"),),
+            total_bytes=20 * GIB,
+            metadata={
+                "general.architecture": "qwen4exp",
+                "qwen4exp.block_count": 41,
+                "qwen4exp.expert_count": 256,
+                "qwen4exp.expert_used_count": 8,
+                "qwen4exp.nextn_predict_layers": 1,
+            },
+            has_ple_tensor=True,
+        )
+        hw = hardware(10, 8, 8, ram_available=32)
+
+        # Single-user swarm sweet spot (-np 4, -np 16): mmap PLE + BF16 SSM + Shared GPU MTP d=1
+        for np_slots in (4, 16):
+            plan = build_launch_plan(
+                model=model, hardware=hw, binary=Path("/server"),
+                policy="resident", context=65536, slots=np_slots,
+            )
+            self.assertEqual(plan.arguments[plan.arguments.index("--ese-ple-mode") + 1], "mmap")
+            self.assertIn("--ssm-state-bf16", plan.arguments)
+            self.assertEqual(plan.arguments[plan.arguments.index("--spec-type") + 1], "mtp:n_max=1,p_min=0.0")
+
+        # High concurrency (-np 32, -np 64): compute-saturated -> mmap PLE + BF16 SSM, no auto MTP
+        plan32 = build_launch_plan(
+            model=model, hardware=hw, binary=Path("/server"),
+            policy="resident", context=65536, slots=32,
+        )
+        self.assertEqual(plan32.arguments[plan32.arguments.index("--ese-ple-mode") + 1], "mmap")
+        self.assertIn("--ssm-state-bf16", plan32.arguments)
+        self.assertNotIn("--spec-type", plan32.arguments)
+
+        # Explicit overrides win
+        plan_override = build_launch_plan(
+            model=model, hardware=hw, binary=Path("/server"),
+            policy="resident", context=32768, slots=4,
+            extra_args=("--ese-ple-mode", "auto", "--spec-type", "sam:n_max=6"),
+        )
+        self.assertEqual(plan_override.arguments.count("--ese-ple-mode"), 1)
+        self.assertEqual(plan_override.arguments.count("--spec-type"), 1)
+
     def test_tmu_kv_types_cli_plan_and_byte_estimates(self) -> None:
         parser = _make_parser()
         model = ModelInfo(

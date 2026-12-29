@@ -338,6 +338,8 @@ struct llama_kv_cache {
         std::vector<sequence_snapshot> sequences;
 
         std::vector<ggml_tensor *> s_l_shadow;
+        // Optional separate BF16 SSM state matrix shadow when --ssm-state-bf16 is active
+        std::vector<ggml_tensor *> s_ssm_l_shadow;
         // the standard Mamba-2 layout keeps the rolling conv window in the k-side cache, so a
         // full-state checkpoint has to shadow that row as well
         std::vector<ggml_tensor *> k_l_shadow;
@@ -369,6 +371,19 @@ struct llama_kv_cache {
         std::vector<uint8_t> qwen4exp_prefix_argmax_only;
         llama_seq_id qwen4exp_prefix_logits_in_ctx_seq = -1;
         int32_t qwen4exp_prefix_logits_in_ctx_n = 0;
+
+        // Zero-replay multi-slot deferred rollback logs for Qwen4Exp (-np 2..64, F32 & BF16 SSM).
+        // Leaves s_l / s_ssm_l untouched at S_0 during verification and commits exact accepted steps
+        // via 1 batched CUDA replay kernel per GPU (zero llama_decode replay pass, ~5x less VRAM).
+        std::vector<ggml_tensor *> ms_dn_log;    // [260 * num_v_heads, ms_max_steps, n_slots] F32
+        std::vector<ggml_tensor *> ms_conv_log;  // [conv_dim,          ms_max_steps, n_slots] F32
+        std::vector<ggml_tensor *> ms_ple_log;   // [stream_width,      ms_max_steps, n_slots] F32 (PLE layers only)
+        std::vector<struct ggml_context *> ms_ctxs;
+        std::vector<ggml_backend_buffer_t> ms_bufs;
+        std::vector<uint8_t> ms_deferred_active; // 0=idle, 1=armed for verify, 2=logged awaiting commit
+        std::vector<int32_t> ms_deferred_tokens; // verified run length logged for each slot
+        int32_t ms_max_steps = 0;
+        bool ms_allocated = false;
         bool has_qwen4exp_prefix() const {
             return !qwen4exp_prefix_ssm.empty() || !qwen4exp_prefix_state.empty();
         }
@@ -462,10 +477,29 @@ struct llama_kv_cache {
             }
             shadow_bufs.clear();
             s_l_shadow.clear();
+            s_ssm_l_shadow.clear();
             k_l_shadow.clear();
             split_s_l_shadow.clear();
             shadow_conv_only = false;
             allocated = false;
+        }
+
+        void release_ms_deferred() {
+            for (struct ggml_context * ctx : ms_ctxs) {
+                ggml_free(ctx);
+            }
+            for (ggml_backend_buffer_t buf : ms_bufs) {
+                ggml_backend_buffer_free(buf);
+            }
+            ms_ctxs.clear();
+            ms_bufs.clear();
+            ms_dn_log.clear();
+            ms_conv_log.clear();
+            ms_ple_log.clear();
+            ms_deferred_active.clear();
+            ms_deferred_tokens.clear();
+            ms_max_steps = 0;
+            ms_allocated = false;
         }
 
         void release() {
@@ -473,6 +507,7 @@ struct llama_kv_cache {
             release_dsv4_snapshot();
             release_shadows();
             release_per_step();
+            release_ms_deferred();
             sequences.clear();
 
             qwen4exp_prefix_state.clear();
@@ -501,6 +536,8 @@ struct llama_kv_cache {
     bool checkpoint_supported() const;
     bool checkpoint_save(ggml_backend_sched_t sched, llama_seq_id seq_id);
     bool checkpoint_restore(ggml_backend_sched_t sched, llama_seq_id seq_id);
+    bool checkpoint_save_batch(ggml_backend_sched_t sched, const llama_seq_id * seq_ids, int n_seqs, bool sync = false);
+    bool checkpoint_restore_batch(ggml_backend_sched_t sched, const llama_seq_id * seq_ids, int n_seqs, bool sync = false);
     void checkpoint_delete(llama_seq_id seq_id = -1);
     void checkpoint_invalidate(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
@@ -965,6 +1002,7 @@ struct llama_context {
     struct ggml_tensor * inp_s_seq = nullptr;       // I32 [n_kv, n_batch]
     struct ggml_tensor * inp_s_seq_qnext = nullptr; // I32 [1, n_batch]
     struct ggml_tensor * inp_delta_net_seq_ids = nullptr; // I32 [n_batch] (slot | (reset ? 0x40000000 : 0))
+    struct ggml_tensor * inp_delta_net_runs = nullptr;    // I32 [3 * n_runs] ({tok_start, tok_len, raw_seq})
     struct ggml_tensor * inp_ssm_ids = nullptr;     // I32 [n_seqs] — ssm_scan source state ids (Mamba-2 / Nemotron-H)
     struct ggml_tensor * inp_ple_rows = nullptr; // I32 [ple_n_heads * n_batch], qwen4exp n-gram rows
     struct ggml_tensor * inp_pos_bucket = nullptr;    // I32 [n_batch|n_kv, n_batch]
@@ -1098,8 +1136,11 @@ struct llama_context {
     bool mtp_argmax_only = false;
     bool mtp_argmax_valid = false;
     bool mtp_argmax_has_prob = false;
+    bool mtp_argmax_synced = false;
     int32_t mtp_argmax_token = 0;
     int32_t mtp_argmax_pair[2] = {0, 0};
+    int32_t mtp_argmax_n_outputs = 0;
+    std::vector<int32_t> mtp_argmax_pairs;
     float mtp_argmax_prob = 1.0f;
     struct ggml_tensor * mtp_argmax_tensor = nullptr;
     bool target_argmax_only = false;
@@ -1170,6 +1211,7 @@ struct llama_context {
         ggml_tensor * inp_out_ids                 = nullptr;
         ggml_tensor * inp_s_seq_qnext             = nullptr;
         ggml_tensor * inp_delta_net_seq_ids       = nullptr;
+        ggml_tensor * inp_delta_net_runs          = nullptr;
         ggml_tensor * inp_qwen4exp_ple            = nullptr;
         ggml_tensor * inp_qwen4exp_prefix_columns = nullptr;
         ggml_tensor * inp_qwen4exp_phys_kv_idx    = nullptr;
@@ -1199,7 +1241,7 @@ struct llama_context {
             std::fill(cache_copies.begin(), cache_copies.end(), CacheCopy{});
             std::fill(dsa_cache_copies.begin(), dsa_cache_copies.end(), CacheCopy{});
             qwen4exp_attention_inputs.clear();
-            inp_tokens = inp_embd = inp_pos = inp_out_ids = inp_s_seq_qnext = inp_delta_net_seq_ids = nullptr;
+            inp_tokens = inp_embd = inp_pos = inp_out_ids = inp_s_seq_qnext = inp_delta_net_seq_ids = inp_delta_net_runs = nullptr;
             inp_qwen4exp_ple = inp_qwen4exp_prefix_columns = inp_qwen4exp_phys_kv_idx = nullptr;
             target_argmax_tensor = halt_out_tensor = nullptr;
             qwen4exp_kp_graph_non_sparse = false;

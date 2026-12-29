@@ -185,6 +185,10 @@ class CollapseConfig:
     always_synthesize: bool = True
     verify_workers: int = 8
     base_seed: int = 42
+    # Live early-exit & straggler cutoff for high-branch parallel thought collapse (e.g. 16..64x)
+    early_exit_verified_k: int = 0
+    straggler_cutoff_frac: float = 0.0
+    straggler_grace_s: float = 12.0
 
 
 @dataclass
@@ -649,11 +653,16 @@ class ThoughtCollapseEngine:
         sem: asyncio.Semaphore,
         on_progress: Callable[[dict[str, Any]], Any] | None = None,
     ) -> BranchResult:
-        sys_text = f"{system_prompt.strip()}{bcfg.system_suffix}" if system_prompt.strip() else bcfg.system_suffix.strip()
-        messages = [
-            {"role": "system", "content": sys_text},
-            {"role": "user", "content": user_prompt},
-        ]
+        # Keep system_prompt 100% identical across all N branches and append the short
+        # branch strategy suffix to the END of user_prompt so ESE zero-copy Radix CoW
+        # shares ~98% of the prompt prefix across all parallel streams.
+        sys_text = system_prompt.strip()
+        suffix = bcfg.system_suffix.strip()
+        user_text = f"{user_prompt.rstrip()}\n\n{suffix}" if suffix else user_prompt
+        messages: list[dict[str, str]] = []
+        if sys_text:
+            messages.append({"role": "system", "content": sys_text})
+        messages.append({"role": "user", "content": user_text})
 
         async with sem:
             t0 = time.perf_counter()
@@ -802,30 +811,166 @@ class ThoughtCollapseEngine:
         sem = asyncio.Semaphore(max(1, min(self.cfg.max_concurrency, len(branch_cfgs))))
 
         t_r1 = time.perf_counter()
-        branches = await asyncio.gather(
-            *(
-                self._run_single_branch(bcfg, system_prompt, user_prompt, sem, on_progress)
-                for bcfg in branch_cfgs
-            )
+        use_live_control = (
+            (self.cfg.early_exit_verified_k > 0 and active_verifier is not None)
+            or self.cfg.straggler_cutoff_frac > 0.0
         )
-        round1_wall_s = max(1e-6, time.perf_counter() - t_r1)
-        round1_tokens = sum(b.completion_tokens for b in branches)
+        if not use_live_control:
+            branches = list(
+                await asyncio.gather(
+                    *(
+                        self._run_single_branch(bcfg, system_prompt, user_prompt, sem, on_progress)
+                        for bcfg in branch_cfgs
+                    )
+                )
+            )
+            round1_wall_s = max(1e-6, time.perf_counter() - t_r1)
+            round1_tokens = sum(b.completion_tokens for b in branches)
 
-        # Optional parallel verification over completed survivors
-        survivors = [b for b in branches if b.status == "completed" and b.content.strip()]
-        if active_verifier is not None and survivors:
-            verify_targets = survivors
-            if self.cfg.max_slow_verify_k > 0 and len(survivors) > self.cfg.max_slow_verify_k:
-                verify_targets, _, _ = cluster_and_select_top_k(
-                    survivors, domain=self.cfg.domain, top_k=self.cfg.max_slow_verify_k
-                )
+            # Optional parallel verification over completed survivors
+            survivors = [b for b in branches if b.status == "completed" and b.content.strip()]
+            if active_verifier is not None and survivors:
+                verify_targets = survivors
+                if self.cfg.max_slow_verify_k > 0 and len(survivors) > self.cfg.max_slow_verify_k:
+                    verify_targets, _, _ = cluster_and_select_top_k(
+                        survivors, domain=self.cfg.domain, top_k=self.cfg.max_slow_verify_k
+                    )
+                loop = asyncio.get_running_loop()
+                with ThreadPoolExecutor(max_workers=max(1, self.cfg.verify_workers)) as pool:
+                    outcomes = await asyncio.gather(
+                        *(loop.run_in_executor(pool, active_verifier, b.content) for b in verify_targets)
+                    )
+                for b, out in zip(verify_targets, outcomes):
+                    b.verification = _coerce_verify(out)
+        else:
             loop = asyncio.get_running_loop()
-            with ThreadPoolExecutor(max_workers=max(1, self.cfg.verify_workers)) as pool:
-                outcomes = await asyncio.gather(
-                    *(loop.run_in_executor(pool, active_verifier, b.content) for b in verify_targets)
+            v_pool = (
+                ThreadPoolExecutor(max_workers=max(1, self.cfg.verify_workers))
+                if active_verifier is not None
+                else None
+            )
+            task_to_bcfg: dict[asyncio.Task[BranchResult], BranchConfig] = {}
+            for bcfg in branch_cfgs:
+                t = asyncio.create_task(
+                    self._run_single_branch(bcfg, system_prompt, user_prompt, sem, on_progress)
                 )
-            for b, out in zip(verify_targets, outcomes):
-                b.verification = _coerce_verify(out)
+                task_to_bcfg[t] = bcfg
+            pending: set[asyncio.Task[BranchResult]] = set(task_to_bcfg.keys())
+            v_futs: dict[asyncio.Future[Any], BranchResult] = {}
+            branches_by_id: dict[int, BranchResult] = {}
+            verified_pass_count = 0
+            n_total = len(branch_cfgs)
+            cutoff_target = (
+                max(1, int(math.ceil(n_total * self.cfg.straggler_cutoff_frac)))
+                if self.cfg.straggler_cutoff_frac > 0.0
+                else 0
+            )
+            cutoff_deadline: float | None = None
+            stop_early = False
+
+            try:
+                while pending or v_futs:
+                    wait_set: set[Any] = set(pending) | set(v_futs.keys())
+                    timeout_s: float | None = None
+                    if cutoff_deadline is not None and pending:
+                        timeout_s = max(0.05, cutoff_deadline - time.perf_counter())
+                    done, _ = await asyncio.wait(
+                        wait_set,
+                        timeout=timeout_s,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for item in done:
+                        if item in pending:
+                            pending.discard(item)
+                            try:
+                                br = item.result()
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception as exc:
+                                bcfg = task_to_bcfg[item]
+                                br = BranchResult(
+                                    branch_id=bcfg.branch_id,
+                                    persona_name=bcfg.persona_name,
+                                    temperature=bcfg.temperature,
+                                    seed=bcfg.seed,
+                                    status="error",
+                                    prune_reason=str(exc)[:200],
+                                    reasoning="",
+                                    content="",
+                                    completion_tokens=0,
+                                    prompt_tokens=0,
+                                    wall_s=max(1e-6, time.perf_counter() - t_r1),
+                                    finish_reason="error",
+                                )
+                            branches_by_id[br.branch_id] = br
+                            if (
+                                active_verifier is not None
+                                and v_pool is not None
+                                and br.status == "completed"
+                                and br.content.strip()
+                                and not stop_early
+                            ):
+                                vf = loop.run_in_executor(v_pool, active_verifier, br.content)
+                                v_futs[vf] = br
+                        elif item in v_futs:
+                            br = v_futs.pop(item)
+                            try:
+                                br.verification = _coerce_verify(item.result())
+                            except Exception as exc:
+                                br.verification = VerifyOutcome(False, 0.0, f"verify_error:{exc}")
+                            if br.verification.passed:
+                                verified_pass_count += 1
+                                if (
+                                    self.cfg.early_exit_verified_k > 0
+                                    and verified_pass_count >= self.cfg.early_exit_verified_k
+                                ):
+                                    stop_early = True
+
+                    if (
+                        cutoff_target > 0
+                        and cutoff_deadline is None
+                        and len(branches_by_id) >= cutoff_target
+                        and pending
+                    ):
+                        cutoff_deadline = time.perf_counter() + max(0.0, self.cfg.straggler_grace_s)
+
+                    if cutoff_deadline is not None and time.perf_counter() >= cutoff_deadline and pending:
+                        stop_early = True
+
+                    if stop_early and pending:
+                        for pt in list(pending):
+                            pt.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        for pt in pending:
+                            bcfg = task_to_bcfg[pt]
+                            if bcfg.branch_id not in branches_by_id:
+                                branches_by_id[bcfg.branch_id] = BranchResult(
+                                    branch_id=bcfg.branch_id,
+                                    persona_name=bcfg.persona_name,
+                                    temperature=bcfg.temperature,
+                                    seed=bcfg.seed,
+                                    status="pruned",
+                                    prune_reason=(
+                                        "early_exit_verified"
+                                        if verified_pass_count >= max(1, self.cfg.early_exit_verified_k)
+                                        and self.cfg.early_exit_verified_k > 0
+                                        else "straggler_cutoff"
+                                    ),
+                                    reasoning="",
+                                    content="",
+                                    completion_tokens=0,
+                                    prompt_tokens=0,
+                                    wall_s=max(1e-6, time.perf_counter() - t_r1),
+                                    finish_reason="cancelled",
+                                )
+                        pending.clear()
+            finally:
+                if v_pool is not None:
+                    v_pool.shutdown(wait=False)
+
+            branches = [branches_by_id[bcfg.branch_id] for bcfg in branch_cfgs if bcfg.branch_id in branches_by_id]
+            round1_wall_s = max(1e-6, time.perf_counter() - t_r1)
+            round1_tokens = sum(b.completion_tokens for b in branches)
 
         top_k_branches, cluster_summary, cluster_sizes = cluster_and_select_top_k(
             list(branches),

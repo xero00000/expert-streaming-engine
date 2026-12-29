@@ -267,6 +267,77 @@ bool common_speculative_commit(
         llama_pos pos_base,
         const std::vector<int32_t> & accepted_output_indices);
 
+struct common_speculative_batch_draft_item {
+    common_speculative * spec = nullptr;
+    llama_model * model = nullptr;
+    common_sampler * sampler_src = nullptr;
+    const common_params_sampling * sparams = nullptr;
+    llama_seq_id seq_id = -1;
+    llama_pos n_past = 0;
+    llama_token sampled = LLAMA_TOKEN_NULL;
+    int max_tokens = 0;
+    bool ok = false;
+};
+
+int common_speculative_before_draft_batch(
+        llama_context * ctx,
+        int ckpt_mode,
+        std::vector<common_speculative_batch_draft_item> & items);
+
+struct common_speculative_batch_commit_item {
+    common_speculative * spec = nullptr;
+    common_sampler * sampler_dst = nullptr;
+    llama_seq_id seq_id = -1;
+    llama_token sampled_before = LLAMA_TOKEN_NULL;
+    const std::vector<llama_token> * ids = nullptr;
+    int n_draft = 0;
+    llama_pos pos_base = 0;
+    const std::vector<int32_t> * accepted_output_indices = nullptr;
+    bool ok = false;
+};
+
+// Batched multi-slot commit: restores rejecting slots in one GPU D2D pass and
+// replays all BASE_REPLAY_REQUIRED sequences in a single batched llama_decode
+// with logits=false (skipping LM-head GEMVs), eliminating N serial replays.
+// Also batches shared-ctx_mtp accepted-prefix updates into one MTP decode pass.
+int common_speculative_commit_batch(
+        llama_context * ctx,
+        std::vector<common_speculative_batch_commit_item> & items);
+
+struct common_speculative_mtp_draft_item {
+    common_speculative * spec = nullptr;
+    common_params_speculative * params = nullptr;
+    llama_token id_last = LLAMA_TOKEN_NULL;
+    llama_pos draft_base_pos = -1;
+    llama_seq_id seq_id = 0;
+    const common_params_sampling * sampling = nullptr;
+    common_speculative_draft_result result;
+    bool handled = false;
+};
+
+// Batched multi-slot native GPU MTP drafting: packs all eligible standalone MTP slots
+// sharing one ctx_mtp into ONE llama_decode(ctx_mtp) per draft depth (depth 0 served
+// free from cached accept-batch argmax).
+int common_speculative_mtp_draft_batch(
+        llama_context * ctx_tgt,
+        std::vector<common_speculative_mtp_draft_item> & items);
+
+// Copy shared MTP prefix KV cache [p_start, p_end) + donor's target hidden state at
+// (p_end - 1) for zero-copy Radix CoW prefix sharing. Returns false if unavailable.
+bool common_speculative_mtp_copy_prefix(
+        common_speculative * dst_spec,
+        llama_seq_id dst_seq,
+        const common_speculative * src_spec,
+        llama_seq_id src_seq,
+        llama_pos p_start,
+        llama_pos p_end);
+
+// Save donor's current target hidden state at `pos` for late Radix CoW followers.
+void common_speculative_mtp_save_prompt_hidden_checkpoint(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        llama_pos pos);
+
 bool common_speculative_has_sequence_hidden(const common_speculative * spec, llama_seq_id seq_id);
 
 void common_speculative_clear_sequence_hidden(common_speculative * spec, llama_seq_id seq_id);

@@ -202,13 +202,16 @@ async def _run_async(args: argparse.Namespace) -> int:
 
         # Parallel Thought Collapse one-shot (`ese --think N "..."`)
         if args.think is not None and prompt_text:
+            n_br = max(2, min(64, args.think))
             engine = ThoughtCollapseEngine(
                 client,
                 CollapseConfig(
                     model=config.model_id or client.default_model,
-                    n_branches=max(2, min(64, args.think)),
+                    n_branches=n_br,
                     top_k=config.thought_top_k,
                     reasoning_effort=config.reasoning_effort,
+                    early_exit_verified_k=2 if (args.verify_cmd and n_br >= 8) else 0,
+                    straggler_cutoff_frac=0.75 if n_br >= 16 else 0.0,
                 ),
                 slot_pool=slot_pool,
             )

@@ -175,6 +175,19 @@ class ModelInfo:
         )
 
     @property
+    def nextn_predict_layers(self) -> int:
+        return (
+            _first_positive_int(
+                self.metadata,
+                (
+                    f"{self.architecture}.nextn_predict_layers",
+                    "llama.nextn_predict_layers",
+                ),
+            )
+            or 0
+        )
+
+    @property
     def is_moe(self) -> bool:
         if (self.expert_count or 0) > 1:
             return True
@@ -2160,6 +2173,32 @@ def build_launch_plan(
             args.extend(("--ngram-file", str(sibling_engram)))
             if "--defer-ple" not in extra_set:
                 args.append("--defer-ple")
+    if model.architecture == "qwen4exp":
+        has_explicit_ple_mode = any(
+            arg == "--ese-ple-mode" or arg.startswith("--ese-ple-mode=")
+            for arg in placement.extra_args
+        )
+        if os.name != "nt" and not has_explicit_ple_mode:
+            args.extend(("--ese-ple-mode", "mmap"))
+        has_explicit_ssm_bf16 = any(
+            arg in ("--ssm-state-bf16", "--no-ssm-state-bf16")
+            for arg in placement.extra_args
+        )
+        if slots > 1 and not has_explicit_ssm_bf16:
+            args.append("--ssm-state-bf16")
+        has_explicit_spec = any(
+            arg in ("--spec-type", "-md", "--model-draft", "--draft", "--draft-max", "--no-spec")
+            or arg.startswith("--spec-type=")
+            for arg in placement.extra_args
+        )
+        has_cuda_gpu = any(g.backend == "cuda" for g in hardware.gpus)
+        if (
+            1 <= slots <= 16
+            and model.nextn_predict_layers > 0
+            and has_cuda_gpu
+            and not has_explicit_spec
+        ):
+            args.extend(("--spec-type", "mtp:n_max=1,p_min=0.0"))
     if "--jinja" not in extra_set and "--no-jinja" not in extra_set:
         if jinja is True:
             args.append("--jinja")

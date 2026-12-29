@@ -2747,6 +2747,19 @@ extern "C" {
             bool                  fuse_silu,
             bool                  read_only);
 
+    // 1-launch indexed multi-run depthwise conv1d + optional SiLU + optional deferred input log.
+    // runs: [3 * n_runs] (I32: {tok_start, tok_len, slot | (reset ? 0x40000000 : 0) | (deferred ? 0x20000000 : 0)}).
+    // conv_log (optional): [d_inner, max_steps, state_slots] (F32); written for deferred runs without mutating s_all.
+    GGML_API struct ggml_tensor * ggml_ssm_conv_indexed_runs(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s_all,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * runs,
+            struct ggml_tensor  * conv_log,
+            bool                  fuse_silu,
+            bool                  read_only);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2878,6 +2891,25 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state_all,
             struct ggml_tensor  * seq_ids,
+            int32_t               head_k_dim,
+            int32_t               num_k_heads,
+            int32_t               head_v_dim,
+            int32_t               num_v_heads,
+            int32_t               repeat_type,
+            bool                  qwen4exp_l2,
+            bool                  read_only);
+
+    // 1-launch indexed multi-run GatedDeltaNet (contiguous disjoint sequence runs + optional deferred rank-1 log).
+    // runs: [3 * n_runs] (I32: {tok_start, tok_len, slot | (reset ? 0x40000000 : 0) | (deferred ? 0x20000000 : 0)}).
+    // dn_log (optional): [260 * num_v_heads, max_steps, state_slots] (F32); written for deferred runs without mutating state_all.
+    GGML_API struct ggml_tensor * ggml_delta_net_indexed_runs(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * conv_silu,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state_all,
+            struct ggml_tensor  * runs,
+            struct ggml_tensor  * dn_log,
             int32_t               head_k_dim,
             int32_t               num_k_heads,
             int32_t               head_v_dim,

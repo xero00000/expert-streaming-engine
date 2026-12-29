@@ -217,3 +217,58 @@ def test_thought_collapse_falls_back_to_verified_winner_if_synthesizer_regresses
         assert "x * 2" in res.final_solution
 
     asyncio.run(_run())
+
+
+def test_thought_collapse_radix_cow_prefix_and_early_exit() -> None:
+    seen_systems: list[str] = []
+    seen_users: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        msgs = body["messages"]
+        if "Chief Synthesizer" in msgs[0]["content"]:
+            sol = "```python\ndef sq(x): return x * x\n```"
+            return httpx.Response(
+                200,
+                content=_sse_stream([{"choices": [{"delta": {"content": sol}, "finish_reason": "stop"}]}]),
+                headers={"content-type": "text/event-stream"},
+            )
+        seen_systems.append(msgs[0]["content"])
+        seen_users.append(msgs[1]["content"])
+        sol = "```python\ndef sq(x): return x * x\n```"
+        return httpx.Response(
+            200,
+            content=_sse_stream([{"choices": [{"delta": {"content": sol}, "finish_reason": "stop"}]}]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    def verify_sq(txt: str) -> VerifyOutcome:
+        ok = "x * x" in txt
+        return VerifyOutcome(ok, 1.0 if ok else 0.0, "ok" if ok else "wrong")
+
+    async def _run() -> None:
+        async with ESEClient("http://mock.ese:8080", transport=httpx.MockTransport(handler)) as client:
+            engine = ThoughtCollapseEngine(
+                client,
+                CollapseConfig(
+                    n_branches=8,
+                    top_k=2,
+                    early_exit_verified_k=2,
+                    always_synthesize=False,
+                ),
+            )
+            res = await engine.collapse(
+                "Write sq(x)",
+                system_prompt="Shared invariant system prompt.",
+                verifier=verify_sq,
+            )
+        assert len(seen_systems) >= 2
+        # All branches share an identical system prompt for zero-copy Radix CoW prefix sharing,
+        # with the per-branch strategy appended at the end of the user prompt.
+        assert len(set(seen_systems)) == 1
+        assert seen_systems[0] == "Shared invariant system prompt."
+        assert all("[BRANCH STRATEGY" in u for u in seen_users)
+        assert res.final_verification is not None and res.final_verification.passed is True
+        assert "x * x" in res.final_solution
+
+    asyncio.run(_run())

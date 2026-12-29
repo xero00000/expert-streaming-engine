@@ -1171,6 +1171,15 @@ extern "C" {
     // journals are active, skip the pre-window base snapshot (only step >= 0 restores).
     LLAMA_API bool llama_spec_ckpt_save_ex(struct llama_context * ctx, llama_seq_id seq_id, bool save_base);
 
+    // Save speculative checkpoints for multiple sequences in one batched GPU D2D pass.
+    // Returns the number of sequences saved successfully; out_ok (if non-null) receives per-seq results.
+    LLAMA_API int llama_spec_ckpt_save_batch(
+            struct llama_context * ctx,
+            const llama_seq_id * seq_ids,
+            int n_seqs,
+            bool save_base,
+            bool * out_ok);
+
     // Restore the recurrent state after speculative decode.
     // V4.1 supports bounded per-step checkpoints (up to eight tokens): n_past
     // is the checkpoint position and accepted_step is the last retained index
@@ -1181,6 +1190,20 @@ extern "C" {
     LLAMA_API enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
             struct llama_context * ctx, llama_seq_id seq_id,
             llama_pos n_past, int accepted_step);
+
+    // Restore speculative checkpoints for multiple sequences in one batched GPU D2D pass.
+    // Returns the number of sequences restored (DIRECT or BASE_REPLAY_REQUIRED).
+    LLAMA_API int llama_spec_ckpt_restore_batch(
+            struct llama_context * ctx,
+            const llama_seq_id * seq_ids,
+            const llama_pos * n_pasts,
+            const int * accepted_steps,
+            int n_seqs,
+            enum llama_spec_ckpt_restore_result * out_results);
+
+    // Returns true if seq_id currently has an armed or pending zero-replay deferred
+    // recurrent commit (so even full-accept must commit via restore_batch).
+    LLAMA_API bool llama_spec_ckpt_is_deferred(const struct llama_context * ctx, llama_seq_id seq_id);
 
     // Generic GPU/CPU fallback holds one checkpoint per configured sequence slot.
     // Discard only this sequence's fallback checkpoint; other windows remain live.
@@ -2250,6 +2273,7 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
     LLAMA_API void llama_set_mtp_argmax_only(struct llama_context * ctx, bool enabled);
     LLAMA_API bool llama_get_mtp_argmax_token(struct llama_context * ctx, llama_token * out_token);
     LLAMA_API bool llama_get_mtp_argmax_token_prob(struct llama_context * ctx, llama_token * out_token, float * out_prob);
+    LLAMA_API bool llama_get_mtp_argmax_token_prob_ith(struct llama_context * ctx, int32_t i, llama_token * out_token, float * out_prob);
     LLAMA_API void llama_set_target_argmax_only(struct llama_context * ctx, bool enabled);
     LLAMA_API bool llama_get_target_argmax_token(struct llama_context * ctx, int32_t i, llama_token * out_token);
 

@@ -686,12 +686,23 @@ static bool server_speculative_uses_target_features(const common_params_speculat
     return spec.uses_target_features();
 }
 
-static bool server_speculative_requires_single_slot(const common_params_speculative & spec) {
+static bool server_speculative_requires_single_slot(
+        const common_params_speculative & spec,
+        const llama_model * model = nullptr) {
     // Pure self-speculative chains (SAM / suffix / ngram*) maintain lightweight per-slot state
     // and share a single read-only workspace corpus across slots, so they run safely across
-    // -np 2..8 parallel slots. External draft models and target-feature hooks (DFlash/MTP)
-    // still require a single server slot.
-    return spec.has_stage_chain() && (spec.uses_target_features() || spec.needs_dft_model());
+    // parallel slots. Native embedded Qwen4Exp MTP also shares one ctx_mtp across -np 2..64
+    // with batched GPU drafting, batched accept, and zero-replay deferred SSM rollback.
+    if (!spec.has_stage_chain()) {
+        return false;
+    }
+    if (model != nullptr && llama_model_is_qwen4exp(model) &&
+        spec.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP) &&
+        !spec.needs_dft_model() &&
+        !spec.has_dflash_family_stage()) {
+        return false;
+    }
+    return spec.uses_target_features() || spec.needs_dft_model();
 }
 
 static bool server_speculative_same_stage_types(
@@ -794,7 +805,10 @@ server_context::~server_context() {
     transient_manager.reset();
 
     // Speculative state may reference the live target context during teardown.
-    for (server_slot& slot : slots) {
+    // Free slots in reverse order so borrowers of a shared ctx_mtp (slots[1..N-1])
+    // are destroyed before slot 0 frees the owned ctx_mtp.
+    for (size_t si = slots.size(); si-- > 0; ) {
+        server_slot & slot = slots[si];
         if (slot.ctx_sampling != nullptr) {
             common_sampler_free(slot.ctx_sampling);
         }
@@ -845,11 +859,15 @@ bool server_context::load_model(const gpt_params& params_) {
     add_bos_token = llama_should_add_bos_token(model);
     has_eos_token = llama_add_eos_token(model) != 1;
 
-    if (!common_speculative_prepare_startup(params_base, false)) {
+    const bool allow_parallel_mtp =
+        llama_model_is_qwen4exp(model) &&
+        !params_base.speculative.needs_dft_model() &&
+        !params_base.speculative.has_dflash_family_stage();
+    if (!common_speculative_prepare_startup(params_base, allow_parallel_mtp)) {
         return false;
     }
 
-    if (server_speculative_requires_single_slot(params_base.speculative) && params_base.n_parallel > 1) {
+    if (server_speculative_requires_single_slot(params_base.speculative, model) && params_base.n_parallel > 1) {
         LOG_ERROR("Speculative decoding is currently limited to a single server slot: restart with -np 1, or drop the --spec-type stage(s) to keep parallel slots.\n", {
             {"n_parallel", params_base.n_parallel},
             {"stage_chain", common_speculative_stage_chain_to_str(params_base.speculative)},
@@ -858,6 +876,7 @@ bool server_context::load_model(const gpt_params& params_) {
     }
     if (params_base.n_parallel > 1 && params_base.speculative.has_stage_chain() &&
             common_speculative_needs_checkpoint(model) &&
+            !llama_model_is_qwen4exp(model) &&
             (params_base.speculative.spec_ckpt_mode == LLAMA_SPEC_CKPT_AUTO ||
              params_base.speculative.spec_ckpt_mode == LLAMA_SPEC_CKPT_PER_STEP)) {
         params_base.speculative.spec_ckpt_mode = LLAMA_SPEC_CKPT_GPU_FALLBACK;
@@ -962,6 +981,7 @@ void server_context::init() {
         SRV_WRN("%s", "speculative decoding not supported by this context\n");
     }
 
+    params_base.speculative.shared_ctx_mtp = nullptr;
     for (int i = 0; i < params_base.n_parallel; i++) {
         server_slot slot;
 
@@ -1024,6 +1044,16 @@ void server_context::init() {
                     throw std::runtime_error("speculative decoding is not supported with multimodal");
                 }
                 SLT_INF(slot, "%s", "speculative decoding context initialized\n");
+                if (i == 0 && params_base.n_parallel > 1 && slot.uses_mtp() &&
+                    !params_base.speculative.needs_dft_model() &&
+                    !params_base.speculative.has_dflash_family_stage()) {
+                    llama_context * shared_mtp = common_speculative_get_companion_ctx(slot.spec);
+                    if (shared_mtp != nullptr) {
+                        params_base.speculative.shared_ctx_mtp = shared_mtp;
+                        SRV_INF("%s: sharing single native GPU MTP context across %d parallel slots\n",
+                                __func__, params_base.n_parallel);
+                    }
+                }
                 break;
             case COMMON_SPECULATIVE_INIT_ERR_RECURRENT:
                 SRV_ERR("%s", "failed to initialize recurrent speculative context\n");
@@ -1043,6 +1073,7 @@ void server_context::init() {
 
         slots.push_back(std::move(slot));
     }
+    params_base.speculative.shared_ctx_mtp = nullptr;
 
     default_generation_settings_for_props = get_formatted_generation(slots.front());
     default_generation_settings_for_props["seed"] = -1;
@@ -5952,41 +5983,69 @@ void server_context::add_sampled_tokens() {
         }
     }
 
+    // Batched multi-slot native GPU MTP drafting: draft all eligible standalone-MTP slots
+    // in one llama_decode(ctx_mtp) per depth step instead of N serial loops.
+    std::vector<common_speculative_mtp_draft_item> mtp_batch_items;
+    std::vector<int32_t> slot_to_mtp_batch(slots.size(), -1);
+    for (size_t si : ordered_slots) {
+        auto & slot = slots[si];
+        if (slot.get_n_draft_max() > 0 && slot.uses_mtp() &&
+            !slot.params.speculative.has_composite_stage_chain() &&
+            !(mctx && !server_speculative_multimodal_supported(slot.params.speculative))) {
+            common_speculative_mtp_draft_item di;
+            di.spec = slot.spec;
+            di.params = &slot.params.speculative;
+            di.id_last = slot.sampled;
+            di.draft_base_pos = slot.cache_tokens.pos_next();
+            di.seq_id = slot.id;
+            di.sampling = &slot.sparams;
+            slot_to_mtp_batch[si] = (int32_t) mtp_batch_items.size();
+            mtp_batch_items.push_back(std::move(di));
+        }
+    }
+    if (mtp_batch_items.size() >= 2u) {
+        common_speculative_mtp_draft_batch(ctx, mtp_batch_items);
+    }
+
     for (size_t si : ordered_slots) {
         auto & slot = slots[si];
         slot.spec_target_only = false;
 
         // generate draft tokens in speculative decoding mode
-        // TODO: rework to have a single draft llama_context shared across all slots [TAG_SERVER_SPEC_REWORK]
-        //       perform the speculative drafting for all sequences at the same time in a single batch
         const int n_draft_max_pre = slot.get_n_draft_max();
         if (n_draft_max_pre > 0) {
             if (mctx && !server_speculative_multimodal_supported(slot.params.speculative)) {
                 GGML_ABORT("not supported by multimodal");
             }
 
-            static const llama_tokens empty_prompt;
-            // Standalone DFlash/DSpark or MTP drafts ignore the text stream, so skip it when mtmd is loaded.
-            // Composite two-stage chains (e.g. sam -> dflash / sam -> mtp) still need text history for Stage 1.
-            const llama_tokens & cached_text_tokens =
-                (slot.params.speculative.has_dflash_family_stage() || slot.uses_mtp()) &&
-                !slot.params.speculative.has_composite_stage_chain()
-                    ? empty_prompt
-                    : slot.cache_tokens.get_text_tokens();
+            common_speculative_draft_result draft_result;
+            const int32_t mtp_bi = slot_to_mtp_batch[si];
+            if (mtp_bi >= 0 && mtp_batch_items[(size_t) mtp_bi].handled) {
+                draft_result = std::move(mtp_batch_items[(size_t) mtp_bi].result);
+            } else {
+                static const llama_tokens empty_prompt;
+                // Standalone DFlash/DSpark or MTP drafts ignore the text stream, so skip it when mtmd is loaded.
+                // Composite two-stage chains (e.g. sam -> dflash / sam -> mtp) still need text history for Stage 1.
+                const llama_tokens & cached_text_tokens =
+                    (slot.params.speculative.has_dflash_family_stage() || slot.uses_mtp()) &&
+                    !slot.params.speculative.has_composite_stage_chain()
+                        ? empty_prompt
+                        : slot.cache_tokens.get_text_tokens();
 
-            auto & params_spec = slot.params.speculative;
-            const llama_pos draft_base_pos =
-                (slot.uses_mtp() || params_spec.has_stage_type(COMMON_SPECULATIVE_TYPE_VRAM_DRAFT))
-                    ? slot.cache_tokens.pos_next() : -1;
-            common_speculative_draft_result draft_result = common_speculative_draft_ex(
-                slot.spec,
-                ctx,
-                params_spec,
-                cached_text_tokens,
-                slot.sampled,
-                draft_base_pos,
-                slot.id,
-                &slot.sparams);
+                auto & params_spec = slot.params.speculative;
+                const llama_pos draft_base_pos =
+                    (slot.uses_mtp() || params_spec.has_stage_type(COMMON_SPECULATIVE_TYPE_VRAM_DRAFT))
+                        ? slot.cache_tokens.pos_next() : -1;
+                draft_result = common_speculative_draft_ex(
+                    slot.spec,
+                    ctx,
+                    params_spec,
+                    cached_text_tokens,
+                    slot.sampled,
+                    draft_base_pos,
+                    slot.id,
+                    &slot.sparams);
+            }
             llama_tokens & draft = draft_result.tokens;
             auto & proposal_dists = draft_result.proposal_dists;
             slot.spec_target_only = draft_result.target_only;
@@ -6359,6 +6418,9 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     do_checkpoint = do_checkpoint && (slot.server_cached_prompt.checkpoints.empty() || slot.cache_tokens.n_tokens() > slot.server_cached_prompt.checkpoints.back().n_tokens);
 
     if (do_checkpoint) {
+        if (slot.uses_mtp() && slot.spec != nullptr) {
+            common_speculative_mtp_save_prompt_hidden_checkpoint(slot.spec, slot.id, pos_max);
+        }
         const int64_t t_start = ggml_time_us();
         if (prompt_end) {
             for (auto & ckpt : slot.server_cached_prompt.checkpoints) {
@@ -6591,6 +6653,13 @@ bool server_context::try_radix_cow_attach(server_slot & slot) {
     const int32_t sys_len = (int32_t) system_tokens.size();
     const llama_pos p_start = (llama_pos) sys_len;
     const llama_pos p_end   = (llama_pos) (sys_len + (int32_t) best_lcp);
+
+    if (slot.uses_mtp() && slot.spec != nullptr) {
+        if (!donor.uses_mtp() || donor.spec == nullptr ||
+            !common_speculative_mtp_copy_prefix(slot.spec, slot.id, donor.spec, donor.id, p_start, p_end)) {
+            return false;
+        }
+    }
 
     llama_kv_cache_seq_rm(ctx, slot.id, p_start, -1);
     if (sys_len > 0) {
@@ -6999,7 +7068,9 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 if (batch.n_tokens >= n_batch) {
                     continue;
                 }
-                if (is_hybrid && batch.n_tokens > 0) {
+                const bool qwen4exp_multi_run_prompts =
+                    llama_model_is_qwen4exp(model) && !slot.prompt_tokens.has_mtmd;
+                if (is_hybrid && batch.n_tokens > 0 && !qwen4exp_multi_run_prompts) {
                     const int32_t rem_prompt = slot.n_prompt_tokens - slot.n_past_prompt;
                     if (batch_has_multi_tok_seq || rem_prompt > 1 || slot.prompt_tokens.has_mtmd) {
                         // Hybrid recurrent/KDA batches cannot mix a multi-token sequence with
@@ -7105,7 +7176,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
 
 
 
-                if (is_hybrid && batch.n_tokens > 0 &&
+                if (is_hybrid && batch.n_tokens > 0 && !qwen4exp_multi_run_prompts &&
                     (batch_has_multi_tok_seq || (slot.n_prompt_tokens - slot.n_past_prompt) > 1)) {
                     // Cache trim fallback may have rewound n_past_prompt to 0; defer this
                     // now multi-token prompt cleanly to the next pure prefill tick.
@@ -7288,56 +7359,187 @@ void server_context::speculative_decoding_accept() {
     std::vector<pending_spec_accept> pending;
     pending.reserve(slots.size());
 
-    for (auto & slot : slots) {
+    // Phase 1a: Parallel multi-slot speculative sampling across CPU threads when >= 2 eligible
+    // slots have active drafts (eliminates serial 1-core sorting of 32..128 x 248K logit rows!).
+    struct par_spec_job {
+        size_t slot_idx = 0;
+        std::vector<float *> logits_ptrs;
+        std::vector<llama_token> ids;
+        bool failed = false;
+        std::string error;
+    };
+    std::vector<par_spec_job> par_spec_jobs;
+    std::vector<int32_t> slot_to_par_spec;
+    {
+        const bool can_use_tgt_argmax = llama_get_target_argmax_token(ctx, 0, nullptr) || false;
+        GGML_UNUSED(can_use_tgt_argmax);
+        par_spec_jobs.reserve(slots.size());
+        for (size_t si = 0; si < slots.size(); ++si) {
+            auto & slot = slots[si];
+            if (slot.state != SLOT_STATE_PROCESSING || slot.i_batch_dft.empty()) {
+                continue;
+            }
+            const bool ban_phrases = slot.n_buffer != 0 && params_base.can_ban_phrases;
+            if (ban_phrases || !slot.draft_proposal_dists.empty() || slot.sparams.n_probs > 0 ||
+                !server_slot_can_parallel_sample(slot) || slot.ctx_sampling->smpl != nullptr) {
+                continue;
+            }
+            // Skip parallel float-logits sampling if target_argmax fast path is active for greedy temp=0.
+            llama_token probe_tok = LLAMA_TOKEN_NULL;
+            if (slot.ctx_sampling->params.temp == 0.0f &&
+                llama_get_target_argmax_token(ctx, slot.i_batch_dft[0], &probe_tok)) {
+                continue;
+            }
+            par_spec_job job;
+            job.slot_idx = si;
+            par_spec_jobs.push_back(std::move(job));
+        }
+        if (par_spec_jobs.size() >= 2u) {
+            slot_to_par_spec.assign(slots.size(), -1);
+            const int n_vocab = llama_n_vocab(model);
+            const llama_token nl_token = llama_token_nl(model);
+            for (size_t ji = 0; ji < par_spec_jobs.size(); ++ji) {
+                auto & job = par_spec_jobs[ji];
+                auto & slot = slots[job.slot_idx];
+                slot_to_par_spec[job.slot_idx] = (int32_t) ji;
+
+                apply_server_biases(slot);
+                slot.ctx_sampling->generated_text = slot.generated_text;
+                slot.ctx_sampling->playing_text.clear();
+                for (const auto & token : slot.token_buffer) {
+                    slot.ctx_sampling->playing_text.append(token.text_to_send);
+                }
+
+                job.logits_ptrs.resize(slot.i_batch_dft.size(), nullptr);
+                try {
+                    for (size_t k = 0; k < slot.i_batch_dft.size(); ++k) {
+                        job.logits_ptrs[k] = llama_get_logits_ith(ctx, slot.i_batch_dft[k]);
+                        if (job.logits_ptrs[k] == nullptr) {
+                            throw std::runtime_error("null logits pointer in speculative verify");
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    job.failed = true;
+                    job.error = e.what();
+                }
+            }
+
+            server_get_sampling_pool().parallel_for(par_spec_jobs.size(), [&](size_t ji) {
+                auto & job = par_spec_jobs[ji];
+                if (job.failed) {
+                    return;
+                }
+                auto & slot = slots[job.slot_idx];
+                const auto & draft = slot.drafted;
+                const size_t n_draft = draft.size();
+                job.ids.clear();
+                job.ids.reserve(n_draft + 1);
+                std::vector<llama_token_data> dummy_pre;
+                try {
+                    for (size_t k = 0; k <= n_draft; ++k) {
+                        llama_token id = LLAMA_TOKEN_NULL;
+                        float dummy_prob = 1.0f;
+                        server_sample_slot_parallel(
+                                slot.ctx_sampling,
+                                job.logits_ptrs[k],
+                                n_vocab,
+                                nl_token,
+                                0,
+                                false,
+                                false,
+                                id,
+                                dummy_prob,
+                                dummy_pre);
+                        common_sampler_accept(slot.ctx_sampling, ctx, id, true);
+                        job.ids.push_back(id);
+                        if (k < n_draft && draft[k] != id) {
+                            break;
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    job.failed = true;
+                    job.error = e.what();
+                } catch (...) {
+                    job.failed = true;
+                    job.error = "unknown parallel speculative sampling exception";
+                }
+            });
+        } else {
+            par_spec_jobs.clear();
+        }
+    }
+
+    for (size_t si = 0; si < slots.size(); ++si) {
+        auto & slot = slots[si];
         if (slot.state != SLOT_STATE_PROCESSING || slot.i_batch_dft.empty()) {
             continue;
         }
 
         const llama_token sampled_before = slot.sampled;
         const size_t n_draft = slot.drafted.size();
-
-        apply_server_biases(slot);
-
-        slot.ctx_sampling->generated_text = slot.generated_text;
-        slot.ctx_sampling->playing_text.clear();
-        for (const auto & token : slot.token_buffer) {
-            slot.ctx_sampling->playing_text.append(token.text_to_send);
-        }
+        const int32_t par_ji = (si < slot_to_par_spec.size()) ? slot_to_par_spec[si] : -1;
 
         std::vector<llama_token> ids;
-        std::unordered_map<int32_t, std::set<llama_token>> sampling_logit_bias;
-        positional_ban_set * ban_set_ptr = nullptr;
-        positional_ban_set   ban_set;
-
-        const bool ban_phrases = slot.n_buffer != 0 && params_base.can_ban_phrases;
-        if (ban_phrases) {
-            for (const auto & [key, value] : slot.positional_bans) {
-                auto offset = key - slot.n_past + (int32_t) n_draft;
-                if (offset >= 0) {
-                    sampling_logit_bias[offset] = value;
-                }
+        if (par_ji >= 0) {
+            auto & job = par_spec_jobs[(size_t) par_ji];
+            if (job.failed) {
+                LOG_ERROR("speculative sampling failed, releasing slot", {
+                    {"id_slot", slot.id},
+                    {"id_task", slot.id_task},
+                    {"error", job.error},
+                });
+                send_error(slot, std::string("sampling error: ") + job.error, ERROR_TYPE_SERVER);
+                slot.release();
+                slot.i_batch = -1;
+                slot.i_batch_dft.clear();
+                slot.drafted.clear();
+                slot.draft_proposal_dists.clear();
+                continue;
             }
-            ban_set = {sampling_logit_bias, slot.ban_phrases_bias};
-            ban_set_ptr = &ban_set;
-        }
+            ids = std::move(job.ids);
+        } else {
+            apply_server_biases(slot);
 
-        try {
-            ids = slot.draft_proposal_dists.empty()
-                ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, false, ban_set_ptr)
-                : common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, slot.draft_proposal_dists, false, ban_set_ptr);
-        } catch (const std::exception & e) {
-            LOG_ERROR("speculative sampling failed, releasing slot", {
-                {"id_slot", slot.id},
-                {"id_task", slot.id_task},
-                {"error", e.what()},
-            });
-            send_error(slot, std::string("sampling error: ") + e.what(), ERROR_TYPE_SERVER);
-            slot.release();
-            slot.i_batch = -1;
-            slot.i_batch_dft.clear();
-            slot.drafted.clear();
-            slot.draft_proposal_dists.clear();
-            continue;
+            slot.ctx_sampling->generated_text = slot.generated_text;
+            slot.ctx_sampling->playing_text.clear();
+            for (const auto & token : slot.token_buffer) {
+                slot.ctx_sampling->playing_text.append(token.text_to_send);
+            }
+
+            std::unordered_map<int32_t, std::set<llama_token>> sampling_logit_bias;
+            positional_ban_set * ban_set_ptr = nullptr;
+            positional_ban_set   ban_set;
+
+            const bool ban_phrases = slot.n_buffer != 0 && params_base.can_ban_phrases;
+            if (ban_phrases) {
+                for (const auto & [key, value] : slot.positional_bans) {
+                    auto offset = key - slot.n_past + (int32_t) n_draft;
+                    if (offset >= 0) {
+                        sampling_logit_bias[offset] = value;
+                    }
+                }
+                ban_set = {sampling_logit_bias, slot.ban_phrases_bias};
+                ban_set_ptr = &ban_set;
+            }
+
+            try {
+                ids = slot.draft_proposal_dists.empty()
+                    ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, false, ban_set_ptr)
+                    : common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, slot.draft_proposal_dists, false, ban_set_ptr);
+            } catch (const std::exception & e) {
+                LOG_ERROR("speculative sampling failed, releasing slot", {
+                    {"id_slot", slot.id},
+                    {"id_task", slot.id_task},
+                    {"error", e.what()},
+                });
+                send_error(slot, std::string("sampling error: ") + e.what(), ERROR_TYPE_SERVER);
+                slot.release();
+                slot.i_batch = -1;
+                slot.i_batch_dft.clear();
+                slot.drafted.clear();
+                slot.draft_proposal_dists.clear();
+                continue;
+            }
         }
 
         std::vector<int32_t> accepted_output_indices;
@@ -7388,26 +7590,31 @@ void server_context::speculative_decoding_accept() {
         pending.push_back(std::move(item));
     }
 
-    // Phase 2: Commit checkpoints/KV and emit accepted tokens for each sampled slot.
+    // Phase 2: Commit checkpoints/KV in one batched replay pass and emit accepted tokens.
+    std::vector<common_speculative_batch_commit_item> commit_items;
+    commit_items.reserve(pending.size());
     for (auto & item : pending) {
         server_slot & slot = *item.slot;
-        const llama_token sampled_before = item.sampled_before;
-        const size_t n_draft = item.n_draft;
-        const llama_pos spec_pos_base = item.spec_pos_base;
+        common_speculative_batch_commit_item ci;
+        ci.spec = slot.spec;
+        ci.sampler_dst = slot.ctx_sampling;
+        ci.seq_id = slot.id;
+        ci.sampled_before = item.sampled_before;
+        ci.ids = &item.ids;
+        ci.n_draft = (int) item.n_draft;
+        ci.pos_base = item.spec_pos_base;
+        ci.accepted_output_indices = &item.accepted_output_indices;
+        commit_items.push_back(ci);
+    }
+    common_speculative_commit_batch(ctx, commit_items);
+
+    for (size_t pi = 0; pi < pending.size(); ++pi) {
+        auto & item = pending[pi];
+        server_slot & slot = *item.slot;
         auto & ids = item.ids;
-        auto & accepted_output_indices = item.accepted_output_indices;
         auto & pre_probs = item.pre_probs;
 
-        if (!common_speculative_commit(
-            slot.spec,
-            ctx,
-            slot.ctx_sampling,
-            slot.id,
-            sampled_before,
-            ids,
-            n_draft,
-            spec_pos_base,
-            accepted_output_indices)) {
+        if (!commit_items[pi].ok) {
             LOG_ERROR("speculative checkpoint restore/commit failed, releasing slot", {
                 {"id_slot", slot.id},
                 {"id_task", slot.id_task},
@@ -8049,7 +8256,9 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 }
 
                 if (slot.uses_mtp() && slot.n_decoded == 0) {
-                    const int out_idx = batch_out_index(slot.i_batch);
+                    const int out_idx = (common_speculative_needs_all_target_hidden(slot.spec) && !slot.need_embd())
+                        ? (slot.i_batch - (int) i)
+                        : batch_out_index(slot.i_batch);
                     (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
                 }
 
@@ -8170,7 +8379,9 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 
             if (par_idx < 0) {
                 if (slot.uses_mtp() && slot.n_decoded == 0) {
-                    const int out_idx = batch_out_index(slot.i_batch);
+                    const int out_idx = (common_speculative_needs_all_target_hidden(slot.spec) && !slot.need_embd())
+                        ? (slot.i_batch - (int) i)
+                        : batch_out_index(slot.i_batch);
                     (void) common_speculative_capture_output_hidden(slot.spec, ctx, out_idx, slot.id, slot.n_past);
                 }
 
@@ -8520,6 +8731,10 @@ void server_context::update_slots() {
             SLT_WRN(slot, "%s", "spec checkpoint unavailable; removed draft rows and continuing root-only\n");
         };
 
+        std::vector<server_slot *> draft_slots;
+        std::vector<common_speculative_batch_draft_item> draft_items;
+        draft_slots.reserve(slots.size());
+        draft_items.reserve(slots.size());
         for (auto & slot : slots) {
             if (slot.state != SLOT_STATE_PROCESSING || slot.i_batch_dft.empty()) {
                 continue;
@@ -8532,17 +8747,22 @@ void server_context::update_slots() {
                 llama_spec_ckpt_discard_seq(slot.ctx, slot.id);
                 create_rewind_checkpoint(slot); // snapshot before speculative decoding
             }
-            if (common_speculative_before_draft(
-                    slot.spec,
-                    model,
-                    ctx,
-                    slot.ctx_sampling,
-                    slot.sparams,
-                    slot.id,
-                    n_past_pre_spec,
-                    slot.sampled,
-                    max_tokens,
-                    ckpt_mode)) {
+            common_speculative_batch_draft_item di;
+            di.spec = slot.spec;
+            di.model = model;
+            di.sampler_src = slot.ctx_sampling;
+            di.sparams = &slot.sparams;
+            di.seq_id = slot.id;
+            di.n_past = n_past_pre_spec;
+            di.sampled = slot.sampled;
+            di.max_tokens = max_tokens;
+            draft_slots.push_back(&slot);
+            draft_items.push_back(di);
+        }
+        common_speculative_before_draft_batch(ctx, ckpt_mode, draft_items);
+        for (size_t di = 0; di < draft_slots.size(); ++di) {
+            server_slot & slot = *draft_slots[di];
+            if (draft_items[di].ok) {
                 const common_speculative_checkpoint * ckpt = common_speculative_get_checkpoint(slot.spec);
                 GGML_ASSERT(ckpt != nullptr);
                 const char * mode_name = ckpt->mode == LLAMA_SPEC_CKPT_PER_STEP ? "per-step" :

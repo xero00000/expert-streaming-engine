@@ -449,6 +449,250 @@ __global__ void delta_net_recurrent_f32(
     }
 }
 
+// 1-launch indexed multi-run GatedDeltaNet kernel (contiguous disjoint runs per seq_id + optional deferred rank-1 log).
+// Keeps S_0 in registers across the entire run, eliminating 16..64x per-run graph fragmentation and enabling
+// zero-replay multi-slot speculative verification (leaving state_all untouched while emitting compact 260-float logs).
+template <int HEAD_DIM, int block_size, typename StateT, int ROWS_PER_WARP, bool QWEN4EXP_L2, bool READ_ONLY>
+__global__ void delta_net_indexed_runs(
+    const float * __restrict__ conv_silu,  // [conv_dim, n_tokens]
+    const float * __restrict__ g_in,       // [n_heads, n_tokens]
+    const float * __restrict__ beta_in,    // [n_heads, n_tokens]
+    StateT * state_all,                    // [HEAD_DIM, HEAD_DIM * n_heads, n_slots]
+    const int32_t * __restrict__ runs,     // [3 * n_runs] = {tok_start, tok_len, raw_seq}
+    float * __restrict__ dn_log,           // optional [260 * n_heads, max_steps, n_slots]
+    float * __restrict__ dst,              // [HEAD_DIM, n_heads, n_tokens]
+    const int64_t n_heads_kq,
+    const int64_t n_heads,
+    const int repeat_type,
+    const size_t conv_nb1_f,
+    const size_t state_slot_stride_elems,
+    const size_t log_step_stride_f,
+    const size_t log_slot_stride_f,
+    const int log_max_steps) {
+    constexpr int num_warps = block_size / WARP_SIZE;
+    constexpr int blocks_per_head = HEAD_DIM / (num_warps * ROWS_PER_WARP);
+    constexpr int elems_per_lane = HEAD_DIM / WARP_SIZE;
+    static_assert(HEAD_DIM % (num_warps * ROWS_PER_WARP) == 0 && HEAD_DIM % WARP_SIZE == 0, "bad HEAD_DIM");
+
+    const int run_idx      = blockIdx.x / (blocks_per_head * n_heads);
+    const int sub_head_idx = blockIdx.x % (blocks_per_head * n_heads);
+    const int head_idx     = sub_head_idx / blocks_per_head;
+    const int sub_idx      = sub_head_idx % blocks_per_head;
+    const int gqa_ratio    = (int)(n_heads / n_heads_kq);
+    const int head_idx_kq  = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (int)n_heads_kq;
+
+    const int tid      = threadIdx.x;
+    const int warp_id  = tid / WARP_SIZE;
+    const int lane     = tid % WARP_SIZE;
+    const int row_base = (sub_idx * num_warps + warp_id) * ROWS_PER_WARP;
+
+    const int tok_start   = runs[3 * run_idx + 0];
+    const int tok_len     = runs[3 * run_idx + 1];
+    const int32_t raw_seq = runs[3 * run_idx + 2];
+    const bool reset_slot = (raw_seq & 0x40000000) != 0;
+    const bool deferred   = (raw_seq & 0x20000000) != 0;
+    const int32_t slot    = raw_seq & 0x1FFFFFFF;
+
+    StateT * state_head = state_all + (size_t) slot * state_slot_stride_elems + (size_t) head_idx * HEAD_DIM * HEAD_DIM;
+
+    float state_local[ROWS_PER_WARP][elems_per_lane];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int row_out = row_base + r;
+        if (reset_slot) {
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                state_local[r][i] = 0.0f;
+            }
+        } else if constexpr (elems_per_lane == 4) {
+            const float4 sv = dn_load_state4<StateT>(state_head + row_out * HEAD_DIM, lane);
+            state_local[r][0] = sv.x;
+            state_local[r][1] = sv.y;
+            state_local[r][2] = sv.z;
+            state_local[r][3] = sv.w;
+        } else {
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                const int col = lane + i * WARP_SIZE;
+                state_local[r][i] = dn_load_state1<StateT>(state_head, row_out * HEAD_DIM + col);
+            }
+        }
+    }
+
+    const float scale = rsqrtf((float) HEAD_DIM);
+    __shared__ float sQ[HEAD_DIM];
+    __shared__ float sK[HEAD_DIM];
+
+    for (int step = 0; step < tok_len; ++step) {
+        const int tok = tok_start + step;
+        const float * conv_row = conv_silu + (size_t) tok * conv_nb1_f;
+        const float * q_ptr = conv_row + head_idx_kq * HEAD_DIM;
+        const float * k_ptr = conv_row + (n_heads_kq + head_idx_kq) * HEAD_DIM;
+        const float * v_ptr = conv_row + (2 * n_heads_kq) * HEAD_DIM + head_idx * HEAD_DIM;
+
+        if (warp_id == 0) {
+            if constexpr (elems_per_lane == 4) {
+                const float4 qv = reinterpret_cast<const float4 *>(q_ptr)[lane];
+                float tmp = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+                tmp = warp_reduce_sum(tmp);
+                float nrm;
+                if constexpr (QWEN4EXP_L2) {
+                    nrm = rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale;
+                } else {
+                    nrm = rsqrtf(fmaxf(tmp, 1.0e-12f));
+                }
+                const float sc = nrm * scale;
+                reinterpret_cast<float4 *>(sQ)[lane] = make_float4(qv.x * sc, qv.y * sc, qv.z * sc, qv.w * sc);
+            } else {
+                float tmp = 0.0f;
+                float qv[elems_per_lane];
+#pragma unroll
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    const float x = q_ptr[lane + i * WARP_SIZE];
+                    qv[i] = x;
+                    tmp += x * x;
+                }
+                tmp = warp_reduce_sum(tmp);
+                const float nrm = QWEN4EXP_L2
+                    ? rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale
+                    : rsqrtf(fmaxf(tmp, 1.0e-12f));
+                const float sc = nrm * scale;
+#pragma unroll
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    sQ[lane + i * WARP_SIZE] = qv[i] * sc;
+                }
+            }
+        } else if (warp_id == 1) {
+            if constexpr (elems_per_lane == 4) {
+                const float4 kv = reinterpret_cast<const float4 *>(k_ptr)[lane];
+                float tmp = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
+                tmp = warp_reduce_sum(tmp);
+                float nrm;
+                if constexpr (QWEN4EXP_L2) {
+                    nrm = rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale;
+                } else {
+                    nrm = rsqrtf(fmaxf(tmp, 1.0e-12f));
+                }
+                reinterpret_cast<float4 *>(sK)[lane] = make_float4(kv.x * nrm, kv.y * nrm, kv.z * nrm, kv.w * nrm);
+            } else {
+                float tmp = 0.0f;
+                float kv[elems_per_lane];
+#pragma unroll
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    const float x = k_ptr[lane + i * WARP_SIZE];
+                    kv[i] = x;
+                    tmp += x * x;
+                }
+                tmp = warp_reduce_sum(tmp);
+                const float nrm = QWEN4EXP_L2
+                    ? rsqrtf(tmp * (1.0f / (float)HEAD_DIM) + (1.0e-6f / (float)HEAD_DIM)) * scale
+                    : rsqrtf(fmaxf(tmp, 1.0e-12f));
+#pragma unroll
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    sK[lane + i * WARP_SIZE] = kv[i] * nrm;
+                }
+            }
+        }
+        __syncthreads();
+
+        float * out_base = dst + ((size_t) tok * n_heads + head_idx) * HEAD_DIM;
+        const float beta_val = sigmoid_f(beta_in[(size_t) tok * n_heads + head_idx]);
+        const float decay    = expf(fminf(g_in[(size_t) tok * n_heads + head_idx], 50.0f));
+
+        if constexpr (elems_per_lane == 4) {
+            const float4 qv4 = reinterpret_cast<const float4 *>(sQ)[lane];
+            const float4 kv4 = reinterpret_cast<const float4 *>(sK)[lane];
+            const float attn_score = warp_reduce_sum(fmaf(qv4.x, kv4.x, fmaf(qv4.y, kv4.y, fmaf(qv4.z, kv4.z, qv4.w * kv4.w))));
+
+            float * log_head = nullptr;
+            if (deferred && dn_log != nullptr && step < log_max_steps) {
+                log_head = dn_log + (size_t) slot * log_slot_stride_f + (size_t) step * log_step_stride_f + (size_t) head_idx * 260;
+                if (sub_idx == 0 && warp_id == 0) {
+                    reinterpret_cast<float4 *>(log_head)[lane] = kv4;
+                    if (lane == 0) {
+                        log_head[256] = decay;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                const int row_out = row_base + r;
+                float sum1 = fmaf(state_local[r][0], kv4.x, fmaf(state_local[r][1], kv4.y, fmaf(state_local[r][2], kv4.z, state_local[r][3] * kv4.w)));
+                float sum2 = fmaf(state_local[r][0], qv4.x, fmaf(state_local[r][1], qv4.y, fmaf(state_local[r][2], qv4.z, state_local[r][3] * qv4.w)));
+                sum1 = warp_reduce_sum(sum1);
+                sum2 = warp_reduce_sum(sum2);
+
+                const float sv_new = beta_val * (v_ptr[row_out] - sum1 * decay);
+                if (lane == 0) {
+                    out_base[row_out] = sum2 * decay + sv_new * attn_score;
+                    if (log_head != nullptr) {
+                        log_head[128 + row_out] = sv_new;
+                    }
+                }
+                state_local[r][0] = fminf(fmaxf(fmaf(decay, state_local[r][0], sv_new * kv4.x), -1e6f), 1e6f);
+                state_local[r][1] = fminf(fmaxf(fmaf(decay, state_local[r][1], sv_new * kv4.y), -1e6f), 1e6f);
+                state_local[r][2] = fminf(fmaxf(fmaf(decay, state_local[r][2], sv_new * kv4.z), -1e6f), 1e6f);
+                state_local[r][3] = fminf(fmaxf(fmaf(decay, state_local[r][3], sv_new * kv4.w), -1e6f), 1e6f);
+            }
+        } else {
+            float attn_dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < elems_per_lane; ++i) {
+                const int col = lane + i * WARP_SIZE;
+                attn_dot += sQ[col] * sK[col];
+            }
+            const float attn_score = warp_reduce_sum(attn_dot);
+
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                const int row_out = row_base + r;
+                float sum1 = 0.0f, sum2 = 0.0f;
+#pragma unroll
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    const int col = lane + i * WARP_SIZE;
+                    sum1 += state_local[r][i] * sK[col];
+                    sum2 += state_local[r][i] * sQ[col];
+                }
+                sum1 = warp_reduce_sum(sum1);
+                sum2 = warp_reduce_sum(sum2);
+                const float sv_new = beta_val * (v_ptr[row_out] - sum1 * decay);
+                if (lane == 0) {
+                    out_base[row_out] = sum2 * decay + sv_new * attn_score;
+                }
+#pragma unroll
+                for (int i = 0; i < elems_per_lane; ++i) {
+                    const int col = lane + i * WARP_SIZE;
+                    state_local[r][i] = fminf(fmaxf(fmaf(decay, state_local[r][i], sv_new * sK[col]), -1e6f), 1e6f);
+                }
+            }
+        }
+
+        if (step + 1 < tok_len) {
+            __syncthreads();
+        }
+    }
+
+    if constexpr (!READ_ONLY) {
+        if (!deferred) {
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                const int row_out = row_base + r;
+                if constexpr (elems_per_lane == 4) {
+                    dn_store_state4<StateT>(state_head + row_out * HEAD_DIM, lane,
+                        state_local[r][0], state_local[r][1], state_local[r][2], state_local[r][3]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < elems_per_lane; ++i) {
+                        const int col = lane + i * WARP_SIZE;
+                        dn_store_state1<StateT>(state_head, row_out * HEAD_DIM + col, state_local[r][i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // 1-launch CUDA-Graph-safe indexed multi-sequence GatedDeltaNet decode kernel (n_tokens == 1 per unique seq_id).
 // Performs fused Q/K L2-norm, exact FP32 recurrence in registers, and in-place F32 or BF16 state update!
 template <int HEAD_DIM, int block_size, typename StateT, int ROWS_PER_WARP, bool QWEN4EXP_L2, bool READ_ONLY>
@@ -1513,6 +1757,79 @@ void ggml_cuda_op_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                     (float *) dst->data,
                     num_k_heads, num_v_heads, repeat_type,
                     conv_nb1_f, slot_stride_elems);
+        };
+        auto dispatch_ro = [&](auto hd_tag, auto st_tag, auto l2_tag) {
+            if (read_only) launch(hd_tag, st_tag, l2_tag, std::true_type{});
+            else           launch(hd_tag, st_tag, l2_tag, std::false_type{});
+        };
+        auto dispatch_l2 = [&](auto hd_tag, auto st_tag) {
+            if (qwen4exp_l2) dispatch_ro(hd_tag, st_tag, std::true_type{});
+            else             dispatch_ro(hd_tag, st_tag, std::false_type{});
+        };
+        struct dn_tag_bf16 { using type = uint16_t; };
+        struct dn_tag_f32  { using type = float; };
+        auto dispatch_st = [&](auto hd_tag) {
+            if (st_bf16) dispatch_l2(hd_tag, dn_tag_bf16{});
+            else         dispatch_l2(hd_tag, dn_tag_f32{});
+        };
+        if (head_dim == 128) dispatch_st(std::integral_constant<int, 128>{});
+        else                 dispatch_st(std::integral_constant<int, 64>{});
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    if (dst->op_params[2] == -2) {
+        // 1-launch indexed multi-run GatedDeltaNet (contiguous disjoint runs + optional deferred rank-1 log).
+        const ggml_tensor * src_conv = dst->src[0];
+        const ggml_tensor * src_g    = dst->src[3];
+        const ggml_tensor * src_beta = dst->src[4];
+        ggml_tensor       * src_st   = dst->src[5];
+        const ggml_tensor * src_runs = dst->src[6];
+        ggml_tensor       * src_log  = dst->src[7];
+
+        const int     repeat_type = dst->op_params[0];
+        const int64_t num_k_heads = dst->op_params[1] & 0xFFFF;
+        const int64_t num_v_heads = (dst->op_params[1] >> 16) & 0xFFFF;
+        const int64_t head_dim    = (dst->op_params[3] >> 16) & 0xFFFF;
+        const bool    read_only   = (dst->op_params[3] & 1) != 0;
+        const bool    qwen4exp_l2 = (dst->op_params[3] & 2) != 0;
+        const int64_t n_runs      = src_runs->ne[0] / 3;
+        const bool    st_bf16     = (src_st->type == GGML_TYPE_BF16);
+
+        GGML_ASSERT(head_dim == 64 || head_dim == 128);
+        GGML_ASSERT(src_st->type == GGML_TYPE_F32 || src_st->type == GGML_TYPE_BF16);
+        GGML_ASSERT(n_runs > 0);
+        GGML_ASSERT(src_log == nullptr || src_log->type == GGML_TYPE_F32);
+
+        constexpr int block_size    = 256;
+        constexpr int num_warps     = block_size / WARP_SIZE;
+        constexpr int rows_per_warp = 2;
+        const int num_blocks = (int)(n_runs * num_v_heads * (head_dim / (num_warps * rows_per_warp)));
+        const size_t conv_nb1_f = src_conv->nb[1] / sizeof(float);
+        const size_t elem_sz = st_bf16 ? sizeof(uint16_t) : sizeof(float);
+        GGML_ASSERT((src_st->nb[2] % elem_sz) == 0);
+        const size_t slot_stride_elems = src_st->nb[2] / elem_sz;
+        const size_t log_step_f = src_log ? (src_log->nb[1] / sizeof(float)) : 0;
+        const size_t log_slot_f = src_log ? (src_log->nb[2] / sizeof(float)) : 0;
+        const int    log_max    = src_log ? (int) src_log->ne[1] : 0;
+        float      * log_ptr    = src_log ? (float *) src_log->data : nullptr;
+
+        auto launch = [&](auto hd_tag, auto st_tag, auto l2_tag, auto ro_tag) {
+            constexpr int  HD = decltype(hd_tag)::value;
+            using          ST = typename decltype(st_tag)::type;
+            constexpr bool L2 = decltype(l2_tag)::value;
+            constexpr bool RO = decltype(ro_tag)::value;
+            delta_net_indexed_runs<HD, block_size, ST, rows_per_warp, L2, RO><<<num_blocks, block_size, 0, ctx.stream()>>>(
+                    (const float *) src_conv->data,
+                    (const float *) src_g->data,
+                    (const float *) src_beta->data,
+                    (ST *) src_st->data,
+                    (const int32_t *) src_runs->data,
+                    log_ptr,
+                    (float *) dst->data,
+                    num_k_heads, num_v_heads, repeat_type,
+                    conv_nb1_f, slot_stride_elems,
+                    log_step_f, log_slot_f, log_max);
         };
         auto dispatch_ro = [&](auto hd_tag, auto st_tag, auto l2_tag) {
             if (read_only) launch(hd_tag, st_tag, l2_tag, std::true_type{});

@@ -274,6 +274,8 @@ struct common_params_speculative {
 
     llama_model * model_dft = nullptr; // a llama_model that can be shared by multiple speculative contexts
 
+    llama_context * shared_ctx_mtp = nullptr; // non-owning shared MTP context for multi-slot servers
+
     llama_context_params cparams_dft; // these are the parameters for the draft llama_context
 
     // storage for the pointers in cparams_dft

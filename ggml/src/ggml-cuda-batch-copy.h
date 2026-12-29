@@ -36,6 +36,45 @@ GGML_API GGML_CALL bool ggml_backend_cuda_batch_delta_net_replay_async(
         int n_heads,
         int n_steps);
 
+// Multi-slot variable-step variant supporting both F32 (is_bf16=false) and
+// BF16 (is_bf16=true) recurrent state matrices with per-item step counts.
+GGML_API GGML_CALL bool ggml_backend_cuda_batch_delta_net_replay_var_async(
+        ggml_backend_t backend,
+        const ggml_backend_buffer_t * state_bufs,
+        void * const * states,
+        const ggml_backend_buffer_t * log_bufs,
+        const void * const * logs,
+        const int * n_steps,
+        int count,
+        int n_heads,
+        bool is_bf16);
+
+// Multi-slot variable-step SSM conv1d state shift replay ([d_conv-1, conv_dim] F32)
+// advancing each slot's rolling window by n_steps[i] logged input vectors.
+GGML_API GGML_CALL bool ggml_backend_cuda_batch_conv_replay_async(
+        ggml_backend_t backend,
+        const ggml_backend_buffer_t * state_bufs,
+        void * const * states,
+        const ggml_backend_buffer_t * log_bufs,
+        const void * const * logs,
+        const int * n_steps,
+        int count,
+        int d_conv,
+        int conv_dim);
+
+// Multi-slot variable-step PLE conv state shift replay ([channels, state_len] F32)
+// advancing each slot's rolling column history by n_steps[i] logged input columns.
+GGML_API GGML_CALL bool ggml_backend_cuda_batch_ple_replay_async(
+        ggml_backend_t backend,
+        const ggml_backend_buffer_t * state_bufs,
+        void * const * states,
+        const ggml_backend_buffer_t * log_bufs,
+        const void * const * logs,
+        const int * n_steps,
+        int count,
+        int channels,
+        int state_len);
+
 #ifdef __cplusplus
 }
 #endif
