@@ -46,6 +46,28 @@ cpSync(join(repoRoot, "ese.cmd"), join(destination, "ese.cmd"));
 cpSync(join(repoRoot, "tools", "ese.py"), join(destination, "tools", "ese.py"));
 cpSync(join(repoRoot, "tools", "hardware_profile.py"), join(destination, "tools", "hardware_profile.py"));
 cpSync(join(repoRoot, "tools", "__init__.py"), join(destination, "tools", "__init__.py"));
+const agentSource = join(repoRoot, "agent");
+const agentPackage = join(agentSource, "ese_agent");
+if (existsSync(agentPackage)) {
+  const agentDestination = join(destination, "agent");
+  const excludedAgentNames = new Set(["__pycache__", ".pytest_cache", "tests", ".mypy_cache", ".ruff_cache"]);
+  mkdirSync(agentDestination, { recursive: true });
+  cpSync(agentPackage, join(agentDestination, "ese_agent"), {
+    recursive: true,
+    filter: (sourcePath) => {
+      const name = basename(sourcePath);
+      if (excludedAgentNames.has(name)) return false;
+      if (name.endsWith(".pyc") || name.endsWith(".pyo")) return false;
+      return true;
+    },
+  });
+  for (const metadataFile of ["pyproject.toml", "README.md"]) {
+    const metadataSource = join(agentSource, metadataFile);
+    if (existsSync(metadataSource)) {
+      cpSync(metadataSource, join(agentDestination, metadataFile));
+    }
+  }
+}
 if (process.platform === "win32") {
   const standaloneLauncher = join(repoRoot, "dist", "ese.exe");
   if (!existsSync(standaloneLauncher)) {
@@ -74,9 +96,26 @@ if (serverBuildRoot) {
     }
   }
 
+  const runtimeManifest = { cuda: runtimeCuda, package_variant: packageVariant };
+  if (runtimeCuda) {
+    let minComputeCapability = [7, 5];
+    const cacheText = readFileSync(cache, "utf8");
+    const archMatch = cacheText.match(/^CMAKE_CUDA_ARCHITECTURES:[^=]*=(.+)$/m);
+    if (archMatch) {
+      const parsed = [...archMatch[1].matchAll(/(\d{2,3})/g)]
+        .map((match) => Number(match[1]))
+        .filter((value) => Number.isFinite(value) && value >= 30);
+      if (parsed.length) {
+        const lowest = Math.min(...parsed);
+        minComputeCapability = [Math.floor(lowest / 10), lowest % 10];
+      }
+    }
+    runtimeManifest.min_driver_cuda_version = 12000;
+    runtimeManifest.min_compute_capability = minComputeCapability;
+  }
   writeFileSync(
     join(destination, "build", "bin", "ese-runtime.json"),
-    `${JSON.stringify({ cuda: runtimeCuda, package_variant: packageVariant }, null, 2)}\n`,
+    `${JSON.stringify(runtimeManifest, null, 2)}\n`,
   );
 }
 

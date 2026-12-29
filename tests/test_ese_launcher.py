@@ -42,6 +42,7 @@ from tools.ese import (
     _plan_from_args,
     _make_parser,
     _doctor,
+    _find_nvidia_smi,
     _hardware_for_server,
     _server_supports_cuda,
     _select_packaged_windows_binary,
@@ -810,7 +811,11 @@ class LauncherTests(unittest.TestCase):
                 path.with_name("ese-runtime.json").write_text(json.dumps({"cuda": enabled}))
             with mock.patch.dict(os.environ, {}, clear=True):
                 for devices in (None, (), ("GPU-visible",)):
-                    with self.subTest(devices=devices), mock.patch("tools.ese.cuda_device_uuids", return_value=devices):
+                    with (
+                        self.subTest(devices=devices),
+                        mock.patch("tools.ese.cuda_device_uuids", return_value=devices),
+                        mock.patch("tools.ese.cuda_driver_and_compute_capabilities", return_value=(12040, ((8, 6),))),
+                    ):
                         self.assertEqual(_select_packaged_windows_binary(cuda, root), cuda if devices else cpu.resolve())
                 with mock.patch.dict(os.environ, {"ESE_SERVER_BACKEND": "cpu"}), mock.patch("tools.ese.cuda_device_uuids", side_effect=AssertionError("CPU must not initialize CUDA")):
                     self.assertEqual(_select_packaged_windows_binary(cuda, root), cpu.resolve())
@@ -819,6 +824,93 @@ class LauncherTests(unittest.TestCase):
                 cpu.unlink()
                 with mock.patch("tools.ese.cuda_device_uuids", side_effect=AssertionError("No CPU bundle means unchanged behavior")):
                     self.assertEqual(_select_packaged_windows_binary(cuda, root), cuda)
+
+    def test_windows_nvsmi_discovery_finds_standard_install_paths(self) -> None:
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            sys_root = Path(temp) / "Windows"
+            prog_files = Path(temp) / "Program Files"
+            nvsmi = prog_files / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe"
+            nvsmi.parent.mkdir(parents=True)
+            nvsmi.touch()
+            windows_os = SimpleNamespace(
+                name="nt",
+                environ={"SystemRoot": str(sys_root), "ProgramFiles": str(prog_files)},
+            )
+            with (
+                mock.patch("tools.ese.os", windows_os),
+                mock.patch("tools.ese.shutil.which", return_value=None),
+            ):
+                self.assertEqual(_find_nvidia_smi(), str(nvsmi))
+
+            sys32_smi = sys_root / "System32" / "nvidia-smi.exe"
+            sys32_smi.parent.mkdir(parents=True)
+            sys32_smi.touch()
+            with (
+                mock.patch("tools.ese.os", windows_os),
+                mock.patch("tools.ese.shutil.which", return_value=None),
+            ):
+                self.assertEqual(_find_nvidia_smi(), str(sys32_smi))
+
+    def test_packaged_windows_cpu_fallback_for_pre_cuda12_driver_and_maxwell_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "build"
+            cuda = root / "bin" / "llama-server.exe"
+            cpu = root / "cpu" / "bin" / "llama-server.exe"
+            for path, payload in (
+                (cuda, {"cuda": True, "min_driver_cuda_version": 12000, "min_compute_capability": [7, 5]}),
+                (cpu, {"cuda": False}),
+            ):
+                path.parent.mkdir(parents=True)
+                path.touch()
+                path.with_name("ese-runtime.json").write_text(json.dumps(payload))
+
+            with mock.patch.dict(os.environ, {}, clear=True):
+                # 1. Surface Book Driver 472.12 (CUDA 11.4 = 11040, Maxwell sm_50): falls back to CPU.
+                with (
+                    mock.patch("tools.ese.cuda_device_uuids", return_value=("GPU-maxwell",)),
+                    mock.patch("tools.ese.cuda_driver_and_compute_capabilities", return_value=(11040, ((5, 0),))),
+                ):
+                    self.assertEqual(_select_packaged_windows_binary(cuda, root), cpu.resolve())
+
+                # 2. Pre-CUDA-12 driver even with Turing sm_75: falls back to CPU.
+                with (
+                    mock.patch("tools.ese.cuda_device_uuids", return_value=("GPU-turing",)),
+                    mock.patch("tools.ese.cuda_driver_and_compute_capabilities", return_value=(11040, ((7, 5),))),
+                ):
+                    self.assertEqual(_select_packaged_windows_binary(cuda, root), cpu.resolve())
+
+                # 3. CUDA 12 driver but pre-Turing Maxwell sm_50 / Pascal sm_61 GPU: falls back to CPU.
+                for old_cc in (((5, 0),), ((6, 1),)):
+                    with (
+                        self.subTest(cc=old_cc),
+                        mock.patch("tools.ese.cuda_device_uuids", return_value=("GPU-old",)),
+                        mock.patch("tools.ese.cuda_driver_and_compute_capabilities", return_value=(12040, old_cc)),
+                    ):
+                        self.assertEqual(_select_packaged_windows_binary(cuda, root), cpu.resolve())
+
+                # 4. CUDA 12 driver + Turing sm_75 / Ampere sm_86 GPU: selects CUDA binary.
+                for modern_cc in (((7, 5),), ((8, 6),)):
+                    with (
+                        self.subTest(cc=modern_cc),
+                        mock.patch("tools.ese.cuda_device_uuids", return_value=("GPU-modern",)),
+                        mock.patch("tools.ese.cuda_driver_and_compute_capabilities", return_value=(12040, modern_cc)),
+                    ):
+                        self.assertEqual(_select_packaged_windows_binary(cuda, root), cuda)
+
+                # 5. doctor --json stays consistent (gpus == [], server_cuda == False) when CPU fallback is selected.
+                output = StringIO()
+                with (
+                    mock.patch("tools.ese._resolve_binary", return_value=cpu.resolve()),
+                    mock.patch("tools.ese.detect_hardware", side_effect=AssertionError("CPU fallback doctor must not report incompatible CUDA GPUs")),
+                    mock.patch("tools.ese.detect_host_memory", return_value=HostMemory(16 * GIB, 10 * GIB)),
+                    redirect_stdout(output),
+                ):
+                    self.assertEqual(_doctor(True), 0)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["server"], str(cpu.resolve()))
+                self.assertFalse(report["server_cuda"])
+                self.assertEqual(report["gpus"], [])
 
     def test_packaged_windows_cpu_selection_preserves_explicit_binary_overrides(self) -> None:
         from types import SimpleNamespace

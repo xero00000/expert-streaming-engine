@@ -17,6 +17,7 @@ import {
   type SplitMode,
 } from "../launch-config";
 import type { ExpertVramCacheMode, FlashKvStreamMode, JinjaTemplateMode, KvCacheType } from "../flash-kv";
+import { formatDisplayPath } from "../platform-ui";
 import type { ModelProfile } from "../types";
 
 type FlagTab = "core" | "kv" | "moe" | "advanced" | "raw";
@@ -65,7 +66,9 @@ export function ModelConfigDrawer({
   const effectiveFlagsPreview = customFlagsEnabled
     ? (customFlagsText.trim() || synthesizedLine)
     : synthesizedLine;
-  const fullCli = `${eseBinary ?? "ese"} serve "${model.path}" ${effectiveFlagsPreview.replace(/^#.*$/gm, "").replace(/\s+/g, " ").trim()}`;
+  const displayEseBinary = eseBinary ? formatDisplayPath(eseBinary) : "ese";
+  const displayModelPath = formatDisplayPath(model.path);
+  const fullCli = `${displayEseBinary} serve "${displayModelPath}" ${effectiveFlagsPreview.replace(/^#.*$/gm, "").replace(/\s+/g, " ").trim()}`;
 
   const copyCli = () => {
     void navigator.clipboard?.writeText(fullCli).then(() => {
@@ -698,7 +701,7 @@ export function ModelConfigDrawer({
           {flagsFilePath && (
             <div className="config-path compact">
               <small>Editable profile file (safe for you or an AI assistant to edit directly)</small>
-              <code title={flagsFilePath}>{flagsFilePath}</code>
+              <code title={formatDisplayPath(flagsFilePath)}>{formatDisplayPath(flagsFilePath)}</code>
             </div>
           )}
         </div>

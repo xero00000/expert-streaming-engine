@@ -292,6 +292,32 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+pub(crate) fn clean_windows_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        strip_windows_verbatim_prefix(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_python_command_name(command: &str) -> bool {
     matches!(
         command.trim().to_ascii_lowercase().as_str(),
@@ -691,6 +717,7 @@ fn resolve_executable(command: &str) -> Option<PathBuf> {
         .into_iter()
         .find(|candidate| candidate.is_file())
         .and_then(|candidate| candidate.canonicalize().ok().or(Some(candidate)))
+        .map(clean_windows_path)
 }
 
 fn locate_ese_agent_package_dir() -> Option<PathBuf> {
@@ -1067,13 +1094,19 @@ fn discover_models(config: &StudioConfig) -> Vec<ModelProfile> {
             if model.launch_profile_path.is_none() {
                 model.launch_profile_path = launch_profile_file_path(&model.id)
                     .ok()
-                    .filter(|path| path.is_file());
+                    .filter(|path| path.is_file())
+                    .map(clean_windows_path);
+            } else {
+                model.launch_profile_path = model.launch_profile_path.map(clean_windows_path);
             }
+            model.path = clean_windows_path(model.path);
             (
-                model
-                    .path
-                    .canonicalize()
-                    .unwrap_or_else(|_| model.path.clone()),
+                clean_windows_path(
+                    model
+                        .path
+                        .canonicalize()
+                        .unwrap_or_else(|_| model.path.clone()),
+                ),
                 model,
             )
         })
@@ -1088,14 +1121,16 @@ fn discover_models(config: &StudioConfig) -> Vec<ModelProfile> {
         {
             let path = entry.path();
             if entry.file_type().is_file() && is_launchable_gguf(path) {
-                let path = path.to_path_buf();
-                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let path = clean_windows_path(path.to_path_buf());
+                let canonical =
+                    clean_windows_path(path.canonicalize().unwrap_or_else(|_| path.clone()));
                 let metadata = gguf::inspect(&path).unwrap_or_default();
                 by_path.entry(canonical).or_insert_with(|| {
                     let id = model_id(&path);
                     let existing_profile_txt = launch_profile_file_path(&id)
                         .ok()
-                        .filter(|profile_path| profile_path.is_file());
+                        .filter(|profile_path| profile_path.is_file())
+                        .map(clean_windows_path);
                     ModelProfile {
                         id,
                         name: model_name(&path),
@@ -1170,7 +1205,10 @@ fn locate_ese(app: Option<&AppHandle>) -> Option<PathBuf> {
         if let Some(resolved) = resolve_executable("ese") {
             candidates.push(resolved);
         }
-        candidates.into_iter().find(|candidate| candidate.is_file())
+        candidates
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .map(clean_windows_path)
     }
 }
 
@@ -1179,10 +1217,15 @@ fn get_studio_snapshot(app: AppHandle) -> Result<StudioSnapshot, String> {
     let config = load_config()?;
     Ok(StudioSnapshot {
         platform: std::env::consts::OS.into(),
-        config_path: config_path()?,
+        config_path: clean_windows_path(config_path()?),
         onboarding_complete: config.onboarding_complete,
         help_improve_ese: config.help_improve_ese,
-        model_roots: config.model_roots.clone(),
+        model_roots: config
+            .model_roots
+            .iter()
+            .cloned()
+            .map(clean_windows_path)
+            .collect(),
         models: discover_models(&config),
         apps: config.apps,
         ese_binary: locate_ese(Some(&app)),
@@ -1208,12 +1251,13 @@ fn start_hf_download(
     state: State<'_, StudioState>,
 ) -> Result<DownloadStatus, String> {
     let config = load_config()?;
-    let destination = request
-        .destination_root
-        .canonicalize()
-        .map_err(|error| format!("cannot use {}: {error}", request.destination_root.display()))?;
+    let destination =
+        clean_windows_path(request.destination_root.canonicalize().map_err(|error| {
+            format!("cannot use {}: {error}", request.destination_root.display())
+        })?);
     let allowed = config.model_roots.iter().any(|root| {
         root.canonicalize()
+            .map(clean_windows_path)
             .is_ok_and(|configured| configured == destination)
     });
     if !allowed {
@@ -1417,7 +1461,10 @@ fn locate_tuner_script(app: Option<&AppHandle>) -> Option<PathBuf> {
                 .join("ese_auto_tuner.py"),
         );
     }
-    candidates.into_iter().find(|path| path.is_file())
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .map(clean_windows_path)
 }
 
 #[tauri::command]
@@ -1731,9 +1778,10 @@ fn cancel_chat(request_id: String, state: State<'_, StudioState>) -> Result<(), 
 
 #[tauri::command]
 fn add_model_root(path: PathBuf) -> Result<(), String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|error| format!("cannot use {}: {error}", path.display()))?;
+    let canonical = clean_windows_path(
+        path.canonicalize()
+            .map_err(|error| format!("cannot use {}: {error}", path.display()))?,
+    );
     if !canonical.is_dir() {
         return Err(format!(
             "model root is not a directory: {}",
@@ -2871,7 +2919,7 @@ fn start_hotspot(
                 context: u64::from(request.context_size),
                 architecture: None,
                 quantization: None,
-                kv_type: Some("q4_0".into()),
+                kv_type: Some(request.kv_cache_type.clone()),
                 batch_size: Some(512),
                 ubatch_size: Some(256),
                 slots: 1,
@@ -3520,6 +3568,32 @@ mod tests {
                 PathBuf::from(r"C:\Users\alice\AppData\Local\Programs\Python\Python313\"),
                 PathBuf::from(r"C:\Custom Py"),
             ]
+        );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\C:\Users\user\AppData\Local\ESE Studio\ese.exe"
+            )),
+            PathBuf::from(r"C:\Users\user\AppData\Local\ESE Studio\ese.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\nas\models\qwen.gguf")),
+            PathBuf::from(r"\\nas\models\qwen.gguf")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\unc\server\share\model.gguf")),
+            PathBuf::from(r"\\server\share\model.gguf")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"C:\Models\llama.gguf")),
+            PathBuf::from(r"C:\Models\llama.gguf")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/home/user/models/llama.gguf")),
+            PathBuf::from("/home/user/models/llama.gguf")
         );
     }
 }

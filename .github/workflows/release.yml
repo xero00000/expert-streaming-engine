@@ -358,9 +358,10 @@ jobs:
       - name: Build standalone Windows ESE launcher
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check "pyinstaller==6.16.0"
-          python -m PyInstaller --noconfirm --clean --onefile --name ese --paths . --hidden-import tools.ese --distpath dist --workpath build-pyinstaller --specpath build-pyinstaller ese
+          python -m pip install --disable-pip-version-check "pyinstaller==6.16.0" ./agent
+          python -m PyInstaller --noconfirm --clean --onefile --name ese --paths . --paths agent --hidden-import tools.ese --collect-submodules ese_agent --collect-all rich --collect-all prompt_toolkit --collect-all httpx --distpath dist --workpath build-pyinstaller --specpath build-pyinstaller ese
           .\dist\ese.exe --version
+          .\dist\ese.exe agent --help
 
       - name: Check Windows CPU fallback selection and verification controls
         working-directory: .
@@ -382,6 +383,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Staged Windows runtime verification failed" }
           .\studio\runtime\ese\ese.exe doctor --json
           if ($LASTEXITCODE -ne 0) { throw "ESE runtime doctor failed" }
+          .\studio\runtime\ese\ese.exe agent --help
+          if ($LASTEXITCODE -ne 0) { throw "ESE runtime agent help failed" }
 
           $driverDll = Join-Path $env:SystemRoot "System32\nvcuda.dll"
           $hasNvidiaDriver = (Test-Path -LiteralPath $driverDll) -or [bool](Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue)

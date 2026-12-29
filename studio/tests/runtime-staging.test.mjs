@@ -17,7 +17,7 @@ function stageFixture(cuda, { missingVendor = false, missingPatcher = false, req
     const build = join(root, "external-build");
     const bin = join(root, "test-bin");
     const log = join(root, "patchelf.jsonl");
-    for (const directory of [scripts, join(repo, "tools"), join(build, "bin"), bin]) mkdirSync(directory, { recursive: true });
+    for (const directory of [scripts, join(repo, "tools"), join(repo, "agent", "ese_agent", "__pycache__"), join(repo, "agent", "ese_agent", "tests"), join(repo, "agent", "tests"), join(build, "bin"), bin]) mkdirSync(directory, { recursive: true });
     const retained = join(repo, "studio", "runtime", "ese", "retained");
     mkdirSync(dirname(retained), { recursive: true });
     writeFileSync(retained, "previous runtime must survive rejected staging");
@@ -25,6 +25,13 @@ function stageFixture(cuda, { missingVendor = false, missingPatcher = false, req
     cpSync(join(dirname(script), "windows-cpu-runtime.mjs"), join(scripts, "windows-cpu-runtime.mjs"));
     for (const name of ["ese", "ese.cmd"]) writeFileSync(join(repo, name), "fixture launcher\n");
     for (const name of ["ese.py", "hardware_profile.py", "__init__.py"]) writeFileSync(join(repo, "tools", name), "# fixture\n");
+    writeFileSync(join(repo, "agent", "pyproject.toml"), '[project]\nname = "ese-agent"\n');
+    writeFileSync(join(repo, "agent", "ese_agent", "__init__.py"), "# fixture agent\n");
+    writeFileSync(join(repo, "agent", "ese_agent", "__main__.py"), "from .cli import main\n");
+    writeFileSync(join(repo, "agent", "ese_agent", "cli.py"), "def main(argv=None): return 0\n");
+    writeFileSync(join(repo, "agent", "ese_agent", "__pycache__", "cli.cpython-312.pyc"), "bytecode\n");
+    writeFileSync(join(repo, "agent", "ese_agent", "tests", "test_inner.py"), "# exclude\n");
+    writeFileSync(join(repo, "agent", "tests", "test_agent.py"), "# exclude\n");
     writeFileSync(join(build, "bin", "llama-server"), "fixture executable\n");
     writeFileSync(join(build, "libggml.so"), "fixture library\n");
     writeFileSync(join(build, "CMakeCache.txt"), `GGML_CUDA:BOOL=${cuda ? "ON" : "OFF"}\n`);
@@ -68,6 +75,13 @@ function stageFixture(cuda, { missingVendor = false, missingPatcher = false, req
     assert.equal(calls.length, 2);
     assert.deepEqual(calls.map((args) => args[2].split("/").at(-1)).sort(), ["libggml.so", "llama-server"]);
     const runtimeBin = join(repo, "studio", "runtime", "ese", "build", "bin");
+    const stagedAgent = join(repo, "studio", "runtime", "ese", "agent");
+    assert.ok(existsSync(join(stagedAgent, "ese_agent", "__main__.py")));
+    assert.ok(existsSync(join(stagedAgent, "ese_agent", "cli.py")));
+    assert.ok(existsSync(join(stagedAgent, "pyproject.toml")));
+    assert.ok(!existsSync(join(stagedAgent, "ese_agent", "__pycache__")));
+    assert.ok(!existsSync(join(stagedAgent, "ese_agent", "tests")));
+    assert.ok(!existsSync(join(stagedAgent, "tests")));
     for (const name of vendors) {
       assert.equal(existsSync(join(runtimeBin, name)), cuda);
       if (cuda) assert.equal(readFileSync(join(runtimeBin, name), "utf8"), `unmodified vendor ${name}\n`);

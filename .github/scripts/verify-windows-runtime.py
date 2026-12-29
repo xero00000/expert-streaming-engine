@@ -102,6 +102,8 @@ def main() -> None:
     runtime_bin = runtime_root / "build" / "bin"
 
     launcher = require_file(runtime_root / "ese.exe")
+    require_file(runtime_root / "agent" / "ese_agent" / "__main__.py")
+    require_file(runtime_root / "agent" / "ese_agent" / "cli.py")
     server = require_file(runtime_bin / "llama-server.exe")
     llama = require_file(runtime_bin / "llama.dll")
     ggml = require_file(runtime_bin / "ggml.dll")

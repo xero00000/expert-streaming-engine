@@ -48,6 +48,7 @@ from tools.hardware_profile import (
     build_hardware_profile,
     collect_hardware_identity,
     cuda_device_uuids,
+    cuda_driver_and_compute_capabilities,
     default_profile_path,
     hardware_fingerprint,
     load_hardware_profile,
@@ -65,6 +66,9 @@ KNOWN_KV_TYPES = ("auto", "f16", "q8_0", "q4_0", "turbo4_0", "turbo3_tcq", "bc5_
 POLICIES = ("auto", "resident", "hybrid", "cache", "stream")
 HYBRID_VERIFICATION_VERSION = 4
 HYBRID_MAX_CALIBRATION_DRIFT = 4.0
+# Packaged CUDA binaries are built with CUDA 12.x for sm_75+ (75-real;86-real;86-virtual).
+DEFAULT_MIN_CUDA_DRIVER_VERSION = 12000
+DEFAULT_MIN_CUDA_COMPUTE_CAPABILITY = (7, 5)
 
 
 def default_hybrid_verification_path() -> Path:
@@ -717,10 +721,27 @@ def _run_capture(command: Sequence[str]) -> str | None:
     return completed.stdout.strip()
 
 
+def _find_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if os.name == "nt":
+        system_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+        program_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        for candidate in (
+            system_root / "System32" / "nvidia-smi.exe",
+            program_files / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def detect_nvidia_gpus() -> tuple[GPUInfo, ...]:
+    nvidia_smi = _find_nvidia_smi() or "nvidia-smi"
     output = _run_capture(
         (
-            "nvidia-smi",
+            nvidia_smi,
             "--query-gpu=index,uuid,name,memory.total,memory.free",
             "--format=csv,noheader,nounits",
         )
@@ -2637,6 +2658,40 @@ def _validate_hybrid(args: argparse.Namespace) -> int:
     return 0 if passed else 2
 
 
+def _cuda_runtime_requirements(binary: Path) -> tuple[int, tuple[int, int]]:
+    min_driver = DEFAULT_MIN_CUDA_DRIVER_VERSION
+    min_cc = DEFAULT_MIN_CUDA_COMPUTE_CAPABILITY
+    marker = binary.parent / "ese-runtime.json"
+    try:
+        value = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(value.get("min_driver_cuda_version"), int):
+            min_driver = value["min_driver_cuda_version"]
+        cc = value.get("min_compute_capability")
+        if (
+            isinstance(cc, list)
+            and len(cc) == 2
+            and all(isinstance(part, int) for part in cc)
+        ):
+            min_cc = (cc[0], cc[1])
+    except (OSError, ValueError, AttributeError):
+        pass
+    return min_driver, min_cc
+
+
+def _cuda_runtime_is_compatible(binary: Path) -> bool:
+    """Return True when the host CUDA driver and at least one visible GPU can run this binary."""
+    info = cuda_driver_and_compute_capabilities()
+    if info is None:
+        return True
+    driver_version, capabilities = info
+    min_driver, min_cc = _cuda_runtime_requirements(binary)
+    if driver_version < min_driver:
+        return False
+    if not capabilities:
+        return False
+    return any(cc >= min_cc for cc in capabilities)
+
+
 def _select_packaged_windows_binary(binary: Path, binary_root: Path) -> Path:
     """Select a separate packaged CPU server before loading a CUDA-linked PE."""
     cpu = binary_root / "cpu" / "bin" / "llama-server.exe"
@@ -2654,7 +2709,9 @@ def _select_packaged_windows_binary(binary: Path, binary_root: Path) -> Path:
         return cpu.resolve()
     if backend == "cuda":
         return binary
-    if _server_supports_cuda(binary) and not cuda_device_uuids():
+    if _server_supports_cuda(binary) and (
+        not cuda_device_uuids() or not _cuda_runtime_is_compatible(binary)
+    ):
         return cpu.resolve()
     return binary
 
@@ -2739,7 +2796,6 @@ def _print_plan(plan: LaunchPlan, as_json: bool) -> None:
 
 
 def _doctor(as_json: bool) -> int:
-    hardware = detect_hardware()
     root = _repo_root()
     cmake = shutil.which("cmake")
     ninja = shutil.which("ninja")
@@ -2750,6 +2806,8 @@ def _doctor(as_json: bool) -> int:
         or _windows_msvc_installation()
     )
     server = _resolve_binary(None)
+    server_cuda = _server_supports_cuda(server)
+    hardware = _hardware_for_server(server) if server.is_file() and not server_cuda else detect_hardware()
     checks = {
         "platform": platform.platform(),
         "python": sys.version.split()[0],
@@ -2759,7 +2817,7 @@ def _doctor(as_json: bool) -> int:
         "compiler": compiler,
         "server": str(server),
         "server_exists": server.is_file(),
-        "server_cuda": _server_supports_cuda(server),
+        "server_cuda": server_cuda,
         "build_ready": bool(cmake and compiler),
         "ram_total": hardware.host.total_bytes,
         "ram_available": hardware.host.available_bytes,
@@ -2801,7 +2859,7 @@ def _build(args: argparse.Namespace) -> int:
         shutil.rmtree(build_dir)
     backend = args.backend
     if backend == "auto":
-        backend = "cuda" if shutil.which("nvidia-smi") or shutil.which("nvcc") else "cpu"
+        backend = "cuda" if _find_nvidia_smi() or shutil.which("nvcc") else "cpu"
 
     configure = [
         "cmake",

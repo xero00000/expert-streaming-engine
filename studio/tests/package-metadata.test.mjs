@@ -54,6 +54,12 @@ test("runtime staging includes the complete Python launcher package", () => {
     );
   }
   assert.match(studioWorkflow, /"tools\/hardware_profile\.py"/);
+  assert.match(studioWorkflow, /"agent\/\*\*"/);
+  assert.match(stageRuntime, /const agentPackage = join\(agentSource, "ese_agent"\)/);
+  assert.match(stageRuntime, /__pycache__/);
+  assert.match(stageRuntime, /\.pytest_cache/);
+  assert.match(studioWorkflow, /--collect-submodules ese_agent/);
+  assert.match(releaseWorkflow, /--collect-submodules ese_agent/);
 });
 
 test("Linux package metadata declares launcher and OpenMP dependencies", () => {

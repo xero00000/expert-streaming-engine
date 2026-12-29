@@ -13,6 +13,7 @@ import { ModelConfigDrawer } from "./components/ModelConfigDrawer";
 import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type JinjaTemplateMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
 import { buildEseLaunchArgs, buildLaunchProfileTxt, DEFAULT_MODEL_LAUNCH_CONFIG, deriveModelLaunchConfig, extractConfiguredContext, type ModelLaunchConfig } from "./launch-config";
 import { privacySafeError } from "./privacy";
+import { formatDisplayPath, getServerViewMeta } from "./platform-ui";
 import { checkPackageUpdate, manualUpdateInstructions } from "./update-policy";
 import type { AppProfile, ChatStatus, DownloadStatus, HotspotStatus, HubModel, HubModelDetails, LaunchFlagsFile, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
 import "./App.css";
@@ -162,7 +163,7 @@ function ModelRow({ model, selected, onSelect }: { model: ModelProfile; selected
   return (
     <button className={`model-row ${selected ? "selected" : ""}`} onClick={onSelect} aria-pressed={selected}>
       <span className="model-icon"><Box size={16} /></span>
-      <span className="model-primary"><strong>{model.name}{model.runtimeSupport?.tier === "experimental" && <span className="support-badge">Experimental</span>}</strong><small title={model.path}>{model.path}</small></span>
+      <span className="model-primary"><strong>{model.name}{model.runtimeSupport?.tier === "experimental" && <span className="support-badge">Experimental</span>}</strong><small title={formatDisplayPath(model.path)}>{formatDisplayPath(model.path)}</small></span>
       <span className="model-cell"><small>Architecture</small>{model.architecture ?? "Unknown"}</span>
       <span className="model-cell"><small>Quant</small>{model.quantization ?? "—"}</span>
       <span className="model-cell"><small>Size</small>{formatBytes(model.sizeBytes)}</span>
@@ -862,10 +863,11 @@ function App() {
   };
 
   const isAndroid = snapshot.platform === "android";
+  const serverView = getServerViewMeta(snapshot.platform);
   const viewTitle =
     view === "models" ? "Models"
     : view === "chat" ? "Chat"
-    : view === "hotspot" ? "AI Hotspot"
+    : view === "hotspot" ? serverView.title
     : view === "telemetry" ? "Mission Control"
     : view === "hub" ? "Hugging Face models"
     : view === "apps" ? "Apps"
@@ -874,7 +876,7 @@ function App() {
   const viewSubtitle =
     view === "models" ? "Discover, configure, and start local GGUF models."
     : view === "chat" ? "Talk directly to the active local model."
-    : view === "hotspot" ? "Share your local model over Wi-Fi LAN or Mobile Hotspot with OpenAI API & WebUI."
+    : view === "hotspot" ? serverView.subtitle
     : view === "telemetry" ? "Live 3-tier VRAM / Pinned-RAM / NVMe telemetry, Radix CoW prefix sharing, and multi-session monitor."
     : view === "hub" ? "Find GGUF models and choose a hardware-matched quantization."
     : view === "apps" ? "Launch terminal apps without leaving your workspace."
@@ -898,7 +900,7 @@ function App() {
             onClick={() => navigateTo("hotspot")}
           >
             <i />
-            {hotspotStatus?.ready ? "LAN Live" : hotspotStatus?.active ? "Starting" : chatStatus.ready ? "Ready" : "Hotspot"}
+            {hotspotStatus?.ready ? "LAN Live" : hotspotStatus?.active ? "Starting" : chatStatus.ready ? "Ready" : serverView.shortLabel}
           </button>
           <button type="button" className="icon-button" onClick={() => void refresh()} aria-label="Refresh">
             <RefreshCw size={16} className={loading ? "spin" : ""} />
@@ -912,10 +914,10 @@ function App() {
       <aside className="sidebar">
         <div className="brand"><span className="brand-mark">E</span><span><strong>ESE Studio</strong><small>Expert Streaming Engine</small></span></div>
         <nav aria-label="Primary">
-          {nav.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? "active" : ""} onClick={() => navigateTo(id)}><Icon size={16} />{label}{id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}</button>)}
+          {nav.map(({ id, label, icon: Icon }) => <button key={id} className={view === id ? "active" : ""} onClick={() => navigateTo(id)}><Icon size={16} />{id === "hotspot" ? serverView.navLabel : label}{id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}</button>)}
         </nav>
         <div className="sidebar-spacer" />
-        <div className={`runtime-card ${snapshot.eseBinary ? "ready" : "unavailable"}`}><span><i />{snapshot.eseBinary ? "Runtime ready" : "Runtime unavailable"}</span><small>{snapshot.eseBinary ?? "ESE launcher not found"}</small></div>
+        <div className={`runtime-card ${snapshot.eseBinary ? "ready" : "unavailable"}`}><span><i />{snapshot.eseBinary ? "Runtime ready" : "Runtime unavailable"}</span><small title={snapshot.eseBinary ? formatDisplayPath(snapshot.eseBinary) : undefined}>{snapshot.eseBinary ? formatDisplayPath(snapshot.eseBinary) : "ESE launcher not found"}</small></div>
         <nav aria-label="Secondary"><button className={view === "settings" ? "active" : ""} onClick={() => navigateTo("settings")}><Settings size={16} />Settings</button></nav>
       </aside>
 
@@ -950,7 +952,7 @@ function App() {
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void sendChat(chatDraft); }}><textarea value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendChat(chatDraft); } }} placeholder={chatStatus.ready ? "Message your local model" : chatStatus.active ? "Waiting for the model to become ready" : "Start a model to enable chat"} aria-label="Chat message" rows={2} disabled={!chatStatus.ready || chatRunning} /><div><small>Enter to send · Shift+Enter for a new line</small>{chatRunning ? <button type="button" className="chat-stop" onClick={() => void stopChat()}><StopCircle size={15} />Stop</button> : <button type="submit" className="primary" disabled={!chatStatus.ready || !chatDraft.trim()}><Send size={15} />Send</button>}</div></form>
           </div>}
 
-          {view === "telemetry" && <MissionControlPane native={native} initialUrl={telemetryOverrideUrl} modelLabel={telemetryModelLabel || chatStatus.modelId} />}
+          {view === "telemetry" && <MissionControlPane native={native} platform={snapshot.platform} initialUrl={telemetryOverrideUrl} modelLabel={telemetryModelLabel || chatStatus.modelId} />}
 
           {view === "hub" && <div className="hub-layout">
             <section className="panel hub-search-panel">
@@ -962,7 +964,7 @@ function App() {
               {hubLoadingDetails ? <EmptyState title="Inspecting repository" detail="Reading GGUF files and matching memory use to this computer." /> : hubDetails ? <><div className="panel-heading hub-title"><div><h2>{hubDetails.model.id}</h2><p>Select a quantization. ESE recommends the highest-quality option within a conservative memory budget.</p></div><span className="revision" title={hubDetails.revision}>Pinned revision</span></div>
                 <div className="hardware-card"><HardDrive size={18} /><div><strong>{hubDetails.hardware.gpuNames.length ? hubDetails.hardware.gpuNames.join(" + ") : "CPU / system memory"}</strong><span>{formatBytes(hubDetails.hardware.vramTotalBytes)} VRAM · {formatBytes(hubDetails.hardware.ramAvailableBytes)} RAM available</span></div></div>
                 <fieldset className="quant-list"><legend>Quantizations</legend>{hubDetails.variants.map((variant) => { const hasCompanion = variant.files.some((file) => file.toLowerCase().endsWith(".gguf_file")); const fileLabel = hasCompanion ? `${variant.files.length} files (incl. Engram)` : `${variant.files.length} ${variant.files.length === 1 ? "file" : "shards"}`; return <label key={variant.id} className={`${hubVariantId === variant.id ? "selected" : ""} ${variant.recommended ? "recommended" : ""}`}><input type="radio" name="hub-variant" checked={hubVariantId === variant.id} onChange={() => setHubVariantId(variant.id)} /><span className="quant-main"><strong>{variant.quantization}{variant.recommended && <em>Recommended</em>}</strong><small>{fileLabel} · {formatBytes(variant.totalSizeBytes)}</small></span><span className={`fit fit-${variant.fit.toLowerCase().replace(/[^a-z]+/g, "-")}`}><strong>{variant.fit}</strong><small>{variant.fitReason}</small></span></label>; })}</fieldset>
-                <label className="field"><span>Download to model folder</span><select value={downloadRoot} onChange={(event) => setDownloadRoot(event.target.value)}>{snapshot.modelRoots.map((root) => <option key={root} value={root}>{root}</option>)}</select></label>
+                <label className="field"><span>Download to model folder</span><select value={downloadRoot} onChange={(event) => setDownloadRoot(event.target.value)}>{snapshot.modelRoots.map((root) => <option key={root} value={root}>{formatDisplayPath(root)}</option>)}</select></label>
                 {visibleDownloadStatus && <div className={`download-card ${visibleDownloadStatus.state}`}><div><strong>{visibleDownloadStatus.state === "downloading" ? "Downloading model" : visibleDownloadStatus.state === "complete" ? "Download complete" : visibleDownloadStatus.state === "cancelled" ? "Download paused" : "Download failed"}</strong><span>{visibleDownloadStatus.currentFile ?? visibleDownloadStatus.repoId}</span></div><div className="progress-track" role="progressbar" aria-label="Model download" aria-valuemin={0} aria-valuemax={visibleDownloadStatus.totalBytes} aria-valuenow={Math.min(visibleDownloadStatus.completedBytes, visibleDownloadStatus.totalBytes)}><span style={{ width: `${visibleDownloadStatus.totalBytes ? Math.min(100, visibleDownloadStatus.completedBytes / visibleDownloadStatus.totalBytes * 100) : 0}%` }} /></div><div className="progress-meta"><span>{formatBytes(visibleDownloadStatus.completedBytes)} of {formatBytes(visibleDownloadStatus.totalBytes)}</span><span>{visibleDownloadStatus.state === "downloading" && visibleDownloadStatus.bytesPerSecond ? `${formatSpeed(visibleDownloadStatus.bytesPerSecond)} · ${formatEta(visibleDownloadStatus.etaSeconds)}` : visibleDownloadStatus.state}</span></div>{visibleDownloadStatus.error && <><small className="download-error">{visibleDownloadStatus.error}</small><button className="report-error error-card-action" onClick={() => void reportError("model download", visibleDownloadStatus.error!)}><Bug size={13} />Report error</button></>}</div>}
                 <div className="hub-actions"><small>Downloads resume from partial files after cancellation.</small>{visibleDownloadStatus?.state === "downloading" ? <button onClick={() => void invoke("cancel_hf_download")}>Cancel safely</button> : <button className="primary" onClick={() => void startHubDownload()} disabled={!downloadRoot || !hubVariantId}><CloudDownload size={14} />Download selected quant</button>}</div></> : <EmptyState title="Choose a repository" detail="Hardware recommendations appear here after Studio inspects its GGUF files." />}
             </section>
@@ -1137,7 +1139,7 @@ function App() {
               <section className="panel settings-models">
                 <div className="panel-heading"><div><h2>Model discovery</h2><p>Folders are scanned recursively for GGUF files.</p></div></div>
                 <div className="path-entry"><input value={modelRoot} onChange={(event) => setModelRoot(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void addModelRoot(); }} placeholder={snapshot.platform === "windows" ? "C:\\Models" : "/path/to/models"} aria-label="Model folder path" /><button className="primary" onClick={() => void addModelRoot()} disabled={!native || !modelRoot.trim()}><Plus size={14} />Add folder</button></div>
-                {snapshot.modelRoots.length ? <div className="settings-paths">{snapshot.modelRoots.map((root) => <div className="setting-row" key={root}><Library size={16} /><code title={root}>{root}</code><span className="availability ready"><i />Included</span></div>)}</div> : <EmptyState title="No model folders" detail="Add a folder to make local models discoverable." />}
+                {snapshot.modelRoots.length ? <div className="settings-paths">{snapshot.modelRoots.map((root) => <div className="setting-row" key={root}><Library size={16} /><code title={formatDisplayPath(root)}>{formatDisplayPath(root)}</code><span className="availability ready"><i />Included</span></div>)}</div> : <EmptyState title="No model folders" detail="Add a folder to make local models discoverable." />}
               </section>
               <section className="panel settings-flash-kv">
                 <div className="panel-heading"><div><h2>ESE FlashKV &amp; GPU Experts</h2><p>Stream attention KV layers (Phase 6C sparse Top-K + resident short-context pool + TurboKV, 1M-ready) and keep hot MoE experts resident in free VRAM with double-buffered GPU prefill and Over-RAM direct NVMe streaming.</p></div><button type="button" onClick={() => setFlashKv({ ...DEFAULT_FLASH_KV_SETTINGS })} disabled={JSON.stringify(flashKv) === JSON.stringify(DEFAULT_FLASH_KV_SETTINGS)}>Reset</button></div>
@@ -1191,7 +1193,7 @@ function App() {
               </section>
               <section className="panel settings-about">
                 <div className="panel-heading"><div><h2>About ESE Studio</h2><p>{snapshot.platform === "windows" ? "Windows" : snapshot.platform === "linux" ? "Linux" : snapshot.platform} control center for Expert Streaming Engine · v{appVersion}</p></div></div>
-                <div className="config-path"><small>Configuration file</small><code title={snapshot.configPath}>{snapshot.configPath}</code></div>
+                <div className="config-path"><small>Configuration file</small><code title={formatDisplayPath(snapshot.configPath)}>{formatDisplayPath(snapshot.configPath)}</code></div>
                 <p>Model and app settings use portable TOML. Keep secrets in environment variables or your operating system's credential manager. The visible path makes the configuration easy to inspect, back up, or edit with your preferred tool.</p>
               </section>
             </div>
@@ -1208,7 +1210,7 @@ function App() {
               <Icon size={20} />
               {id === "hotspot" && hotspotStatus?.ready && <i className="nav-live-dot" />}
             </span>
-            <span>{shortLabel}</span>
+            <span>{id === "hotspot" ? serverView.shortLabel : shortLabel}</span>
           </button>
         ))}
       </nav>

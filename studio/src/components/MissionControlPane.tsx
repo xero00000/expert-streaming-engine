@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Activity, Cpu, Database, DollarSign, Gauge, HardDrive, Layers, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { getMissionControlL3Copy } from "../platform-ui";
 import type { EseTelemetrySnapshot } from "../types";
 
 interface MissionControlPaneProps {
   native: boolean;
+  platform?: string;
   initialUrl?: string;
   modelLabel?: string;
 }
@@ -43,7 +45,8 @@ function fmtUsd(amount: number, decimals = 2): string {
   return `${sign}$${abs.toFixed(decimals)}`;
 }
 
-export function MissionControlPane({ native, initialUrl, modelLabel }: MissionControlPaneProps) {
+export function MissionControlPane({ native, platform = "linux", initialUrl, modelLabel }: MissionControlPaneProps) {
+  const l3Copy = getMissionControlL3Copy(platform);
   const [endpointUrl, setEndpointUrl] = useState<string>(initialUrl || "http://127.0.0.1:8080/v1/ese/telemetry");
   const [telemetry, setTelemetry] = useState<EseTelemetrySnapshot | null>(null);
   const [connected, setConnected] = useState(false);
@@ -301,7 +304,7 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
           <div className="panel-heading">
             <div>
               <h2>3-Tier Expert Hierarchy</h2>
-              <p>VRAM L1 → Bounded Pinned RAM L2 → io_uring O_DIRECT NVMe L3</p>
+              <p>{l3Copy.hierarchySubtitle}</p>
             </div>
             <span className="version-badge">
               {telemetry?.experts.active ? `${telemetry.experts.layers} MoE layers` : "Standby"}
@@ -332,7 +335,7 @@ export function MissionControlPane({ native, initialUrl, modelLabel }: MissionCo
             </div>
             <div className="mc-tier-row">
               <div className="mc-tier-head">
-                <strong>Tier 3 · NVMe L3 (io_uring O_DIRECT) &amp; Cross-GPU P2P</strong>
+                <strong>{l3Copy.tier3Title}</strong>
                 <span>{fmtMib(telemetry?.experts.l3_dio_bytes ?? 0)}</span>
               </div>
               <small>

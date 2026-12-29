@@ -57,7 +57,14 @@ fn default_host() -> String {
     "0.0.0.0".into()
 }
 fn default_backend() -> String {
-    "tri".into()
+    #[cfg(target_os = "android")]
+    {
+        "tri".into()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "auto".into()
+    }
 }
 fn default_memory_mode() -> String {
     "mmap".into()
@@ -69,13 +76,40 @@ fn default_context_size() -> u32 {
     8192
 }
 fn default_kv_cache_type() -> String {
-    "turbo3_tcq".into()
+    #[cfg(target_os = "android")]
+    {
+        "turbo3_tcq".into()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "turbo4_0".into()
+    }
 }
 fn default_true() -> bool {
     true
 }
 fn default_threads() -> u32 {
-    8
+    #[cfg(target_os = "android")]
+    {
+        8
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(8);
+        (logical / 2).clamp(1, 16)
+    }
+}
+fn log_tag() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "[ESE Hotspot]"
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "[ESE LAN Server]"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,7 +290,105 @@ pub fn android_native_lib_dir() -> Option<PathBuf> {
     None
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_nvidia_smi_cuda_compat(stdout: &str, min_driver_major: u32, min_cc: (u32, u32)) -> bool {
+    for line in stdout.lines() {
+        let mut parts = line.split(',').map(str::trim);
+        let Some(cc_raw) = parts.next() else {
+            continue;
+        };
+        let Some(drv_raw) = parts.next() else {
+            continue;
+        };
+        let Some((maj_s, min_s)) = cc_raw.split_once('.') else {
+            continue;
+        };
+        let (Ok(cc_major), Ok(cc_minor)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+            continue;
+        };
+        let drv_major = drv_raw
+            .split('.')
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .unwrap_or(0);
+        if drv_major >= min_driver_major && (cc_major, cc_minor) >= min_cc {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_nvidia_gpu() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let has_nvcuda = sys_root.join("System32").join("nvcuda.dll").is_file();
+
+        let mut smi_candidates = Vec::new();
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                smi_candidates.push(dir.join("nvidia-smi.exe"));
+            }
+        }
+        smi_candidates.push(sys_root.join("System32").join("nvidia-smi.exe"));
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        smi_candidates.push(
+            program_files
+                .join("NVIDIA Corporation")
+                .join("NVSMI")
+                .join("nvidia-smi.exe"),
+        );
+
+        if let Some(smi) = smi_candidates.into_iter().find(|p| p.is_file()) {
+            let mut cmd = Command::new(smi);
+            cmd.creation_flags(CREATE_NO_WINDOW).args([
+                "--query-gpu=compute_cap,driver_version",
+                "--format=csv,noheader,nounits",
+            ]);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    // CUDA 12.x requires R525+ driver and CI builds target sm_75+ (Turing+).
+                    return parse_nvidia_smi_cuda_compat(&stdout, 525, (7, 5));
+                }
+            }
+        }
+        has_nvcuda
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/dev/nvidia0").exists() || Path::new("/dev/nvidiactl").exists()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+#[allow(dead_code)]
 pub fn locate_server_binary(ese_binary: Option<&Path>) -> Option<PathBuf> {
+    locate_server_binary_for_backend(ese_binary, "auto")
+}
+
+pub fn locate_server_binary_for_backend(
+    ese_binary: Option<&Path>,
+    backend: &str,
+) -> Option<PathBuf> {
+    locate_server_binary_with_gpu_hint(ese_binary, backend, detect_nvidia_gpu())
+}
+
+pub(crate) fn locate_server_binary_with_gpu_hint(
+    ese_binary: Option<&Path>,
+    backend: &str,
+    has_nvidia_gpu: bool,
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(explicit) = std::env::var_os("ESE_SERVER_BIN") {
         candidates.push(PathBuf::from(explicit));
@@ -269,10 +401,46 @@ pub fn locate_server_binary(ese_binary: Option<&Path>) -> Option<PathBuf> {
         candidates.push(PathBuf::from("/data/local/tmp/ese/llama-server"));
     }
     if let Some(ese) = ese_binary {
+        let prefer_exe = cfg!(target_os = "windows")
+            || ese
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let server_names: &[&str] = if prefer_exe {
+            &["llama-server.exe", "llama-server"]
+        } else {
+            &["llama-server"]
+        };
+        let prefer_cpu = backend == "cpu" || !has_nvidia_gpu;
+
         if let Some(parent) = ese.parent() {
-            #[cfg(target_os = "windows")]
-            candidates.push(parent.join("llama-server.exe"));
-            candidates.push(parent.join("llama-server"));
+            let cpu_dir = parent.join("build").join("cpu").join("bin");
+            let primary_dir = parent.join("build").join("bin");
+            let release_dir = primary_dir.join("Release");
+            let flat_bin_dir = parent.join("bin");
+
+            let ordered_dirs: [&Path; 5] = if prefer_cpu {
+                [
+                    cpu_dir.as_path(),
+                    primary_dir.as_path(),
+                    release_dir.as_path(),
+                    flat_bin_dir.as_path(),
+                    parent,
+                ]
+            } else {
+                [
+                    primary_dir.as_path(),
+                    release_dir.as_path(),
+                    cpu_dir.as_path(),
+                    flat_bin_dir.as_path(),
+                    parent,
+                ]
+            };
+
+            for dir in ordered_dirs {
+                for name in server_names {
+                    candidates.push(dir.join(name));
+                }
+            }
             candidates.push(parent.join("libllama_server.so"));
         }
         if ese
@@ -290,7 +458,10 @@ pub fn locate_server_binary(ese_binary: Option<&Path>) -> Option<PathBuf> {
             candidates.push(dir.join("llama-server"));
         }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(crate::clean_windows_path)
 }
 
 pub fn detect_lan_ips() -> Vec<String> {
@@ -712,11 +883,11 @@ impl HotspotManager {
                     model_path: None,
                     model_name: None,
                     engram_path: None,
-                    backend: "tri".into(),
+                    backend: default_backend(),
                     memory_mode: "mmap".into(),
                     ram_cache_mib: 2560,
                     context_size: 4096,
-                    threads: 8,
+                    threads: default_threads(),
                     top_k: None,
                     pid: None,
                     uptime_seconds: 0,
@@ -733,7 +904,11 @@ impl HotspotManager {
             if let Ok(Some(exit_status)) = proc.child.try_wait() {
                 restore_root_boost(&proc.saved_governors, &self.logs);
                 if let Ok(mut err) = self.last_error.lock() {
-                    *err = Some(format!("Hotspot server exited ({exit_status})"));
+                    #[cfg(target_os = "android")]
+                    let msg = format!("Hotspot server exited ({exit_status})");
+                    #[cfg(not(target_os = "android"))]
+                    let msg = format!("LAN server exited ({exit_status})");
+                    *err = Some(msg);
                 }
                 *guard = None;
             }
@@ -791,11 +966,11 @@ impl HotspotManager {
                 model_path: None,
                 model_name: None,
                 engram_path: None,
-                backend: "tri".into(),
+                backend: default_backend(),
                 memory_mode: "mmap".into(),
                 ram_cache_mib: 2560,
                 context_size: 4096,
-                threads: 8,
+                threads: default_threads(),
                 top_k: None,
                 pid: None,
                 uptime_seconds: 0,
@@ -827,7 +1002,7 @@ impl HotspotManager {
                 }
                 let _ = proc.child.wait();
                 restore_root_boost(&proc.saved_governors, &self.logs);
-                push_log(&self.logs, "[ESE Hotspot] Server stopped.".into(), None);
+                push_log(&self.logs, format!("{} Server stopped.", log_tag()), None);
             }
         }
         Ok(self.status())
@@ -846,9 +1021,11 @@ impl HotspotManager {
                 request.model_path.display()
             ));
         }
-        let server_bin = locate_server_binary(ese_binary).ok_or_else(|| {
-            "llama-server binary not found (bundle libllama_server.so or install ESE)".to_string()
-        })?;
+        let server_bin = locate_server_binary_for_backend(ese_binary, &request.backend)
+            .ok_or_else(|| {
+                "llama-server binary not found (bundle libllama_server.so or install ESE)"
+                    .to_string()
+            })?;
 
         let engram = request
             .engram_path
@@ -865,7 +1042,8 @@ impl HotspotManager {
         push_log(
             &self.logs,
             format!(
-                "[ESE Hotspot] Launching {} on {}:{} ({} / {})",
+                "{} Launching {} on {}:{} ({} / {})",
+                log_tag(),
                 server_bin.display(),
                 request.host,
                 request.port,
@@ -904,169 +1082,42 @@ impl HotspotManager {
         #[cfg(not(target_os = "android"))]
         let (launch_model_path, launch_engram_path) = (request.model_path.clone(), engram.clone());
 
-        let mut args: Vec<String> = Vec::new();
-        let mut envs: Vec<(String, String)> = Vec::new();
-        args.push("-m".into());
-        args.push(launch_model_path.to_string_lossy().into_owned());
-        args.push("--host".into());
-        args.push(request.host.clone());
-        args.push("--port".into());
-        args.push(request.port.to_string());
-        args.push("-c".into());
-        args.push(request.context_size.max(512).to_string());
-        args.push("-t".into());
-        args.push(request.threads.clamp(1, 32).to_string());
-        args.push("--jinja".into());
-        let kv_type = match request.kv_cache_type.as_str() {
-            "turbo3_tcq" | "turbo4_0" | "q4_0" | "q8_0" | "f16" => request.kv_cache_type.as_str(),
-            _ => "turbo3_tcq",
+        let flash_kv_dir = if request.flash_kv_prefix {
+            app.path().app_data_dir().ok().and_then(|data_dir| {
+                let fkv_dir = crate::clean_windows_path(data_dir.join("flashkv"));
+                fs::create_dir_all(&fkv_dir).ok().map(|()| fkv_dir)
+            })
+        } else {
+            None
         };
-        args.push("-fa".into());
-        args.push("on".into());
-        args.push("-ctk".into());
-        args.push(kv_type.into());
-        args.push("-ctv".into());
-        args.push(kv_type.into());
 
-        if request.flash_kv_prefix {
-            if let Ok(data_dir) = app.path().app_data_dir() {
-                let fkv_dir = data_dir.join("flashkv");
-                if fs::create_dir_all(&fkv_dir).is_ok() {
-                    args.push("--flash-kv-dir".into());
-                    args.push(fkv_dir.to_string_lossy().into_owned());
-                    args.push("--flash-kv-ram-mib".into());
-                    args.push("128".into());
-                    args.push("--flash-kv-disk-mib".into());
-                    args.push("1024".into());
-                    args.push("--flash-kv-no-direct".into());
-                }
+        let has_mtp = if request.spec_mode.as_deref() == Some("mtp") {
+            let found = crate::gguf::inspect(&request.model_path)
+                .map(|m| m.has_mtp)
+                .unwrap_or(false);
+            if !found {
+                push_log(
+                    &self.logs,
+                    format!(
+                        "{} Skipping MTP speculative decoding — selected GGUF has no embedded MTP head.",
+                        log_tag()
+                    ),
+                    Some(&app),
+                );
             }
-        }
+            found
+        } else {
+            false
+        };
 
-        if request.smart_expert_reduction {
-            args.push("-ser".into());
-            args.push("4,0.15".into());
-        }
-
-        if let Some(ref engram_file) = launch_engram_path {
-            args.push("--ngram-file".into());
-            args.push(engram_file.to_string_lossy().into_owned());
-            args.push("--defer-ple".into());
-            args.push("--ese-ple-mode".into());
-            args.push("async".into());
-            args.push("--ese-ple-cache-mib".into());
-            args.push("256".into());
-        }
-
-        match request.backend.as_str() {
-            "tri" => {
-                // Zero-Split Tri-Silicon Heterogeneous Compute (verified graph splits = 1):
-                //   - Adreno 830 GPU (Vulkan0): 350 MB output.weight LM head (+52% PP, +20% TG, zero ping-pong)
-                //   - Hexagon v79 NPU (QNN_HTP): FP16-cached batched prefill GEMMs (N >= 32, 1.41 TFLOPS)
-                //   - Oryon v2 CPU (i8mm SMMLA): Sparse MoE routed experts + 8-expert work-stealing + Engram
-                args.push("-ngl".into());
-                args.push("0".into());
-                args.push("--override-tensor".into());
-                args.push("output\\.weight=Vulkan0".into());
-                envs.push(("ESE_USE_QNN_HTP".into(), "1".into()));
-                envs.push(("ESE_QNN_MIN_N".into(), "32".into()));
-            }
-            "gpu" => {
-                // Zero-split Adreno 830 LM-head offload + Oryon v2 MoE CPU (avoids 830-split Vulkan ping-pong)
-                args.push("-ngl".into());
-                args.push("0".into());
-                args.push("--override-tensor".into());
-                args.push("output\\.weight=Vulkan0".into());
-            }
-            "npu" => {
-                // Keep Vulkan hidden on NPU+CPU mode so Vulkan doesn't stage-copy CPU-resident
-                // weights on every token (9x faster decode while Hexagon v79 accelerates prefill).
-                args.push("-ngl".into());
-                args.push("0".into());
-                envs.push(("GGML_VK_VISIBLE_DEVICES".into(), String::new()));
-                envs.push(("ESE_USE_QNN_HTP".into(), "1".into()));
-            }
-            _ => {
-                args.push("-ngl".into());
-                args.push("0".into());
-                envs.push(("GGML_VK_VISIBLE_DEVICES".into(), String::new()));
-            }
-        }
-
-        if request.memory_mode == "mmap" {
-            args.push("--defer-experts".into());
-            envs.push(("ESE_MMAP_RANDOM".into(), "1".into()));
-        } else if request.ram_cache_mib > 0 {
-            args.push("--expert-ram-cache-mib".into());
-            args.push(request.ram_cache_mib.to_string());
-            args.push("--expert-storage-backend".into());
-            args.push("pread".into());
-            envs.push(("ESE_EXPERT_RAM_RETENTION".into(), "frequency".into()));
-        }
-
-        if let Some(k) = request.top_k {
-            if k >= 1 {
-                envs.push(("ESE_MOE_TOP_K".into(), k.to_string()));
-            }
-        }
-
-        #[cfg(target_os = "android")]
-        {
-            args.push("-np".into());
-            args.push("1".into());
-            args.push("-b".into());
-            args.push("256".into());
-            args.push("-ub".into());
-            args.push("128".into());
-            args.push("--no-warmup".into());
-        }
-
-        if let Some(spec) = request.spec_mode.as_deref() {
-            match spec {
-                "mtp" => {
-                    let has_mtp = crate::gguf::inspect(&request.model_path)
-                        .map(|m| m.has_mtp)
-                        .unwrap_or(false);
-                    if has_mtp {
-                        #[cfg(not(target_os = "android"))]
-                        {
-                            args.push("-np".into());
-                            args.push("1".into());
-                        }
-                        args.push("--spec-type".into());
-                        args.push("mtp:n_max=2,p_min=0.0".into());
-                        args.push("--spec-ckpt-mode".into());
-                        args.push("per-step".into());
-                    } else {
-                        push_log(
-                            &self.logs,
-                            "[ESE Hotspot] Skipping MTP speculative decoding — selected GGUF has no embedded MTP head.".into(),
-                            Some(&app),
-                        );
-                    }
-                }
-                "sam" => {
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        args.push("-np".into());
-                        args.push("1".into());
-                    }
-                    args.push("--spec-type".into());
-                    args.push("ngram-mod:n_max=16,n_min=2,ngram_size_n=6".into());
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(key) = request
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            args.push("--api-key".into());
-            args.push(key.to_string());
-        }
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+        let (args, mut envs) = build_server_launch_args_and_env(
+            &request,
+            &launch_model_path,
+            launch_engram_path.as_deref(),
+            flash_kv_dir.as_deref(),
+            has_mtp,
+        );
 
         #[cfg(target_os = "android")]
         {
@@ -1129,6 +1180,12 @@ impl HotspotManager {
         #[cfg(not(target_os = "android"))]
         let mut cmd = {
             let mut c = Command::new(&server_bin);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
             c.args(&args);
             for (k, v) in &envs {
                 c.env(k, v);
@@ -1194,6 +1251,205 @@ impl Drop for HotspotManager {
     }
 }
 
+fn resolve_kv_cache_type(requested: &str) -> &'static str {
+    match requested {
+        "turbo3_tcq" => "turbo3_tcq",
+        "turbo4_0" => "turbo4_0",
+        "bc5_tmu" => "bc5_tmu",
+        "bc6h" => "bc6h",
+        "q4_0" => "q4_0",
+        "q8_0" => "q8_0",
+        "f16" => "f16",
+        _ => {
+            #[cfg(target_os = "android")]
+            {
+                "turbo3_tcq"
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                "turbo4_0"
+            }
+        }
+    }
+}
+
+pub(crate) fn build_server_launch_args_and_env(
+    request: &HotspotStartRequest,
+    launch_model_path: &Path,
+    launch_engram_path: Option<&Path>,
+    flash_kv_dir: Option<&Path>,
+    has_mtp: bool,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut args: Vec<String> = Vec::new();
+    let mut envs: Vec<(String, String)> = Vec::new();
+    args.push("-m".into());
+    args.push(launch_model_path.to_string_lossy().into_owned());
+    args.push("--host".into());
+    args.push(request.host.clone());
+    args.push("--port".into());
+    args.push(request.port.to_string());
+    args.push("-c".into());
+    args.push(request.context_size.max(512).to_string());
+    args.push("-t".into());
+    args.push(request.threads.clamp(1, 32).to_string());
+    args.push("--jinja".into());
+
+    let kv_type = resolve_kv_cache_type(request.kv_cache_type.as_str());
+    args.push("-fa".into());
+    args.push("on".into());
+    args.push("-ctk".into());
+    args.push(kv_type.into());
+    args.push("-ctv".into());
+    args.push(kv_type.into());
+
+    if let Some(fkv_dir) = flash_kv_dir {
+        args.push("--flash-kv-dir".into());
+        args.push(fkv_dir.to_string_lossy().into_owned());
+        args.push("--flash-kv-ram-mib".into());
+        args.push("128".into());
+        args.push("--flash-kv-disk-mib".into());
+        args.push("1024".into());
+        args.push("--flash-kv-no-direct".into());
+    }
+
+    if request.smart_expert_reduction {
+        args.push("-ser".into());
+        args.push("4,0.15".into());
+    }
+
+    if let Some(engram_file) = launch_engram_path {
+        args.push("--ngram-file".into());
+        args.push(engram_file.to_string_lossy().into_owned());
+        args.push("--defer-ple".into());
+        args.push("--ese-ple-mode".into());
+        args.push("async".into());
+        args.push("--ese-ple-cache-mib".into());
+        args.push("256".into());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        match request.backend.as_str() {
+            "tri" => {
+                // Zero-Split Tri-Silicon Heterogeneous Compute (verified graph splits = 1):
+                //   - Adreno 830 GPU (Vulkan0): 350 MB output.weight LM head (+52% PP, +20% TG, zero ping-pong)
+                //   - Hexagon v79 NPU (QNN_HTP): FP16-cached batched prefill GEMMs (N >= 32, 1.41 TFLOPS)
+                //   - Oryon v2 CPU (i8mm SMMLA): Sparse MoE routed experts + 8-expert work-stealing + Engram
+                args.push("-ngl".into());
+                args.push("0".into());
+                args.push("--override-tensor".into());
+                args.push("output\\.weight=Vulkan0".into());
+                envs.push(("ESE_USE_QNN_HTP".into(), "1".into()));
+                envs.push(("ESE_QNN_MIN_N".into(), "32".into()));
+            }
+            "gpu" => {
+                // Zero-split Adreno 830 LM-head offload + Oryon v2 MoE CPU (avoids 830-split Vulkan ping-pong)
+                args.push("-ngl".into());
+                args.push("0".into());
+                args.push("--override-tensor".into());
+                args.push("output\\.weight=Vulkan0".into());
+            }
+            "npu" => {
+                // Keep Vulkan hidden on NPU+CPU mode so Vulkan doesn't stage-copy CPU-resident
+                // weights on every token (9x faster decode while Hexagon v79 accelerates prefill).
+                args.push("-ngl".into());
+                args.push("0".into());
+                envs.push(("GGML_VK_VISIBLE_DEVICES".into(), String::new()));
+                envs.push(("ESE_USE_QNN_HTP".into(), "1".into()));
+            }
+            _ => {
+                args.push("-ngl".into());
+                args.push("0".into());
+                envs.push(("GGML_VK_VISIBLE_DEVICES".into(), String::new()));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        match request.backend.as_str() {
+            "cpu" => {
+                args.push("-ngl".into());
+                args.push("0".into());
+                envs.push(("GGML_VK_VISIBLE_DEVICES".into(), String::new()));
+                envs.push(("CUDA_VISIBLE_DEVICES".into(), String::new()));
+            }
+            // "auto", "gpu", or legacy saved Android profiles ("tri", "npu") on desktop:
+            // offload layers to CUDA / Vulkan GPU when available; CPU-only builds safely ignore -ngl.
+            _ => {
+                args.push("-ngl".into());
+                args.push("99".into());
+            }
+        }
+    }
+
+    if request.memory_mode == "mmap" {
+        args.push("--defer-experts".into());
+        envs.push(("ESE_MMAP_RANDOM".into(), "1".into()));
+    } else if request.ram_cache_mib > 0 {
+        args.push("--expert-ram-cache-mib".into());
+        args.push(request.ram_cache_mib.to_string());
+        args.push("--expert-storage-backend".into());
+        args.push("pread".into());
+        envs.push(("ESE_EXPERT_RAM_RETENTION".into(), "frequency".into()));
+    }
+
+    if let Some(k) = request.top_k {
+        if k >= 1 {
+            envs.push(("ESE_MOE_TOP_K".into(), k.to_string()));
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        args.push("-np".into());
+        args.push("1".into());
+        args.push("-b".into());
+        args.push("256".into());
+        args.push("-ub".into());
+        args.push("128".into());
+        args.push("--no-warmup".into());
+    }
+
+    if let Some(spec) = request.spec_mode.as_deref() {
+        match spec {
+            "mtp" if has_mtp => {
+                #[cfg(not(target_os = "android"))]
+                {
+                    args.push("-np".into());
+                    args.push("1".into());
+                }
+                args.push("--spec-type".into());
+                args.push("mtp:n_max=2,p_min=0.0".into());
+                args.push("--spec-ckpt-mode".into());
+                args.push("per-step".into());
+            }
+            "sam" => {
+                #[cfg(not(target_os = "android"))]
+                {
+                    args.push("-np".into());
+                    args.push("1".into());
+                }
+                args.push("--spec-type".into());
+                args.push("ngram-mod:n_max=16,n_min=2,ngram_size_n=6".into());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(key) = request
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        args.push("--api-key".into());
+        args.push(key.to_string());
+    }
+
+    (args, envs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,5 +1489,190 @@ mod tests {
         assert_eq!(loaded[0].kv_cache_type, "turbo3_tcq");
         assert!(loaded[0].smart_expert_reduction);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_desktop_request(backend: &str, kv_cache_type: &str) -> HotspotStartRequest {
+        HotspotStartRequest {
+            model_path: PathBuf::from("/models/test.gguf"),
+            engram_path: None,
+            port: 8080,
+            host: "0.0.0.0".into(),
+            api_key: None,
+            backend: backend.into(),
+            memory_mode: "mmap".into(),
+            ram_cache_mib: 4096,
+            context_size: 8192,
+            threads: 4,
+            top_k: None,
+            kv_cache_type: kv_cache_type.into(),
+            flash_kv_prefix: true,
+            smart_expert_reduction: false,
+            spec_mode: Some("off".into()),
+            root_boost: false,
+            trim_background_apps: false,
+        }
+    }
+
+    fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_backends_map_cleanly_without_android_leaks() {
+        let model = Path::new("/models/test.gguf");
+        let fkv = Path::new("/tmp/flashkv");
+
+        // 1. "auto" -> -ngl 99, default turbo4_0 KV, no Android QNN/Vulkan0 overrides.
+        let req_auto = sample_desktop_request("auto", "turbo4_0");
+        let (args, envs) =
+            build_server_launch_args_and_env(&req_auto, model, None, Some(fkv), false);
+        assert_eq!(arg_value(&args, "-ngl"), Some("99"));
+        assert_eq!(arg_value(&args, "-ctk"), Some("turbo4_0"));
+        assert_eq!(arg_value(&args, "-ctv"), Some("turbo4_0"));
+        assert!(!args.iter().any(|a| a.contains("Vulkan0")));
+        assert!(!envs.iter().any(|(k, _)| k == "ESE_USE_QNN_HTP"));
+        assert!(!envs.iter().any(|(k, _)| k == "CUDA_VISIBLE_DEVICES"));
+        assert!(!envs.iter().any(|(k, _)| k == "GGML_VK_VISIBLE_DEVICES"));
+
+        // 2. "gpu" + "bc5_tmu" -> -ngl 99, bc5_tmu accepted cleanly.
+        let req_gpu = sample_desktop_request("gpu", "bc5_tmu");
+        let (args, envs) = build_server_launch_args_and_env(&req_gpu, model, None, None, false);
+        assert_eq!(arg_value(&args, "-ngl"), Some("99"));
+        assert_eq!(arg_value(&args, "-ctk"), Some("bc5_tmu"));
+        assert_eq!(arg_value(&args, "-ctv"), Some("bc5_tmu"));
+        assert!(!args.iter().any(|a| a.contains("Vulkan0")));
+        assert!(!envs.iter().any(|(k, _)| k == "ESE_USE_QNN_HTP"));
+
+        // 3. "cpu" -> -ngl 0 + hides CUDA and Vulkan devices.
+        let req_cpu = sample_desktop_request("cpu", "q4_0");
+        let (args, envs) = build_server_launch_args_and_env(&req_cpu, model, None, None, false);
+        assert_eq!(arg_value(&args, "-ngl"), Some("0"));
+        assert_eq!(arg_value(&args, "-ctk"), Some("q4_0"));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "GGML_VK_VISIBLE_DEVICES" && v.is_empty()));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "CUDA_VISIBLE_DEVICES" && v.is_empty()));
+        assert!(!envs.iter().any(|(k, _)| k == "ESE_USE_QNN_HTP"));
+
+        // 4. Legacy saved profiles ("tri" / "npu") fall back to desktop "auto" (-ngl 99)
+        //    and unknown KV types default to "turbo4_0" (never Android turbo3_tcq/QNN/Vulkan0).
+        for legacy in ["tri", "npu"] {
+            let req_legacy = sample_desktop_request(legacy, "unknown_kv");
+            let (args, envs) =
+                build_server_launch_args_and_env(&req_legacy, model, None, None, false);
+            assert_eq!(arg_value(&args, "-ngl"), Some("99"));
+            assert_eq!(arg_value(&args, "-ctk"), Some("turbo4_0"));
+            assert_eq!(arg_value(&args, "-ctv"), Some("turbo4_0"));
+            assert!(!args.iter().any(|a| a.contains("Vulkan0")));
+            assert!(!envs.iter().any(|(k, _)| k == "ESE_USE_QNN_HTP"));
+        }
+
+        // 5. Idle desktop status defaults to "auto" (not "tri").
+        let idle = HotspotManager::default().status();
+        assert_eq!(idle.backend, "auto");
+        assert!((1..=16).contains(&idle.threads));
+    }
+
+    #[test]
+    fn locate_server_binary_finds_packaged_desktop_cuda_and_cpu_layouts() {
+        let dir = std::env::temp_dir().join(format!(
+            "ese-locate-server-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ese_dir = dir.join("ese");
+        let cuda_bin = ese_dir.join("build").join("bin");
+        let cpu_bin = ese_dir.join("build").join("cpu").join("bin");
+        fs::create_dir_all(&cuda_bin).unwrap();
+        fs::create_dir_all(&cpu_bin).unwrap();
+
+        let ese_exe = ese_dir.join("ese.exe");
+        let cuda_server = cuda_bin.join("llama-server.exe");
+        let cpu_server = cpu_bin.join("llama-server.exe");
+        fs::write(&ese_exe, b"stub").unwrap();
+        fs::write(&cuda_server, b"cuda").unwrap();
+        fs::write(&cpu_server, b"cpu").unwrap();
+
+        // No NVIDIA GPU (e.g. Surface Book): auto picks CPU build first.
+        assert_eq!(
+            locate_server_binary_with_gpu_hint(Some(&ese_exe), "auto", false),
+            Some(cpu_server.clone())
+        );
+        // Explicit CPU backend picks CPU build even when NVIDIA GPU is present.
+        assert_eq!(
+            locate_server_binary_with_gpu_hint(Some(&ese_exe), "cpu", true),
+            Some(cpu_server.clone())
+        );
+        // Auto / GPU backend with NVIDIA GPU present picks primary CUDA build first.
+        assert_eq!(
+            locate_server_binary_with_gpu_hint(Some(&ese_exe), "auto", true),
+            Some(cuda_server.clone())
+        );
+        assert_eq!(
+            locate_server_binary_with_gpu_hint(Some(&ese_exe), "gpu", true),
+            Some(cuda_server.clone())
+        );
+
+        // Removing CPU fallback cleanly falls back to build/bin/llama-server.exe.
+        fs::remove_file(&cpu_server).unwrap();
+        assert_eq!(
+            locate_server_binary_with_gpu_hint(Some(&ese_exe), "auto", false),
+            Some(cuda_server)
+        );
+
+        // Linux packaged layout: ese/ese + ese/build/bin/llama-server.
+        let linux_dir = dir.join("linux-ese");
+        let linux_bin = linux_dir.join("build").join("bin");
+        fs::create_dir_all(&linux_bin).unwrap();
+        let linux_ese = linux_dir.join("ese");
+        let linux_server = linux_bin.join("llama-server");
+        fs::write(&linux_ese, b"#!/bin/sh").unwrap();
+        fs::write(&linux_server, b"elf").unwrap();
+        assert_eq!(
+            locate_server_binary_with_gpu_hint(Some(&linux_ese), "auto", false),
+            Some(linux_server)
+        );
+
+        // Flat bin/ layout: ese/ese + ese/bin/llama-server.
+        let flat_dir = dir.join("flat-ese");
+        let flat_bin = flat_dir.join("bin");
+        fs::create_dir_all(&flat_bin).unwrap();
+        let flat_ese = flat_dir.join("ese");
+        let flat_server = flat_bin.join("llama-server");
+        fs::write(&flat_ese, b"#!/bin/sh").unwrap();
+        fs::write(&flat_server, b"elf").unwrap();
+        assert_eq!(
+            locate_server_binary_with_gpu_hint(Some(&flat_ese), "auto", true),
+            Some(flat_server)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_smi_cuda_compat_rejects_pre_cuda12_and_pre_turing_gpus() {
+        // Surface Book Maxwell dGPU (sm_50, Driver 472.12 = CUDA 11.4) -> incompatible
+        assert!(!parse_nvidia_smi_cuda_compat("5.0, 472.12\n", 525, (7, 5)));
+        // Pascal GTX 1060 on CUDA 12 driver (sm_61 < sm_75) -> incompatible
+        assert!(!parse_nvidia_smi_cuda_compat("6.1, 535.98\n", 525, (7, 5)));
+        // Turing RTX 2060 on old CUDA 11 driver (520 < 525) -> incompatible
+        assert!(!parse_nvidia_smi_cuda_compat("7.5, 520.06\n", 525, (7, 5)));
+        // Turing / Ampere / Ada on CUDA 12 driver -> compatible
+        assert!(parse_nvidia_smi_cuda_compat("7.5, 560.94\n", 525, (7, 5)));
+        assert!(parse_nvidia_smi_cuda_compat("8.6, 566.03\n", 525, (7, 5)));
+        // Mixed rig (old display card + modern Ampere card) -> compatible
+        assert!(parse_nvidia_smi_cuda_compat(
+            "5.0, 560.94\n8.6, 560.94\n",
+            525,
+            (7, 5)
+        ));
+        assert!(!parse_nvidia_smi_cuda_compat("", 525, (7, 5)));
     }
 }

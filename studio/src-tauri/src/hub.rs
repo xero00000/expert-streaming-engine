@@ -536,9 +536,11 @@ impl DownloadManager {
         let destination = request.destination_root.join(repo_folder);
         fs::create_dir_all(&destination)
             .map_err(|error| format!("could not create {}: {error}", destination.display()))?;
-        let destination = destination
-            .canonicalize()
-            .map_err(|error| format!("could not resolve download folder: {error}"))?;
+        let destination = crate::clean_windows_path(
+            destination
+                .canonicalize()
+                .map_err(|error| format!("could not resolve download folder: {error}"))?,
+        );
         let free = available_space(&destination)
             .map_err(|error| format!("could not check free disk space: {error}"))?;
         let required = request.total_bytes.saturating_add(request.total_bytes / 20);
@@ -618,9 +620,11 @@ impl DownloadManager {
                 .ok_or_else(|| "download file has no parent folder".to_string())?;
             fs::create_dir_all(parent)
                 .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-            let parent = parent
-                .canonicalize()
-                .map_err(|error| format!("could not resolve download subfolder: {error}"))?;
+            let parent = crate::clean_windows_path(
+                parent
+                    .canonicalize()
+                    .map_err(|error| format!("could not resolve download subfolder: {error}"))?,
+            );
             if !parent.starts_with(destination) {
                 return Err("download path escaped the selected model folder".into());
             }

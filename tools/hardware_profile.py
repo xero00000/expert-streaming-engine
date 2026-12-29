@@ -9,6 +9,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -30,10 +31,29 @@ def default_profile_path() -> Path:
     return root / "ese" / PROFILE_FILENAME
 
 
+def _resolve_windows_nvidia_smi() -> str | None:
+    if os.name != "nt":
+        return None
+    system_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+    program_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    for candidate in (
+        system_root / "System32" / "nvidia-smi.exe",
+        program_files / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def _capture(command: Sequence[str]) -> str | None:
+    argv = list(command)
+    if argv and argv[0] == "nvidia-smi" and not shutil.which("nvidia-smi"):
+        resolved = _resolve_windows_nvidia_smi()
+        if resolved:
+            argv[0] = resolved
     try:
         completed = subprocess.run(
-            list(command),
+            argv,
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -164,6 +184,74 @@ def cuda_device_uuids() -> tuple[str, ...] | None:
         if len(set(result)) != len(result):
             return None
         return tuple(result)
+    except (OSError, AttributeError):
+        return None
+
+
+CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
+CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
+
+
+def cuda_driver_and_compute_capabilities() -> tuple[int, tuple[tuple[int, int], ...]] | None:
+    """Return ``(driver_cuda_version, ((major, minor), ...))`` via the CUDA Driver API.
+
+    Queries ``nvcuda.dll`` (Windows) or ``libcuda.so.1`` (Linux) without creating
+    a CUDA context. Returns ``None`` if the driver library cannot be loaded or queried.
+    """
+    try:
+        driver = ctypes.WinDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so.1")
+        init = driver.cuInit
+        init.argtypes = [ctypes.c_uint]
+        init.restype = ctypes.c_int
+        status = init(0)
+        if status == 100:  # CUDA_ERROR_NO_DEVICE
+            return (0, ())
+        if status != 0:
+            return None
+
+        get_version = driver.cuDriverGetVersion
+        get_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        get_version.restype = ctypes.c_int
+        driver_version = ctypes.c_int(0)
+        if get_version(ctypes.byref(driver_version)) != 0:
+            return None
+
+        get_count = driver.cuDeviceGetCount
+        get_count.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        get_count.restype = ctypes.c_int
+        get_device = driver.cuDeviceGet
+        get_device.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        get_device.restype = ctypes.c_int
+        get_attr = driver.cuDeviceGetAttribute
+        get_attr.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        get_attr.restype = ctypes.c_int
+
+        count = ctypes.c_int(0)
+        if get_count(ctypes.byref(count)) != 0 or count.value < 0:
+            return None
+        capabilities: list[tuple[int, int]] = []
+        for ordinal in range(count.value):
+            device = ctypes.c_int()
+            major = ctypes.c_int()
+            minor = ctypes.c_int()
+            if (
+                get_device(ctypes.byref(device), ordinal) != 0
+                or get_attr(
+                    ctypes.byref(major),
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                    device,
+                )
+                != 0
+                or get_attr(
+                    ctypes.byref(minor),
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                    device,
+                )
+                != 0
+            ):
+                return None
+            capabilities.append((int(major.value), int(minor.value)))
+        return (int(driver_version.value), tuple(capabilities))
     except (OSError, AttributeError):
         return None
 

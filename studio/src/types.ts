@@ -1,18 +1,21 @@
 export type View = "models" | "chat" | "hotspot" | "telemetry" | "hub" | "apps" | "sweeper" | "settings";
 
+export type HotspotBackend = "auto" | "cpu" | "gpu" | "npu" | "tri";
+export type HotspotKvCacheType = "turbo4_0" | "bc5_tmu" | "q4_0" | "q8_0" | "f16" | "turbo3_tcq";
+
 export interface HotspotStartRequest {
   modelPath: string;
   engramPath?: string;
   port: number;
   host: string;
   apiKey?: string;
-  backend: "cpu" | "gpu" | "npu" | "tri";
+  backend: HotspotBackend;
   memoryMode: "ram_cache" | "mmap";
   ramCacheMib: number;
   contextSize: number;
   threads: number;
   topK?: number;
-  kvCacheType?: "turbo3_tcq" | "q4_0" | "q8_0";
+  kvCacheType?: HotspotKvCacheType;
   flashKvPrefix?: boolean;
   smartExpertReduction?: boolean;
   specMode?: "off" | "mtp" | "sam";
@@ -23,12 +26,12 @@ export interface HotspotStartRequest {
 export interface HotspotModelProfile {
   modelPath: string;
   label: string;
-  backend: "cpu" | "gpu" | "npu" | "tri";
+  backend: HotspotBackend;
   memoryMode: "ram_cache" | "mmap";
   ramCacheMib: number;
   contextSize: number;
   threads: number;
-  kvCacheType: "turbo3_tcq" | "q4_0" | "q8_0";
+  kvCacheType: HotspotKvCacheType;
   flashKvPrefix: boolean;
   topK?: number;
   smartExpertReduction: boolean;

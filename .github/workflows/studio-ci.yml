@@ -16,6 +16,7 @@ on:
       - "ese.cmd"
       - "tools/ese.py"
       - "tools/hardware_profile.py"
+      - "agent/**"
       - "CMakeLists.txt"
       - "ggml/**"
       - "src/**"
@@ -117,6 +118,7 @@ jobs:
           sudo dpkg -i src-tauri/target/release/bundle/deb/*.deb
           test -x /usr/bin/ese-studio
           find /usr -path '*/ese/ese' -type f -print -quit | grep -F /ese/ese
+          find /usr -path '*/ese/agent/ese_agent/__main__.py' -type f -print -quit | grep -F /ese/agent/ese_agent/__main__.py
           find /usr -path '*/ese/build/bin/llama-server' -type f -print -quit | grep -F /ese/build/bin/llama-server
           desktop-file-validate "/usr/share/applications/ESE Studio.desktop"
           set +e
@@ -234,9 +236,10 @@ jobs:
         working-directory: .
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check "pyinstaller==6.16.0"
-          python -m PyInstaller --noconfirm --clean --onefile --name ese --paths . --hidden-import tools.ese --distpath dist --workpath build-pyinstaller --specpath build-pyinstaller ese
+          python -m pip install --disable-pip-version-check "pyinstaller==6.16.0" ./agent
+          python -m PyInstaller --noconfirm --clean --onefile --name ese --paths . --paths agent --hidden-import tools.ese --collect-submodules ese_agent --collect-all rich --collect-all prompt_toolkit --collect-all httpx --distpath dist --workpath build-pyinstaller --specpath build-pyinstaller ese
           .\dist\ese.exe --version
+          .\dist\ese.exe agent --help
 
       - name: Check Windows CPU fallback selection and verification controls
         working-directory: .
@@ -265,6 +268,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Staged Windows runtime verification failed" }
           .\studio\runtime\ese\ese.exe doctor --json
           if ($LASTEXITCODE -ne 0) { throw "ESE runtime doctor failed" }
+          .\studio\runtime\ese\ese.exe agent --help
+          if ($LASTEXITCODE -ne 0) { throw "ESE runtime agent help failed" }
 
           $driverDll = Join-Path $env:SystemRoot "System32\nvcuda.dll"
           $hasNvidiaDriver = (Test-Path -LiteralPath $driverDll) -or [bool](Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue)
@@ -350,6 +355,7 @@ jobs:
           $required = @(
             '.\studio\runtime\msvc\ese-msvc-runtime.json',
             '.\studio\runtime\ese\ese.exe',
+            '.\studio\runtime\ese\agent\ese_agent\__main__.py',
             '.\studio\runtime\ese\build\bin\llama-server.exe',
             '.\studio\runtime\ese\build\bin\ese-runtime.json'
           )
@@ -448,6 +454,7 @@ jobs:
           $required = @(
             './studio/runtime/msvc/ese-msvc-runtime.json',
             './studio/runtime/ese/ese.exe',
+            './studio/runtime/ese/agent/ese_agent/__main__.py',
             './studio/runtime/ese/build/bin/llama-server.exe',
             './studio/runtime/ese/build/bin/ese-runtime.json'
           )

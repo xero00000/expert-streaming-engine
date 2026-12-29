@@ -184,6 +184,30 @@ class HardwareProfileTests(unittest.TestCase):
             with self.subTest(phase=failed_phase), mock.patch("tools.hardware_profile.ctypes.CDLL", return_value=driver):
                 self.assertIsNone(profile_module.cuda_device_uuids())
 
+    def test_cuda_driver_and_compute_capabilities_reads_version_and_sm_arch(self) -> None:
+        driver = mock.Mock()
+        driver.cuInit.return_value = 0
+        driver.cuDriverGetVersion.side_effect = lambda ver: (setattr(ver._obj, "value", 11040), 0)[1]
+        driver.cuDeviceGetCount.side_effect = lambda count: (setattr(count._obj, "value", 1), 0)[1]
+        driver.cuDeviceGet.side_effect = lambda dev, idx: (setattr(dev._obj, "value", idx), 0)[1]
+
+        def get_attr(out, attr, _dev):
+            if attr == profile_module.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:
+                out._obj.value = 5
+            elif attr == profile_module.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:
+                out._obj.value = 0
+            return 0
+
+        driver.cuDeviceGetAttribute.side_effect = get_attr
+        with (
+            mock.patch("tools.hardware_profile.os.name", "nt"),
+            mock.patch("tools.hardware_profile.ctypes.WinDLL", return_value=driver, create=True),
+        ):
+            self.assertEqual(
+                profile_module.cuda_driver_and_compute_capabilities(),
+                (11040, ((5, 0),)),
+            )
+
     def test_identity_is_stable_and_ignores_volatile_free_memory(self) -> None:
         first = identity()
         second = json.loads(json.dumps(first))
