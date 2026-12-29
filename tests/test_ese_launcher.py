@@ -2000,6 +2000,7 @@ class LauncherTests(unittest.TestCase):
         model = moe_model(size=10 * GIB)
         cpu_only_hw = hardware(ram_available=16)
         small_gpu_hw = hardware(1, ram_available=16)
+        win_binary = Path(r"C:\ESE Studio\ese\build\cpu\bin\llama-server.exe")
         with mock.patch("tools.ese.os.name", "nt"):
             for hw in (cpu_only_hw, small_gpu_hw):
                 policy, reason = select_policy(model, hw, "auto")
@@ -2008,7 +2009,7 @@ class LauncherTests(unittest.TestCase):
                 plan = build_launch_plan(
                     model=model,
                     hardware=hw,
-                    binary=Path(r"C:\ESE Studio\ese\build\cpu\bin\llama-server.exe"),
+                    binary=win_binary,
                     policy="auto",
                     context=4096,
                 )
@@ -2021,7 +2022,7 @@ class LauncherTests(unittest.TestCase):
                     build_launch_plan(
                         model=model,
                         hardware=cpu_only_hw,
-                        binary=Path(r"C:\ESE Studio\ese\build\cpu\bin\llama-server.exe"),
+                        binary=win_binary,
                         policy=linux_only,
                         context=4096,
                     )
@@ -2079,11 +2080,14 @@ class LauncherTests(unittest.TestCase):
         output.encode("cp437")
         output.encode("cp1252")
 
+        win_model = dense_model(size=1 * GIB)
+        win_binary = Path(r"C:\Program Files\ESE Studio\llama-server.exe")
+        win_hw = hardware(ram_available=16)
         with mock.patch("tools.ese.os.name", "nt"):
             plan = build_launch_plan(
-                model=dense_model(size=1 * GIB),
-                hardware=hardware(ram_available=16),
-                binary=Path(r"C:\Program Files\ESE Studio\llama-server.exe"),
+                model=win_model,
+                hardware=win_hw,
+                binary=win_binary,
                 context=2048,
             )
             cmd_line = plan.shell_command()
