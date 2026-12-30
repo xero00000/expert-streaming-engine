@@ -1063,7 +1063,7 @@ ggml_tensor * delta_net::build_layer_attn_linear(ggml_context * ctx0, ggml_cgrap
     GGML_ASSERT(model.layers[il].wqkv_gate != nullptr || model.layers[il].ssm_in != nullptr);
 
     if (all_same_seq) {
-        bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids.front(), batch.pos[0]);
         return build_layer_attn_linear_core(ctx0, gf, cur, lctx.inp_s_seq_qnext, inp_out_ids, token_seq_ids.front(), reset_state, il, cb, external_residual, gate_op);
     }
 
@@ -1074,8 +1074,8 @@ ggml_tensor * delta_net::build_layer_attn_linear(ggml_context * ctx0, ggml_cgrap
         ggml_tensor * cur_i = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], (size_t) i * cur->nb[1]);
         ggml_tensor * inp_s_seq_qnext_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, 1, lctx.inp_s_seq_qnext->nb[1], (size_t) i * lctx.inp_s_seq_qnext->nb[1]);
 
-        const bool reset_state_i = batch.pos != nullptr && batch.pos[i] == 0;
         const uint32_t state_seq_id_i = (uint32_t) token_seq_ids[i];
+        const bool reset_state_i = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent((llama_seq_id) state_seq_id_i, batch.pos[i]);
         ggml_tensor * out_i = build_layer_attn_linear_core(ctx0, gf, cur_i, inp_s_seq_qnext_i, inp_out_ids, state_seq_id_i, reset_state_i, il, cb, external_residual, gate_op);
 
         out = out == nullptr ? out_i : ggml_concat(ctx0, out, out_i, 1);
@@ -1223,7 +1223,7 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
             lctx.cparams.cb_eval == nullptr;
 
     if (all_same_seq && !use_ms_runs) {
-        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids.front(), batch.pos[0]);
         return build_qwen4exp_attn_linear_core(ctx0, gf, mixed_input, lctx.inp_s_seq_qnext,
                 inp_out_ids, token_seq_ids.front(), reset_state, il, cb, ple_prefix_states, read_only);
     }
@@ -1365,7 +1365,7 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
                 beta->nb[1], beta->nb[2], beta->nb[3], (size_t) i * beta->nb[2]);
         ggml_tensor * gate_i = ggml_view_3d(ctx0, gate, num_v_heads, run, 1,
                 gate->nb[1], gate->nb[2], (size_t) i * gate->nb[1]);
-        const bool reset_state = batch.pos != nullptr && batch.pos[i] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(seq_id_run, batch.pos[i]);
         ggml_tensor * out_i = build_qkv(ctx0, kv_self.s_l[il], layer.ssm_conv1d,
                 qkv_i, seq_i, beta_i, gate_i,
                 head_k_dim, num_k_heads, head_v_dim, num_v_heads, hparams.ssm_d_conv,
@@ -1418,7 +1418,7 @@ ggml_tensor * delta_net::snapshot_qwen4exp_conv_state(
     const int64_t state_dim      = conv_state_dim + ssm_state_dim;
     const uint32_t state_slots   = llm_build_context::llama_kv_qnext_state_slots(kv_self);
     const uint32_t seq_id        = token_seq_ids.front();
-    const bool reset_state       = batch.pos != nullptr && batch.pos[0] == 0;
+    const bool reset_state       = batch.pos != nullptr && kv_self.should_reset_recurrent((llama_seq_id) seq_id, batch.pos[0]);
 
     ggml_tensor * state_storage  = kv_self.s_l[il];
     const size_t state_row_size  = state_storage->nb[1];
@@ -1587,7 +1587,7 @@ ggml_tensor * delta_net::build_layer_kda(ggml_context * ctx0, ggml_cgraph * gf,
     GGML_ASSERT(lctx.model.hparams.n_embd_head_kda > 0);
 
     if (all_same_seq) {
-        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids.front(), batch.pos[0]);
         return build_layer_kda_core(ctx0, gf, cur, lctx.inp_s_seq_qnext, inp_out_ids,
                 token_seq_ids.front(), reset_state, il, cb);
     }
@@ -1598,7 +1598,7 @@ ggml_tensor * delta_net::build_layer_kda(ggml_context * ctx0, ggml_cgraph * gf,
         auto cur_i = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], (size_t) i * cur->nb[1]);
         auto seq_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, 1,
                 lctx.inp_s_seq_qnext->nb[1], (size_t) i * lctx.inp_s_seq_qnext->nb[1]);
-        const bool reset_state = batch.pos != nullptr && batch.pos[i] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids[i], batch.pos[i]);
         auto out_i = build_layer_kda_core(ctx0, gf, cur_i, seq_i, inp_out_ids,
                 token_seq_ids[i], reset_state, il, cb);
         out = out == nullptr ? out_i : ggml_concat(ctx0, out, out_i, 1);
@@ -1747,7 +1747,7 @@ ggml_tensor * delta_net::build_nemochonk_gdp(ggml_context * ctx0, ggml_cgraph * 
     GGML_ASSERT(lctx.model.hparams.is_recurrent(il));
 
     if (all_same_seq) {
-        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids.front(), batch.pos[0]);
         return build_nemochonk_gdp_core(ctx0, gf, cur, lctx.inp_s_seq_qnext, inp_out_ids,
                 token_seq_ids.front(), reset_state, il, cb);
     }
@@ -1802,7 +1802,7 @@ ggml_tensor * delta_net::build_nemochonk_gdp(ggml_context * ctx0, ggml_cgraph * 
     outputs.reserve((size_t) n_tok);
     for (int64_t i = 0; i < n_tok; ++i) {
         const uint32_t state_seq_id = (uint32_t) token_seq_ids[i];
-        const bool reset_state = batch.pos != nullptr && batch.pos[i] == 0;
+        const bool reset_state = batch.pos != nullptr && kv_self.should_reset_recurrent((llama_seq_id) state_seq_id, batch.pos[i]);
 
         ggml_tensor * state_dst = ggml_view_2d(ctx0, state_all, state_dim, 1, state_row_size,
                 (size_t) state_seq_id * state_row_size);

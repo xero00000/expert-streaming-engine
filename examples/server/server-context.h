@@ -122,6 +122,11 @@ struct server_slot {
     int32_t radix_shared_tokens = 0;
     int32_t radix_break_target = 0;
 
+    // Mounted O(1) BF16 GDN-only continual learning cartridge (persists across fresh n_past=0 turns until cleared)
+    std::vector<uint8_t> gdn_cartridge_data;
+    std::string          gdn_cartridge_name;
+    uint64_t             gdn_cartridge_tokens = 0;
+
     void prompt_save(server_prompt_cache& prompt_cache) const;
 
     void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction);

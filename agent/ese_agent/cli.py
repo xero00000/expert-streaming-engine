@@ -18,6 +18,7 @@ from typing import Sequence
 from ese_agent import __version__
 from ese_agent.config import AgentConfig
 from ese_agent.core.agent import AgentLoop
+from ese_agent.ese.cartridge import GDNCartridgeManager
 from ese_agent.ese.client import ESEClient
 from ese_agent.ese.hibernate import GPUHandoffManager
 from ese_agent.ese.slot_pool import SlotPool
@@ -330,6 +331,200 @@ def _configure_console_io() -> None:
 
 
 HANDOFF_SUBCOMMANDS = frozenset({"hibernate", "wake", "gpu-handoff"})
+CARTRIDGE_SUBCOMMANDS = frozenset({"cartridge"})
+
+
+def _build_cartridge_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ese cartridge",
+        description="Manage O(1) BF16 GDN-only continual learning cartridges (0 KV cache bytes at n_past=0).",
+    )
+    sub = p.add_subparsers(dest="action", required=True)
+
+    p_ing = sub.add_parser("ingest", help="Stream files/dirs into recurrent GDN state and save a compact .gdn cartridge.")
+    p_ing.add_argument("paths", nargs="+", help="File(s) or directory path(s) to ingest.")
+    p_ing.add_argument("-o", "--output", required=True, help="Cartridge filename (saved in --slot-save-path, .gdn appended).")
+    p_ing.add_argument("--slot", type=int, default=0, help="Target server slot ID (default: 0).")
+    p_ing.add_argument("--append", action="store_true", help="Accumulate on top of the slot's current GDN state.")
+    p_ing.add_argument("--no-mount", action="store_true", help="Save cartridge without wiping KV & mounting it afterwards.")
+    p_ing.add_argument("--chunk-chars", type=int, default=24000, help="Max characters per KV-wiped streaming chunk (default: 24000).")
+    p_ing.add_argument("--endpoint", default=None, help="ESE server endpoint URL.")
+    p_ing.add_argument("--api-key", default=None, help="API key override.")
+    p_ing.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_save = sub.add_parser("save", help="Save a slot's current GDN recurrent state to a .gdn file.")
+    p_save.add_argument("filename", help="Cartridge filename in --slot-save-path.")
+    p_save.add_argument("--slot", type=int, default=0, help="Slot ID (default: 0).")
+    p_save.add_argument("--endpoint", default=None, help="ESE server endpoint URL.")
+    p_save.add_argument("--api-key", default=None, help="API key override.")
+    p_save.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_load = sub.add_parser("load", help="Mount a .gdn cartridge onto a slot at n_past=0.")
+    p_load.add_argument("filename", help="Cartridge filename in --slot-save-path.")
+    p_load.add_argument("--slot", type=int, default=0, help="Slot ID (default: 0).")
+    p_load.add_argument("--endpoint", default=None, help="ESE server endpoint URL.")
+    p_load.add_argument("--api-key", default=None, help="API key override.")
+    p_load.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_clr = sub.add_parser("clear", help="Eject any mounted .gdn cartridge from a slot.")
+    p_clr.add_argument("--slot", type=int, default=0, help="Slot ID (default: 0).")
+    p_clr.add_argument("--endpoint", default=None, help="ESE server endpoint URL.")
+    p_clr.add_argument("--api-key", default=None, help="API key override.")
+    p_clr.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_st = sub.add_parser("status", help="Show mounted GDN cartridges and n_past across all server slots.")
+    p_st.add_argument("--endpoint", default=None, help="ESE server endpoint URL.")
+    p_st.add_argument("--api-key", default=None, help="API key override.")
+    p_st.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_lora = sub.add_parser(
+        "ingest-lora",
+        help="Consolidate files/dirs into a compact (~482 KB F16) KL-anchored native GGUF TTT-LoRA cartridge.",
+    )
+    p_lora.add_argument("paths", nargs="+", help="File(s) or directory path(s) to consolidate.")
+    p_lora.add_argument("-m", "--model", required=True, help="Path to base GGUF model.")
+    p_lora.add_argument("-o", "--output", required=True, help="Output .lora.gguf path.")
+    p_lora.add_argument("--rank", type=int, default=6, help="LoRA rank (default: 6 -> ~482 KB F16).")
+    p_lora.add_argument("--steps", type=int, default=16, help="TTT optimization steps (default: 16).")
+    p_lora.add_argument("--lr", type=float, default=2.5e-3, help="Learning rate (default: 2.5e-3).")
+    p_lora.add_argument("--kl-weight", type=float, default=3.0, help="KL-to-base anchor weight (default: 3.0).")
+    p_lora.add_argument("--h-weight", type=float, default=0.25, help="Hidden-state anchor weight (default: 0.25).")
+    p_lora.add_argument("--python", dest="python_bin", default="", help="Python interpreter with torch/ese_train.")
+    p_lora.add_argument("--handoff", action="store_true", help="Auto-hibernate local ESE server before training and wake it after.")
+    p_lora.add_argument("--endpoint", default=None, help="ESE server/router endpoint URL (for --handoff).")
+    p_lora.add_argument("--api-key", default=None, help="API key override.")
+    p_lora.add_argument("--json", action="store_true", help="Emit JSON output.")
+    return p
+
+
+async def _run_cartridge_subcommand(rest: list[str]) -> int:
+    import json
+
+    parser = _build_cartridge_parser()
+    args = parser.parse_args(rest)
+    config = AgentConfig.load(overrides={"endpoint": args.endpoint, "api_key": args.api_key})
+    client = ESEClient(
+        config.endpoint,
+        api_key=config.api_key,
+        default_model=config.model_id,
+        telemetry_base_url=config.effective_telemetry_endpoint,
+    )
+    mgr = GDNCartridgeManager(client)
+    try:
+        if args.action == "status":
+            rows = await mgr.status()
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                for row in rows:
+                    name = row["gdn_cartridge"] or "(none)"
+                    mib = row["gdn_cartridge_bytes"] / (1024.0 * 1024.0)
+                    print(
+                        f"slot {row['id']}: n_past={row['n_past']} "
+                        f"cartridge={name} tokens={row['gdn_cartridge_tokens']} size={mib:.2f} MiB"
+                    )
+            return 0
+        if args.action == "save":
+            res = await mgr.save(args.filename, slot_id=args.slot)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            elif res.get("ok"):
+                mib = int(res.get("n_written", 0)) / (1024.0 * 1024.0)
+                print(
+                    f"Saved GDN cartridge {res.get('filename')} from slot {args.slot} "
+                    f"({mib:.2f} MiB, {res.get('n_tokens_ingested', 0)} tokens)"
+                )
+            else:
+                print(f"Error: {res.get('error', 'save-gdn failed')}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        if args.action == "load":
+            res = await mgr.load(args.filename, slot_id=args.slot)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            elif res.get("ok"):
+                mib = int(res.get("n_read", 0)) / (1024.0 * 1024.0)
+                print(
+                    f"Mounted GDN cartridge {res.get('filename')} on slot {args.slot} at n_past=0 "
+                    f"({mib:.2f} MiB, {res.get('n_tokens_ingested', 0)} tokens)"
+                )
+            else:
+                print(f"Error: {res.get('error', 'restore-gdn failed')}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        if args.action == "clear":
+            res = await mgr.clear(slot_id=args.slot)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            elif res.get("ok"):
+                print(f"Cleared GDN cartridge on slot {args.slot} (n_past=0)")
+            else:
+                print(f"Error: {res.get('error', 'clear-gdn failed')}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+        if args.action == "ingest-lora":
+            import shlex
+            import subprocess
+
+            tool_path = Path(__file__).resolve().parents[2] / "tools" / "ttt_lora_cartridge.py"
+            if not tool_path.is_file():
+                print(f"Error: missing {tool_path}", file=sys.stderr)
+                return 1
+            py_bin = args.python_bin or sys.executable
+            cmd_list = [
+                py_bin,
+                str(tool_path),
+                *args.paths,
+                "--model",
+                args.model,
+                "--output",
+                args.output,
+                "--rank",
+                str(args.rank),
+                "--steps",
+                str(args.steps),
+                "--lr",
+                str(args.lr),
+                "--kl-weight",
+                str(args.kl_weight),
+                "--h-weight",
+                str(args.h_weight),
+            ]
+            if args.json:
+                cmd_list.append("--json")
+            if args.handoff:
+                handoff_mgr = GPUHandoffManager(config, client)
+                res = await handoff_mgr.run_with_handoff(
+                    shlex.join(cmd_list),
+                    description=f"ttt_lora_{Path(args.output).stem}",
+                )
+                if args.json:
+                    print(json.dumps(res.__dict__, indent=2))
+                else:
+                    print(res.format_for_teacher())
+                return 0 if res.ok else int(res.job_exit_code or 1)
+            proc = subprocess.run(cmd_list)
+            return int(proc.returncode)
+        # ingest
+        res = await mgr.ingest_files(
+            args.paths,
+            args.output,
+            slot_id=args.slot,
+            append=bool(args.append),
+            mount=not bool(args.no_mount),
+            max_chunk_chars=int(args.chunk_chars),
+        )
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        elif res.ok:
+            mib = res.bytes_written / (1024.0 * 1024.0)
+            print(
+                f"Ingested {res.files_ingested} file(s) ({res.chunks_processed} chunk(s), "
+                f"{res.n_tokens_ingested} tokens) -> {res.filename} ({mib:.2f} MiB, "
+                f"mounted={res.mounted}, {res.elapsed_ms:.0f} ms)"
+            )
+        else:
+            print(f"Error: {res.error}", file=sys.stderr)
+        return 0 if res.ok else 1
+    finally:
+        await client.aclose()
 
 
 def _build_handoff_parser(subcmd: str) -> argparse.ArgumentParser:
@@ -447,6 +642,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if raw and raw[0] in HANDOFF_SUBCOMMANDS:
         try:
             return asyncio.run(_run_handoff_subcommand(raw[0], raw[1:]))
+        except KeyboardInterrupt:
+            return 130
+    if raw and raw[0] in CARTRIDGE_SUBCOMMANDS:
+        try:
+            return asyncio.run(_run_cartridge_subcommand(raw[1:]))
         except KeyboardInterrupt:
             return 130
     parser = build_parser()

@@ -661,6 +661,7 @@ struct gpt_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    std::string gdn_cartridge;
     std::string sql_save_file;
     std::string sqlite_zstd_ext_file;
 

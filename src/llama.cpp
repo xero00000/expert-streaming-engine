@@ -1413,7 +1413,7 @@ static llama_seq_id llama_qwen4exp_batch_seq(const llama_batch & batch) {
 // Hybrid graphs bake recurrent row offsets and position-zero resets into the
 // graph. all_seq_id alone does not identify a batch with explicit sequence IDs.
 static std::vector<std::pair<llama_seq_id, bool>> llama_recurrent_state_identity(
-        const llama_model & model, const llama_batch & batch) {
+        const llama_model & model, const llama_kv_cache & kv_self, const llama_batch & batch) {
     std::vector<std::pair<llama_seq_id, bool>> identity;
     if (!llm_arch_is_hybrid(model.arch)) {
         return identity;
@@ -1422,7 +1422,7 @@ static std::vector<std::pair<llama_seq_id, bool>> llama_recurrent_state_identity
     const bool explicit_sequences = batch.n_seq_id != nullptr && batch.seq_id != nullptr;
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
         const llama_seq_id seq_id = explicit_sequences ? batch.seq_id[i][0] : 0;
-        identity.emplace_back(seq_id, batch.pos != nullptr && batch.pos[i] == 0);
+        identity.emplace_back(seq_id, batch.pos != nullptr && kv_self.should_reset_recurrent(seq_id, batch.pos[i]));
     }
     return identity;
 }
@@ -1431,7 +1431,7 @@ static inline bool llama_graph_bakes_seq_state(const llm_arch & arch) {
     return llm_arch_is_hybrid(arch) || llm_arch_is_recurrent(arch);
 }
 
-static uint64_t llama_ubatch_seq_fingerprint(const llama_batch & b, const llm_arch & arch) {
+static uint64_t llama_ubatch_seq_fingerprint(const llama_batch & b, const llm_arch & arch, const llama_kv_cache & kv_self) {
     static const bool legacy_graph_reuse = getenv("IK_LEGACY_GRAPH_REUSE") != nullptr;
     if (!llama_graph_bakes_seq_state(arch) || legacy_graph_reuse) {
         return 0ull;
@@ -1442,12 +1442,16 @@ static uint64_t llama_ubatch_seq_fingerprint(const llama_batch & b, const llm_ar
     for (int32_t i = 0; i < b.n_tokens; ++i) {
         const int32_t ns = b.n_seq_id ? b.n_seq_id[i] : 0;
         mix((uint64_t) (uint32_t) ns);
+        llama_seq_id seq0 = b.all_seq_id;
         if (b.seq_id && b.seq_id[i]) {
             for (int32_t j = 0; j < ns; ++j) {
                 mix((uint64_t) (uint32_t) b.seq_id[i][j]);
             }
+            if (ns > 0) {
+                seq0 = b.seq_id[i][0];
+            }
         }
-        mix(b.pos && b.pos[i] == 0 ? 1ull : 0ull);
+        mix(b.pos && kv_self.should_reset_recurrent(seq0, b.pos[i]) ? 1ull : 0ull);
     }
     return h;
 }
@@ -1459,6 +1463,24 @@ static inline uint64_t model_state_hash(const llama_context & lctx) {
         h ^= v;
         h *= 1099511628211ull;
     };
+    {
+        uint64_t seed_mask = 0ull;
+        bool any_seeded = false;
+        for (size_t s = 0; s < lctx.kv_self.recurrent_cartridge_seeded.size(); ++s) {
+            if (lctx.kv_self.recurrent_cartridge_seeded[s] != 0u) {
+                any_seeded = true;
+                if (s < 64) {
+                    seed_mask |= (1ull << s);
+                } else {
+                    mix(0x47444E4300000000ull | (uint64_t) s);
+                }
+            }
+        }
+        if (any_seeded) {
+            mix(0x47444E43ull);
+            mix(seed_mask);
+        }
+    }
     if (lctx.kv_self.ckpt.ms_allocated) {
         mix(0xDEFE55EDull);
         uint64_t def_mask = 0ull;
@@ -1787,7 +1809,7 @@ bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fi
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
     if (u_batch.embd) return false;
-    if (the_prev->recurrent_state_identity != llama_recurrent_state_identity(model, u_batch)) return false;
+    if (the_prev->recurrent_state_identity != llama_recurrent_state_identity(model, kv_self, u_batch)) return false;
     if (model.arch == LLM_ARCH_QWEN4EXP) {
         if (qwen4exp_kp_graph_non_sparse) return false;
         bool fast_sparse_ok = false;
@@ -3130,6 +3152,7 @@ static bool llama_kv_cache_init(
     cache.type_v  = type_v;
 
     cache.cells.clear();
+    cache.recurrent_cartridge_seeded.assign(std::max<uint32_t>(1u, cparams.n_seq_max), 0u);
     if (!metadata_only) {
         cache.cells.reserve(kv_size);
         cache.cells.resize(kv_size);
@@ -4131,6 +4154,49 @@ static bool llama_kv_cache_init(
                 stats.linear_dup_bytes / (1024.0 * 1024.0),
                 stats.n_tensors);
         cache.bufs.push_back(buf);
+    }
+    if (!tmu_ctx_map.empty()) {
+        const enum llama_rope_type rtype = llama_rope_type(&model);
+        const bool is_neox_rope =
+            rtype == LLAMA_ROPE_TYPE_NEOX  ||
+            rtype == LLAMA_ROPE_TYPE_MROPE ||
+            rtype == LLAMA_ROPE_TYPE_IMROPE ||
+            rtype == LLAMA_ROPE_TYPE_VISION;
+        const int n_cuda_devs = ggml_backend_cuda_get_device_count();
+        int n_sparse_configured = 0;
+        for (int il = 0; il < (int) n_layer; ++il) {
+            ggml_tensor * k_t = (size_t) il < cache.k_l.size() ? cache.k_l[il] : nullptr;
+            if (!k_t || k_t->type != GGML_TYPE_BC5_TMU) continue;
+            if (cache.is_streamed(il) || cache.is_nvme_streamed(il)) continue;
+            int k_dev = -1;
+            for (int d = 0; d < n_cuda_devs; ++d) {
+                if (model.buft_layer[il].buft == ggml_backend_cuda_buffer_type(d)) {
+                    k_dev = d;
+                    break;
+                }
+            }
+            if (k_dev < 0) continue;
+            const int32_t head_dim  = (int32_t) k_t->ne[0];
+            const int32_t n_head_kv = (int32_t) hparams.n_head_kv(il);
+            const int32_t n_rows    = (int32_t) cache.rows(il);
+            const int32_t rope_dim  = hparams.has_rope(il) ? (int32_t) hparams.rope_n_rot(il) : 0;
+            float freq_base_l  = hparams.swa_layers[il] && hparams.rope_freq_base_train_swa > 0.0f
+                ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
+            float freq_scale_l = hparams.swa_layers[il] && hparams.rope_freq_scale_train_swa > 0.0f
+                ? hparams.rope_freq_scale_train_swa : cparams.rope_freq_scale;
+            if (hparams.has_rope_freq_base_per_layer) {
+                freq_base_l = hparams.rope_freq_base_per_layer[il];
+            }
+            if (ggml_cuda_tmu_kv_configure_sparse_k(
+                    k_dev, k_t->data, head_dim, n_head_kv, n_rows,
+                    rope_dim, freq_base_l, freq_scale_l, is_neox_rope)) {
+                ++n_sparse_configured;
+            }
+        }
+        if (n_sparse_configured > 0) {
+            LLAMA_LOG_INFO("%s: configured RoPE-safe adaptive sparse BC5_TMU decode on %d K layers (rope_type=%d, neox=%s)\n",
+                    __func__, n_sparse_configured, (int) rtype, is_neox_rope ? "yes" : "no");
+        }
     }
 #endif
     if (split_cache || replicate_mla) {
@@ -5832,6 +5898,7 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     cache.qwen4exp_identity_seq = -1;
     cache.qwen4exp_identity_max_order = -1;
     cache.invalidate_qwen4exp_seq_rows();
+    cache.clear_all_recurrent_cartridge_seeded();
     if (cache.qwen4exp_ordered) cache.has_shift = false;
 
     for (auto & buf : cache.bufs) {
@@ -5996,6 +6063,14 @@ static bool llama_kv_cache_seq_rm(
     }
 #endif
 
+    if (p0 == 0 && p1 > 0) {
+        if (seq_id < 0) {
+            cache.clear_all_recurrent_cartridge_seeded();
+        } else {
+            cache.set_recurrent_cartridge_seeded(seq_id, false);
+        }
+    }
+
     return true;
 }
 
@@ -6089,6 +6164,11 @@ static void llama_kv_cache_seq_keep(struct llama_kv_cache & cache, llama_seq_id 
     cache.qwen4exp_identity_seq = -1;
     cache.qwen4exp_identity_max_order = -1;
     cache.invalidate_qwen4exp_seq_rows();
+    for (size_t s = 0; s < cache.recurrent_cartridge_seeded.size(); ++s) {
+        if ((llama_seq_id) s != seq_id) {
+            cache.recurrent_cartridge_seeded[s] = 0u;
+        }
+    }
 #ifdef GGML_USE_CUDA
     if (new_head != cache.size && cache.stream.gpu_sparse != nullptr) {
         ggml_backend_cuda_flash_kv_sparse_invalidate_vram(cache.stream.gpu_sparse, -1);
@@ -9361,22 +9441,33 @@ static bool llm_load_tensors(
         }
     }
     bool igpu_skip_bulk_prefetch = false;
-    for (auto & it : ctx_map) {
-        if (ggml_get_first_tensor(it.second) != nullptr &&
-            std::find(ml.integrated_bufts.begin(), ml.integrated_bufts.end(), it.first) != ml.integrated_bufts.end()) {
-            igpu_skip_bulk_prefetch = true;
-            break;
+    bool cuda_fast_skip_bulk_prefetch = false;
+    {
+        const char * e = std::getenv("ESE_FAST_LOAD");
+        const bool fast_load_on = !(e != nullptr && std::strcmp(e, "0") == 0);
+        for (auto & it : ctx_map) {
+            if (ggml_get_first_tensor(it.second) != nullptr) {
+                if (std::find(ml.integrated_bufts.begin(), ml.integrated_bufts.end(), it.first) != ml.integrated_bufts.end()) {
+                    igpu_skip_bulk_prefetch = true;
+                } else if (fast_load_on && !use_mlock && !ml.check_tensors &&
+                           it.first != llama_default_buffer_type_cpu(true) &&
+                           it.first != ggml_backend_cpu_buffer_type()) {
+                    cuda_fast_skip_bulk_prefetch = true;
+                }
+            }
         }
     }
 #endif
 
     // --dry-run skips MAP_POPULATE/WILLNEED — tensor data is never read.
     // Over-RAM mmap models also skip eager bulk prefetch to avoid thrashing OS page cache.
+    // Discrete CUDA fast-load skips MADV_WILLNEED so cold NVMe io_uring O_DIRECT never fights
+    // kernel readahead or pollutes page cache (warm page-cache hits still copy directly via mmap).
     ml.init_mappings(!defer_expert_mmap && !defer_ple_mmap && !dry_run && !over_ram_mmap
 #if defined(_WIN32)
         && !win_skip_bulk_prefetch
 #elif defined(GGML_USE_CUDA)
-        && !igpu_skip_bulk_prefetch
+        && !igpu_skip_bulk_prefetch && !cuda_fast_skip_bulk_prefetch
 #endif
         , use_mlock ? &model.mlock_mmaps : nullptr, ml.use_thp);
 
@@ -9598,14 +9689,10 @@ static bool llm_load_tensors(
         }
     }
 
-    // load tensor data
+    // load tensor data (all GPUs + host contexts in parallel when fast CUDA loading is active)
     if (!dry_run) {
-        for (auto & it : ctx_bufs) {
-            ggml_context * ctx = it.first;
-            auto & bufs = it.second;
-            if (!ml.load_all_data(ctx, &model, bufs, use_mlock ? &model.mlock_mmaps : NULL, progress_callback, progress_callback_user_data)) {
-                return false;
-            }
+        if (!ml.load_all_data_multi(ctx_bufs, &model, use_mlock ? &model.mlock_mmaps : NULL, progress_callback, progress_callback_user_data)) {
+            return false;
         }
 
         if (defer_expert_mmap) {
@@ -11955,7 +12042,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         const bool explicit_sequences = batch.n_seq_id != nullptr && batch.seq_id != nullptr;
         for (int64_t j = 0; j < n_tokens; ++j) {
             const llama_seq_id seq_id = explicit_sequences ? batch.seq_id[j][0] : batch.all_seq_id;
-            const bool reset = batch.pos != nullptr && batch.pos[j] == 0;
+            const bool reset = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(seq_id, batch.pos[j]);
             data[j] = (int32_t) ((uint32_t) seq_id | (reset ? 0x40000000u : 0u));
         }
     }
@@ -11978,7 +12065,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
                 ++run;
             }
-            const bool reset = batch.pos != nullptr && batch.pos[j] == 0;
+            const bool reset = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(seq_id, batch.pos[j]);
             const bool deferred = !reset && ckpt.ms_allocated &&
                     seq_id >= 0 && (size_t) seq_id < ckpt.ms_deferred_active.size() &&
                     ckpt.ms_deferred_active[seq_id] == 1 &&
@@ -13655,7 +13742,7 @@ static bool llama_mhc_loop_can_reuse_split_slot(
             return false;
         }
     }
-    if (slot.recurrent_state_identity != llama_recurrent_state_identity(lctx.model, u_batch)) {
+    if (slot.recurrent_state_identity != llama_recurrent_state_identity(lctx.model, lctx.kv_self, u_batch)) {
         return false;
     }
     if (!lctx.qwen4exp_attention_inputs.empty()) {
@@ -13722,7 +13809,7 @@ static ggml_cgraph * llama_mhc_loop_build_or_reuse_slot(
     slot.seq_fingerprint            = seq_fingerprint;
     slot.model_state_hash           = state_hash;
     slot.expert_hybrid_guard_status = ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched);
-    slot.recurrent_state_identity   = llama_recurrent_state_identity(lctx.model, u_batch);
+    slot.recurrent_state_identity   = llama_recurrent_state_identity(lctx.model, lctx.kv_self, u_batch);
     slot.valid                      = (u_batch.embd == nullptr && lctx.cparams.graph_reuse);
     return gf;
 }
@@ -14369,7 +14456,7 @@ static int llama_decode_internal(
             lctx.mhc_loop.pass.active_loops    = 0;
             lctx.mhc_loop.pass.emit_gate_probe = false;
         }
-        const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
+        const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch, lctx.kv_self);
         std::optional<mhc_loop_slot_scope> mhc_coda_scope;
         bool mhc_split_dispatched = false;
 
@@ -14591,7 +14678,7 @@ static int llama_decode_internal(
                             lctx.fusespec.tap0_tensor, lctx.fusespec.final_hidden_tensor,
                             saved_mhc_probe,
                             ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched), gf,
-                            llama_recurrent_state_identity(model, u_batch),
+                            llama_recurrent_state_identity(model, lctx.kv_self, u_batch),
                             0, 0, seq_fingerprint, state_hash});
                 }
             } else {
@@ -14657,6 +14744,19 @@ static int llama_decode_internal(
                 // retry after a partially executed graph.
                 if (graph_status == GGML_STATUS_ABORTED) return LLAMA_DECODE_ERROR_ABORTED;
                 return graph_status;
+            }
+        }
+
+        // Consume one-shot GDN cartridge armed flag once the pos == 0 ubatch has computed successfully.
+        if (u_batch.pos != nullptr && !lctx.kv_self.recurrent_cartridge_seeded.empty()) {
+            const bool explicit_sequences = u_batch.n_seq_id != nullptr && u_batch.seq_id != nullptr;
+            for (int32_t i = 0; i < u_batch.n_tokens; ++i) {
+                if (u_batch.pos[i] == 0) {
+                    const llama_seq_id sid = explicit_sequences && u_batch.n_seq_id[i] > 0
+                        ? u_batch.seq_id[i][0]
+                        : u_batch.all_seq_id;
+                    lctx.kv_self.set_recurrent_cartridge_seeded(sid, false);
+                }
             }
         }
 
@@ -15143,7 +15243,7 @@ static int llama_decode_internal(
                                                     lctx.fusespec.tap0_tensor, lctx.fusespec.final_hidden_tensor,
                                                     lctx.mhc_loop.pass.gate_out_tensor,
                                                     ggml_backend_sched_get_expert_hybrid_guard_status(lctx.sched), gf_p2,
-                                                    llama_recurrent_state_identity(model, u_batch),
+                                                    llama_recurrent_state_identity(model, lctx.kv_self, u_batch),
                                                     0, 0, seq_fingerprint, state_hash_p2});
                                         }
                                     } else {
@@ -27107,6 +27207,383 @@ size_t llama_state_seq_load_file(struct llama_context * ctx, const char * filepa
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
         return 0;
+    }
+}
+
+namespace {
+
+static constexpr uint32_t LLAMA_GDN_CARTRIDGE_MAGIC   = 0x434E4447u; // "GDNC"
+static constexpr uint32_t LLAMA_GDN_CARTRIDGE_VERSION = 1u;
+
+struct llama_gdn_cartridge_layer_desc {
+    uint32_t il             = 0;
+    int64_t  conv_offset    = 0;
+    int64_t  ssm_n_elems    = 0;
+    bool     separate_bf16  = false;
+    ggml_tensor * s_tensor  = nullptr;
+    ggml_tensor * ssm_tensor = nullptr;
+    ggml_tensor * k_conv_tensor = nullptr;
+};
+
+static bool llama_gdn_cartridge_describe_layers(
+        const struct llama_context * ctx,
+        std::vector<llama_gdn_cartridge_layer_desc> & out) {
+    out.clear();
+    if (!ctx) {
+        return false;
+    }
+    const auto & hp = ctx->model.hparams;
+    const auto & kv = ctx->kv_self;
+    if (!llama_kv_has_qnext_state_storage(kv) || kv.s_l_position_strict) {
+        return false;
+    }
+    const uint32_t n_layer = hp.n_layer;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (il >= kv.s_l.size() || kv.s_l[il] == nullptr) {
+            continue;
+        }
+        ggml_tensor * sl = kv.s_l[il];
+        if (sl->extra != nullptr) {
+            LLAMA_LOG_ERROR("%s: split recurrent state (-sm graph) is not supported for GDN cartridges (layer %u)\n", __func__, il);
+            out.clear();
+            return false;
+        }
+        const bool has_bf16 = il < kv.s_ssm_l.size() && kv.s_ssm_l[il] != nullptr;
+        llama_gdn_cartridge_layer_desc d;
+        d.il = il;
+        d.s_tensor = sl;
+        if (has_bf16) {
+            ggml_tensor * ssm = kv.s_ssm_l[il];
+            if (ssm->type != GGML_TYPE_BF16 || ssm->extra != nullptr || ssm->ne[0] <= 0) {
+                LLAMA_LOG_ERROR("%s: unexpected s_ssm_l tensor format on layer %u\n", __func__, il);
+                out.clear();
+                return false;
+            }
+            d.separate_bf16 = true;
+            d.ssm_tensor    = ssm;
+            d.conv_offset   = 0;
+            d.ssm_n_elems   = ssm->ne[0];
+        } else {
+            if (sl->type != GGML_TYPE_F32) {
+                LLAMA_LOG_ERROR("%s: expected F32 s_l tensor on layer %u (got %s)\n", __func__, il, ggml_type_name(sl->type));
+                out.clear();
+                return false;
+            }
+            if (hp.n_shortconv_l_cache > 0) {
+                continue;
+            }
+            if (hp.n_embd_head_kda > 0) {
+                const int64_t d_inner = int64_t(hp.n_head()) * int64_t(hp.n_embd_head_kda);
+                d.conv_offset = 3 * int64_t(hp.ssm_d_conv > 0 ? hp.ssm_d_conv - 1 : 0) * d_inner;
+                d.ssm_n_elems = int64_t(hp.n_head()) * int64_t(hp.n_embd_head_kda) * int64_t(hp.n_embd_head_kda);
+            } else if (hp.use_qnext_state_layout) {
+                if (hp.ssm_householder_count > 0) {
+                    const int64_t q_dim = int64_t(hp.ssm_d_state) * int64_t(hp.ssm_n_group);
+                    const int64_t conv_dim = q_dim + int64_t(hp.ssm_householder_count) * (q_dim + int64_t(hp.ssm_d_inner));
+                    d.conv_offset = int64_t(hp.ssm_d_conv > 0 ? hp.ssm_d_conv - 1 : 0) * conv_dim;
+                    d.ssm_n_elems = int64_t(hp.ssm_d_state) * int64_t(hp.ssm_d_inner);
+                } else {
+                    const auto layout = hp.recurrent_state_layout_for(il);
+                    d.conv_offset = int64_t(layout.conv_width);
+                    d.ssm_n_elems = int64_t(layout.ssm_width);
+                }
+            } else {
+                d.conv_offset = 0;
+                d.ssm_n_elems = sl->ne[0];
+                if (il < kv.k_l.size() && kv.k_l[il] != nullptr) {
+                    d.k_conv_tensor = kv.k_l[il];
+                }
+            }
+            if (d.ssm_n_elems <= 0 || d.conv_offset < 0 || d.conv_offset + d.ssm_n_elems > sl->ne[0]) {
+                LLAMA_LOG_ERROR("%s: invalid recurrent state geometry on layer %u (ne0=%lld conv=%lld ssm=%lld)\n",
+                        __func__, il, (long long) sl->ne[0], (long long) d.conv_offset, (long long) d.ssm_n_elems);
+                out.clear();
+                return false;
+            }
+        }
+        out.push_back(d);
+    }
+    return !out.empty();
+}
+
+static size_t llama_state_seq_save_gdn_cartridge_file_internal(
+        struct llama_context * ctx,
+                  const char * filepath,
+                llama_seq_id   seq_id,
+                    uint64_t   n_tokens_ingested) {
+    if (!ctx || !filepath || filepath[0] == '\0') {
+        return 0;
+    }
+    const auto & kv = ctx->kv_self;
+    if (!llama_kv_qnext_seq_id_in_range(kv, seq_id)) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d for GDN cartridge save\n", __func__, seq_id);
+        return 0;
+    }
+    std::vector<llama_gdn_cartridge_layer_desc> layers;
+    if (!llama_gdn_cartridge_describe_layers(ctx, layers)) {
+        LLAMA_LOG_ERROR("%s: model has no compatible recurrent GDN layers\n", __func__);
+        return 0;
+    }
+
+    llama_synchronize(ctx);
+
+    llama_seq_id src_seq_id = seq_id;
+    if ((uint32_t) seq_id < kv.size && llama_kv_qnext_seq_id_in_range(kv, kv.cells[seq_id].src)) {
+        src_seq_id = kv.cells[seq_id].src;
+    }
+
+    llama_file file(filepath, "wb");
+    file.write_u32(LLAMA_GDN_CARTRIDGE_MAGIC);
+    file.write_u32(LLAMA_GDN_CARTRIDGE_VERSION);
+    file.write_u32((uint32_t) ctx->model.arch);
+    file.write_u32((uint32_t) ctx->model.hparams.n_layer);
+    file.write_u32((uint32_t) layers.size());
+    file.write_u32((uint32_t) GGML_TYPE_BF16);
+    file.write_raw(&n_tokens_ingested, sizeof(n_tokens_ingested));
+    const uint64_t reserved = 0;
+    file.write_raw(&reserved, sizeof(reserved));
+
+    std::vector<float> tmp_f32;
+    std::vector<ggml_bf16_t> tmp_bf16;
+
+    for (const auto & d : layers) {
+        const uint32_t il = d.il;
+        const uint64_t n_elems = (uint64_t) d.ssm_n_elems;
+        file.write_u32(il);
+        file.write_raw(&n_elems, sizeof(n_elems));
+
+        tmp_bf16.resize((size_t) n_elems);
+        if (d.separate_bf16) {
+            const size_t row_bytes = ggml_row_size(d.ssm_tensor->type, d.ssm_tensor->ne[0]);
+            const size_t src_off   = (size_t) src_seq_id * row_bytes;
+            ggml_backend_tensor_get(d.ssm_tensor, tmp_bf16.data(), src_off, (size_t) n_elems * sizeof(ggml_bf16_t));
+        } else {
+            tmp_f32.resize((size_t) n_elems);
+            const size_t row_bytes = ggml_row_size(d.s_tensor->type, d.s_tensor->ne[0]);
+            const size_t src_off   = (size_t) src_seq_id * row_bytes + (size_t) d.conv_offset * sizeof(float);
+            ggml_backend_tensor_get(d.s_tensor, tmp_f32.data(), src_off, (size_t) n_elems * sizeof(float));
+            ggml_fp32_to_bf16_row(tmp_f32.data(), tmp_bf16.data(), d.ssm_n_elems);
+        }
+        file.write_raw(tmp_bf16.data(), (size_t) n_elems * sizeof(ggml_bf16_t));
+    }
+
+    return file.tell();
+}
+
+static size_t llama_state_seq_set_gdn_cartridge_data_internal(
+        struct llama_context * ctx,
+               const uint8_t * src,
+                      size_t   size,
+                llama_seq_id   dest_seq_id,
+                    uint64_t * n_tokens_ingested_out) {
+    if (!ctx || !src || size < 40) {
+        return 0;
+    }
+    auto & kv = ctx->kv_self;
+    if (!llama_kv_qnext_seq_id_in_range(kv, dest_seq_id)) {
+        LLAMA_LOG_ERROR("%s: invalid dest_seq_id %d for GDN cartridge load\n", __func__, dest_seq_id);
+        return 0;
+    }
+    std::vector<llama_gdn_cartridge_layer_desc> layers;
+    if (!llama_gdn_cartridge_describe_layers(ctx, layers)) {
+        LLAMA_LOG_ERROR("%s: model has no compatible recurrent GDN layers\n", __func__);
+        return 0;
+    }
+
+    size_t pos = 0;
+    auto read_bytes = [&](void * dst, size_t n) -> bool {
+        if (n > size - pos) {
+            return false;
+        }
+        std::memcpy(dst, src + pos, n);
+        pos += n;
+        return true;
+    };
+
+    uint32_t magic = 0, version = 0, arch = 0, n_layer = 0, n_gdn = 0, ssm_dtype = 0;
+    uint64_t n_tokens_ingested = 0, reserved = 0;
+    if (!read_bytes(&magic, sizeof(magic)) ||
+        !read_bytes(&version, sizeof(version)) ||
+        !read_bytes(&arch, sizeof(arch)) ||
+        !read_bytes(&n_layer, sizeof(n_layer)) ||
+        !read_bytes(&n_gdn, sizeof(n_gdn)) ||
+        !read_bytes(&ssm_dtype, sizeof(ssm_dtype)) ||
+        !read_bytes(&n_tokens_ingested, sizeof(n_tokens_ingested)) ||
+        !read_bytes(&reserved, sizeof(reserved))) {
+        LLAMA_LOG_ERROR("%s: truncated GDN cartridge header\n", __func__);
+        return 0;
+    }
+
+    if (magic != LLAMA_GDN_CARTRIDGE_MAGIC || version != LLAMA_GDN_CARTRIDGE_VERSION) {
+        LLAMA_LOG_ERROR("%s: invalid GDN cartridge magic/version (%08x, %u)\n", __func__, magic, version);
+        return 0;
+    }
+    if (arch != (uint32_t) ctx->model.arch || n_layer != ctx->model.hparams.n_layer) {
+        LLAMA_LOG_ERROR("%s: GDN cartridge architecture mismatch (arch %u vs %u, layers %u vs %u)\n",
+                __func__, arch, (uint32_t) ctx->model.arch, n_layer, ctx->model.hparams.n_layer);
+        return 0;
+    }
+    if (ssm_dtype != (uint32_t) GGML_TYPE_BF16) {
+        LLAMA_LOG_ERROR("%s: unsupported GDN cartridge dtype %u\n", __func__, ssm_dtype);
+        return 0;
+    }
+    if (n_gdn != (uint32_t) layers.size()) {
+        LLAMA_LOG_ERROR("%s: GDN cartridge layer count mismatch (%u vs %zu)\n", __func__, n_gdn, layers.size());
+        return 0;
+    }
+
+    // Validate all layer entries before mutating GPU tensors so failures are atomic.
+    struct layer_slice {
+        const llama_gdn_cartridge_layer_desc * desc;
+        const uint8_t * ptr;
+        size_t nbytes;
+    };
+    std::vector<layer_slice> slices;
+    slices.reserve(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        uint32_t il = 0;
+        uint64_t n_elems = 0;
+        if (!read_bytes(&il, sizeof(il)) || !read_bytes(&n_elems, sizeof(n_elems))) {
+            LLAMA_LOG_ERROR("%s: truncated GDN cartridge layer header at index %zu\n", __func__, i);
+            return 0;
+        }
+        if (il != layers[i].il || n_elems != (uint64_t) layers[i].ssm_n_elems) {
+            LLAMA_LOG_ERROR("%s: GDN cartridge layer mismatch at %zu (il %u vs %u, elems %llu vs %lld)\n",
+                    __func__, i, il, layers[i].il, (unsigned long long) n_elems, (long long) layers[i].ssm_n_elems);
+            return 0;
+        }
+        const size_t nbytes = (size_t) n_elems * sizeof(ggml_bf16_t);
+        if (nbytes > size - pos) {
+            LLAMA_LOG_ERROR("%s: truncated GDN cartridge payload on layer %u\n", __func__, il);
+            return 0;
+        }
+        slices.push_back({ &layers[i], src + pos, nbytes });
+        pos += nbytes;
+    }
+
+    llama_synchronize(ctx);
+
+    std::vector<float> zero_row_f32;
+    std::vector<float> full_row_f32;
+    std::vector<uint8_t> zero_conv_bytes;
+
+    for (const auto & sl : slices) {
+        const auto & d = *sl.desc;
+        if (d.separate_bf16) {
+            // Zero rolling conv + PLE row in s_l[il] so zero boundary-token state leaks across episodes.
+            const size_t s_row_elems = (size_t) d.s_tensor->ne[0];
+            const size_t s_row_bytes = ggml_row_size(d.s_tensor->type, d.s_tensor->ne[0]);
+            if (zero_row_f32.size() < s_row_elems) {
+                zero_row_f32.assign(s_row_elems, 0.0f);
+            }
+            ggml_backend_tensor_set(d.s_tensor, zero_row_f32.data(), (size_t) dest_seq_id * s_row_bytes, s_row_bytes);
+
+            const size_t ssm_row_bytes = ggml_row_size(d.ssm_tensor->type, d.ssm_tensor->ne[0]);
+            ggml_backend_tensor_set(d.ssm_tensor, sl.ptr, (size_t) dest_seq_id * ssm_row_bytes, sl.nbytes);
+        } else {
+            // Build complete F32 row: zeros for [0, conv_offset) and [conv_offset + ssm_n_elems, ne[0]),
+            // BF16 -> F32 decoded SSM weights in [conv_offset, conv_offset + ssm_n_elems).
+            const size_t row_elems = (size_t) d.s_tensor->ne[0];
+            const size_t row_bytes = ggml_row_size(d.s_tensor->type, d.s_tensor->ne[0]);
+            full_row_f32.assign(row_elems, 0.0f);
+            ggml_bf16_to_fp32_row(
+                    reinterpret_cast<const ggml_bf16_t *>(sl.ptr),
+                    full_row_f32.data() + d.conv_offset,
+                    d.ssm_n_elems);
+            ggml_backend_tensor_set(d.s_tensor, full_row_f32.data(), (size_t) dest_seq_id * row_bytes, row_bytes);
+
+            if (d.k_conv_tensor != nullptr) {
+                const size_t k_row_bytes = ggml_row_size(d.k_conv_tensor->type, d.k_conv_tensor->ne[0]);
+                if (zero_conv_bytes.size() < k_row_bytes) {
+                    zero_conv_bytes.assign(k_row_bytes, 0u);
+                }
+                ggml_backend_tensor_set(d.k_conv_tensor, zero_conv_bytes.data(), (size_t) dest_seq_id * k_row_bytes, k_row_bytes);
+            }
+        }
+    }
+
+    if ((uint32_t) dest_seq_id < kv.size) {
+        kv.cells[dest_seq_id].src = dest_seq_id;
+    }
+    kv.set_recurrent_cartridge_seeded(dest_seq_id, true);
+
+    if (n_tokens_ingested_out != nullptr) {
+        *n_tokens_ingested_out = n_tokens_ingested;
+    }
+    return pos;
+}
+
+static size_t llama_state_seq_load_gdn_cartridge_file_internal(
+        struct llama_context * ctx,
+                  const char * filepath,
+                llama_seq_id   dest_seq_id,
+                    uint64_t * n_tokens_ingested_out) {
+    if (!ctx || !filepath || filepath[0] == '\0') {
+        return 0;
+    }
+    llama_file file(filepath, "rb");
+    const size_t fsize = file.size();
+    if (fsize < 40) {
+        LLAMA_LOG_ERROR("%s: GDN cartridge file too small (%zu bytes)\n", __func__, fsize);
+        return 0;
+    }
+    std::vector<uint8_t> buf(fsize);
+    file.read_raw(buf.data(), buf.size());
+    return llama_state_seq_set_gdn_cartridge_data_internal(ctx, buf.data(), buf.size(), dest_seq_id, n_tokens_ingested_out);
+}
+
+} // namespace
+
+size_t llama_state_seq_save_gdn_cartridge_file(
+        struct llama_context * ctx,
+                  const char * filepath,
+                llama_seq_id   seq_id,
+                    uint64_t   n_tokens_ingested) {
+    try {
+        return llama_state_seq_save_gdn_cartridge_file_internal(ctx, filepath, seq_id, n_tokens_ingested);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving GDN cartridge file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_load_gdn_cartridge_file(
+        struct llama_context * ctx,
+                  const char * filepath,
+                llama_seq_id   dest_seq_id,
+                    uint64_t * n_tokens_ingested_out) {
+    try {
+        return llama_state_seq_load_gdn_cartridge_file_internal(ctx, filepath, dest_seq_id, n_tokens_ingested_out);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading GDN cartridge file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_set_gdn_cartridge_data(
+        struct llama_context * ctx,
+               const uint8_t * src,
+                      size_t   size,
+                llama_seq_id   dest_seq_id,
+                    uint64_t * n_tokens_ingested_out) {
+    try {
+        return llama_state_seq_set_gdn_cartridge_data_internal(ctx, src, size, dest_seq_id, n_tokens_ingested_out);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading GDN cartridge data: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+void llama_state_seq_clear_gdn_cartridge(
+        struct llama_context * ctx,
+                llama_seq_id   seq_id) {
+    if (!ctx) {
+        return;
+    }
+    if (seq_id < 0) {
+        ctx->kv_self.clear_all_recurrent_cartridge_seeded();
+    } else {
+        ctx->kv_self.set_recurrent_cartridge_seeded(seq_id, false);
     }
 }
 

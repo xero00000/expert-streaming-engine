@@ -28,6 +28,20 @@
 #include <string_view>
 #include <thread>
 
+static bool server_read_file_bytes(const std::string & path, std::vector<uint8_t> & out) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    if (sz <= 0) {
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    out.resize((size_t) sz);
+    return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
 static bool server_resource_rebalance_fail_at(std::string_view boundary) noexcept {
     const char * requested = std::getenv("ESE_RESOURCE_REBALANCE_FAIL_STAGE");
     static std::atomic<bool> consumed{false};
@@ -1074,6 +1088,35 @@ void server_context::init() {
         slots.push_back(std::move(slot));
     }
     params_base.speculative.shared_ctx_mtp = nullptr;
+
+    if (!params_base.gdn_cartridge.empty()) {
+        std::vector<uint8_t> cart_bytes;
+        if (!server_read_file_bytes(params_base.gdn_cartridge, cart_bytes)) {
+            SRV_ERR("failed to read --gdn-cartridge file: %s\n", params_base.gdn_cartridge.c_str());
+            throw std::runtime_error("failed to read --gdn-cartridge file");
+        }
+        std::string cart_name = params_base.gdn_cartridge;
+        const auto slash = cart_name.find_last_of("/\\");
+        if (slash != std::string::npos) {
+            cart_name = cart_name.substr(slash + 1);
+        }
+        for (auto & slot : slots) {
+            uint64_t n_ingested = 0;
+            const size_t nread = llama_state_seq_set_gdn_cartridge_data(
+                    ctx, cart_bytes.data(), cart_bytes.size(), slot.id, &n_ingested);
+            if (nread == 0) {
+                SRV_ERR("failed to mount --gdn-cartridge '%s' onto slot %d\n",
+                        params_base.gdn_cartridge.c_str(), slot.id);
+                throw std::runtime_error("failed to mount --gdn-cartridge");
+            }
+            slot.gdn_cartridge_data   = cart_bytes;
+            slot.gdn_cartridge_name   = cart_name;
+            slot.gdn_cartridge_tokens = n_ingested;
+        }
+        SRV_INF("mounted GDN cartridge '%s' (%.2f MiB, %" PRIu64 " ingested tokens) onto %zu slot(s) at n_past=0\n",
+                cart_name.c_str(), double(cart_bytes.size()) / (1024.0 * 1024.0),
+                slots.empty() ? 0ull : slots.front().gdn_cartridge_tokens, slots.size());
+    }
 
     default_generation_settings_for_props = get_formatted_generation(slots.front());
     default_generation_settings_for_props["seed"] = -1;
@@ -3823,7 +3866,10 @@ void server_context::send_error(const server_task& task, const std::string& erro
     // A polymorphic completion error would stay in the other response queue.
     if (task.type == SERVER_TASK_TYPE_SLOT_SAVE ||
         task.type == SERVER_TASK_TYPE_SLOT_RESTORE ||
-        task.type == SERVER_TASK_TYPE_SLOT_ERASE) {
+        task.type == SERVER_TASK_TYPE_SLOT_ERASE ||
+        task.type == SERVER_TASK_TYPE_SLOT_SAVE_GDN ||
+        task.type == SERVER_TASK_TYPE_SLOT_RESTORE_GDN ||
+        task.type == SERVER_TASK_TYPE_SLOT_CLEAR_GDN) {
         LOG_ERROR("task error", {{"id_multi", task.id_multi}, {"id_task", task.id}, {"error", error}});
         server_task_result result;
         result.id = task.id;
@@ -4507,6 +4553,9 @@ void server_context::process_single_task(server_task&& task) {
             slot_data["n_prompt_tokens"] = slot.n_prompt_tokens;
             slot_data["n_prompt_tokens_cache"] = slot.n_prompt_tokens_cache;
             slot_data["radix_shared_tokens"] = slot.radix_shared_tokens;
+            slot_data["gdn_cartridge"] = slot.gdn_cartridge_name;
+            slot_data["gdn_cartridge_tokens"] = slot.gdn_cartridge_tokens;
+            slot_data["gdn_cartridge_bytes"] = slot.gdn_cartridge_data.size();
             slot_data["n_draft_total"] = slot.n_draft_total;
             slot_data["n_draft_accepted"] = slot.n_draft_accepted;
             slot_data["t_token_generation"] = slot.t_token_generation;
@@ -5419,15 +5468,174 @@ void server_context::process_single_task(server_task&& task) {
         const size_t n_erased = slot->cache_tokens.size();
         llama_kv_cache_seq_rm(ctx, slot->id, -1, -1);
         slot->cache_tokens.keep_first(0);
-        //slot->cache_tokens.clear();
+        slot->n_past = 0;
+        slot->n_past_prompt = 0;
+        slot->n_past_se = 0;
         clear_checkpoints_and_spill(slot->server_cached_prompt.checkpoints);
         slot->server_cached_prompt.data.clear();
+        if (!slot->gdn_cartridge_data.empty()) {
+            llama_state_seq_set_gdn_cartridge_data(
+                    ctx, slot->gdn_cartridge_data.data(), slot->gdn_cartridge_data.size(), slot->id, nullptr);
+        }
         server_task_result result;
         result.id = task.id;
         result.error = false;
         result.data = json{
             { "id_slot",  id_slot },
-            { "n_erased", n_erased }
+            { "n_erased", n_erased },
+            { "gdn_cartridge", slot->gdn_cartridge_name }
+        };
+        queue_results.send(result);
+    } break;
+    case SERVER_TASK_TYPE_SLOT_SAVE_GDN:
+    {
+        int id_slot = task.data.at("id_slot");
+        server_slot* slot = get_slot_by_id(id_slot);
+        if (slot == nullptr) {
+            send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+        if (!slot->available()) {
+            LOG_VERBOSE("requested slot is unavailable", { {"id_task", task.id} });
+            queue_tasks.defer(std::move(task));
+            break;
+        }
+        const int64_t t_start = ggml_time_us();
+        const std::string filename = task.data.at("filename");
+        const std::string filepath = task.data.at("filepath");
+        const uint64_t n_tokens_ingested = (uint64_t) slot->cache_tokens.size() + slot->gdn_cartridge_tokens;
+
+        const size_t nwrite = llama_state_seq_save_gdn_cartridge_file(ctx, filepath.c_str(), slot->id, n_tokens_ingested);
+        if (nwrite == 0) {
+            send_error(task, "Unable to save GDN cartridge (model has no compatible recurrent GDN layers or file write failed)", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+
+        const double t_save_ms = (ggml_time_us() - t_start) / 1000.0;
+        server_task_result result;
+        result.id = task.id;
+        result.error = false;
+        result.data = json{
+            { "id_slot",           id_slot },
+            { "filename",          filename },
+            { "n_tokens_ingested", n_tokens_ingested },
+            { "n_written",         nwrite },
+            { "timings", {
+                { "save_ms", t_save_ms }
+            } }
+        };
+        queue_results.send(result);
+    } break;
+    case SERVER_TASK_TYPE_SLOT_RESTORE_GDN:
+    {
+        int id_slot = task.data.at("id_slot");
+        server_slot* slot = get_slot_by_id(id_slot);
+        if (slot == nullptr) {
+            send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+        if (!slot->available()) {
+            LOG_VERBOSE("requested slot is unavailable", { {"id_task", task.id} });
+            queue_tasks.defer(std::move(task));
+            break;
+        }
+        const int64_t t_start = ggml_time_us();
+        const std::string filename = task.data.at("filename");
+        const std::string filepath = task.data.at("filepath");
+
+        std::vector<uint8_t> cart_bytes;
+        if (!server_read_file_bytes(filepath, cart_bytes)) {
+            send_error(task, "Unable to read GDN cartridge file", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+
+        uint64_t n_tokens_ingested = 0;
+        const size_t nread = llama_state_seq_set_gdn_cartridge_data(
+                ctx, cart_bytes.data(), cart_bytes.size(), slot->id, &n_tokens_ingested);
+        if (nread == 0) {
+            send_error(task, "Invalid or incompatible GDN cartridge file for this model", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+
+        // Wipe full-attention KV to n_past = 0 and re-arm the validated cartridge so the next pos == 0 turn uses it.
+        common_speculative_clear_sequence_kv(slot->spec, ctx, slot->id);
+        slot->cache_tokens.clear();
+        slot->n_past = 0;
+        slot->n_past_prompt = 0;
+        slot->n_discarded_prompt = 0;
+        slot->n_kept_prompt = 0;
+        slot->n_past_se = 0;
+        slot->n_prompt_tokens_cache = 0;
+        slot->ga_i = 0;
+        clear_checkpoints_and_spill(slot->server_cached_prompt.checkpoints);
+        slot->server_cached_prompt.data.clear();
+
+        if (llama_state_seq_set_gdn_cartridge_data(
+                ctx, cart_bytes.data(), cart_bytes.size(), slot->id, &n_tokens_ingested) == 0) {
+            send_error(task, "Failed to arm GDN cartridge after KV wipe", ERROR_TYPE_SERVER);
+            break;
+        }
+
+        slot->gdn_cartridge_data   = std::move(cart_bytes);
+        slot->gdn_cartridge_name   = filename;
+        slot->gdn_cartridge_tokens = n_tokens_ingested;
+
+        const double t_restore_ms = (ggml_time_us() - t_start) / 1000.0;
+        server_task_result result;
+        result.id = task.id;
+        result.error = false;
+        result.data = json{
+            { "id_slot",           id_slot },
+            { "filename",          filename },
+            { "n_past",            0 },
+            { "n_tokens_ingested", n_tokens_ingested },
+            { "n_read",            nread },
+            { "timings", {
+                { "restore_ms", t_restore_ms }
+            } }
+        };
+        queue_results.send(result);
+    } break;
+    case SERVER_TASK_TYPE_SLOT_CLEAR_GDN:
+    {
+        int id_slot = task.data.at("id_slot");
+        server_slot* slot = get_slot_by_id(id_slot);
+        if (slot == nullptr) {
+            send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+        if (!slot->available()) {
+            LOG_VERBOSE("requested slot is unavailable", { {"id_task", task.id} });
+            queue_tasks.defer(std::move(task));
+            break;
+        }
+        const bool had_cartridge = !slot->gdn_cartridge_data.empty();
+        const std::string prev_name = slot->gdn_cartridge_name;
+        slot->gdn_cartridge_data.clear();
+        slot->gdn_cartridge_name.clear();
+        slot->gdn_cartridge_tokens = 0;
+
+        common_speculative_clear_sequence_kv(slot->spec, ctx, slot->id);
+        llama_state_seq_clear_gdn_cartridge(ctx, slot->id);
+        slot->cache_tokens.clear();
+        slot->n_past = 0;
+        slot->n_past_prompt = 0;
+        slot->n_discarded_prompt = 0;
+        slot->n_kept_prompt = 0;
+        slot->n_past_se = 0;
+        slot->n_prompt_tokens_cache = 0;
+        slot->ga_i = 0;
+        clear_checkpoints_and_spill(slot->server_cached_prompt.checkpoints);
+        slot->server_cached_prompt.data.clear();
+
+        server_task_result result;
+        result.id = task.id;
+        result.error = false;
+        result.data = json{
+            { "id_slot",            id_slot },
+            { "cleared",            had_cartridge },
+            { "previous_cartridge", prev_name },
+            { "n_past",             0 }
         };
         queue_results.send(result);
     } break;
@@ -7132,6 +7340,19 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
                     // TODO: is the system prompt ever in the sampling context?
                     common_sampler_reset(slot.ctx_sampling);
+                }
+
+                if (p0 == 0 && slot.n_past == 0 && !slot.gdn_cartridge_data.empty()) {
+                    const size_t n_seeded = llama_state_seq_set_gdn_cartridge_data(
+                            ctx,
+                            slot.gdn_cartridge_data.data(),
+                            slot.gdn_cartridge_data.size(),
+                            slot.id,
+                            nullptr);
+                    if (n_seeded == 0) {
+                        SLT_WRN(slot, "failed to re-seed mounted GDN cartridge '%s' at n_past=0\n",
+                                slot.gdn_cartridge_name.c_str());
+                    }
                 }
 
                 LOG_INFO("kv cache rm [p0, end)", {

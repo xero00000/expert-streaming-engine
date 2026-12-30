@@ -3549,6 +3549,11 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--gdn-cartridge") {
+        CHECK_ARG
+        params.gdn_cartridge = argv[i];
+        return true;
+    }
     if (arg == "--reasoning-tokens") {
         CHECK_ARG
         params.think_tokens = thinking_tokens_from_string(std::string(argv[i]));
@@ -3836,6 +3841,14 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.flash_kv_mgf = true;
         return true;
     }
+    if (arg == "--tmu-sparse-kv") {
+#ifdef _WIN32
+        _putenv_s("ESE_TMU_SPARSE_KV", "1");
+#else
+        setenv("ESE_TMU_SPARSE_KV", "1", 1);
+#endif
+        return true;
+    }
     if (arg == "--kvbits") {
         CHECK_ARG
         params.kvbits_path = argv[i];
@@ -4057,6 +4070,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --flash-kv-top-k-pages N", "opt-in ESE FlashKV sparse Top-K page budget per full-attn layer during decode (16 tok/page, 0 = dense)" });
     options.push_back({ "*",           "       --flash-kv-sparse",        "shorthand for --flash-kv-top-k-pages 128 (2,048 active tokens/layer during sparse live decode)" });
     options.push_back({ "*",           "       --flash-kv-mgf",           "use Phase 6D Gaussian MGF variance-aware page scoring in FlashKV GPU sparse cache (env: ESE_FLASH_KV_MGF=1)" });
+    options.push_back({ "*",           "       --tmu-sparse-kv",          "enable RoPE-safe low-frequency bounding-box + participation-ratio adaptive sparse decode for --cache-type-k bc5_tmu (env: ESE_TMU_SPARSE_KV=1)" });
     options.push_back({ "*",           "       --kvbits PATH|auto",       "enable KVBits (2,052 B/tok) shared INT4 cyclic-ring KV runtime with a .kvbits codec sidecar ('auto' searches alongside model; off by default)" });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
@@ -4504,6 +4518,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "server",      "       --memory",               "enable the /memory endpoint reporting per-device memory use (default: %s)", params.endpoint_memory ? "enabled" : "disabled" });
     options.push_back({ "server",      "       --no-slots",             "disables slots monitoring endpoint (default: %s)", params.endpoint_slots ? "enabled" : "disabled" });
     options.push_back({ "server",      "       --slot-save-path PATH",  "path to save slot kv cache (default: disabled)" });
+    options.push_back({ "server",      "       --gdn-cartridge PATH",   "path to a compact BF16 GDN-only continual learning cartridge (.gdn) mounted at n_past=0 on all slots" });
     options.push_back({ "server",      "       --chat-template JINJA_TEMPLATE",
                                                                         "set custom jinja chat template (default: template taken from model's metadata)\n"
                                                                         "only commonly used templates are accepted:\n"

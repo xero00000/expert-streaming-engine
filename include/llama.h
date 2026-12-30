@@ -1673,6 +1673,40 @@ extern "C" {
                           size_t   n_token_capacity,
                           size_t * n_token_count_out);
 
+    // ESE Native GDN-Only Continual Learning Cartridge API (O(1) constant-size BF16 recurrent state, 0 KV bytes)
+    // Saves only the recurrent SSM fast-weight matrices (excluding full-attention KV, rolling conv, and PLE)
+    // into a compact portable BF16 .gdn cartridge file (~30 MiB on Qwen4-35B).
+    // Returns bytes written, or 0 on failure.
+    LLAMA_API size_t llama_state_seq_save_gdn_cartridge_file(
+            struct llama_context * ctx,
+                      const char * filepath,
+                    llama_seq_id   seq_id,
+                        uint64_t   n_tokens_ingested);
+
+    // Loads a .gdn cartridge file directly into dest_seq_id's recurrent state, zeros rolling conv/PLE,
+    // and arms the cartridge so the next pos == 0 decode preserves the loaded recurrent state
+    // while leaving full-attention KV at n_past = 0.
+    // Returns bytes read, or 0 on failure.
+    LLAMA_API size_t llama_state_seq_load_gdn_cartridge_file(
+            struct llama_context * ctx,
+                      const char * filepath,
+                    llama_seq_id   dest_seq_id,
+                        uint64_t * n_tokens_ingested_out);
+
+    // Loads a .gdn cartridge from an in-memory buffer into dest_seq_id and arms it for pos == 0.
+    // Returns bytes read, or 0 on failure.
+    LLAMA_API size_t llama_state_seq_set_gdn_cartridge_data(
+            struct llama_context * ctx,
+                   const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+                        uint64_t * n_tokens_ingested_out);
+
+    // Disarms any armed GDN cartridge on seq_id so the next pos == 0 decode resets recurrent state to zero.
+    LLAMA_API void llama_state_seq_clear_gdn_cartridge(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id);
+
     //
     // Decoding
     //

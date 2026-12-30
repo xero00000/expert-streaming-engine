@@ -67,6 +67,124 @@ static inline bool tmu_kv_mirror_enabled() {
 }
 
 // ============================================================================
+// RoPE-Safe Low-Frequency Bounding-Box + Participation-Ratio Sparse KV Config
+// ============================================================================
+
+static constexpr int     TMU_SPARSE_BLOCK_SIZE = 64;
+static constexpr int     TMU_SPARSE_MAX_BLOCKS = 4096; // up to 256K tokens in shared memory
+static constexpr int32_t TMU_BBOX_INIT_MIN_I   =  2139095039; // sortable-i32(+FLT_MAX)
+static constexpr int32_t TMU_BBOX_INIT_MAX_I   = -2139095040; // sortable-i32(-FLT_MAX)
+
+struct tmu_sparse_kv_cfg {
+    bool  enabled       = false;
+    bool  rope_filter   = true;
+    bool  stats         = false;
+    int   min_kv        = 1024;
+    int   sink_blocks   = 2;
+    int   recent_blocks = 4;
+    int   k_min         = 16;
+    int   k_max         = 64;
+    float gamma         = 2.0f;
+    float tau           = 0.5f;
+    float beta          = 1.0f;
+};
+
+struct tmu_rope_mask_512 {
+    uint64_t w[8];
+};
+
+struct tmu_sparse_dev_stats {
+    unsigned long long calls;
+    unsigned long long total_valid_blocks;
+    unsigned long long kept_total_blocks;
+    unsigned long long total_mid_blocks;
+    unsigned long long kept_mid_blocks;
+    unsigned long long sum_pr_x1000;
+    unsigned long long max_pr_x1000;
+    unsigned long long min_pr_x1000;
+};
+
+static tmu_sparse_dev_stats * g_tmu_sparse_stats[GGML_CUDA_MAX_DEVICES] = {};
+
+static inline tmu_sparse_kv_cfg tmu_sparse_kv_get_cfg() {
+    tmu_sparse_kv_cfg c;
+    const char * en = std::getenv("ESE_TMU_SPARSE_KV");
+    c.enabled = (en != nullptr && en[0] != '\0' && std::strcmp(en, "0") != 0);
+    if (!c.enabled) return c;
+
+    auto env_int = [](const char * k, int def) -> int {
+        const char * v = std::getenv(k);
+        return (v && v[0]) ? std::atoi(v) : def;
+    };
+    auto env_flt = [](const char * k, float def) -> float {
+        const char * v = std::getenv(k);
+        return (v && v[0]) ? static_cast<float>(std::atof(v)) : def;
+    };
+    c.rope_filter   = env_int("ESE_TMU_SPARSE_ROPE_FILTER", 1) != 0;
+    c.stats         = env_int("ESE_TMU_SPARSE_STATS", 0) != 0;
+    c.min_kv        = std::max(256, env_int("ESE_TMU_SPARSE_MIN_KV", 1024));
+    c.sink_blocks   = std::max(1,   env_int("ESE_TMU_SPARSE_SINK", 2));
+    c.recent_blocks = std::max(1,   env_int("ESE_TMU_SPARSE_RECENT", 4));
+    c.k_min         = std::max(1,   env_int("ESE_TMU_SPARSE_KMIN", 16));
+    c.k_max         = std::max(c.k_min, env_int("ESE_TMU_SPARSE_KMAX", 64));
+    c.gamma         = std::max(0.1f, env_flt("ESE_TMU_SPARSE_GAMMA", 2.0f));
+    c.tau           = std::max(0.05f, env_flt("ESE_TMU_SPARSE_TAU", 0.5f));
+    c.beta          = std::max(0.0f, std::min(1.0f, env_flt("ESE_TMU_SPARSE_BETA", 1.0f)));
+    return c;
+}
+
+static __device__ __forceinline__ int32_t tmu_f2si(float x) {
+    if (!isfinite(x)) x = 0.0f;
+    uint32_t u = __float_as_uint(x);
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) ? static_cast<int32_t>(u ^ 0x7fffffffu) : static_cast<int32_t>(u);
+}
+
+static __device__ __forceinline__ float tmu_si2f(int32_t s) {
+    uint32_t u = static_cast<uint32_t>(s);
+    u = (u & 0x80000000u) ? (u ^ 0x7fffffffu) : u;
+    return __uint_as_float(u);
+}
+
+static __global__ void k_tmu_bbox_fill_init(
+        int32_t * __restrict__ d_min_i,
+        int32_t * __restrict__ d_max_i,
+        int64_t n_elem) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_elem) {
+        d_min_i[i] = TMU_BBOX_INIT_MIN_I;
+        d_max_i[i] = TMU_BBOX_INIT_MAX_I;
+    }
+}
+
+static void tmu_sparse_maybe_report_stats(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
+    tmu_sparse_dev_stats * d_st = g_tmu_sparse_stats[device];
+    if (!d_st) return;
+    tmu_sparse_dev_stats h = {};
+    ggml_cuda_set_device(device);
+    if (cudaMemcpy(&h, d_st, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess && h.calls > 0) {
+        const double inv_calls = 1.0 / static_cast<double>(h.calls);
+        const double avg_valid = h.total_valid_blocks * inv_calls;
+        const double avg_kept  = h.kept_total_blocks * inv_calls;
+        const double avg_mid_t = h.total_mid_blocks * inv_calls;
+        const double avg_mid_k = h.kept_mid_blocks * inv_calls;
+        const double avg_pr    = (h.sum_pr_x1000 * inv_calls) / 1000.0;
+        const double min_pr    = (h.min_pr_x1000 < 1000000000ULL) ? (h.min_pr_x1000 / 1000.0) : 0.0;
+        const double max_pr    = h.max_pr_x1000 / 1000.0;
+        const double pct       = (h.total_valid_blocks > 0)
+            ? (100.0 * static_cast<double>(h.kept_total_blocks) / static_cast<double>(h.total_valid_blocks))
+            : 100.0;
+        fprintf(stderr,
+            "TMU-SPARSE[dev=%d]: calls=%llu avg_kept_blocks=%.1f/%.1f (%.1f%%) avg_mid=%.1f/%.1f PR(avg=%.2f min=%.2f max=%.2f)\n",
+            device, h.calls, avg_kept, avg_valid, pct, avg_mid_k, avg_mid_t, avg_pr, min_pr, max_pr);
+        tmu_sparse_dev_stats z = {};
+        z.min_pr_x1000 = ~0ULL;
+        (void) cudaMemcpy(d_st, &z, sizeof(z), cudaMemcpyHostToDevice);
+    }
+}
+
+// ============================================================================
 // Persistent Per-Device cudaArray + Surface + Texture + Scale Registry
 // ============================================================================
 
@@ -89,6 +207,16 @@ struct ggml_cuda_tmu_entry {
     bool                dirty_from_linear = false;   // non-virtual: host wrote linear memory
     size_t              array_bytes       = 0;
     size_t              scale_bytes       = 0;
+    // RoPE-safe low-frequency bounding-box index (B=64 tokens/page) for adaptive sparse K decode:
+    int32_t *           d_bbox_min_i      = nullptr; // [bbox_n_pages, bbox_n_head_kv, bbox_head_dim]
+    int32_t *           d_bbox_max_i      = nullptr; // [bbox_n_pages, bbox_n_head_kv, bbox_head_dim]
+    tmu_rope_mask_512   rope_safe_mask    = {};
+    int32_t             bbox_head_dim     = 0;
+    int32_t             bbox_n_head_kv    = 0;
+    int32_t             bbox_n_rows       = 0;
+    int32_t             bbox_n_pages      = 0;
+    int32_t             rope_safe_dims    = 0;
+    bool                bbox_valid        = false;
 };
 
 static std::mutex g_tmu_mutex;
@@ -238,15 +366,28 @@ static void tmu_zero_entry_on_stream(ggml_cuda_tmu_entry * e, cudaStream_t strea
     if (e->d_scales != nullptr && e->scale_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(e->d_scales, 0, e->scale_bytes, stream));
     }
+    if (e->d_bbox_min_i != nullptr && e->d_bbox_max_i != nullptr) {
+        const int64_t n_elem = static_cast<int64_t>(e->bbox_n_pages) * e->bbox_n_head_kv * e->bbox_head_dim;
+        if (n_elem > 0) {
+            const int nblk = static_cast<int>((n_elem + 255) / 256);
+            k_tmu_bbox_fill_init<<<nblk, 256, 0, stream>>>(e->d_bbox_min_i, e->d_bbox_max_i, n_elem);
+        }
+        e->bbox_valid = true;
+    }
 }
 
 static void tmu_destroy_entry(ggml_cuda_tmu_entry * e) {
     if (!e) return;
+    if (e->d_bbox_min_i != nullptr) {
+        tmu_sparse_maybe_report_stats(e->device);
+    }
     ggml_cuda_set_device(e->device);
     if (e->tex != 0)      CUDA_CHECK(cudaDestroyTextureObject(e->tex));
     if (e->surf != 0)     CUDA_CHECK(cudaDestroySurfaceObject(e->surf));
     if (e->arr != nullptr) CUDA_CHECK(cudaFreeArray(e->arr));
     if (e->d_scales != nullptr) CUDA_CHECK(cudaFree(e->d_scales));
+    if (e->d_bbox_min_i != nullptr) CUDA_CHECK(cudaFree(e->d_bbox_min_i));
+    if (e->d_bbox_max_i != nullptr) CUDA_CHECK(cudaFree(e->d_bbox_max_i));
     delete e;
 }
 
@@ -533,6 +674,140 @@ void ggml_cuda_tmu_kv_set_tensor(
     }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     CUDA_CHECK(cudaFree(d_tmp));
+    if (e->d_bbox_min_i != nullptr) {
+        // Raw host tensor upload bypassed k_tmu_bc5_write; fall back to exact dense until cache reset.
+        e->bbox_valid = false;
+    }
+}
+
+extern "C" GGML_CALL bool ggml_cuda_tmu_kv_configure_sparse_k(
+        int device,
+        void * base_ptr,
+        int32_t head_dim,
+        int32_t n_head_kv,
+        int32_t n_rows,
+        int32_t rope_dim,
+        float rope_freq_base,
+        float rope_freq_scale,
+        bool is_neox_rope) {
+    const tmu_sparse_kv_cfg cfg = tmu_sparse_kv_get_cfg();
+    if (!cfg.enabled) return false;
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || base_ptr == nullptr) return false;
+    if (!(head_dim == 128 || head_dim == 256 || head_dim == 512) || n_head_kv <= 0 || n_rows <= 0) return false;
+
+    const int32_t n_pages = (n_rows + TMU_SPARSE_BLOCK_SIZE - 1) / TMU_SPARSE_BLOCK_SIZE;
+    if (n_pages <= 0 || n_pages > TMU_SPARSE_MAX_BLOCKS) return false;
+
+    ggml_cuda_tmu_entry * e = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_tmu_mutex);
+        e = tmu_find_entry_locked(device, base_ptr);
+    }
+    if (!e || e->type != GGML_TYPE_BC5_TMU) return false;
+
+    // Exact RoPE-safe low-frequency + NoPE subspace mask M:
+    // I = {0 <= j < d_rope/2 : theta_j * freq_scale * (B - 1) < pi / 2}, M = RoPE(I) U [d_rope, head_dim)
+    tmu_rope_mask_512 rmask = {};
+    auto set_bit = [&](int d) {
+        if (d >= 0 && d < head_dim && d < 512) {
+            rmask.w[d >> 6] |= (1ULL << (d & 63));
+        }
+    };
+    int32_t safe_cnt = 0;
+    if (!cfg.rope_filter || rope_dim <= 0 || rope_freq_base <= 0.0f) {
+        for (int d = 0; d < head_dim; ++d) {
+            set_bit(d);
+            ++safe_cnt;
+        }
+    } else {
+        const double half_pi = 1.57079632679489661923;
+        const double span    = static_cast<double>(TMU_SPARSE_BLOCK_SIZE - 1);
+        const double fscale  = (rope_freq_scale > 0.0f) ? static_cast<double>(rope_freq_scale) : 1.0;
+        const int    rdim    = std::min<int>(rope_dim, head_dim);
+        const int    n_pairs = rdim / 2;
+        for (int j = 0; j < n_pairs; ++j) {
+            const double theta_j = std::pow(static_cast<double>(rope_freq_base), -2.0 * static_cast<double>(j) / static_cast<double>(rdim));
+            if (theta_j * fscale * span < half_pi) {
+                if (is_neox_rope) {
+                    set_bit(j);
+                    set_bit(j + n_pairs);
+                } else {
+                    set_bit(2 * j);
+                    set_bit(2 * j + 1);
+                }
+                safe_cnt += 2;
+            }
+        }
+        for (int d = rdim; d < head_dim; ++d) {
+            set_bit(d);
+            ++safe_cnt;
+        }
+        if (safe_cnt < 8) {
+            const int j0 = std::max(0, n_pairs - 8);
+            for (int j = j0; j < n_pairs; ++j) {
+                if (is_neox_rope) { set_bit(j); set_bit(j + n_pairs); }
+                else              { set_bit(2 * j); set_bit(2 * j + 1); }
+            }
+            safe_cnt = 0;
+            for (int d = 0; d < head_dim; ++d) {
+                if ((rmask.w[d >> 6] >> (d & 63)) & 1ULL) ++safe_cnt;
+            }
+        }
+    }
+
+    ggml_cuda_set_device(device);
+    const int64_t n_elem = static_cast<int64_t>(n_pages) * n_head_kv * head_dim;
+    const size_t  bytes  = static_cast<size_t>(n_elem) * sizeof(int32_t);
+
+    if (e->d_bbox_min_i != nullptr) { CUDA_CHECK(cudaFree(e->d_bbox_min_i)); e->d_bbox_min_i = nullptr; }
+    if (e->d_bbox_max_i != nullptr) { CUDA_CHECK(cudaFree(e->d_bbox_max_i)); e->d_bbox_max_i = nullptr; }
+
+    int32_t * d_min = nullptr;
+    int32_t * d_max = nullptr;
+    if (cudaMalloc(&d_min, bytes) != cudaSuccess || cudaMalloc(&d_max, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (d_min) (void) cudaFree(d_min);
+        if (d_max) (void) cudaFree(d_max);
+        return false;
+    }
+
+    if (cfg.stats && g_tmu_sparse_stats[device] == nullptr) {
+        tmu_sparse_dev_stats * d_st = nullptr;
+        if (cudaMalloc(&d_st, sizeof(tmu_sparse_dev_stats)) == cudaSuccess) {
+            tmu_sparse_dev_stats init_st = {};
+            init_st.min_pr_x1000 = ~0ULL;
+            CUDA_CHECK(cudaMemcpy(d_st, &init_st, sizeof(init_st), cudaMemcpyHostToDevice));
+            g_tmu_sparse_stats[device] = d_st;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
+    e->d_bbox_min_i   = d_min;
+    e->d_bbox_max_i   = d_max;
+    e->rope_safe_mask = rmask;
+    e->bbox_head_dim  = head_dim;
+    e->bbox_n_head_kv = n_head_kv;
+    e->bbox_n_rows    = n_rows;
+    e->bbox_n_pages   = n_pages;
+    e->rope_safe_dims = safe_cnt;
+    e->bbox_valid     = true;
+
+    const int nblk = static_cast<int>((n_elem + 255) / 256);
+    k_tmu_bbox_fill_init<<<nblk, 256, 0, cudaStreamPerThread>>>(e->d_bbox_min_i, e->d_bbox_max_i, n_elem);
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+    static bool logged_once[GGML_CUDA_MAX_DEVICES] = {};
+    if (!logged_once[device]) {
+        logged_once[device] = true;
+        fprintf(stderr,
+            "TMU-SPARSE[dev=%d]: enabled B=%d rope_filter=%d safe_dims=%d/%d (rope_dim=%d base=%.0f neox=%d) k=[%d..%d] sink=%d recent=%d gamma=%.2f tau=%.2f beta=%.2f bbox=%.2f MiB/layer\n",
+            device, TMU_SPARSE_BLOCK_SIZE, cfg.rope_filter ? 1 : 0, safe_cnt, head_dim,
+            rope_dim, rope_freq_base, is_neox_rope ? 1 : 0,
+            cfg.k_min, cfg.k_max, cfg.sink_blocks, cfg.recent_blocks,
+            cfg.gamma, cfg.tau, cfg.beta, (2.0 * static_cast<double>(bytes)) / (1024.0 * 1024.0));
+    }
+    return true;
 }
 
 void ggml_cuda_tmu_kv_get_tensor(
@@ -676,6 +951,59 @@ static __device__ __forceinline__ float d_bc6h_finish_sf16(int v) {
 
 template<typename index_t>
 static __global__ void __launch_bounds__(128)
+k_tmu_bbox_reset_block_starts(
+        const index_t * __restrict__ src1,
+        void * __restrict__ dst,
+        int32_t * __restrict__ d_bbox_min_i,
+        int32_t * __restrict__ d_bbox_max_i,
+        int32_t bbox_head_dim,
+        int32_t bbox_n_head_kv,
+        int32_t bbox_n_pages,
+        uintptr_t entry_base_addr,
+        int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03,
+        int64_t ne11, int64_t ne12,
+        int64_t s10, int64_t s11, int64_t s12,
+        int64_t nb1, int64_t nb2, int64_t nb3,
+        char ** cdst_indirect,
+        int graph_cpynode_index) {
+    constexpr int qk = GGML_TMU_BC5_BLOCK_ELEMENTS; // 128
+    const int64_t block_index  = blockIdx.x;
+    const int64_t total_blocks = ne00 * ne01 * ne02 * ne03 / qk;
+    if (block_index >= total_blocks) return;
+
+    const int64_t base = block_index * qk;
+    const int64_t i03  = base / (ne00 * ne01 * ne02);
+    const int64_t i02  = (base / (ne00 * ne01)) % ne02;
+    const int64_t i01  = (base / ne00) % ne01;
+    const int64_t i00  = base % ne00;
+    const int64_t dst_row = src1 ? src1[i01 * s10 + (i02 % ne11) * s11 + (i03 % ne12) * s12] : i01;
+    if (dst_row < 0) return;
+
+    char * dst_base = (cdst_indirect != nullptr && graph_cpynode_index >= 0)
+        ? cdst_indirect[graph_cpynode_index]
+        : static_cast<char *>(dst);
+    const int64_t byte_off =
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(dst_base) - entry_base_addr) +
+        dst_row * nb1 + i02 * nb2 + i03 * nb3 +
+        (i00 / qk) * static_cast<int64_t>(GGML_TMU_BC5_BLOCK_BYTES);
+    const int64_t blk_idx = byte_off / static_cast<int64_t>(GGML_TMU_BC5_BLOCK_BYTES);
+
+    const int     n_blk_per_head = bbox_head_dim >> 7;
+    const int64_t row_flat       = blk_idx / n_blk_per_head;
+    const int64_t token_row      = row_flat / bbox_n_head_kv;
+    if ((token_row & (TMU_SPARSE_BLOCK_SIZE - 1)) != 0) return;
+
+    const int64_t page_id = token_row >> 6;
+    if (page_id < 0 || page_id >= bbox_n_pages) return;
+    const int sub_blk = static_cast<int>(blk_idx - row_flat * n_blk_per_head);
+    const int kv_head = static_cast<int>(row_flat % bbox_n_head_kv);
+    const int64_t boff = (page_id * bbox_n_head_kv + kv_head) * bbox_head_dim + sub_blk * 128 + threadIdx.x;
+    d_bbox_min_i[boff] = TMU_BBOX_INIT_MIN_I;
+    d_bbox_max_i[boff] = TMU_BBOX_INIT_MAX_I;
+}
+
+template<typename index_t>
+static __global__ void __launch_bounds__(128)
 k_tmu_bc5_write(
         const float * __restrict__ src0,
         const index_t * __restrict__ src1,
@@ -692,7 +1020,12 @@ k_tmu_bc5_write(
         int64_t s10, int64_t s11, int64_t s12,
         int64_t nb1, int64_t nb2, int64_t nb3,
         char ** cdst_indirect,
-        int graph_cpynode_index) {
+        int graph_cpynode_index,
+        int32_t * __restrict__ d_bbox_min_i,
+        int32_t * __restrict__ d_bbox_max_i,
+        int32_t bbox_head_dim,
+        int32_t bbox_n_head_kv,
+        int32_t bbox_n_pages) {
     constexpr int qk = GGML_TMU_BC5_BLOCK_ELEMENTS; // 128
     const int64_t block_index  = blockIdx.x;
     const int64_t total_blocks = ne00 * ne01 * ne02 * ne03 / qk;
@@ -726,7 +1059,22 @@ k_tmu_bc5_write(
     __shared__ float s_inv_scale;
     __shared__ uint16_t s_scale_bits;
 
-    s_val[tid] = src_block[tid] * d_tmu_signs1[tid];
+    const float x_raw = src_block[tid];
+    if (d_bbox_min_i != nullptr) {
+        const int     n_blk_per_head = bbox_head_dim >> 7;
+        const int64_t row_flat       = blk_idx / n_blk_per_head;
+        const int     sub_blk        = static_cast<int>(blk_idx - row_flat * n_blk_per_head);
+        const int     kv_head        = static_cast<int>(row_flat % bbox_n_head_kv);
+        const int64_t token_row      = row_flat / bbox_n_head_kv;
+        const int64_t page_id        = token_row >> 6;
+        if (page_id >= 0 && page_id < bbox_n_pages) {
+            const int64_t boff = (page_id * bbox_n_head_kv + kv_head) * bbox_head_dim + sub_blk * 128 + tid;
+            const int32_t si   = tmu_f2si(x_raw);
+            atomicMin(&d_bbox_min_i[boff], si);
+            atomicMax(&d_bbox_max_i[boff], si);
+        }
+    }
+    s_val[tid] = x_raw * d_tmu_signs1[tid];
     __syncthreads();
     tmu_fwht_128(s_val, tid);
 
@@ -1031,13 +1379,25 @@ static void launch_tmu_write(
     if (dst->type == GGML_TYPE_BC5_TMU) {
         const int64_t total_blocks = ggml_nelements(src0) / GGML_TMU_BC5_BLOCK_ELEMENTS;
         if (total_blocks <= 0) return;
+        if (e->d_bbox_min_i != nullptr && e->d_bbox_max_i != nullptr) {
+            k_tmu_bbox_reset_block_starts<index_t><<<static_cast<int>(total_blocks), 128, 0, ctx.stream()>>>(
+                idx_ptr, dst->data,
+                e->d_bbox_min_i, e->d_bbox_max_i,
+                e->bbox_head_dim, e->bbox_n_head_kv, e->bbox_n_pages,
+                e->base_addr,
+                src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3], ne11, ne12,
+                s10, s11, s12, dst->nb[1], dst->nb[2], dst->nb[3],
+                cdst_indirect, graph_cpynode_index);
+        }
         k_tmu_bc5_write<index_t><<<static_cast<int>(total_blocks), 128, 0, ctx.stream()>>>(
             static_cast<const float *>(src0->data), idx_ptr, dst->data,
             e->surf, e->d_scales, e->base_addr, e->width_shift, e->width_mask, write_linear,
             src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3], ne11, ne12,
             src0->nb[1] / sizeof(float), src0->nb[2] / sizeof(float), src0->nb[3] / sizeof(float),
             s10, s11, s12, dst->nb[1], dst->nb[2], dst->nb[3],
-            cdst_indirect, graph_cpynode_index);
+            cdst_indirect, graph_cpynode_index,
+            e->d_bbox_min_i, e->d_bbox_max_i,
+            e->bbox_head_dim, e->bbox_n_head_kv, e->bbox_n_pages);
     } else {
         const int64_t total_blocks = ggml_nelements(src0) / GGML_TMU_BC6H_BLOCK_ELEMENTS;
         if (total_blocks <= 0) return;
@@ -1548,6 +1908,7 @@ static __device__ __forceinline__ void tmu_bc5_flash_attn_decode_impl(
         const char * __restrict__ mask_data,
         const float * __restrict__ sinks,
         const char * __restrict__ kv_idx_data,
+        const int32_t * __restrict__ active_n_keys,
         float * __restrict__ dst,
         float * __restrict__ partial_v,
         float2 * __restrict__ partial_ml,
@@ -1645,8 +2006,12 @@ static __device__ __forceinline__ void tmu_bc5_flash_attn_decode_impl(
         mask_data + (sequence % ne33) * nb33 + query * nb31) : nullptr;
     const int32_t * idx_row  = kv_idx_data ? reinterpret_cast<const int32_t *>(
         kv_idx_data + (sequence % idx_ne3) * idx_nb3 + (kv_head % idx_ne2) * idx_nb2 + query * idx_nb1) : nullptr;
+    const int dyn_n_keys     = active_n_keys ? active_n_keys[(sequence * ne12 + kv_head) * ne01 + query] : -2;
+    if (dyn_n_keys == -1) {
+        idx_row = nullptr;
+    }
 
-    const int n_total_keys   = idx_row ? n_idx : ne11;
+    const int n_total_keys   = (dyn_n_keys >= 0) ? dyn_n_keys : (idx_row ? n_idx : ne11);
     const int keys_per_split = (n_total_keys + n_splits - 1) / n_splits;
     const int k_begin        = split_idx * keys_per_split;
     const int k_end          = min(n_total_keys, k_begin + keys_per_split);
@@ -1864,6 +2229,7 @@ k_tmu_bc5_flash_attn_decode_std(
         const char * __restrict__ mask_data,
         const float * __restrict__ sinks,
         const char * __restrict__ kv_idx_data,
+        const int32_t * __restrict__ active_n_keys,
         float * __restrict__ dst,
         float * __restrict__ partial_v,
         float2 * __restrict__ partial_ml,
@@ -1875,7 +2241,7 @@ k_tmu_bc5_flash_attn_decode_std(
         int32_t n_idx, int32_t idx_ne2, int32_t idx_ne3, size_t idx_nb1, size_t idx_nb2, size_t idx_nb3,
         int32_t n_splits) {
     tmu_bc5_flash_attn_decode_impl<K_MODE, V_MODE, N_BLK, G_MAX>(
-        q_data, k_lin_data, v_lin_data, k_tmu, v_tmu, mask_data, sinks, kv_idx_data,
+        q_data, k_lin_data, v_lin_data, k_tmu, v_tmu, mask_data, sinks, kv_idx_data, active_n_keys,
         dst, partial_v, partial_ml, scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         ne01, ne02, ne03, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb13, nb21, nb22, nb23,
         ne33, nb31, nb33, n_idx, idx_ne2, idx_ne3, idx_nb1, idx_nb2, idx_nb3, n_splits);
@@ -1892,6 +2258,7 @@ k_tmu_bc5_flash_attn_decode_cutlass(
         const char * __restrict__ mask_data,
         const float * __restrict__ sinks,
         const char * __restrict__ kv_idx_data,
+        const int32_t * __restrict__ active_n_keys,
         float * __restrict__ dst,
         float * __restrict__ partial_v,
         float2 * __restrict__ partial_ml,
@@ -1903,7 +2270,7 @@ k_tmu_bc5_flash_attn_decode_cutlass(
         int32_t n_idx, int32_t idx_ne2, int32_t idx_ne3, size_t idx_nb1, size_t idx_nb2, size_t idx_nb3,
         int32_t n_splits) {
     tmu_bc5_flash_attn_decode_impl<TMU_MODE_BC5, TMU_MODE_BC5, N_BLK, G_MAX>(
-        q_data, k_lin_data, v_lin_data, k_tmu, v_tmu, mask_data, sinks, kv_idx_data,
+        q_data, k_lin_data, v_lin_data, k_tmu, v_tmu, mask_data, sinks, kv_idx_data, active_n_keys,
         dst, partial_v, partial_ml, scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         ne01, ne02, ne03, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb13, nb21, nb22, nb23,
         ne33, nb31, nb33, n_idx, idx_ne2, idx_ne3, idx_nb1, idx_nb2, idx_nb3, n_splits);
@@ -2740,12 +3107,496 @@ bool ggml_cuda_tmu_kv_fattn_is_supported(const ggml_tensor * dst) {
     return false;
 }
 
+// ============================================================================
+// RoPE-Safe Bounding-Box + Participation-Ratio Adaptive Sparse Block Selector
+// ============================================================================
+
+static __device__ __forceinline__ float tmu_warp_max(float v) {
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float tmu_warp_min(float v) {
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        v = fminf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    }
+    return v;
+}
+
+static __device__ __forceinline__ int tmu_warp_sum_i(int v) {
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, m);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ int tmu_warp_max_i(int v) {
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        v = max(v, __shfl_xor_sync(0xffffffffu, v, m));
+    }
+    return v;
+}
+
+static __device__ __forceinline__ int tmu_warp_min_i(int v) {
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        v = min(v, __shfl_xor_sync(0xffffffffu, v, m));
+    }
+    return v;
+}
+
+// Kernel 1 (SM-saturated): 1 warp per 64-token block across ALL SMs!
+// Performs 100% coalesced mask classification (__ballot_sync) + RoPE-safe bounding-box scoring.
+template<int D, int G_CHUNK>
+static __global__ void __launch_bounds__(128)
+k_tmu_sparse_score_blocks(
+        const char * __restrict__ q_data,
+        const int32_t * __restrict__ d_bbox_min_i,
+        const int32_t * __restrict__ d_bbox_max_i,
+        const char * __restrict__ mask_data,
+        tmu_rope_mask_512 rope_mask,
+        float scale,
+        int32_t ne01, int32_t ne02, int32_t ne03,
+        size_t nb01, size_t nb02, size_t nb03,
+        int32_t ne11, int32_t ne12,
+        int32_t ne33, size_t nb31, size_t nb33,
+        float beta,
+        int32_t n_blocks,
+        uint8_t * __restrict__ d_blk_flag,
+        float * __restrict__ d_u_scratch) {
+    const int query    = blockIdx.z;
+    const int hs       = blockIdx.y;
+    const int sequence = hs / ne12;
+    const int kv_head  = hs % ne12;
+    if (query >= ne01 || sequence >= ne03) return;
+
+    const int tid     = threadIdx.x; // 0..127
+    const int warp_id = tid >> 5;    // 0..3
+    const int lane    = tid & 31;    // 0..31
+    const int b       = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    const int cta_id  = (sequence * ne12 + kv_head) * ne01 + query;
+    const int gqa     = ne02 / ne12;
+
+    __shared__ float s_q[G_CHUNK][D];
+
+    // Step 1: 100% coalesced 2-instruction mask classification per 64-token block!
+    uint8_t fl = 0u;
+    if (b < n_blocks) {
+        const int t0 = b * TMU_SPARSE_BLOCK_SIZE;
+        const int t1 = min(t0 + TMU_SPARSE_BLOCK_SIZE, ne11);
+        int n_ok = 0;
+        if (!mask_data) {
+            n_ok = t1 - t0;
+        } else {
+            const half * mask = reinterpret_cast<const half *>(
+                mask_data + (sequence % ne33) * nb33 + query * nb31);
+            const int i0 = t0 + lane;
+            const int i1 = t0 + 32 + lane;
+            bool ok0 = false, ok1 = false;
+            if (i0 < t1) {
+                const float mv = __half2float(mask[i0]);
+                ok0 = !(isinf(mv) && mv < 0.0f);
+            }
+            if (i1 < t1) {
+                const float mv = __half2float(mask[i1]);
+                ok1 = !(isinf(mv) && mv < 0.0f);
+            }
+            n_ok = __popc(__ballot_sync(0xffffffffu, ok0)) + __popc(__ballot_sync(0xffffffffu, ok1));
+        }
+        if (n_ok > 0) {
+            fl = (n_ok == TMU_SPARSE_BLOCK_SIZE) ? 3u : 1u;
+        }
+        if (lane == 0) {
+            d_blk_flag[static_cast<int64_t>(cta_id) * n_blocks + b] = fl;
+        }
+    }
+
+    // Step 2: Coalesced RoPE-safe interval upper-bound scoring over all GQA heads in chunks of G_CHUNK.
+    const int64_t boff = (static_cast<int64_t>(b) * ne12 + kv_head) * D;
+    for (int g0 = 0; g0 < gqa; g0 += G_CHUNK) {
+        const int gc = min(G_CHUNK, gqa - g0);
+        for (int g = 0; g < gc; ++g) {
+            const int head = kv_head * gqa + g0 + g;
+            const float * q_ptr = reinterpret_cast<const float *>(
+                q_data + sequence * nb03 + head * nb02 + query * nb01);
+            for (int d = tid; d < D; d += 128) {
+                const bool safe = ((rope_mask.w[d >> 6] >> (d & 63)) & 1ULL) != 0ULL;
+                s_q[g][d] = safe ? (q_ptr[d] * scale) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (b < n_blocks && fl == 3u) {
+            float acc[G_CHUNK];
+#pragma unroll
+            for (int g = 0; g < G_CHUNK; ++g) acc[g] = 0.0f;
+
+            for (int d = lane; d < D; d += 32) {
+                const bool safe = ((rope_mask.w[d >> 6] >> (d & 63)) & 1ULL) != 0ULL;
+                if (safe) {
+                    const float bmin = tmu_si2f(d_bbox_min_i[boff + d]);
+                    const float bmax = tmu_si2f(d_bbox_max_i[boff + d]);
+                    const float mid  = 0.5f * (bmin + bmax);
+                    const float half = 0.5f * (bmax - bmin);
+#pragma unroll
+                    for (int g = 0; g < G_CHUNK; ++g) {
+                        if (g < gc) {
+                            const float qv = s_q[g][d];
+                            if (beta == 1.0f) {
+                                acc[g] = fmaf(qv, (qv >= 0.0f ? bmax : bmin), acc[g]);
+                            } else {
+                                acc[g] = fmaf(qv, mid, fmaf(beta * fabsf(qv), half, acc[g]));
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < G_CHUNK; ++g) {
+                if (g < gc) {
+                    const float u_gb = warp_reduce_sum(acc[g]);
+                    if (lane == 0) {
+                        d_u_scratch[(static_cast<int64_t>(cta_id) * gqa + g0 + g) * n_blocks + b] = u_gb;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Kernel 2 (L2-hot reduction): Participation-Ratio adaptive k + Top-k threshold + ascending index emission.
+static __global__ void __launch_bounds__(128)
+k_tmu_sparse_finalize_blocks(
+        const uint8_t * __restrict__ d_blk_flag,
+        const float * __restrict__ d_u_scratch,
+        const char * __restrict__ mask_data,
+        int32_t ne01, int32_t ne02, int32_t ne03,
+        int32_t ne11, int32_t ne12,
+        int32_t ne33, size_t nb31, size_t nb33,
+        int32_t sink_blocks,
+        int32_t recent_blocks,
+        int32_t k_min,
+        int32_t k_max,
+        float gamma,
+        float tau,
+        int32_t max_sparse_blocks,
+        int32_t max_sparse_keys,
+        int32_t * __restrict__ out_kv_idx,
+        int32_t * __restrict__ out_n_keys,
+        tmu_sparse_dev_stats * __restrict__ d_stats) {
+    const int query    = blockIdx.x;
+    const int hs       = blockIdx.y;
+    const int sequence = hs / ne12;
+    const int kv_head  = hs % ne12;
+    if (query >= ne01 || sequence >= ne03) return;
+
+    const int tid      = threadIdx.x; // 0..127
+    const int warp_id  = tid >> 5;    // 0..3
+    const int lane     = tid & 31;    // 0..31
+    const int n_blocks = (ne11 + TMU_SPARSE_BLOCK_SIZE - 1) / TMU_SPARSE_BLOCK_SIZE;
+    const int cta_id   = (sequence * ne12 + kv_head) * ne01 + query;
+    const int gqa      = ne02 / ne12;
+    const half * mask  = mask_data ? reinterpret_cast<const half *>(
+        mask_data + (sequence % ne33) * nb33 + query * nb31) : nullptr;
+
+    __shared__ float    s_score[TMU_SPARSE_MAX_BLOCKS];
+    __shared__ uint8_t  s_flag[TMU_SPARSE_MAX_BLOCKS];
+    __shared__ uint16_t s_kept_blks[TMU_SPARSE_MAX_BLOCKS];
+    __shared__ float    s_wred_f[4];
+    __shared__ float    s_wred_f2[4];
+    __shared__ int      s_wred_i[4];
+    __shared__ int      s_first_valid;
+    __shared__ int      s_last_valid;
+    __shared__ int      s_n_valid_blks;
+    __shared__ int      s_n_mandatory;
+    __shared__ int      s_n_mid;
+    __shared__ int      s_emitted;
+    __shared__ int      s_n_kept_blks;
+    __shared__ int      s_out_pos;
+    __shared__ int      s_k_mid_sel;
+    __shared__ float    s_pr_val;
+
+    // Step 1: Load L2-hot pre-classified block flags.
+    const uint8_t * fl_row = d_blk_flag + static_cast<int64_t>(cta_id) * n_blocks;
+    int my_first = TMU_SPARSE_MAX_BLOCKS;
+    int my_last  = -1;
+    int my_valid = 0;
+    for (int b = tid; b < n_blocks; b += 128) {
+        const uint8_t fl = fl_row[b];
+        s_flag[b] = fl;
+        if (fl & 1u) {
+            if (b < my_first) my_first = b;
+            if (b > my_last)  my_last  = b;
+            ++my_valid;
+        }
+    }
+    int w_first = tmu_warp_min_i(my_first);
+    int w_last  = tmu_warp_max_i(my_last);
+    int w_valid = tmu_warp_sum_i(my_valid);
+    if (lane == 0) s_wred_i[warp_id] = w_first;
+    __syncthreads();
+    if (tid == 0) s_first_valid = min(min(s_wred_i[0], s_wred_i[1]), min(s_wred_i[2], s_wred_i[3]));
+    __syncthreads();
+    if (lane == 0) s_wred_i[warp_id] = w_last;
+    __syncthreads();
+    if (tid == 0) s_last_valid = max(max(s_wred_i[0], s_wred_i[1]), max(s_wred_i[2], s_wred_i[3]));
+    __syncthreads();
+    if (lane == 0) s_wred_i[warp_id] = w_valid;
+    __syncthreads();
+    if (tid == 0) s_n_valid_blks = s_wred_i[0] + s_wred_i[1] + s_wred_i[2] + s_wred_i[3];
+    __syncthreads();
+
+    const int first_valid = s_first_valid;
+    const int last_valid  = s_last_valid;
+    if (last_valid < 0 || first_valid > last_valid) {
+        if (tid == 0) out_n_keys[cta_id] = 0;
+        return;
+    }
+
+    int my_mand = 0;
+    int my_mid  = 0;
+    for (int b = tid; b < n_blocks; b += 128) {
+        uint8_t fl = s_flag[b];
+        if (!(fl & 1u)) continue;
+        const bool is_sink   = (b < first_valid + sink_blocks);
+        const bool is_recent = (b > last_valid  - recent_blocks);
+        const bool is_full   = (fl & 2u) != 0;
+        if (is_sink || is_recent || !is_full) {
+            fl |= 4u;
+            ++my_mand;
+        } else {
+            fl |= 8u;
+            s_score[b] = -FLT_MAX * 0.5f;
+            ++my_mid;
+        }
+        s_flag[b] = fl;
+    }
+    int w_mand = tmu_warp_sum_i(my_mand);
+    int w_mid  = tmu_warp_sum_i(my_mid);
+    if (lane == 0) s_wred_i[warp_id] = w_mand;
+    __syncthreads();
+    if (tid == 0) s_n_mandatory = s_wred_i[0] + s_wred_i[1] + s_wred_i[2] + s_wred_i[3];
+    __syncthreads();
+    if (lane == 0) s_wred_i[warp_id] = w_mid;
+    __syncthreads();
+    if (tid == 0) {
+        s_n_mid     = s_wred_i[0] + s_wred_i[1] + s_wred_i[2] + s_wred_i[3];
+        s_k_mid_sel = s_n_mid;
+        s_pr_val    = static_cast<float>(s_n_mid);
+    }
+    __syncthreads();
+
+    const int n_mandatory = s_n_mandatory;
+    const int n_mid       = s_n_mid;
+    if (n_mandatory > max_sparse_blocks) {
+        if (tid == 0) out_n_keys[cta_id] = -1;
+        return;
+    }
+
+    const int k_mid_cap = max(0, max_sparse_blocks - n_mandatory);
+    if (n_mid <= k_min && n_mid <= k_mid_cap) {
+        for (int b = tid; b < n_blocks; b += 128) {
+            if (s_flag[b] & 8u) s_flag[b] |= 4u;
+        }
+        __syncthreads();
+    } else if (n_mid > 0) {
+        // Step 2: Per-head max-normalized GQA aggregation from L2-hot d_u_scratch.
+        const float * u_cta = d_u_scratch + static_cast<int64_t>(cta_id) * gqa * n_blocks;
+        for (int g = 0; g < gqa; ++g) {
+            const float * u_row = u_cta + static_cast<int64_t>(g) * n_blocks;
+            float lmax = -FLT_MAX * 0.5f;
+            for (int b = tid; b < n_blocks; b += 128) {
+                if (s_flag[b] & 8u) lmax = fmaxf(lmax, u_row[b]);
+            }
+            const float wm = tmu_warp_max(lmax);
+            if (lane == 0) s_wred_f[warp_id] = wm;
+            __syncthreads();
+            const float mg = fmaxf(fmaxf(s_wred_f[0], s_wred_f[1]), fmaxf(s_wred_f[2], s_wred_f[3]));
+            __syncthreads();
+            for (int b = tid; b < n_blocks; b += 128) {
+                if (s_flag[b] & 8u) {
+                    s_score[b] = fmaxf(s_score[b], u_row[b] - mg);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Step 3: Participation-Ratio Adaptive k = clamp(ceil(gamma * p(w)), k_min, min(k_max, n_mid, k_mid_cap))
+        float l_max = -FLT_MAX * 0.5f;
+        float l_min =  FLT_MAX * 0.5f;
+        float l_sum =  0.0f;
+        float l_sq  =  0.0f;
+        for (int b = tid; b < n_blocks; b += 128) {
+            if (!(s_flag[b] & 8u)) continue;
+            const float v = s_score[b];
+            l_max  = fmaxf(l_max, v);
+            l_min  = fminf(l_min, v);
+            l_sum += v;
+            l_sq  += v * v;
+        }
+        const float w_smax = tmu_warp_max(l_max);
+        const float w_smin = tmu_warp_min(l_min);
+        const float w_sum  = warp_reduce_sum(l_sum);
+        const float w_sq   = warp_reduce_sum(l_sq);
+
+        if (lane == 0) { s_wred_f[warp_id] = w_smax; s_wred_f2[warp_id] = w_smin; }
+        __syncthreads();
+        const float s_max = fmaxf(fmaxf(s_wred_f[0], s_wred_f[1]), fmaxf(s_wred_f[2], s_wred_f[3]));
+        const float s_min = fminf(fminf(s_wred_f2[0], s_wred_f2[1]), fminf(s_wred_f2[2], s_wred_f2[3]));
+        __syncthreads();
+
+        if (lane == 0) { s_wred_f[warp_id] = w_sum; s_wred_f2[warp_id] = w_sq; }
+        __syncthreads();
+        const float tot_sum  = s_wred_f[0] + s_wred_f[1] + s_wred_f[2] + s_wred_f[3];
+        const float tot_sq   = s_wred_f2[0] + s_wred_f2[1] + s_wred_f2[2] + s_wred_f2[3];
+        const float mean_s   = tot_sum / static_cast<float>(n_mid);
+        const float var_s    = fmaxf(tot_sq / static_cast<float>(n_mid) - mean_s * mean_s, 0.0f);
+        const float inv_temp = 1.0f / fmaxf(tau * sqrtf(var_s), 1.0e-6f);
+        __syncthreads();
+
+        float l_z1 = 0.0f;
+        float l_z2 = 0.0f;
+        for (int b = tid; b < n_blocks; b += 128) {
+            if (!(s_flag[b] & 8u)) continue;
+            const float ex = __expf((s_score[b] - s_max) * inv_temp);
+            l_z1 += ex;
+            l_z2 += ex * ex;
+        }
+        const float w_z1 = warp_reduce_sum(l_z1);
+        const float w_z2 = warp_reduce_sum(l_z2);
+        if (lane == 0) { s_wred_f[warp_id] = w_z1; s_wred_f2[warp_id] = w_z2; }
+        __syncthreads();
+        const float z1 = s_wred_f[0] + s_wred_f[1] + s_wred_f[2] + s_wred_f[3];
+        const float z2 = s_wred_f2[0] + s_wred_f2[1] + s_wred_f2[2] + s_wred_f2[3];
+        const float pr = (z2 > 1.0e-12f) ? ((z1 * z1) / z2) : static_cast<float>(n_mid);
+        const int   k_hi  = min(min(k_max, n_mid), k_mid_cap);
+        const int   k_lo  = min(k_min, k_hi);
+        const int   k_mid = max(k_lo, min(k_hi, static_cast<int>(ceilf(gamma * pr))));
+        if (tid == 0) {
+            s_k_mid_sel = k_mid;
+            s_pr_val    = pr;
+        }
+        __syncthreads();
+
+        // Step 4: Exact Top-k_mid threshold selection via 22-iteration parallel binary search in shared memory.
+        if (k_mid >= n_mid) {
+            for (int b = tid; b < n_blocks; b += 128) {
+                if (s_flag[b] & 8u) s_flag[b] |= 4u;
+            }
+            __syncthreads();
+        } else if (k_mid > 0) {
+            float lo = s_min;
+            float hi = s_max;
+            for (int it = 0; it < 22; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                int c = 0;
+                for (int b = tid; b < n_blocks; b += 128) {
+                    if ((s_flag[b] & 8u) && s_score[b] >= mid) ++c;
+                }
+                const int wc = tmu_warp_sum_i(c);
+                if (lane == 0) s_wred_i[warp_id] = wc;
+                __syncthreads();
+                const int tot_c = s_wred_i[0] + s_wred_i[1] + s_wred_i[2] + s_wred_i[3];
+                if (tot_c >= k_mid) lo = mid;
+                else                hi = mid;
+                __syncthreads();
+            }
+            const float thresh = lo;
+            if (tid == 0) s_emitted = 0;
+            __syncthreads();
+
+            for (int b = tid; b < n_blocks; b += 128) {
+                if ((s_flag[b] & 8u) && s_score[b] > thresh) {
+                    const int slot = atomicAdd(&s_emitted, 1);
+                    if (slot < k_mid) s_flag[b] |= 4u;
+                }
+            }
+            __syncthreads();
+            for (int b = tid; b < n_blocks; b += 128) {
+                if ((s_flag[b] & 8u) && !(s_flag[b] & 4u) && s_score[b] >= thresh) {
+                    const int slot = atomicAdd(&s_emitted, 1);
+                    if (slot < k_mid) s_flag[b] |= 4u;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Step 5: Compact kept blocks in strictly ascending order and emit token IDs.
+    if (tid == 0) {
+        int nk = 0;
+        for (int b = 0; b < n_blocks; ++b) {
+            if (s_flag[b] & 4u) {
+                s_kept_blks[nk++] = static_cast<uint16_t>(b);
+            }
+        }
+        s_n_kept_blks = nk;
+        s_out_pos     = 0;
+    }
+    __syncthreads();
+
+    const int n_kept_blks = s_n_kept_blks;
+    int32_t * out_row = out_kv_idx + static_cast<int64_t>(cta_id) * max_sparse_keys;
+    int out_pos = 0;
+    for (int j = 0; j < n_kept_blks; ++j) {
+        const int blk = static_cast<int>(s_kept_blks[j]);
+        const int t0  = blk * TMU_SPARSE_BLOCK_SIZE;
+        const int t1  = min(t0 + TMU_SPARSE_BLOCK_SIZE, ne11);
+        if ((s_flag[blk] & 2u) && (t1 - t0 == TMU_SPARSE_BLOCK_SIZE)) {
+            if (tid < TMU_SPARSE_BLOCK_SIZE && out_pos + tid < max_sparse_keys) {
+                out_row[out_pos + tid] = t0 + tid;
+            }
+            out_pos += TMU_SPARSE_BLOCK_SIZE;
+        } else {
+            if (tid == 0) {
+                int p = out_pos;
+                for (int t = t0; t < t1 && p < max_sparse_keys; ++t) {
+                    if (!mask) {
+                        out_row[p++] = t;
+                    } else {
+                        const float mv = __half2float(mask[t]);
+                        if (!(isinf(mv) && mv < 0.0f)) {
+                            out_row[p++] = t;
+                        }
+                    }
+                }
+                s_out_pos = p;
+            }
+            __syncthreads();
+            out_pos = s_out_pos;
+        }
+    }
+
+    if (tid == 0) {
+        out_n_keys[cta_id] = min(out_pos, max_sparse_keys);
+        if (d_stats != nullptr) {
+            const unsigned long long pr_x1000 = static_cast<unsigned long long>(llroundf(s_pr_val * 1000.0f));
+            atomicAdd(&d_stats->calls, 1ULL);
+            atomicAdd(&d_stats->total_valid_blocks, static_cast<unsigned long long>(s_n_valid_blks));
+            atomicAdd(&d_stats->kept_total_blocks, static_cast<unsigned long long>(n_kept_blks));
+            atomicAdd(&d_stats->total_mid_blocks, static_cast<unsigned long long>(n_mid));
+            atomicAdd(&d_stats->kept_mid_blocks, static_cast<unsigned long long>(s_k_mid_sel));
+            atomicAdd(&d_stats->sum_pr_x1000, pr_x1000);
+            atomicMax(&d_stats->max_pr_x1000, pr_x1000);
+            atomicMin(&d_stats->min_pr_x1000, pr_x1000);
+        }
+    }
+}
+
 template<int K_MODE, int V_MODE, int N_BLK, int G_MAX>
 static void launch_tmu_bc5_decode_typed(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
         tmu_tex_desc_dev k_tmu,
         tmu_tex_desc_dev v_tmu,
+        ggml_cuda_tmu_entry * ek,
         float scale, float max_bias, float m0, float m1, uint32_t n_head_log2, float logit_softcap,
         bool use_cutlass_name) {
     const ggml_tensor * q      = dst->src[0];
@@ -2755,11 +3606,106 @@ static void launch_tmu_bc5_decode_typed(
     const ggml_tensor * sinks  = dst->src[4];
     const ggml_tensor * kv_idx = dst->src[5];
 
+    constexpr int D       = 128 * N_BLK;
+    constexpr int G_CHUNK = (D <= 256) ? 8 : 4;
+
+    // Optional RoPE-safe bounding-box + participation-ratio adaptive sparse decode for BC5_TMU K:
+    const tmu_sparse_kv_cfg scfg = tmu_sparse_kv_get_cfg();
+    const int n_kv_blocks = static_cast<int>((k->ne[1] + TMU_SPARSE_BLOCK_SIZE - 1) / TMU_SPARSE_BLOCK_SIZE);
+    const bool can_sparse =
+        (K_MODE == TMU_MODE_BC5) &&
+        scfg.enabled &&
+        (kv_idx == nullptr) &&
+        (ek != nullptr) &&
+        ek->bbox_valid &&
+        (ek->d_bbox_min_i != nullptr) &&
+        (ek->d_bbox_max_i != nullptr) &&
+        (ek->bbox_head_dim == D) &&
+        (ek->bbox_n_head_kv == k->ne[2]) &&
+        (k_tmu.base_blk == 0) &&
+        (k_tmu.nb2_blk == N_BLK) &&
+        (k_tmu.nb1_blk == static_cast<int64_t>(k->ne[2]) * N_BLK) &&
+        (max_bias == 0.0f) &&
+        (q->ne[1] <= 8) &&
+        (q->ne[3] == 1) &&
+        (k->ne[1] >= scfg.min_kv) &&
+        (n_kv_blocks <= TMU_SPARSE_MAX_BLOCKS) &&
+        (n_kv_blocks <= ek->bbox_n_pages) &&
+        (n_kv_blocks > scfg.sink_blocks + scfg.recent_blocks + scfg.k_min);
+
+    ggml_cuda_pool_alloc<int32_t> sparse_kv_idx(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> sparse_n_keys(ctx.pool());
+    ggml_cuda_pool_alloc<float>   sparse_u_buf(ctx.pool());
+    ggml_cuda_pool_alloc<uint8_t> sparse_blk_flag(ctx.pool());
+
+    const char *    eff_kv_idx_data  = kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr;
+    const int32_t * eff_active_nkeys = nullptr;
+    int32_t         eff_n_idx        = kv_idx ? int32_t(kv_idx->ne[0]) : 0;
+    int32_t         eff_idx_ne2      = kv_idx ? int32_t(kv_idx->ne[2]) : 1;
+    int32_t         eff_idx_ne3      = kv_idx ? int32_t(kv_idx->ne[3]) : 1;
+    size_t          eff_idx_nb1      = kv_idx ? kv_idx->nb[1] : 0;
+    size_t          eff_idx_nb2      = kv_idx ? kv_idx->nb[2] : 0;
+    size_t          eff_idx_nb3      = kv_idx ? kv_idx->nb[3] : 0;
+    int             n_iter_keys      = kv_idx ? static_cast<int>(kv_idx->ne[0]) : static_cast<int>(k->ne[1]);
+
+    if (can_sparse) {
+        const int max_sparse_blocks = std::min(n_kv_blocks, scfg.sink_blocks + scfg.recent_blocks + scfg.k_max + 8);
+        const int max_sparse_keys   = std::min<int>(static_cast<int>(k->ne[1]), max_sparse_blocks * TMU_SPARSE_BLOCK_SIZE);
+        const int n_ctas            = static_cast<int>(q->ne[1] * k->ne[2] * q->ne[3]);
+        const int gqa_all           = static_cast<int>(q->ne[2] / k->ne[2]);
+
+        sparse_kv_idx.alloc(static_cast<size_t>(n_ctas) * static_cast<size_t>(max_sparse_keys));
+        sparse_n_keys.alloc(static_cast<size_t>(n_ctas));
+        sparse_u_buf.alloc(static_cast<size_t>(n_ctas) * static_cast<size_t>(gqa_all) * static_cast<size_t>(n_kv_blocks));
+        sparse_blk_flag.alloc(static_cast<size_t>(n_ctas) * static_cast<size_t>(n_kv_blocks));
+
+        const dim3 score_grid(static_cast<int>((n_kv_blocks + 3) / 4), static_cast<int>(k->ne[2] * q->ne[3]), static_cast<int>(q->ne[1]));
+        k_tmu_sparse_score_blocks<D, G_CHUNK><<<score_grid, 128, 0, ctx.stream()>>>(
+            static_cast<const char *>(q->data),
+            ek->d_bbox_min_i, ek->d_bbox_max_i,
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            ek->rope_safe_mask,
+            scale,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]),
+            q->nb[1], q->nb[2], q->nb[3],
+            int32_t(k->ne[1]), int32_t(k->ne[2]),
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            scfg.beta, n_kv_blocks,
+            sparse_blk_flag.get(),
+            sparse_u_buf.get());
+        CUDA_CHECK(cudaGetLastError());
+
+        const dim3 fin_grid(static_cast<int>(q->ne[1]), static_cast<int>(k->ne[2] * q->ne[3]), 1);
+        k_tmu_sparse_finalize_blocks<<<fin_grid, 128, 0, ctx.stream()>>>(
+            sparse_blk_flag.get(),
+            sparse_u_buf.get(),
+            mask ? static_cast<const char *>(mask->data) : nullptr,
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]),
+            int32_t(k->ne[1]), int32_t(k->ne[2]),
+            mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
+            scfg.sink_blocks, scfg.recent_blocks, scfg.k_min, scfg.k_max,
+            scfg.gamma, scfg.tau,
+            max_sparse_blocks, max_sparse_keys,
+            sparse_kv_idx.get(),
+            sparse_n_keys.get(),
+            scfg.stats ? g_tmu_sparse_stats[ctx.device] : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+
+        eff_kv_idx_data  = reinterpret_cast<const char *>(sparse_kv_idx.get());
+        eff_active_nkeys = sparse_n_keys.get();
+        eff_n_idx        = max_sparse_keys;
+        eff_idx_ne2      = int32_t(k->ne[2]);
+        eff_idx_ne3      = int32_t(q->ne[3]);
+        eff_idx_nb1      = static_cast<size_t>(max_sparse_keys) * sizeof(int32_t);
+        eff_idx_nb2      = static_cast<size_t>(q->ne[1]) * eff_idx_nb1;
+        eff_idx_nb3      = static_cast<size_t>(k->ne[2]) * eff_idx_nb2;
+        n_iter_keys      = max_sparse_keys;
+    }
+
     const int gqa_ratio       = static_cast<int>(q->ne[2] / k->ne[2]);
     const int n_groups_per_kv = (gqa_ratio + G_MAX - 1) / G_MAX;
     const int groups_y        = static_cast<int>(k->ne[2] * n_groups_per_kv * q->ne[3]);
     const int n_base_ctas     = static_cast<int>(q->ne[1]) * groups_y;
-    const int n_iter_keys     = kv_idx ? static_cast<int>(kv_idx->ne[0]) : static_cast<int>(k->ne[1]);
     const int nsm             = ggml_cuda_info().devices[ctx.device].nsm;
     const int ctas_per_sm     = (N_BLK >= 2 && G_MAX >= 8) ? 3 : 4;
     const int n_splits        = tmu_choose_splits(n_base_ctas, n_iter_keys, nsm, ctas_per_sm);
@@ -2782,7 +3728,7 @@ static void launch_tmu_bc5_decode_typed(
                 k_tmu, v_tmu,
                 mask ? static_cast<const char *>(mask->data) : nullptr,
                 sinks ? static_cast<const float *>(sinks->data) : nullptr,
-                kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
+                eff_kv_idx_data, eff_active_nkeys,
                 static_cast<float *>(dst->data),
                 n_splits > 1 ? partial_v.get() : nullptr,
                 n_splits > 1 ? partial_ml.get() : nullptr,
@@ -2791,10 +3737,7 @@ static void launch_tmu_bc5_decode_typed(
                 int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
                 v->nb[1], v->nb[2], v->nb[3],
                 mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
-                kv_idx ? int32_t(kv_idx->ne[0]) : 0,
-                kv_idx ? int32_t(kv_idx->ne[2]) : 1,
-                kv_idx ? int32_t(kv_idx->ne[3]) : 1,
-                kv_idx ? kv_idx->nb[1] : 0, kv_idx ? kv_idx->nb[2] : 0, kv_idx ? kv_idx->nb[3] : 0,
+                eff_n_idx, eff_idx_ne2, eff_idx_ne3, eff_idx_nb1, eff_idx_nb2, eff_idx_nb3,
                 n_splits);
         } else {
             k_tmu_bc5_flash_attn_decode_std<K_MODE, V_MODE, N_BLK, G_MAX><<<blocks, 128, 0, ctx.stream()>>>(
@@ -2804,7 +3747,7 @@ static void launch_tmu_bc5_decode_typed(
                 k_tmu, v_tmu,
                 mask ? static_cast<const char *>(mask->data) : nullptr,
                 sinks ? static_cast<const float *>(sinks->data) : nullptr,
-                kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
+                eff_kv_idx_data, eff_active_nkeys,
                 static_cast<float *>(dst->data),
                 n_splits > 1 ? partial_v.get() : nullptr,
                 n_splits > 1 ? partial_ml.get() : nullptr,
@@ -2813,10 +3756,7 @@ static void launch_tmu_bc5_decode_typed(
                 int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
                 v->nb[1], v->nb[2], v->nb[3],
                 mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
-                kv_idx ? int32_t(kv_idx->ne[0]) : 0,
-                kv_idx ? int32_t(kv_idx->ne[2]) : 1,
-                kv_idx ? int32_t(kv_idx->ne[3]) : 1,
-                kv_idx ? kv_idx->nb[1] : 0, kv_idx ? kv_idx->nb[2] : 0, kv_idx ? kv_idx->nb[3] : 0,
+                eff_n_idx, eff_idx_ne2, eff_idx_ne3, eff_idx_nb1, eff_idx_nb2, eff_idx_nb3,
                 n_splits);
         }
     } else {
@@ -2828,7 +3768,7 @@ static void launch_tmu_bc5_decode_typed(
             k_tmu, v_tmu,
             mask ? static_cast<const char *>(mask->data) : nullptr,
             sinks ? static_cast<const float *>(sinks->data) : nullptr,
-            kv_idx ? static_cast<const char *>(kv_idx->data) : nullptr,
+            eff_kv_idx_data, eff_active_nkeys,
             static_cast<float *>(dst->data),
             n_splits > 1 ? partial_v.get() : nullptr,
             n_splits > 1 ? partial_ml.get() : nullptr,
@@ -2837,10 +3777,7 @@ static void launch_tmu_bc5_decode_typed(
             int32_t(k->ne[1]), int32_t(k->ne[2]), k->nb[1], k->nb[2], k->nb[3],
             v->nb[1], v->nb[2], v->nb[3],
             mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
-            kv_idx ? int32_t(kv_idx->ne[0]) : 0,
-            kv_idx ? int32_t(kv_idx->ne[2]) : 1,
-            kv_idx ? int32_t(kv_idx->ne[3]) : 1,
-            kv_idx ? kv_idx->nb[1] : 0, kv_idx ? kv_idx->nb[2] : 0, kv_idx ? kv_idx->nb[3] : 0,
+            eff_n_idx, eff_idx_ne2, eff_idx_ne3, eff_idx_nb1, eff_idx_nb2, eff_idx_nb3,
             n_splits);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -2862,18 +3799,19 @@ static void dispatch_tmu_bc5_dim(
         ggml_tensor * dst,
         tmu_tex_desc_dev k_tmu,
         tmu_tex_desc_dev v_tmu,
+        ggml_cuda_tmu_entry * ek,
         float scale, float max_bias, float m0, float m1, uint32_t n_head_log2, float logit_softcap,
         bool use_cutlass_name) {
     const int64_t D = dst->src[0]->ne[0];
     const int gqa   = static_cast<int>(dst->src[0]->ne[2] / dst->src[1]->ne[2]);
     if (D == 128) {
-        if (gqa >= 8) launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 1, 8>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
-        else          launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 1, 4>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
+        if (gqa >= 8) launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 1, 8>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
+        else          launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 1, 4>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
     } else if (D == 256) {
-        if (gqa >= 8) launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 2, 8>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
-        else          launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 2, 4>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
+        if (gqa >= 8) launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 2, 8>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
+        else          launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 2, 4>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
     } else {
-        launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 4, 2>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
+        launch_tmu_bc5_decode_typed<K_MODE, V_MODE, 4, 2>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
     }
 }
 
@@ -3022,8 +3960,9 @@ void ggml_cuda_tmu_kv_flash_attn(
 
     tmu_tex_desc_dev k_tmu = {};
     tmu_tex_desc_dev v_tmu = {};
+    ggml_cuda_tmu_entry * ek = nullptr;
     if (ggml_cuda_tmu_kv_type_supported(k->type)) {
-        ggml_cuda_tmu_entry * ek = tmu_ensure_entry(ctx.device, k, /*need_linear_sync=*/true, ctx.stream());
+        ek = tmu_ensure_entry(ctx.device, k, /*need_linear_sync=*/true, ctx.stream());
         k_tmu = make_tmu_tex_desc(ek, k);
     }
     if (ggml_cuda_tmu_kv_type_supported(v->type)) {
@@ -3056,13 +3995,13 @@ void ggml_cuda_tmu_kv_flash_attn(
     const int vm = tmu_mode_for_type(v->type);
 
     if (tmu_bc5_decode_supported(dst)) {
-        if      (km == TMU_MODE_BC5  && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
-        else if (km == TMU_MODE_BC5  && vm == TMU_MODE_F16)  dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_F16 >(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
-        else if (km == TMU_MODE_BC5  && vm == TMU_MODE_Q4_0) dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_Q4_0>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
-        else if (km == TMU_MODE_BC5  && vm == TMU_MODE_Q8_0) dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_Q8_0>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
-        else if (km == TMU_MODE_F16  && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_F16,  TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
-        else if (km == TMU_MODE_Q4_0 && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_Q4_0, TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
-        else if (km == TMU_MODE_Q8_0 && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_Q8_0, TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        if      (km == TMU_MODE_BC5  && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, use_cutlass_name);
+        else if (km == TMU_MODE_BC5  && vm == TMU_MODE_F16)  dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_F16 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_BC5  && vm == TMU_MODE_Q4_0) dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_Q4_0>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_BC5  && vm == TMU_MODE_Q8_0) dispatch_tmu_bc5_dim<TMU_MODE_BC5,  TMU_MODE_Q8_0>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_F16  && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_F16,  TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_Q4_0 && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_Q4_0, TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_Q8_0 && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_Q8_0, TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
         else GGML_ABORT("unsupported TMU BC5 K/V mode pair (%d, %d)", km, vm);
         return;
     }
@@ -3121,7 +4060,7 @@ static void tmu_kv_bench_cutlass_ab_impl(
     for (int w = 0; w < 400; ++w) {
         k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM><<<blocks, 128>>>(
             static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
-            nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
+            nullptr, nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
             scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
             1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
             n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
@@ -3134,7 +4073,7 @@ static void tmu_kv_bench_cutlass_ab_impl(
         for (int it = 0; it < n_timed; ++it) {
             k_tmu_bc5_flash_attn_decode_std<TMU_MODE_BC5, TMU_MODE_BC5, NB, GM><<<blocks, 128>>>(
                 static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
-                nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
+                nullptr, nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
                 scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
                 1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
                 n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
@@ -3150,7 +4089,7 @@ static void tmu_kv_bench_cutlass_ab_impl(
         for (int it = 0; it < n_timed; ++it) {
             k_tmu_bc5_flash_attn_decode_cutlass<NB, GM><<<blocks, 128>>>(
                 static_cast<const char *>(d_q), nullptr, nullptr, k_tmu, v_tmu,
-                nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
+                nullptr, nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
                 scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
                 1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
                 n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);

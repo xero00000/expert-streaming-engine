@@ -262,7 +262,7 @@ ggml_tensor * delta_net::build_layer_attn_kda(ggml_context * ctx0, ggml_cgraph *
     GGML_ASSERT(layer.ssm_a && layer.ssm_dt_b && layer.ssm_norm && layer.ssm_out);
 
     if (all_same_seq) {
-        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids.front(), batch.pos[0]);
         return build_layer_attn_kda_core(ctx0, gf, cur, lctx.inp_s_seq_qnext, inp_out_ids,
                 token_seq_ids.front(), reset_state, il, cb, add_residual);
     }
@@ -274,7 +274,7 @@ ggml_tensor * delta_net::build_layer_attn_kda(ggml_context * ctx0, ggml_cgraph *
         auto cur_i = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], (size_t) i * cur->nb[1]);
         auto inp_s_seq_qnext_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, 1,
                 lctx.inp_s_seq_qnext->nb[1], (size_t) i * lctx.inp_s_seq_qnext->nb[1]);
-        const bool reset_state = batch.pos != nullptr && batch.pos[i] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids[i], batch.pos[i]);
         auto out_i = build_layer_attn_kda_core(ctx0, gf, cur_i, inp_s_seq_qnext_i, inp_out_ids,
                 (uint32_t) token_seq_ids[i], reset_state, il, cb, add_residual);
         out = out == nullptr ? out_i : ggml_concat(ctx0, out, out_i, 1);
@@ -288,7 +288,7 @@ ggml_tensor * delta_net::build_layer_attn_kda_nano(ggml_context * ctx0, ggml_cgr
     GGML_ASSERT(lctx.inp_s_seq_qnext != nullptr);
 
     if (all_same_seq) {
-        const bool reset_state = batch.pos != nullptr && batch.pos[0] == 0;
+        const bool reset_state = batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids.front(), batch.pos[0]);
         return build_layer_attn_kda_nano_core(ctx0, gf, cur, lctx.inp_s_seq_qnext, inp_out_ids,
                 token_seq_ids.front(), reset_state, il, cb, add_residual);
     }
@@ -301,7 +301,7 @@ ggml_tensor * delta_net::build_layer_attn_kda_nano(ggml_context * ctx0, ggml_cgr
         auto qnext_i = ggml_view_2d(ctx0, lctx.inp_s_seq_qnext, 1, 1,
                 lctx.inp_s_seq_qnext->nb[1], (size_t) i * lctx.inp_s_seq_qnext->nb[1]);
         auto out_i = build_layer_attn_kda_nano_core(ctx0, gf, cur_i, qnext_i, inp_out_ids,
-                (uint32_t) token_seq_ids[i], batch.pos != nullptr && batch.pos[i] == 0, il, cb, add_residual);
+                (uint32_t) token_seq_ids[i], batch.pos != nullptr && lctx.kv_self.should_reset_recurrent(token_seq_ids[i], batch.pos[i]), il, cb, add_residual);
         out = out == nullptr ? out_i : ggml_concat(ctx0, out, out_i, 1);
     }
     return out;

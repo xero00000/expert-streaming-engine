@@ -156,6 +156,19 @@ GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors
         int device,
         struct ggml_cuda_tmu_alloc_stats * out_stats);
 
+// Configure RoPE-safe low-frequency bounding-box index + adaptive sparse KV decode
+// for a BC5_TMU key cache tensor (activated when ESE_TMU_SPARSE_KV=1 / --tmu-sparse-kv).
+GGML_API GGML_CALL bool ggml_cuda_tmu_kv_configure_sparse_k(
+        int device,
+        void * base_ptr,
+        int32_t head_dim,
+        int32_t n_head_kv,
+        int32_t n_rows,
+        int32_t rope_dim,
+        float rope_freq_base,
+        float rope_freq_scale,
+        bool is_neox_rope);
+
 GGML_API GGML_CALL void ggml_cuda_tmu_kv_bench_cutlass_ab(
         int device,
         int head_dim,

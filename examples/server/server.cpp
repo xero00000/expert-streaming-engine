@@ -1894,7 +1894,96 @@ int main(int argc, char ** argv) {
         }
     };
 
-    const auto handle_slots_action = [&handle_slots_save, &handle_slots_restore, &handle_slots_erase](const httplib::Request & req, httplib::Response & res) {
+    const auto handle_slots_save_gdn = [&ctx_server, &params](const httplib::Request & req, httplib::Response & res, int id_slot) {
+        if (params.slot_save_path.empty()) {
+            res_err(res, format_error_response("--slot-save-path is required for save-gdn", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+        json request_data = json::parse(req.body);
+        std::string filename = request_data.at("filename");
+        if (!fs_validate_filename(filename)) {
+            res_err(res, format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+        std::string filepath = params.slot_save_path + filename;
+
+        server_task task;
+        task.type = SERVER_TASK_TYPE_SLOT_SAVE_GDN;
+        task.data = {
+            { "id_slot", id_slot },
+            { "filename", filename },
+            { "filepath", filepath }
+        };
+
+        const int id_task = ctx_server.queue_tasks.post(std::move(task));
+        ctx_server.queue_results.add_waiting_task_id(id_task);
+
+        server_task_result result = ctx_server.queue_results.recv(id_task);
+        ctx_server.queue_results.remove_waiting_task_id(id_task);
+
+        if (result.error) {
+            res_err(res, result.data);
+        } else {
+            res.set_content(result.data.dump(), "application/json");
+        }
+    };
+
+    const auto handle_slots_restore_gdn = [&ctx_server, &params](const httplib::Request & req, httplib::Response & res, int id_slot) {
+        if (params.slot_save_path.empty()) {
+            res_err(res, format_error_response("--slot-save-path is required for restore-gdn", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+        json request_data = json::parse(req.body);
+        std::string filename = request_data.at("filename");
+        if (!fs_validate_filename(filename)) {
+            res_err(res, format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+        std::string filepath = params.slot_save_path + filename;
+
+        server_task task;
+        task.type = SERVER_TASK_TYPE_SLOT_RESTORE_GDN;
+        task.data = {
+            { "id_slot", id_slot },
+            { "filename", filename },
+            { "filepath", filepath }
+        };
+
+        const int id_task = ctx_server.queue_tasks.post(std::move(task));
+        ctx_server.queue_results.add_waiting_task_id(id_task);
+
+        server_task_result result = ctx_server.queue_results.recv(id_task);
+        ctx_server.queue_results.remove_waiting_task_id(id_task);
+
+        if (result.error) {
+            res_err(res, result.data);
+        } else {
+            res.set_content(result.data.dump(), "application/json");
+        }
+    };
+
+    const auto handle_slots_clear_gdn = [&ctx_server](const httplib::Request & /* req */, httplib::Response & res, int id_slot) {
+        server_task task;
+        task.type = SERVER_TASK_TYPE_SLOT_CLEAR_GDN;
+        task.data = {
+            { "id_slot", id_slot },
+        };
+
+        const int id_task = ctx_server.queue_tasks.post(std::move(task));
+        ctx_server.queue_results.add_waiting_task_id(id_task);
+
+        server_task_result result = ctx_server.queue_results.recv(id_task);
+        ctx_server.queue_results.remove_waiting_task_id(id_task);
+
+        if (result.error) {
+            res_err(res, result.data);
+        } else {
+            res.set_content(result.data.dump(), "application/json");
+        }
+    };
+
+    const auto handle_slots_action = [&handle_slots_save, &handle_slots_restore, &handle_slots_erase,
+                                      &handle_slots_save_gdn, &handle_slots_restore_gdn, &handle_slots_clear_gdn, &params](const httplib::Request & req, httplib::Response & res) {
         std::string id_slot_str = req.path_params.at("id_slot");
         int id_slot;
 
@@ -1908,11 +1997,25 @@ int main(int argc, char ** argv) {
         std::string action = req.get_param_value("action");
 
         if (action == "save") {
+            if (params.slot_save_path.empty()) {
+                res_err(res, format_error_response("--slot-save-path is required for save", ERROR_TYPE_INVALID_REQUEST));
+                return;
+            }
             handle_slots_save(req, res, id_slot);
         } else if (action == "restore") {
+            if (params.slot_save_path.empty()) {
+                res_err(res, format_error_response("--slot-save-path is required for restore", ERROR_TYPE_INVALID_REQUEST));
+                return;
+            }
             handle_slots_restore(req, res, id_slot);
         } else if (action == "erase") {
             handle_slots_erase(req, res, id_slot);
+        } else if (action == "save-gdn") {
+            handle_slots_save_gdn(req, res, id_slot);
+        } else if (action == "restore-gdn") {
+            handle_slots_restore_gdn(req, res, id_slot);
+        } else if (action == "clear-gdn") {
+            handle_slots_clear_gdn(req, res, id_slot);
         } else {
             res_err(res, format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
         }
@@ -3183,9 +3286,11 @@ int main(int argc, char ** argv) {
     // Save & load slots
     svr->Get ("/slots",               handle_slots);
     svr->Get ("/slots/list",          list_slot_prompts);
+    if (!params.slot_save_path.empty() || !params.gdn_cartridge.empty()) {
+        svr->Post("/slots/:id_slot",  handle_slots_action);
+    }
     if (!params.slot_save_path.empty()) {
         // these endpoints rely on slot_save_path existing
-        svr->Post("/slots/:id_slot",  handle_slots_action);
         svr->Get ("/list",            list_saved_prompts);
         svr->Post("/delete_prompt",   delete_saved_prompt);
         svr->Post("/rename_prompt",   rename_saved_prompt);

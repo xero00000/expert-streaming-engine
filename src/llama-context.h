@@ -228,6 +228,38 @@ struct llama_kv_cache {
     // When true, the delta_net graph builder will enable per-step SSM state saves
     bool save_per_step_ssm = false;
 
+    // ESE Native GDN-Only Cartridge: per-sequence armed bit indicating that the next pos == 0
+    // decode for seq_id must preserve the loaded recurrent SSM state instead of zeroing it.
+    std::vector<uint8_t> recurrent_cartridge_seeded;
+
+    bool should_reset_recurrent(llama_seq_id seq_id, llama_pos pos) const noexcept {
+        if (pos != 0) {
+            return false;
+        }
+        if (seq_id >= 0 && (size_t) seq_id < recurrent_cartridge_seeded.size() &&
+            recurrent_cartridge_seeded[(size_t) seq_id] != 0u) {
+            return false;
+        }
+        return true;
+    }
+
+    void set_recurrent_cartridge_seeded(llama_seq_id seq_id, bool seeded) {
+        if (seq_id < 0) {
+            return;
+        }
+        if ((size_t) seq_id >= recurrent_cartridge_seeded.size()) {
+            if (!seeded) {
+                return;
+            }
+            recurrent_cartridge_seeded.resize((size_t) seq_id + 1, 0u);
+        }
+        recurrent_cartridge_seeded[(size_t) seq_id] = seeded ? 1u : 0u;
+    }
+
+    void clear_all_recurrent_cartridge_seeded() noexcept {
+        std::fill(recurrent_cartridge_seeded.begin(), recurrent_cartridge_seeded.end(), 0u);
+    }
+
     std::vector<llama_split_tensor> split_k_l;
     std::vector<llama_split_tensor> split_v_l;
     std::vector<llama_split_tensor> split_s_l;

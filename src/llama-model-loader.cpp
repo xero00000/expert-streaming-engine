@@ -28,9 +28,19 @@
 #include <numeric>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <cstring>
 #include <cmath>
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    #include <cerrno>
+    #include <fcntl.h>
+    #include <unistd.h>
+    #include <sys/mman.h>
+    #include <sys/syscall.h>
+    #include <linux/io_uring.h>
+#endif
 
 #if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
@@ -1867,14 +1877,281 @@ void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
 }
 
 // Returns false if canceled by progress_callback
+#if defined(GGML_USE_CUDA)
+namespace {
+
+struct ese_fast_gpu_task {
+    ggml_tensor * cur      = nullptr;
+    uint16_t      file_idx = 0;
+    uint64_t      offs     = 0;
+    size_t        nbytes   = 0;
+};
+
+struct ese_fast_extent {
+    uint16_t file_idx = 0;
+    uint64_t start    = 0;
+    uint64_t end      = 0;
+    size_t   first_i  = 0;
+    size_t   count    = 0;
+};
+
+enum class ese_fast_io_mode {
+    mmap_copy,
+    pread_buf,
+    uring_direct,
+};
+
+#if defined(__linux__) && !defined(__ANDROID__)
+struct ese_cachestat_range {
+    uint64_t off;
+    uint64_t len;
+};
+
+struct ese_cachestat_out {
+    uint64_t nr_cache;
+    uint64_t nr_dirty;
+    uint64_t nr_writeback;
+    uint64_t nr_evicted;
+    uint64_t nr_recently_evicted;
+};
+
+static double ese_probe_page_cache_ratio(int fd, uint64_t off, uint64_t len) {
+    if (fd < 0 || len == 0) return -1.0;
+#if defined(__NR_cachestat)
+    constexpr long nr_cachestat = __NR_cachestat;
+#elif defined(__x86_64__) || defined(__aarch64__)
+    constexpr long nr_cachestat = 451L;
+#else
+    constexpr long nr_cachestat = -1L;
+#endif
+    if (nr_cachestat < 0) return -1.0;
+    const uint64_t aligned_off = off & ~static_cast<uint64_t>(4095u);
+    const uint64_t aligned_len = len + (off - aligned_off);
+    ese_cachestat_range rng { aligned_off, aligned_len };
+    ese_cachestat_out   out {};
+    if (::syscall(nr_cachestat, fd, &rng, &out, 0u) != 0) {
+        return -1.0;
+    }
+    const double total_pages = std::max(1.0, std::ceil(static_cast<double>(aligned_len) / 4096.0));
+    return std::min(1.0, static_cast<double>(out.nr_cache) / total_pages);
+}
+
+// Lightweight zero-dependency Linux io_uring parallel chunk reader (matches FutureTensor QD>1 reads).
+struct ese_uring_reader {
+    int        ring_fd   = -1;
+    void *     sq_ptr    = nullptr;
+    size_t     sq_sz     = 0;
+    void *     cq_ptr    = nullptr;
+    size_t     cq_sz     = 0;
+    io_uring_sqe * sqes  = nullptr;
+    size_t     sqes_sz   = 0;
+    uint32_t * sq_head   = nullptr;
+    uint32_t * sq_tail   = nullptr;
+    uint32_t * sq_mask   = nullptr;
+    uint32_t * sq_array  = nullptr;
+    uint32_t * cq_head   = nullptr;
+    uint32_t * cq_tail   = nullptr;
+    uint32_t * cq_mask   = nullptr;
+    io_uring_cqe * cqes  = nullptr;
+
+    bool init(uint32_t entries = 32) {
+        io_uring_params p {};
+        ring_fd = static_cast<int>(::syscall(__NR_io_uring_setup, entries, &p));
+        if (ring_fd < 0) return false;
+
+        sq_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+        cq_sz = p.cq_off.cqes  + p.cq_entries * sizeof(io_uring_cqe);
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            if (cq_sz > sq_sz) sq_sz = cq_sz;
+            cq_sz = sq_sz;
+        }
+        sq_ptr = ::mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+        if (sq_ptr == MAP_FAILED) { sq_ptr = nullptr; close_all(); return false; }
+
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            cq_ptr = sq_ptr;
+        } else {
+            cq_ptr = ::mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+            if (cq_ptr == MAP_FAILED) { cq_ptr = nullptr; close_all(); return false; }
+        }
+        sqes_sz = p.sq_entries * sizeof(io_uring_sqe);
+        sqes = static_cast<io_uring_sqe *>(::mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES));
+        if (sqes == MAP_FAILED) { sqes = nullptr; close_all(); return false; }
+
+        auto * sqb = static_cast<uint8_t *>(sq_ptr);
+        auto * cqb = static_cast<uint8_t *>(cq_ptr);
+        sq_head  = reinterpret_cast<uint32_t *>(sqb + p.sq_off.head);
+        sq_tail  = reinterpret_cast<uint32_t *>(sqb + p.sq_off.tail);
+        sq_mask  = reinterpret_cast<uint32_t *>(sqb + p.sq_off.ring_mask);
+        sq_array = reinterpret_cast<uint32_t *>(sqb + p.sq_off.array);
+        cq_head  = reinterpret_cast<uint32_t *>(cqb + p.cq_off.head);
+        cq_tail  = reinterpret_cast<uint32_t *>(cqb + p.cq_off.tail);
+        cq_mask  = reinterpret_cast<uint32_t *>(cqb + p.cq_off.ring_mask);
+        cqes     = reinterpret_cast<io_uring_cqe *>(cqb + p.cq_off.cqes);
+        return true;
+    }
+
+    void close_all() {
+        if (sqes)   { ::munmap(sqes, sqes_sz); sqes = nullptr; }
+        if (cq_ptr && cq_ptr != sq_ptr) { ::munmap(cq_ptr, cq_sz); }
+        cq_ptr = nullptr;
+        if (sq_ptr) { ::munmap(sq_ptr, sq_sz); sq_ptr = nullptr; }
+        if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
+    }
+
+    ~ese_uring_reader() { close_all(); }
+
+    // Submit parallel 2 MiB reads covering [off, off + len) directly into `dst`.
+    bool read_at(int fd, uint8_t * dst, uint64_t off, size_t len, size_t min_required) {
+        if (ring_fd < 0 || fd < 0 || len == 0) return false;
+        constexpr size_t sub_chunk = 2u * 1024u * 1024u; // 2 MiB per SQE -> QD=8 for 16 MiB extent
+        size_t pos = 0;
+        size_t got_total = 0;
+        while (pos < len) {
+            uint32_t n_sub = 0;
+            uint32_t tail  = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+            const uint32_t mask = *sq_mask;
+            constexpr uint32_t max_batch = 16;
+            size_t batch_expected[max_batch];
+            uint64_t batch_off[max_batch];
+            uint8_t * batch_dst[max_batch];
+
+            while (pos < len && n_sub < max_batch) {
+                const size_t n = std::min(sub_chunk, len - pos);
+                const uint32_t idx = tail & mask;
+                io_uring_sqe & sqe = sqes[idx];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode    = IORING_OP_READ;
+                sqe.fd        = fd;
+                sqe.off       = off + pos;
+                sqe.addr      = reinterpret_cast<uint64_t>(dst + pos);
+                sqe.len       = static_cast<uint32_t>(n);
+                sqe.user_data = n_sub;
+                sq_array[idx] = idx;
+                batch_expected[n_sub] = n;
+                batch_off[n_sub]      = off + pos;
+                batch_dst[n_sub]      = dst + pos;
+                ++tail;
+                ++n_sub;
+                pos += n;
+            }
+            __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+
+            uint32_t done = 0;
+            while (done < n_sub) {
+                const long ret = ::syscall(__NR_io_uring_enter, ring_fd, done == 0 ? n_sub : 0u, n_sub - done, IORING_ENTER_GETEVENTS, nullptr, 0);
+                if (ret < 0 && errno == EINTR) continue;
+                if (ret < 0) return false;
+                uint32_t head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+                const uint32_t ctail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+                const uint32_t cmask = *cq_mask;
+                while (head != ctail) {
+                    const io_uring_cqe & cqe = cqes[head & cmask];
+                    const int32_t res = cqe.res;
+                    const uint32_t slot_i = static_cast<uint32_t>(cqe.user_data);
+                    ++head;
+                    ++done;
+                    if (res < 0) {
+                        __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+                        return false;
+                    }
+                    got_total += static_cast<size_t>(res);
+                    // Handle rare partial read cleanly via pread fallback for remainder
+                    if (slot_i < n_sub && static_cast<size_t>(res) < batch_expected[slot_i] && (batch_off[slot_i] + res) < (off + min_required)) {
+                        size_t rem = std::min(batch_expected[slot_i] - static_cast<size_t>(res),
+                                              static_cast<size_t>((off + min_required) - (batch_off[slot_i] + res)));
+                        size_t p_off = static_cast<size_t>(res);
+                        while (rem > 0) {
+                            ssize_t pr = ::pread(fd, batch_dst[slot_i] + p_off, rem, static_cast<off_t>(batch_off[slot_i] + p_off));
+                            if (pr <= 0) {
+                                __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+                                return false;
+                            }
+                            p_off += static_cast<size_t>(pr);
+                            rem   -= static_cast<size_t>(pr);
+                            got_total += static_cast<size_t>(pr);
+                        }
+                    }
+                }
+                __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+            }
+        }
+        return got_total >= min_required;
+    }
+};
+
+static bool ese_pread_all(int fd, uint8_t * dst, uint64_t off, size_t len, size_t min_required) {
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t r = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) break;
+        got += static_cast<size_t>(r);
+    }
+    return got >= min_required;
+}
+#endif // __linux__ && !__ANDROID__
+
+} // namespace
+#endif // GGML_USE_CUDA
+
 bool llama_model_loader::load_all_data(
             struct ggml_context * ctx,
-            [[maybe_unused]] llama_model * model,
+            llama_model * model,
             llama_buf_map & bufs_mmap,
             llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
             void * progress_callback_user_data) {
+    std::vector<std::pair<struct ggml_context *, llama_buf_map *>> one;
+    one.emplace_back(ctx, &bufs_mmap);
+    return load_all_data_impl(one, model, lmlocks, progress_callback, progress_callback_user_data);
+}
+
+bool llama_model_loader::load_all_data_multi(
+            std::vector<std::pair<struct ggml_context *, llama_buf_map>> & ctx_bufs,
+            llama_model * model,
+            llama_mlocks * lmlocks,
+            llama_progress_callback progress_callback,
+            void * progress_callback_user_data) {
+#if defined(GGML_USE_CUDA)
+    const char * e = std::getenv("ESE_FAST_LOAD");
+    const bool fast_load_enabled = !(e != nullptr && std::strcmp(e, "0") == 0);
+    if (fast_load_enabled && !check_tensors && ctx_bufs.size() > 1 && ggml_backend_cuda_get_device_count() > 0) {
+        std::vector<std::pair<struct ggml_context *, llama_buf_map *>> items;
+        items.reserve(ctx_bufs.size());
+        for (auto & it : ctx_bufs) {
+            items.emplace_back(it.first, &it.second);
+        }
+        return load_all_data_impl(items, model, lmlocks, progress_callback, progress_callback_user_data);
+    }
+#endif
+    for (auto & it : ctx_bufs) {
+        if (!load_all_data(it.first, model, it.second, lmlocks, progress_callback, progress_callback_user_data)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_model_loader::load_all_data_impl(
+            std::vector<std::pair<struct ggml_context *, llama_buf_map *>> & ctx_items,
+            [[maybe_unused]] llama_model * model,
+            llama_mlocks * lmlocks,
+            llama_progress_callback progress_callback,
+            void * progress_callback_user_data) {
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
+    if (ctx_items.empty()) {
+        return true;
+    }
+
+    struct fallback_tensor_item {
+        ggml_tensor *   cur       = nullptr;
+        ggml_context *  ctx       = nullptr;
+        llama_buf_map * bufs_mmap = nullptr;
+    };
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
@@ -1886,7 +2163,7 @@ bool llama_model_loader::load_all_data(
     constexpr size_t buffer_size = 16 * 1024 * 1024; // 16MB
 
 #if defined(GGML_USE_CUDA)
-    // One pinned staging buffer per worker for async uploads
+    // One pinned staging buffer per worker for async uploads (legacy single-ctx !use_mmap path)
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<void*> host_ptrs;
@@ -1897,7 +2174,8 @@ bool llama_model_loader::load_all_data(
 #endif
 
     ggml_backend_t cuda_backend = nullptr;
-    if (!use_mmap && !check_tensors) {
+    if (!use_mmap && !check_tensors && ctx_items.size() == 1) {
+        llama_buf_map & bufs_mmap = *ctx_items[0].second;
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
         // First determine if the CUDA backend is active, and if so, determine the device ID.
         ggml_backend_buffer_t buf = bufs_mmap.count(0) ? bufs_mmap.at(0) : nullptr;
@@ -1937,7 +2215,7 @@ bool llama_model_loader::load_all_data(
     // * cuda:               GPU                    Parallel
     // * --split-mode graph: GPU                    Parallel
     // * rest:               All other backends,    Serial
-    auto load_tensor = [&](ggml_tensor * cur, int thread_idx) -> size_t {
+    auto load_tensor = [&](ggml_tensor * cur, ggml_context * cur_ctx, llama_buf_map & cur_bufs_mmap, int thread_idx) -> size_t {
         const auto * weight = get_weight(ggml_get_name(cur));
         GGML_ASSERT(weight != nullptr);
         GGML_ASSERT(weight->idx < files.size());
@@ -1977,7 +2255,7 @@ bool llama_model_loader::load_all_data(
                     !expert_range_overlaps(weight->idx, weight->offs, weight->offs + n_size) &&
                     (defer_copy_dense || (repack_tensors && (ggml_type) iqk_repacked_type(cur) != cur->type))) {
                 bool has_views = false;
-                for (auto * v = ggml_get_first_tensor(ctx); v != NULL; v = ggml_get_next_tensor(ctx, v)) {
+                for (auto * v = ggml_get_first_tensor(cur_ctx); v != NULL; v = ggml_get_next_tensor(cur_ctx, v)) {
                     if (v->view_src == cur) {
                         has_views = true;
                         break;
@@ -2018,8 +2296,8 @@ bool llama_model_loader::load_all_data(
             }
             const auto & mapping = mappings.at(weight->idx);
             ggml_backend_buffer_t buf_mmap = nullptr;
-            if (bufs_mmap.count(weight->idx)) {
-                buf_mmap = bufs_mmap.at(weight->idx);
+            if (cur_bufs_mmap.count(weight->idx)) {
+                buf_mmap = cur_bufs_mmap.at(weight->idx);
             }
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
@@ -2164,68 +2442,412 @@ bool llama_model_loader::load_all_data(
         }
     };
 
-    // An iterator that the threadpool shares to get the next tensor for loading.
-    // Each thread loops over this function until there are no more tensors left to load.
-    auto make_next_tensor = [&]() {
-        auto cursor = std::make_shared<std::atomic<ggml_tensor *>>(ggml_get_first_tensor(ctx));
-        auto next_tensor = [this, ctx, cursor]() -> ggml_tensor * {
-            while (true) {
-                ggml_tensor * cur = cursor->load();
-                if (!cur) {
-                    return nullptr;
-                }
-                if (!cursor->compare_exchange_weak(cur, ggml_get_next_tensor(ctx, cur))) {
-                    continue;
-                }
-
-                // With split experts models get_weight can return nullptr.
-                if (get_weight(ggml_get_name(cur))) {
-                    return cur;
-                }
-            }
-        };
-        return next_tensor;
-    };
-    auto next_tensor = make_next_tensor();
-
     std::atomic<size_t>  loaded{size_done}; // bytes loaded so far, for the progress bar
     std::atomic<bool>    cancelled{false};
     std::atomic<bool>    failed{false};
     std::exception_ptr   first_exception;
 
-    // threadpool worker.
-    auto worker = [&](int thread_idx) {
-        try {
-            while (!cancelled.load() && !failed.load()) {
-                if (progress_callback) {
-                    const size_t done   = loaded.load(std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(load_mutex);
-                    if (!progress_callback((float) done / size_data, progress_callback_user_data)) {
-                        cancelled.store(true);
-                        break;
+    // FutureTensor-style fast parallel multi-GPU CUDA loader:
+    //   1. Scans ALL contexts at once, partitions discrete CUDA tensors per GPU, and sorts by (file_idx, offset) ascending.
+    //   2. Coalesces adjacent tensors (gap <= 256 KiB, extent <= 16 MiB) into contiguous reads.
+    //   3. Probes Linux cachestat() over each file's active GPU byte range: warm page-cache -> parallel mmap/pread memcpy;
+    //      cold NVMe/disk -> parallel QD>1 io_uring O_DIRECT directly into 4 KiB-aligned CUDA-pinned
+    //      double-buffers across ALL discrete GPUs simultaneously (0 extra VRAM, 0 global load_mutex serialization!).
+    std::vector<fallback_tensor_item> fallback_tensors;
+    bool used_fast_cuda_path = false;
+
+#if defined(GGML_USE_CUDA)
+    const bool fast_load_enabled = []() {
+        const char * e = std::getenv("ESE_FAST_LOAD");
+        return !(e != nullptr && std::strcmp(e, "0") == 0);
+    }();
+    const int n_cuda_devs = fast_load_enabled && !check_tensors ? ggml_backend_cuda_get_device_count() : 0;
+    std::vector<std::vector<ese_fast_gpu_task>> gpu_tasks(std::max(0, n_cuda_devs));
+    std::vector<uint64_t> file_gpu_min(files.size(), UINT64_MAX);
+    std::vector<uint64_t> file_gpu_max(files.size(), 0);
+    size_t total_fast_gpu_bytes = 0;
+    size_t total_fast_gpu_tensors = 0;
+
+    if (n_cuda_devs > 0) {
+        std::vector<ggml_backend_buffer_type_t> cuda_bufts(n_cuda_devs, nullptr);
+        std::vector<bool> cuda_is_igpu(n_cuda_devs, false);
+        for (int d = 0; d < n_cuda_devs; ++d) {
+            cuda_bufts[d]   = ggml_backend_cuda_buffer_type(d);
+            cuda_is_igpu[d] = ggml_backend_cuda_is_integrated(d);
+        }
+
+        for (auto & ci : ctx_items) {
+            ggml_context * cur_ctx = ci.first;
+            llama_buf_map * cur_bufs = ci.second;
+            for (ggml_tensor * cur = ggml_get_first_tensor(cur_ctx); cur != nullptr; cur = ggml_get_next_tensor(cur_ctx, cur)) {
+                const auto * weight = get_weight(ggml_get_name(cur));
+                if (!weight) continue;
+                int target_dev = -1;
+                if (cur->buffer != nullptr && cur->data != nullptr && cur->view_src == nullptr &&
+                    weight->f8_scale.empty() && weight->nvfp4_scale.empty() && !weight->mxfp4_repack &&
+                    ggml_nbytes(cur) > 0) {
+                    ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(cur->buffer);
+                    for (int d = 0; d < n_cuda_devs; ++d) {
+                        if (!cuda_is_igpu[d] && bt == cuda_bufts[d]) {
+                            target_dev = d;
+                            break;
+                        }
                     }
                 }
-                ggml_tensor * cur = next_tensor();
-                if (!cur) {
-                    break;
+                if (target_dev >= 0) {
+                    const size_t nb = ggml_nbytes(cur);
+                    gpu_tasks[target_dev].push_back({ cur, weight->idx, weight->offs, nb });
+                    file_gpu_min[weight->idx] = std::min<uint64_t>(file_gpu_min[weight->idx], weight->offs);
+                    file_gpu_max[weight->idx] = std::max<uint64_t>(file_gpu_max[weight->idx], weight->offs + nb);
+                    total_fast_gpu_bytes += nb;
+                    ++total_fast_gpu_tensors;
+                } else {
+                    fallback_tensors.push_back({ cur, cur_ctx, cur_bufs });
                 }
-                const size_t n_size = load_tensor(cur, thread_idx);
-                loaded.fetch_add(n_size, std::memory_order_relaxed);
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(load_mutex);
-            if (!failed.exchange(true)) {
-                first_exception = std::current_exception();
             }
         }
-    };
-
-    std::vector<std::thread> pool;
-    for (int thread_idx = 0; thread_idx < n_workers; ++thread_idx) {
-        pool.emplace_back(worker, thread_idx);
+        used_fast_cuda_path = (total_fast_gpu_tensors > 0);
     }
-    for (auto & t : pool) {
-        t.join();
+
+    if (used_fast_cuda_path) {
+        const auto t_fast_start = std::chrono::steady_clock::now();
+        constexpr size_t FAST_CHUNK_BYTES = 16u * 1024u * 1024u; // 16 MiB pinned ring slot
+        constexpr size_t FAST_GAP_LIMIT   = 256u * 1024u;        // coalesce gaps <= 256 KiB
+        constexpr size_t FAST_ALIGN       = 4096u;
+
+        // Per-file cachestat & O_DIRECT probing (over each file's active GPU tensor range)
+        const char * io_override = std::getenv("ESE_FAST_LOAD_IO");
+        std::vector<ese_fast_io_mode> file_io_mode(files.size(), ese_fast_io_mode::pread_buf);
+        std::vector<int>              direct_fds(files.size(), -1);
+        int n_warm_files = 0;
+        int n_direct_files = 0;
+
+        for (size_t fi = 0; fi < files.size(); ++fi) {
+            if (file_gpu_max[fi] <= file_gpu_min[fi]) continue;
+            const bool has_mmap = use_mmap && fi < mappings.size() && mappings[fi] != nullptr && mappings[fi]->addr() != nullptr;
+#if defined(__linux__) && !defined(__ANDROID__)
+            const int base_fd = files[fi]->file_id();
+            const uint64_t probe_off = file_gpu_min[fi];
+            const uint64_t probe_len = file_gpu_max[fi] - file_gpu_min[fi];
+            const double cached_ratio = ese_probe_page_cache_ratio(base_fd, probe_off, probe_len);
+            const bool force_direct = io_override && std::strcmp(io_override, "uring_direct") == 0;
+            const bool force_mmap   = io_override && std::strcmp(io_override, "mmap") == 0;
+            const bool force_pread  = io_override && std::strcmp(io_override, "pread") == 0;
+
+            const bool is_warm = (cached_ratio >= 0.50);
+            if (force_mmap && has_mmap) {
+                file_io_mode[fi] = ese_fast_io_mode::mmap_copy;
+                ++n_warm_files;
+            } else if (force_pread) {
+                file_io_mode[fi] = ese_fast_io_mode::pread_buf;
+            } else if (!force_direct && is_warm) {
+                file_io_mode[fi] = has_mmap ? ese_fast_io_mode::mmap_copy : ese_fast_io_mode::pread_buf;
+                ++n_warm_files;
+            } else if (force_direct || (cached_ratio >= 0.0 && cached_ratio < 0.50)) {
+                const std::string & fpath = files[fi]->get_path();
+                if (!fpath.empty()) {
+                    const int dfd = ::open(fpath.c_str(), O_RDONLY | O_DIRECT);
+                    if (dfd >= 0) {
+                        direct_fds[fi]   = dfd;
+                        file_io_mode[fi] = ese_fast_io_mode::uring_direct;
+                        ++n_direct_files;
+                    } else {
+                        file_io_mode[fi] = has_mmap ? ese_fast_io_mode::mmap_copy : ese_fast_io_mode::pread_buf;
+                    }
+                }
+            } else {
+                file_io_mode[fi] = has_mmap ? ese_fast_io_mode::mmap_copy : ese_fast_io_mode::pread_buf;
+            }
+#else
+            GGML_UNUSED(io_override);
+            file_io_mode[fi] = has_mmap ? ese_fast_io_mode::mmap_copy : ese_fast_io_mode::pread_buf;
+#endif
+        }
+
+        // Build per-GPU coalesced extents & launch 1 independent double-buffered pipeline thread per GPU!
+        std::atomic<size_t> total_extents{0};
+        int n_active_gpus = 0;
+        std::vector<std::thread> gpu_threads;
+
+        for (int dev = 0; dev < n_cuda_devs; ++dev) {
+            if (gpu_tasks[dev].empty()) continue;
+            ++n_active_gpus;
+
+            auto & tasks = gpu_tasks[dev];
+            std::sort(tasks.begin(), tasks.end(), [](const ese_fast_gpu_task & a, const ese_fast_gpu_task & b) {
+                if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
+                return a.offs < b.offs;
+            });
+
+            std::vector<ese_fast_extent> extents;
+            extents.reserve(tasks.size());
+            size_t ti = 0;
+            while (ti < tasks.size()) {
+                const uint16_t fi = tasks[ti].file_idx;
+                uint64_t estart = tasks[ti].offs;
+                uint64_t eend   = tasks[ti].offs + tasks[ti].nbytes;
+                size_t   cnt    = 1;
+                if (tasks[ti].nbytes <= FAST_CHUNK_BYTES - 2u * FAST_ALIGN) {
+                    while (ti + cnt < tasks.size() && tasks[ti + cnt].file_idx == fi) {
+                        const uint64_t next_off = tasks[ti + cnt].offs;
+                        const uint64_t next_end = next_off + tasks[ti + cnt].nbytes;
+                        if (next_off >= eend && (next_off - eend) <= FAST_GAP_LIMIT &&
+                            (next_end - estart) <= (FAST_CHUNK_BYTES - 2u * FAST_ALIGN)) {
+                            eend = next_end;
+                            ++cnt;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                extents.push_back({ fi, estart, eend, ti, cnt });
+                ti += cnt;
+            }
+            total_extents.fetch_add(extents.size(), std::memory_order_relaxed);
+
+            gpu_threads.emplace_back([&, dev, extents = std::move(extents)]() {
+                ggml_backend_t dev_backend = nullptr;
+                ggml_backend_buffer_t pin_bufs[2] = { nullptr, nullptr };
+                uint8_t * pin_ptrs[2] = { nullptr, nullptr };
+                ggml_backend_event_t evs[2] = { nullptr, nullptr };
+                bool in_flight[2] = { false, false };
+
+                auto cleanup = [&]() {
+                    for (int s = 0; s < 2; ++s) {
+                        if (evs[s]) {
+                            if (in_flight[s]) ggml_backend_event_synchronize(evs[s]);
+                            ggml_backend_event_free(evs[s]);
+                            evs[s] = nullptr;
+                        }
+                        if (pin_bufs[s]) {
+                            ggml_backend_buffer_free(pin_bufs[s]);
+                            pin_bufs[s] = nullptr;
+                        }
+                    }
+                    if (dev_backend) {
+                        ggml_backend_free(dev_backend);
+                        dev_backend = nullptr;
+                    }
+                };
+
+                try {
+                    dev_backend = ggml_backend_cuda_init(dev, nullptr, model);
+                    if (!dev_backend) {
+                        throw std::runtime_error(format("fast loader: failed to init CUDA%d backend", dev));
+                    }
+                    const size_t slot_alloc = FAST_CHUNK_BYTES + 2u * FAST_ALIGN;
+                    for (int s = 0; s < 2; ++s) {
+                        pin_bufs[s] = ggml_backend_cuda_host_buffer_alloc(slot_alloc);
+                        if (!pin_bufs[s]) {
+                            pin_bufs[s] = ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), slot_alloc);
+                        }
+                        if (!pin_bufs[s]) {
+                            throw std::runtime_error(format("fast loader: failed to alloc pinned staging buffer for CUDA%d", dev));
+                        }
+                        pin_ptrs[s] = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pin_bufs[s]));
+                        evs[s]      = ggml_backend_event_new(dev_backend);
+                    }
+                    // Force upload stream creation on this GPU
+                    ggml_backend_event_record(evs[0]);
+                    ggml_backend_event_synchronize(evs[0]);
+
+#if defined(__linux__) && !defined(__ANDROID__)
+                    ese_uring_reader uring;
+                    const bool uring_ok = (n_direct_files > 0) ? uring.init(32) : false;
+#endif
+                    const auto & my_tasks = gpu_tasks[dev];
+                    int slot_seq = 0;
+
+                    auto read_range_into_pinned = [&](uint16_t fi, uint64_t req_off, size_t req_len, uint8_t * dst_buf, size_t & out_delta) {
+                        out_delta = 0;
+                        const ese_fast_io_mode mode = file_io_mode[fi];
+                        if (mode == ese_fast_io_mode::mmap_copy) {
+                            const uint8_t * src = static_cast<const uint8_t *>(mappings[fi]->addr()) + req_off;
+                            std::memcpy(dst_buf, src, req_len);
+                            return;
+                        }
+#if defined(__linux__) && !defined(__ANDROID__)
+                        if (mode == ese_fast_io_mode::uring_direct && direct_fds[fi] >= 0 &&
+                            (reinterpret_cast<uintptr_t>(dst_buf) & (FAST_ALIGN - 1u)) == 0) {
+                            const uint64_t aligned_off = req_off & ~static_cast<uint64_t>(FAST_ALIGN - 1u);
+                            const size_t   delta       = static_cast<size_t>(req_off - aligned_off);
+                            const size_t   min_need    = delta + req_len;
+                            const size_t   aligned_len = (min_need + FAST_ALIGN - 1u) & ~static_cast<size_t>(FAST_ALIGN - 1u);
+                            bool ok = false;
+                            if (uring_ok) {
+                                ok = uring.read_at(direct_fds[fi], dst_buf, aligned_off, aligned_len, min_need);
+                            } else {
+                                ok = ese_pread_all(direct_fds[fi], dst_buf, aligned_off, aligned_len, min_need);
+                            }
+                            if (ok) {
+                                out_delta = delta;
+                                return;
+                            }
+                        }
+                        if (ese_pread_all(files[fi]->file_id(), dst_buf, req_off, req_len, req_len)) {
+                            return;
+                        }
+                        throw std::runtime_error(format("fast loader: pread failed on file %u off=%llu len=%zu",
+                                (unsigned) fi, (unsigned long long) req_off, req_len));
+#else
+                        auto fclone = files[fi]->clone();
+                        fclone->seek(req_off, SEEK_SET);
+                        fclone->read_raw(dst_buf, req_len);
+#endif
+                    };
+
+                    for (const auto & ext : extents) {
+                        if (cancelled.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed)) {
+                            break;
+                        }
+                        if (ext.count > 1 || (ext.end - ext.start) <= (FAST_CHUNK_BYTES - 2u * FAST_ALIGN)) {
+                            // Single coalesced read for 1..N adjacent tensors -> 1 async batch + 1 event!
+                            const int s = (slot_seq++) & 1;
+                            if (in_flight[s]) {
+                                ggml_backend_event_synchronize(evs[s]);
+                                in_flight[s] = false;
+                            }
+                            size_t delta = 0;
+                            read_range_into_pinned(ext.file_idx, ext.start, static_cast<size_t>(ext.end - ext.start), pin_ptrs[s], delta);
+                            size_t ext_bytes = 0;
+                            for (size_t k = 0; k < ext.count; ++k) {
+                                const auto & tk = my_tasks[ext.first_i + k];
+                                const size_t rel = static_cast<size_t>(tk.offs - ext.start);
+                                ggml_backend_tensor_set_async(dev_backend, tk.cur, pin_ptrs[s] + delta + rel, 0, tk.nbytes);
+                                ext_bytes += tk.nbytes;
+                            }
+                            ggml_backend_event_record(evs[s]);
+                            in_flight[s] = true;
+                            loaded.fetch_add(ext_bytes, std::memory_order_relaxed);
+                        } else {
+                            // Large tensor (> 16 MiB): stream double-buffered 16 MiB chunks!
+                            const auto & tk = my_tasks[ext.first_i];
+                            size_t off_in_tensor = 0;
+                            while (off_in_tensor < tk.nbytes) {
+                                if (cancelled.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed)) {
+                                    break;
+                                }
+                                const int s = (slot_seq++) & 1;
+                                if (in_flight[s]) {
+                                    ggml_backend_event_synchronize(evs[s]);
+                                    in_flight[s] = false;
+                                }
+                                const size_t chunk = std::min(FAST_CHUNK_BYTES - 2u * FAST_ALIGN, tk.nbytes - off_in_tensor);
+                                size_t delta = 0;
+                                read_range_into_pinned(ext.file_idx, tk.offs + off_in_tensor, chunk, pin_ptrs[s], delta);
+                                ggml_backend_tensor_set_async(dev_backend, tk.cur, pin_ptrs[s] + delta, off_in_tensor, chunk);
+                                ggml_backend_event_record(evs[s]);
+                                in_flight[s] = true;
+                                off_in_tensor += chunk;
+                                loaded.fetch_add(chunk, std::memory_order_relaxed);
+                            }
+                        }
+                        if (progress_callback) {
+                            const size_t done = loaded.load(std::memory_order_relaxed);
+                            std::lock_guard<std::mutex> lock(load_mutex);
+                            if (!progress_callback((float) done / size_data, progress_callback_user_data)) {
+                                cancelled.store(true);
+                                break;
+                            }
+                        }
+                    }
+                    cleanup();
+                } catch (...) {
+                    cleanup();
+                    std::lock_guard<std::mutex> lock(load_mutex);
+                    if (!failed.exchange(true)) {
+                        first_exception = std::current_exception();
+                    }
+                }
+            });
+        }
+
+        // Load remaining non-CUDA / host / split / NVFP4 tensors concurrently on the existing pool!
+        if (!fallback_tensors.empty()) {
+            std::atomic<size_t> fb_idx{0};
+            auto fb_worker = [&](int thread_idx) {
+                try {
+                    while (!cancelled.load() && !failed.load()) {
+                        const size_t idx = fb_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= fallback_tensors.size()) break;
+                        const auto & fb = fallback_tensors[idx];
+                        const size_t n_size = load_tensor(fb.cur, fb.ctx, *fb.bufs_mmap, thread_idx);
+                        loaded.fetch_add(n_size, std::memory_order_relaxed);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(load_mutex);
+                    if (!failed.exchange(true)) {
+                        first_exception = std::current_exception();
+                    }
+                }
+            };
+            const int n_fb_workers = std::min<int>(n_workers, static_cast<int>(fallback_tensors.size()));
+            std::vector<std::thread> fb_pool;
+            for (int t = 0; t < n_fb_workers; ++t) fb_pool.emplace_back(fb_worker, t);
+            for (auto & t : fb_pool) t.join();
+        }
+
+        for (auto & gt : gpu_threads) gt.join();
+
+#if defined(__linux__) && !defined(__ANDROID__)
+        for (int dfd : direct_fds) {
+            if (dfd >= 0) ::close(dfd);
+        }
+#endif
+        const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fast_start).count();
+        const double gib = static_cast<double>(total_fast_gpu_bytes) / (1024.0 * 1024.0 * 1024.0);
+        LLAMA_LOG_INFO("%s: fast parallel CUDA load: %.2f GiB across %d GPU(s) in %.2f s (%.2f GiB/s, warm_files=%d, direct_uring_files=%d, extents=%zu/%zu tensors)\n",
+                __func__, gib, n_active_gpus, elapsed_s, elapsed_s > 0.0 ? (gib / elapsed_s) : 0.0,
+                n_warm_files, n_direct_files, total_extents.load(), total_fast_gpu_tensors);
+    }
+#endif // GGML_USE_CUDA
+
+    if (!used_fast_cuda_path) {
+        std::vector<fallback_tensor_item> legacy_items;
+        for (auto & ci : ctx_items) {
+            for (ggml_tensor * cur = ggml_get_first_tensor(ci.first); cur != nullptr; cur = ggml_get_next_tensor(ci.first, cur)) {
+                if (get_weight(ggml_get_name(cur))) {
+                    legacy_items.push_back({ cur, ci.first, ci.second });
+                }
+            }
+        }
+        std::atomic<size_t> legacy_idx{0};
+
+        // threadpool worker (legacy path: non-CUDA, check_tensors, or ESE_FAST_LOAD=0).
+        auto worker = [&](int thread_idx) {
+            try {
+                while (!cancelled.load() && !failed.load()) {
+                    if (progress_callback) {
+                        const size_t done   = loaded.load(std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lock(load_mutex);
+                        if (!progress_callback((float) done / size_data, progress_callback_user_data)) {
+                            cancelled.store(true);
+                            break;
+                        }
+                    }
+                    const size_t idx = legacy_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= legacy_items.size()) {
+                        break;
+                    }
+                    const auto & it = legacy_items[idx];
+                    const size_t n_size = load_tensor(it.cur, it.ctx, *it.bufs_mmap, thread_idx);
+                    loaded.fetch_add(n_size, std::memory_order_relaxed);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(load_mutex);
+                if (!failed.exchange(true)) {
+                    first_exception = std::current_exception();
+                }
+            }
+        };
+
+        std::vector<std::thread> pool;
+        for (int thread_idx = 0; thread_idx < n_workers; ++thread_idx) {
+            pool.emplace_back(worker, thread_idx);
+        }
+        for (auto & t : pool) {
+            t.join();
+        }
     }
 
     size_done = loaded.load();

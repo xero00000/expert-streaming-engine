@@ -97,3 +97,14 @@ bool ggml_cuda_tmu_kv_fattn_is_supported(const ggml_tensor * dst);
 void ggml_cuda_tmu_kv_flash_attn(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst);
+
+extern "C" GGML_CALL bool ggml_cuda_tmu_kv_configure_sparse_k(
+        int device,
+        void * base_ptr,
+        int32_t head_dim,
+        int32_t n_head_kv,
+        int32_t n_rows,
+        int32_t rope_dim,
+        float rope_freq_base,
+        float rope_freq_scale,
+        bool is_neox_rope);

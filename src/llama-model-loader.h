@@ -283,6 +283,22 @@ struct llama_model_loader {
             llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
             void * progress_callback_user_data);
+
+    // Multi-context parallel loader: loads all GPU + host contexts concurrently when fast CUDA loading is active.
+    bool load_all_data_multi(
+            std::vector<std::pair<struct ggml_context *, llama_buf_map>> & ctx_bufs,
+            struct llama_model * model,
+            llama_mlocks * lmlocks,
+            llama_progress_callback progress_callback,
+            void * progress_callback_user_data);
+
+private:
+    bool load_all_data_impl(
+            std::vector<std::pair<struct ggml_context *, llama_buf_map *>> & ctx_items,
+            struct llama_model * model,
+            llama_mlocks * lmlocks,
+            llama_progress_callback progress_callback,
+            void * progress_callback_user_data);
 };
 
 void llm_load_arch(llama_model_loader & ml, llama_model & model);

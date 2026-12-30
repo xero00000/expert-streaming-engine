@@ -510,6 +510,119 @@ class ESEClient:
                 continue
         return {"ok": False}
 
+    async def save_gdn_cartridge(
+        self,
+        slot_id: int,
+        filename: str,
+        *,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Save only a slot's O(1) BF16 recurrent GDN fast-weight state to `--slot-save-path/<filename>`."""
+        client = await self._ensure_client()
+        last_err = "endpoint unreachable"
+        for target in dict.fromkeys((self.telemetry_base_url, self.base_url)):
+            try:
+                resp = await client.post(
+                    f"{target}/slots/{int(slot_id)}",
+                    params={"action": "save-gdn"},
+                    json={"filename": filename},
+                    headers=self._headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    return {"ok": True, **(data if isinstance(data, dict) else {"raw": data})}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+            except Exception as exc:
+                last_err = str(exc)
+        return {"ok": False, "error": last_err}
+
+    async def restore_gdn_cartridge(
+        self,
+        slot_id: int,
+        filename: str,
+        *,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Mount a BF16 GDN-only cartridge onto a slot at n_past=0 (0 KV cache bytes used)."""
+        client = await self._ensure_client()
+        last_err = "endpoint unreachable"
+        for target in dict.fromkeys((self.telemetry_base_url, self.base_url)):
+            try:
+                resp = await client.post(
+                    f"{target}/slots/{int(slot_id)}",
+                    params={"action": "restore-gdn"},
+                    json={"filename": filename},
+                    headers=self._headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    return {"ok": True, **(data if isinstance(data, dict) else {"raw": data})}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+            except Exception as exc:
+                last_err = str(exc)
+        return {"ok": False, "error": last_err}
+
+    async def clear_gdn_cartridge(
+        self,
+        slot_id: int,
+        *,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Eject any mounted GDN cartridge from a slot and reset its cache."""
+        client = await self._ensure_client()
+        last_err = "endpoint unreachable"
+        for target in dict.fromkeys((self.telemetry_base_url, self.base_url)):
+            try:
+                resp = await client.post(
+                    f"{target}/slots/{int(slot_id)}",
+                    params={"action": "clear-gdn"},
+                    headers=self._headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    return {"ok": True, **(data if isinstance(data, dict) else {"raw": data})}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+            except Exception as exc:
+                last_err = str(exc)
+        return {"ok": False, "error": last_err}
+
+    async def prefill_slot(
+        self,
+        prompt: str,
+        *,
+        slot_id: int = 0,
+        cache_prompt: bool = True,
+        timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        """Run a 0-decode-token prefill pass on a specific slot to absorb content into GDN state."""
+        client = await self._ensure_client()
+        payload = {
+            "prompt": prompt,
+            "n_predict": 0,
+            "cache_prompt": bool(cache_prompt),
+            "id_slot": int(slot_id),
+            "stream": False,
+        }
+        last_err = "endpoint unreachable"
+        for target in dict.fromkeys((self.telemetry_base_url, self.base_url)):
+            try:
+                resp = await client.post(
+                    f"{target}/completion",
+                    json=payload,
+                    headers=self._headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    return {"ok": True, **(data if isinstance(data, dict) else {"raw": data})}
+                last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"
+            except Exception as exc:
+                last_err = str(exc)
+        return {"ok": False, "error": last_err}
+
     async def router_hibernate_status(self, *, timeout: float = 3.0) -> dict[str, Any]:
         """Query ESE Model Router hibernate status (returns {} if endpoint is not a router)."""
         client = await self._ensure_client()
