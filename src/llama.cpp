@@ -3556,16 +3556,55 @@ static bool llama_kv_cache_init(
 #ifdef GGML_USE_CUDA
     // Single-copy virtual-VA cudaArray contexts for hardware TMU KV caches (bc5_tmu / bc6h):
     // eliminates linear+cudaArray VRAM duplication so nvidia-smi reflects true 3.88x / 5.33x savings.
+    const int n_cuda_devs_kv = ggml_backend_cuda_get_device_count();
+    const bool use_elastic_kv =
+        cparams.kv_elastic && metadata_only == nullptr && offload &&
+        !cache.recurrent && !cache.v_trans && !split_cache && !replicate_mla &&
+        !is_mla_attn && !is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU &&
+        cparams.kv_elastic_max_ctx > kv_size && n_cuda_devs_kv > 0;
+    auto find_discrete_cuda_dev = [&](ggml_backend_buffer_type_t buft) -> int {
+        for (int d = 0; d < n_cuda_devs_kv; ++d) {
+            if (!ggml_backend_cuda_is_integrated(d) && buft == ggml_backend_cuda_buffer_type(d)) {
+                return d;
+            }
+        }
+        return -1;
+    };
     std::map<int, ggml_context *> tmu_ctx_map;
-    auto get_or_create_tmu_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+    std::map<int, ggml_context *> tmu_elastic_ctx_map;
+    ggml_context * elastic_meta_ctx = nullptr;
+    if (use_elastic_kv) {
+        struct ggml_init_params ep = {
+            /*.mem_size   =*/ (size_t) (6u * n_layer + 16u) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        elastic_meta_ctx = ggml_init(ep);
+        if (elastic_meta_ctx) {
+            cache.ctxs.push_back(elastic_meta_ctx);
+        }
+    }
+    struct pending_elastic_entry {
+        ggml_tensor * tensor         = nullptr;
+        int           device         = -1;
+        bool          is_tmu         = false;
+        bool          is_1d_v        = false;
+        int32_t       layer          = -1;
+        int32_t       n_head_kv      = 1;
+        int32_t       head_dim_alloc = 0;
+        uint32_t      ratio          = 1;
+        size_t        bytes_per_row  = 0;
+    };
+    std::vector<pending_elastic_entry> pending_elastic;
+    auto get_or_create_tmu_ctx = [&](ggml_backend_buffer_type_t buft, bool elastic_layer) -> ggml_context * {
         if (metadata_only != nullptr || !offload || split_cache || replicate_mla) {
             return nullptr;
         }
-        const int n_dev = ggml_backend_cuda_get_device_count();
-        for (int d = 0; d < n_dev; ++d) {
+        auto & target_map = elastic_layer ? tmu_elastic_ctx_map : tmu_ctx_map;
+        for (int d = 0; d < n_cuda_devs_kv; ++d) {
             if (buft == ggml_backend_cuda_buffer_type(d)) {
-                auto it = tmu_ctx_map.find(d);
-                if (it != tmu_ctx_map.end()) return it->second;
+                auto it = target_map.find(d);
+                if (it != target_map.end()) return it->second;
                 struct ggml_init_params tp = {
                     /*.mem_size   =*/ (size_t) (4u * n_layer + 8u) * ggml_tensor_overhead(),
                     /*.mem_buffer =*/ NULL,
@@ -3573,7 +3612,7 @@ static bool llama_kv_cache_init(
                 };
                 ggml_context * tctx = ggml_init(tp);
                 if (!tctx) return nullptr;
-                tmu_ctx_map[d] = tctx;
+                target_map[d] = tctx;
                 cache.ctxs.push_back(tctx);
                 return tctx;
             }
@@ -3922,17 +3961,37 @@ static bool llama_kv_cache_init(
                 }
                 struct ggml_context * k_alloc_ctx = kv_alloc_ctx;
                 struct ggml_context * v_alloc_ctx = kv_alloc_ctx;
+                bool k_is_elastic = false;
+                bool v_is_elastic = false;
+                bool k_is_tmu_el  = false;
+                bool v_is_tmu_el  = false;
+                int  el_dev       = -1;
 #ifdef GGML_USE_CUDA
                 if (kv_alloc_ctx == ctx) {
+                    const int d_layer = use_elastic_kv && !cache.is_compacted(i)
+                        ? find_discrete_cuda_dev(model.buft_layer[i].buft) : -1;
+                    el_dev = d_layer;
                     if (llama_kv_type_is_tmu(this_type_k)) {
-                        if (ggml_context * tctx = get_or_create_tmu_ctx(model.buft_layer[i].buft)) {
+                        const bool tmu_el = (d_layer >= 0);
+                        if (ggml_context * tctx = get_or_create_tmu_ctx(model.buft_layer[i].buft, tmu_el)) {
                             k_alloc_ctx = tctx;
+                            k_is_elastic = tmu_el;
+                            k_is_tmu_el  = tmu_el;
                         }
+                    } else if (d_layer >= 0 && elastic_meta_ctx != nullptr) {
+                        k_alloc_ctx  = elastic_meta_ctx;
+                        k_is_elastic = true;
                     }
                     if (llama_kv_type_is_tmu(this_type_v)) {
-                        if (ggml_context * tctx = get_or_create_tmu_ctx(model.buft_layer[i].buft)) {
+                        const bool tmu_el = (d_layer >= 0);
+                        if (ggml_context * tctx = get_or_create_tmu_ctx(model.buft_layer[i].buft, tmu_el)) {
                             v_alloc_ctx = tctx;
+                            v_is_elastic = tmu_el;
+                            v_is_tmu_el  = tmu_el;
                         }
+                    } else if (d_layer >= 0 && elastic_meta_ctx != nullptr) {
+                        v_alloc_ctx  = elastic_meta_ctx;
+                        v_is_elastic = true;
                     }
                 }
 #endif
@@ -3942,6 +4001,20 @@ static bool llama_kv_cache_init(
                     return false;
                 }
                 v = ggml_new_tensor_1d(v_alloc_ctx, this_type_v, v_ne);
+#ifdef GGML_USE_CUDA
+                if (k_is_elastic && el_dev >= 0) {
+                    const size_t bpr_k = ggml_row_size(this_type_k, n_embd_head_k_alloc) * (size_t) n_head_kv;
+                    pending_elastic.push_back({ k, el_dev, k_is_tmu_el, false, (int32_t) i, (int32_t) n_head_kv, (int32_t) n_embd_head_k_alloc, 1u, bpr_k });
+                }
+                if (v_is_elastic && el_dev >= 0) {
+                    const size_t bpr_v = ggml_row_size(this_type_v, n_embd_head_v_alloc) * (size_t) n_head_kv;
+                    pending_elastic.push_back({ v, el_dev, v_is_tmu_el, true,  (int32_t) i, (int32_t) n_head_kv, (int32_t) n_embd_head_v_alloc, 1u, bpr_v });
+                }
+#else
+                GGML_UNUSED(k_is_elastic); GGML_UNUSED(v_is_elastic);
+                GGML_UNUSED(k_is_tmu_el);  GGML_UNUSED(v_is_tmu_el);
+                GGML_UNUSED(el_dev);
+#endif
             }
 
             // inkling2 keeps one short-convolution window per sequence slot: K, V, the
@@ -4029,10 +4102,23 @@ static bool llama_kv_cache_init(
                     cache.kr_tail_l[i] = tail;
                     cache.qwen4exp_kp_ratio = qsa_ratio_i;
                 } else {
+                    struct ggml_context * idx_ctx = ctx;
+#ifdef GGML_USE_CUDA
+                    const int idx_dev = (use_elastic_kv && elastic_meta_ctx != nullptr && !cache.is_compacted(i) &&
+                                         !cache.is_streamed(i) && !cache.is_nvme_streamed(i))
+                        ? find_discrete_cuda_dev(model.buft_layer[i].buft) : -1;
+                    if (idx_dev >= 0) idx_ctx = elastic_meta_ctx;
+#endif
                     ggml_tensor * idxk = ggml_new_tensor_2d(
-                        ctx, idx_type_k, hparams.indexer_head_size, kv_size);
+                        idx_ctx, idx_type_k, hparams.indexer_head_size, kv_size);
                     ggml_format_name(idxk, "cache_kr_l%d", i);
                     cache.kr_l[i] = idxk;
+#ifdef GGML_USE_CUDA
+                    if (idx_dev >= 0) {
+                        const size_t bpr_idx = ggml_row_size(idx_type_k, hparams.indexer_head_size);
+                        pending_elastic.push_back({ idxk, idx_dev, false, false, (int32_t) i, 1, (int32_t) hparams.indexer_head_size, 1u, bpr_idx });
+                    }
+#endif
                 }
             }
 
@@ -4155,7 +4241,97 @@ static bool llama_kv_cache_init(
                 stats.n_tensors);
         cache.bufs.push_back(buf);
     }
-    if (!tmu_ctx_map.empty()) {
+    bool elastic_vmm_ok = use_elastic_kv && !pending_elastic.empty();
+    uint64_t elastic_mapped_sum = 0;
+    uint64_t elastic_reserved_sum = 0;
+    for (auto & it : tmu_elastic_ctx_map) {
+        const int dev = it.first;
+        ggml_context * tctx = it.second;
+        ggml_cuda_tmu_alloc_stats stats = {};
+        ggml_backend_buffer_t buf = ggml_backend_cuda_alloc_tmu_ctx_tensors_elastic(
+                tctx, dev, kv_size, cparams.kv_elastic_max_ctx, &stats);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate elastic TMU cudaArray KV buffer on CUDA%d\n", __func__, dev);
+            return false;
+        }
+        if (!stats.single_copy_vmm) {
+            elastic_vmm_ok = false;
+        }
+        const double phys_mib = (stats.array_vram_bytes + stats.scale_vram_bytes + stats.linear_dup_bytes) / (1024.0 * 1024.0);
+        const double v_mib    = stats.virtual_bytes / (1024.0 * 1024.0);
+        elastic_mapped_sum   += stats.array_vram_bytes + stats.scale_vram_bytes + stats.linear_dup_bytes;
+        elastic_reserved_sum += stats.virtual_bytes;
+        LLAMA_LOG_INFO("%s:  CUDA%d-TMU Elastic KV = %8.2f MiB mapped / %8.2f MiB VA reserved (%u -> %u tok, %d tensors)\n",
+                __func__, dev, phys_mib, v_mib, kv_size, cparams.kv_elastic_max_ctx, stats.n_tensors);
+        cache.bufs.push_back(buf);
+    }
+    if (use_elastic_kv && !pending_elastic.empty()) {
+        for (const auto & pe : pending_elastic) {
+            if (pe.is_tmu) {
+                const size_t init_b = ggml_nbytes(pe.tensor);
+                const size_t max_b  = pe.bytes_per_row * (size_t) cparams.kv_elastic_max_ctx;
+                cache.elastic_tensors.push_back({
+                    pe.tensor, pe.device, nullptr, true, pe.is_1d_v,
+                    pe.layer, pe.n_head_kv, pe.head_dim_alloc, pe.ratio,
+                    pe.bytes_per_row, init_b, max_b
+                });
+                continue;
+            }
+            const size_t init_b = ggml_nbytes(pe.tensor);
+            const uint32_t max_rows = pe.ratio > 1
+                ? (cparams.kv_elastic_max_ctx + pe.ratio - 1u) / pe.ratio
+                : cparams.kv_elastic_max_ctx;
+            const size_t max_b = pe.bytes_per_row * (size_t) max_rows;
+            void * ptr = nullptr;
+            struct ggml_cuda_vmm_slab * slab = ggml_backend_cuda_vmm_slab_create(pe.device, max_b, init_b, &ptr);
+            if (!slab) {
+                elastic_vmm_ok = false;
+                ggml_backend_buffer_t fbuf = ggml_backend_buft_alloc_buffer(
+                        ggml_backend_cuda_buffer_type(pe.device), init_b);
+                if (!fbuf) {
+                    LLAMA_LOG_ERROR("%s: failed to allocate fallback KV buffer on CUDA%d\n", __func__, pe.device);
+                    return false;
+                }
+                ggml_backend_tensor_alloc(fbuf, pe.tensor, ggml_backend_buffer_get_base(fbuf));
+                ggml_backend_buffer_clear(fbuf, 0);
+                cache.bufs.push_back(fbuf);
+                continue;
+            }
+            const size_t mapped = ggml_backend_cuda_vmm_slab_mapped_bytes(slab);
+            (void) ggml_backend_cuda_vmm_slab_zero_range(slab, 0, mapped);
+            ggml_backend_buffer_t vbuf = ggml_backend_cuda_wrap_vmm_slab_buffer(pe.device, slab, pe.tensor, max_b);
+            if (!vbuf) {
+                ggml_backend_cuda_vmm_slab_destroy(slab);
+                LLAMA_LOG_ERROR("%s: failed to wrap elastic VMM KV buffer on CUDA%d\n", __func__, pe.device);
+                return false;
+            }
+            cache.bufs.push_back(vbuf);
+            elastic_mapped_sum   += mapped;
+            elastic_reserved_sum += max_b;
+            cache.elastic_tensors.push_back({
+                pe.tensor, pe.device, slab, false, pe.is_1d_v,
+                pe.layer, pe.n_head_kv, pe.head_dim_alloc, pe.ratio,
+                pe.bytes_per_row, mapped, max_b
+            });
+        }
+        if (elastic_vmm_ok && !cache.elastic_tensors.empty()) {
+            cache.elastic_enabled         = true;
+            cache.elastic_initial_size    = kv_size;
+            cache.elastic_soft_limit      = cparams.kv_elastic_soft_limit;
+            cache.elastic_max_size        = cparams.kv_elastic_max_ctx;
+            cache.elastic_bytes_per_token = cparams.kv_elastic_bpt;
+            cache.elastic_mapped_bytes    = elastic_mapped_sum;
+            cache.elastic_reserved_bytes  = elastic_reserved_sum;
+            LLAMA_LOG_INFO("%s: Elastic KV active: %zu tensors, %.2f MiB physical mapped / %.2f MiB VA reserved (%u -> %u tok, soft_limit=%u)\n",
+                    __func__, cache.elastic_tensors.size(),
+                    elastic_mapped_sum / (1024.0 * 1024.0),
+                    elastic_reserved_sum / (1024.0 * 1024.0),
+                    kv_size, cache.elastic_max_size, cache.elastic_soft_limit);
+        } else {
+            cache.elastic_tensors.clear();
+        }
+    }
+    if (!tmu_ctx_map.empty() || !tmu_elastic_ctx_map.empty()) {
         const enum llama_rope_type rtype = llama_rope_type(&model);
         const bool is_neox_rope =
             rtype == LLAMA_ROPE_TYPE_NEOX  ||
@@ -14259,7 +14435,14 @@ static int llama_decode_internal(
             }
 
             if (!llama_kv_cache_find_slot(kv_self, u_batch)) {
-                return 1;
+                if (kv_self.elastic_enabled && kv_self.size < kv_self.elastic_max_size &&
+                    llama_kv_cache_elastic_grow(&lctx, kv_self.size + std::max<uint32_t>(4096u, (uint32_t) u_batch.n_tokens))) {
+                    if (!llama_kv_cache_find_slot(kv_self, u_batch)) {
+                        return 1;
+                    }
+                } else {
+                    return 1;
+                }
             }
             if (lctx.fusespec.pass.active) {
                 lctx.fusespec.last_kv_head  = kv_self.head;
@@ -16651,6 +16834,9 @@ struct llama_context_params llama_context_default_params() {
         /*.expert_vram_cache_bytes_per_dev   =*/ { 0 },
         /*.n_expert_vram_cache_bytes_per_dev =*/ 0,
         /*.ssm_state_bf16                    =*/ false,
+        /*.kv_elastic                        =*/ false,
+        /*.kv_elastic_max_ctx                =*/ 0,
+        /*.kv_elastic_step                   =*/ 0,
     };
 
     return result;
@@ -17336,6 +17522,23 @@ static struct llama_context * llama_init_from_model(
                                       std::strcmp(env_ssm_bf16, "false") != 0);
         }
     }
+    cparams.kv_elastic         = params.kv_elastic;
+    cparams.kv_elastic_max_ctx = params.kv_elastic_max_ctx;
+    cparams.kv_elastic_step    = params.kv_elastic_step;
+    if (const char * env_kv_el = std::getenv("ESE_KV_ELASTIC")) {
+        if (env_kv_el[0] != '\0') {
+            cparams.kv_elastic = (std::strcmp(env_kv_el, "0") != 0 && std::strcmp(env_kv_el, "false") != 0);
+        }
+    }
+    if (const char * env_kv_max = std::getenv("ESE_KV_MAX_CTX")) {
+        if (env_kv_max[0] != '\0') {
+            const int v = std::atoi(env_kv_max);
+            if (v > 0) {
+                cparams.kv_elastic = true;
+                cparams.kv_elastic_max_ctx = (uint32_t) v;
+            }
+        }
+    }
     if (cparams.graph_attn_precision != GGML_TYPE_F16 && cparams.graph_attn_precision != GGML_TYPE_F32) {
         throw std::runtime_error(format("--graph-attn-precision must be f16 or f32, got %s",
                                         ggml_type_name(cparams.graph_attn_precision)));
@@ -17897,6 +18100,114 @@ static struct llama_context * llama_init_from_model(
         }
 #endif
 
+#ifdef GGML_USE_CUDA
+        // ESE Elastic KV ("Don't worry about KV"): GGUF + live post-weight free-VRAM prescan.
+        // Computes exact per-GPU KV bytes/token across full-attention + indexer layers, derives a
+        // safe VRAM soft limit, starts physical KV tiny, and reserves VA space for live growth.
+        if (cparams.kv_elastic && cparams.offload_kqv && !llm_arch_is_recurrent(model->arch) &&
+            !model->is_mla_model() && !llm_arch_is_dsv4(model->arch) && model->arch != LLM_ARCH_OPENPANGU &&
+            model->split_mode != LLAMA_SPLIT_MODE_GRAPH && cparams.flash_attn) {
+            const int n_cuda_dev = ggml_backend_cuda_get_device_count();
+            if (n_cuda_dev > 0) {
+                const uint32_t pad = llama_kv_cache_get_padding(cparams);
+                std::vector<uint64_t> bpt_dev((size_t) n_cuda_dev, 0u);
+                std::vector<uint64_t> fixed_dev((size_t) n_cuda_dev, 0u);
+                uint64_t total_bpt = 0u;
+                int n_full_attn = 0;
+                const uint32_t n_kv_layers_scan = model->mtp
+                    ? hparams.n_layer
+                    : (hparams.n_layer - hparams.nextn_predict_layers);
+                const uint32_t qnext_slots = llama_qwen3next_state_slots(cparams, std::max<uint32_t>(1u, cparams.n_seq_max));
+                for (uint32_t il = 0; il < n_kv_layers_scan; ++il) {
+                    int dev = -1;
+                    for (int d = 0; d < n_cuda_dev; ++d) {
+                        if (!ggml_backend_cuda_is_integrated(d) && model->buft_layer[il].buft == ggml_backend_cuda_buffer_type(d)) {
+                            dev = d;
+                            break;
+                        }
+                    }
+                    if (dev < 0) continue;
+                    const bool is_qnext_rec = hparams.is_recurrent(il);
+                    if (is_qnext_rec) {
+                        const uint64_t s_elem = (uint64_t) hparams.n_embd_v_s() + (uint64_t) hparams.n_embd_k_s();
+                        const uint64_t elem_b = cparams.ssm_state_bf16 ? 2u : 4u;
+                        fixed_dev[(size_t) dev] += s_elem * qnext_slots * elem_b;
+                        continue;
+                    }
+                    if (!hparams.has_kv(il) || hparams.n_head_kv(il) == 0) continue;
+                    const bool is_swa_l = il < hparams.swa_layers.size() && hparams.swa_layers[il];
+                    const ggml_type lk = (is_swa_l && params.type_k_swa != GGML_TYPE_COUNT) ? params.type_k_swa : type_k;
+                    const ggml_type lv = (is_swa_l && params.type_v_swa != GGML_TYPE_COUNT) ? params.type_v_swa : type_v;
+                    const uint32_t nhkv = hparams.n_head_kv(il);
+                    const uint32_t dk   = llama_kv_head_dim_for_type(lk, hparams.n_embd_head_k(il));
+                    const uint32_t dv   = llama_kv_head_dim_for_type(lv, hparams.n_embd_head_v(il));
+                    uint64_t layer_bpt  = (uint64_t) (ggml_row_size(lk, dk) + ggml_row_size(lv, dv)) * (uint64_t) nhkv;
+                    if (model->arch == LLM_ARCH_QWEN4EXP && model->layers[il].qwen4exp_indexer_k_proj != nullptr) {
+                        layer_bpt += (uint64_t) ggml_row_size(params.idx_type_k, hparams.indexer_head_size);
+                    }
+                    const char * tmu_sp_env = getenv("ESE_TMU_SPARSE_KV");
+                    const bool tmu_sparse_on = (tmu_sp_env != nullptr && tmu_sp_env[0] != '\0' && std::strcmp(tmu_sp_env, "0") != 0);
+                    if (tmu_sparse_on && llama_kv_type_is_tmu(lk)) {
+                        // RoPE-safe sparse K bbox: 2 x int32 per (head_dim * n_head_kv) per 64-token page
+                        layer_bpt += ((uint64_t) nhkv * (uint64_t) hparams.n_embd_head_k(il) * 8u + 63u) / 64u;
+                    }
+                    if (is_swa_l && cparams.swa_compress && hparams.n_swa > 0) {
+                        fixed_dev[(size_t) dev] += layer_bpt * (uint64_t) (hparams.n_swa + cparams.n_ubatch + pad);
+                    } else {
+                        bpt_dev[(size_t) dev] += layer_bpt;
+                        total_bpt += layer_bpt;
+                        ++n_full_attn;
+                    }
+                }
+                const uint32_t model_cap = std::min<uint32_t>(
+                        std::max<uint32_t>(hparams.n_ctx_train > 0 ? hparams.n_ctx_train : 65536u, 32768u),
+                        262144u);
+                uint32_t soft_limit = model_cap;
+                if (total_bpt > 0) {
+                    uint64_t min_soft = (uint64_t) model_cap;
+                    for (int d = 0; d < n_cuda_dev; ++d) {
+                        if (bpt_dev[(size_t) d] == 0) continue;
+                        size_t free_b = 0, total_b = 0;
+                        ggml_backend_cuda_get_device_memory(d, &free_b, &total_b);
+                        const bool is_out_dev = (model->buft_output.buft == ggml_backend_cuda_buffer_type(d));
+                        const uint64_t compute_res = is_out_dev
+                            ? std::max<uint64_t>(640ULL << 20, std::min<uint64_t>(896ULL << 20, total_b / 10u))
+                            : std::max<uint64_t>(320ULL << 20, std::min<uint64_t>(448ULL << 20, total_b / 20u));
+                        const uint64_t need_fixed  = fixed_dev[(size_t) d] + compute_res;
+                        const uint64_t usable_kv   = (free_b > need_fixed) ? (((uint64_t) free_b - need_fixed) * 85u / 100u) : 0u;
+                        const uint64_t dev_toks    = usable_kv / bpt_dev[(size_t) d];
+                        LLAMA_LOG_INFO("%s: Elastic KV prescan CUDA%d%s: free=%.1f MiB, fixed+res=%.1f MiB, usable=%.1f MiB @ %.2f KiB/tok -> %llu tok\n",
+                                __func__, d, is_out_dev ? " (out)" : "",
+                                free_b / (1024.0 * 1024.0), need_fixed / (1024.0 * 1024.0),
+                                usable_kv / (1024.0 * 1024.0), bpt_dev[(size_t) d] / 1024.0,
+                                (unsigned long long) dev_toks);
+                        min_soft = std::min<uint64_t>(min_soft, dev_toks);
+                    }
+                    soft_limit = (uint32_t) ((min_soft / pad) * pad);
+                    if (soft_limit < 2048u) soft_limit = 2048u;
+                }
+                const uint32_t max_ctx = cparams.kv_elastic_max_ctx > 0
+                    ? GGML_PAD(cparams.kv_elastic_max_ctx, pad)
+                    : soft_limit;
+                const uint32_t auto_init = GGML_PAD(std::max<uint32_t>(4096u, 2048u * cparams.n_seq_max), pad);
+                const uint32_t init_ctx  = (params.n_ctx == 0)
+                    ? std::min<uint32_t>(max_ctx, auto_init)
+                    : std::min<uint32_t>(max_ctx, kv_size);
+
+                kv_size                        = std::max<uint32_t>(pad, GGML_PAD(init_ctx, pad));
+                cparams.n_ctx                  = kv_size;
+                ctx->n_ctx_max                 = std::max<uint32_t>(kv_size, max_ctx);
+                cparams.kv_elastic_soft_limit  = soft_limit;
+                cparams.kv_elastic_max_ctx     = ctx->n_ctx_max;
+                cparams.kv_elastic_bpt         = total_bpt;
+                LLAMA_LOG_INFO("%s: Elastic KV (--kv-auto): prescanned %.2f KiB/tok across %d full-attn layers -> init=%u tok (%.1f MiB), soft_limit=%u tok, max=%u tok\n",
+                        __func__, total_bpt / 1024.0, n_full_attn,
+                        kv_size, (total_bpt * (double) kv_size) / (1024.0 * 1024.0),
+                        soft_limit, ctx->n_ctx_max);
+            }
+        }
+#endif
+
         if (!llama_kv_cache_init(ctx->kv_self, ctx, type_k, type_v, params.type_k_swa, params.type_v_swa,
                     params.idx_type_k, kv_size, cparams.offload_kqv,
                     params.type_k_first, params.type_k_last, params.type_v_first, params.type_v_last,
@@ -18096,7 +18407,7 @@ static struct llama_context * llama_init_from_model(
             if (llm_arch_is_dflash_family(model->arch)) {
                 n_tokens = std::min(n_tokens, (int) model->hparams.dflash_block_size);
             }
-            const size_t max_nodes = ctx->max_nodes(n_tokens, cparams.n_ctx);
+            const size_t max_nodes = ctx->max_nodes(n_tokens, std::max(cparams.n_ctx, ctx->n_ctx_max));
 
             // buffer used to store the computation graph and the tensor meta data
             ctx->buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
@@ -23393,6 +23704,152 @@ bool llama_kv_cache_resize(struct llama_context * ctx, uint32_t size) {
     return false;
 }
 
+uint32_t llama_kv_cache_elastic_max_size(const struct llama_context * ctx) {
+    if (!ctx) return 0;
+    return ctx->kv_self.elastic_enabled ? ctx->kv_self.elastic_max_size : ctx->kv_self.size;
+}
+
+uint32_t llama_kv_cache_elastic_soft_limit(const struct llama_context * ctx) {
+    if (!ctx) return 0;
+    return ctx->kv_self.elastic_enabled ? ctx->kv_self.elastic_soft_limit : ctx->kv_self.size;
+}
+
+uint64_t llama_kv_cache_bytes_per_token(const struct llama_context * ctx) {
+    if (!ctx) return 0;
+    return ctx->kv_self.elastic_bytes_per_token;
+}
+
+bool llama_kv_cache_elastic_grow(struct llama_context * ctx, uint32_t min_size) {
+#ifdef GGML_USE_CUDA
+    if (!ctx || !ctx->kv_self.elastic_enabled || ctx->kv_self.elastic_tensors.empty()) {
+        return false;
+    }
+    auto & kv = ctx->kv_self;
+    if (min_size <= kv.size) {
+        return true;
+    }
+    if (kv.size >= kv.elastic_max_size) {
+        return false;
+    }
+    const uint32_t pad  = llama_kv_cache::get_padding(ctx->cparams.flash_attn);
+    const uint32_t step = ctx->cparams.kv_elastic_step > 0
+        ? GGML_PAD(ctx->cparams.kv_elastic_step, pad)
+        : std::clamp<uint32_t>(kv.size, 4096u, 32768u);
+    uint32_t target = std::max<uint32_t>(GGML_PAD(min_size, 4096u), kv.size + step);
+    target = std::min<uint32_t>(kv.elastic_max_size, GGML_PAD(target, pad));
+    if (target < min_size) {
+        target = std::min<uint32_t>(kv.elastic_max_size, GGML_PAD(min_size, pad));
+    }
+    if (target <= kv.size || target < min_size) {
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    llama_synchronize(ctx);
+
+    const size_t n_et = kv.elastic_tensors.size();
+    std::vector<size_t> old_mapped(n_et, 0u);
+    std::vector<size_t> new_mapped(n_et, 0u);
+    bool ok = true;
+    size_t grown_count = 0;
+
+    for (size_t idx = 0; idx < n_et; ++idx) {
+        auto & et = kv.elastic_tensors[idx];
+        old_mapped[idx] = et.mapped_bytes;
+        const uint32_t new_rows = et.ratio > 1 ? ((target + et.ratio - 1u) / et.ratio) : target;
+        const size_t   new_b    = et.bytes_per_row * (size_t) new_rows;
+        if (et.is_tmu) {
+            size_t ab = 0, sb = 0;
+            if (!ggml_cuda_tmu_kv_resize_virtual(et.device, et.tensor->data, new_b, (int32_t) new_rows, &ab, &sb)) {
+                ok = false;
+                break;
+            }
+            new_mapped[idx] = ab + sb;
+        } else {
+            const size_t prev_m = ggml_backend_cuda_vmm_slab_mapped_bytes(et.vmm_slab);
+            if (!ggml_backend_cuda_vmm_slab_resize(et.vmm_slab, new_b)) {
+                ok = false;
+                break;
+            }
+            const size_t cur_m = ggml_backend_cuda_vmm_slab_mapped_bytes(et.vmm_slab);
+            if (cur_m > prev_m) {
+                (void) ggml_backend_cuda_vmm_slab_zero_range(et.vmm_slab, prev_m, cur_m - prev_m);
+            }
+            new_mapped[idx] = cur_m;
+        }
+        grown_count = idx + 1;
+    }
+
+    if (!ok) {
+        for (size_t idx = 0; idx < grown_count; ++idx) {
+            auto & et = kv.elastic_tensors[idx];
+            if (!et.is_tmu && et.vmm_slab != nullptr) {
+                (void) ggml_backend_cuda_vmm_slab_resize(et.vmm_slab, old_mapped[idx]);
+            }
+        }
+        LLAMA_LOG_WARN("%s: elastic KV grow %u -> %u tok failed (VRAM headroom exhausted); retaining %u tok\n",
+                __func__, kv.size, target, kv.size);
+        return false;
+    }
+
+    uint64_t mapped_sum = 0;
+    for (size_t idx = 0; idx < n_et; ++idx) {
+        auto & et = kv.elastic_tensors[idx];
+        et.mapped_bytes = new_mapped[idx];
+        mapped_sum     += new_mapped[idx];
+        const uint32_t new_rows = et.ratio > 1 ? ((target + et.ratio - 1u) / et.ratio) : target;
+        ggml_tensor * t = et.tensor;
+        if (et.is_1d_v) {
+            t->ne[0] = (int64_t) et.head_dim_alloc * (int64_t) et.n_head_kv * (int64_t) new_rows;
+            t->nb[1] = ggml_row_size(t->type, t->ne[0]);
+            t->nb[2] = t->nb[1];
+            t->nb[3] = t->nb[1];
+        } else {
+            t->ne[1] = (int64_t) et.n_head_kv * (int64_t) new_rows;
+            t->nb[2] = t->nb[1] * (size_t) t->ne[1];
+            t->nb[3] = t->nb[2];
+        }
+    }
+
+    const uint32_t old_size = kv.size;
+    kv.size = target;
+    ctx->cparams.n_ctx = target;
+    kv.cells.resize(target);
+    if (kv.recurrent || llm_arch_is_hybrid(ctx->model.arch)) {
+        for (uint32_t i = old_size; i < target; ++i) {
+            kv.cells[i].src = (int32_t) i;
+        }
+    }
+    if (!kv.row_count.empty()) {
+        for (size_t il = 0; il < kv.row_count.size(); ++il) {
+            if (kv.row_count[il] == old_size) {
+                kv.row_count[il] = target;
+            }
+        }
+    }
+    kv.invalidate_qwen4exp_seq_rows();
+    kv.elastic_mapped_bytes = mapped_sum;
+    kv.elastic_grow_count++;
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    kv.elastic_grow_total_ms += elapsed_ms;
+
+    llama_kv_cache_reset_graph_bindings(*ctx);
+    ggml_backend_cuda_invalidate_graphs(&ctx->model);
+    (void) llama_refresh_compute_budgets(*ctx);
+
+    LLAMA_LOG_INFO("%s: grew KV %u -> %u tok in %.2f ms (mapped=%.2f MiB / soft_limit=%u / max=%u, grow #%" PRIu64 ")\n",
+            __func__, old_size, target, elapsed_ms,
+            mapped_sum / (1024.0 * 1024.0),
+            kv.elastic_soft_limit, kv.elastic_max_size, kv.elastic_grow_count);
+    return true;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(min_size);
+    return false;
+#endif
+}
+
 // ============================================================================
 // ESE FlashKV C API
 // ============================================================================
@@ -24074,6 +24531,15 @@ void llama_get_ese_telemetry(const struct llama_context * ctx, struct llama_ese_
         out->kvbits_encode_calls     = ctx->kvbits->encode_calls;
         out->kvbits_attn_calls       = ctx->kvbits->attn_calls;
     }
+    out->elastic_kv_active          = kv.elastic_enabled;
+    out->elastic_kv_size            = kv.size;
+    out->elastic_kv_soft_limit      = kv.elastic_enabled ? kv.elastic_soft_limit : kv.size;
+    out->elastic_kv_max_size        = kv.elastic_enabled ? kv.elastic_max_size   : kv.size;
+    out->elastic_kv_mapped_bytes    = kv.elastic_enabled ? kv.elastic_mapped_bytes   : kv.total_size();
+    out->elastic_kv_reserved_bytes  = kv.elastic_enabled ? kv.elastic_reserved_bytes : kv.total_size();
+    out->elastic_kv_bytes_per_token = kv.elastic_bytes_per_token > 0 ? kv.elastic_bytes_per_token : bytes_per_cell;
+    out->elastic_kv_grow_count      = kv.elastic_grow_count;
+    out->elastic_kv_grow_total_ms   = kv.elastic_grow_total_ms;
 }
 
 uint32_t llama_flash_kv_nvme_layer_count(const struct llama_context * ctx) {

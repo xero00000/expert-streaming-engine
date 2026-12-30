@@ -107,6 +107,7 @@ struct llama_kv_cell {
 
 // ring-buffer of cached KV data
 struct ggml_cuda_flash_kv_sparse_cache;
+struct ggml_cuda_vmm_slab;
 
 struct llama_kv_cache {
     // the FA kernels require padding to avoid extra runtime boundary checks
@@ -344,6 +345,33 @@ struct llama_kv_cache {
 
     std::vector<struct ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
+
+    // ESE Elastic KV ("Don't worry about KV"): zero-copy CUDA VMM slabs (linear KV / indexers)
+    // + GPU-direct cudaArray grow (bc5_tmu), soft-capped by GGUF + free-VRAM prescanning.
+    struct elastic_tensor_backing {
+        struct ggml_tensor *        tensor         = nullptr;
+        int                         device         = -1;
+        struct ggml_cuda_vmm_slab * vmm_slab       = nullptr;
+        bool                        is_tmu         = false;
+        bool                        is_1d_v        = false;
+        int32_t                     layer          = -1;
+        int32_t                     n_head_kv      = 1;
+        int32_t                     head_dim_alloc = 0;
+        uint32_t                    ratio          = 1;
+        size_t                      bytes_per_row  = 0;
+        size_t                      mapped_bytes   = 0;
+        size_t                      reserved_bytes = 0;
+    };
+    bool     elastic_enabled         = false;
+    uint32_t elastic_initial_size    = 0;
+    uint32_t elastic_soft_limit      = 0;
+    uint32_t elastic_max_size        = 0;
+    uint64_t elastic_bytes_per_token = 0;
+    uint64_t elastic_mapped_bytes    = 0;
+    uint64_t elastic_reserved_bytes  = 0;
+    uint64_t elastic_grow_count      = 0;
+    double   elastic_grow_total_ms   = 0.0;
+    std::vector<elastic_tensor_backing> elastic_tensors;
 
     size_t total_size() const {
         size_t size = 0;
@@ -602,6 +630,33 @@ struct llama_control_vector {
     std::vector<struct ggml_tensor *> tensors; // per layer
     std::vector<struct ggml_context *> ctxs;
     std::vector<ggml_backend_buffer_t> bufs;
+
+    // ESE Elastic KV ("Don't worry about KV"): zero-copy CUDA VMM slabs (linear KV / indexers)
+    // + GPU-direct cudaArray grow (bc5_tmu), soft-capped by GGUF + free-VRAM prescanning.
+    struct elastic_tensor_backing {
+        struct ggml_tensor *        tensor         = nullptr;
+        int                         device         = -1;
+        struct ggml_cuda_vmm_slab * vmm_slab       = nullptr;
+        bool                        is_tmu         = false;
+        bool                        is_1d_v        = false;
+        int32_t                     layer          = -1;
+        int32_t                     n_head_kv      = 1;
+        int32_t                     head_dim_alloc = 0;
+        uint32_t                    ratio          = 1;
+        size_t                      bytes_per_row  = 0;
+        size_t                      mapped_bytes   = 0;
+        size_t                      reserved_bytes = 0;
+    };
+    bool     elastic_enabled         = false;
+    uint32_t elastic_initial_size    = 0;
+    uint32_t elastic_soft_limit      = 0;
+    uint32_t elastic_max_size        = 0;
+    uint64_t elastic_bytes_per_token = 0;
+    uint64_t elastic_mapped_bytes    = 0;
+    uint64_t elastic_reserved_bytes  = 0;
+    uint64_t elastic_grow_count      = 0;
+    double   elastic_grow_total_ms   = 0.0;
+    std::vector<elastic_tensor_backing> elastic_tensors;
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;

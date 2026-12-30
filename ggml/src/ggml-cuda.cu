@@ -1231,9 +1231,16 @@ GGML_CALL static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffe
         return;
     }
 
+    const size_t clear_bytes = (ctx->vmm_slab != nullptr)
+        ? ggml_backend_cuda_vmm_slab_mapped_bytes(ctx->vmm_slab)
+        : buffer->size;
+    if (clear_bytes == 0) {
+        return;
+    }
+
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemset(ctx->dev_ptr, value, buffer->size));
+    CUDA_CHECK(cudaMemset(ctx->dev_ptr, value, clear_bytes));
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
@@ -2040,6 +2047,25 @@ GGML_CALL size_t ggml_backend_cuda_vmm_slab_mapped_bytes(
     return slab ? slab->mapped_bytes : 0u;
 }
 
+GGML_CALL bool ggml_backend_cuda_vmm_slab_zero_range(
+        struct ggml_cuda_vmm_slab * slab, size_t offset, size_t nbytes) {
+    if (!slab || nbytes == 0) return true;
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    if (offset >= slab->mapped_bytes) return true;
+    const size_t clamped = std::min(nbytes, slab->mapped_bytes - offset);
+    ggml_cuda_set_device(slab->device);
+    const cudaError_t err = cudaMemset(reinterpret_cast<uint8_t *>(slab->base_va) + offset, 0, clamped);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(offset);
+    return false;
+#endif
+}
+
 GGML_CALL void ggml_backend_cuda_vmm_slab_destroy(
         struct ggml_cuda_vmm_slab * slab) {
     if (!slab) return;
@@ -2086,11 +2112,31 @@ GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors(
         struct ggml_context * ctx,
         int device,
         struct ggml_cuda_tmu_alloc_stats * out_stats) {
+    return ggml_backend_cuda_alloc_tmu_ctx_tensors_elastic(ctx, device, 0, 0, out_stats);
+}
+
+GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors_elastic(
+        struct ggml_context * ctx,
+        int device,
+        uint32_t init_rows,
+        uint32_t max_rows,
+        struct ggml_cuda_tmu_alloc_stats * out_stats) {
     if (out_stats) {
         std::memset(out_stats, 0, sizeof(*out_stats));
     }
     ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
     if (!ctx || !buft) return nullptr;
+
+    const bool elastic = (init_rows > 0 && max_rows > init_rows);
+    auto max_tensor_bytes = [&](const ggml_tensor * t) -> size_t {
+        const size_t init_b = ggml_nbytes(t);
+        if (!elastic) return init_b;
+        const size_t per_row = init_b / init_rows;
+        if (per_row == 0 || (init_b % init_rows) != 0) {
+            return static_cast<size_t>((static_cast<uint64_t>(init_b) * max_rows + init_rows - 1u) / init_rows);
+        }
+        return per_row * static_cast<size_t>(max_rows);
+    };
 
     size_t total_vbytes = 0;
     int n_tensors = 0;
@@ -2099,7 +2145,7 @@ GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors(
         if (t->view_src != nullptr) continue;
         GGML_ASSERT(ggml_cuda_tmu_kv_type_supported(t->type));
         total_vbytes = (total_vbytes + kAlign - 1u) & ~(kAlign - 1u);
-        total_vbytes += ggml_nbytes(t);
+        total_vbytes += max_tensor_bytes(t);
         ++n_tensors;
     }
     if (n_tensors == 0) return nullptr;
@@ -2126,16 +2172,18 @@ GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors(
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                 if (t->view_src != nullptr) continue;
                 off = (off + kAlign - 1u) & ~(kAlign - 1u);
+                const size_t init_b = ggml_nbytes(t);
+                const size_t max_b  = max_tensor_bytes(t);
                 t->buffer = buf;
                 t->data   = static_cast<char *>(base_ptr) + off;
                 size_t ab = 0, sb = 0;
-                if (!ggml_cuda_tmu_kv_register_virtual(device, t->type, t->data, ggml_nbytes(t), &ab, &sb)) {
+                if (!ggml_cuda_tmu_kv_register_virtual_elastic(device, t->type, t->data, init_b, max_b, &ab, &sb)) {
                     ok = false;
                     break;
                 }
                 sum_arr += ab;
                 sum_sc  += sb;
-                off     += ggml_nbytes(t);
+                off     += max_b;
             }
             if (!ok) {
                 ggml_backend_buffer_free(buf);

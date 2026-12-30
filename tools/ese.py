@@ -250,7 +250,7 @@ _NATIVE_VALUE_FLAGS = frozenset({
     '--grammar-file', '--graph-attn-precision', '--graph-reduce-type', '--grp-attn-n', '--grp-attn-w',
     '--hellaswag-tasks', '--hf-file', '--hf-repo', '--host', '--image',
     '--image-max-tokens', '--image-min-tokens', '--in-file', '--in-prefix', '--in-suffix',
-    '--json-schema', '--junk', '--keep', '--kl-divergence-base', '--log-format',
+    '--json-schema', '--junk', '--keep', '--kl-divergence-base', '--kv-grow-step', '--kv-max-ctx', '--log-format',
     '--logdir', '--logit-bias', '--lookup-cache-dynamic', '--lookup-cache-static', '--lora',
     '--lora-scaled', '--main-gpu', '--max-context', '--max-extra-alloc', '--max-gpu',
     '--max-ram', '--memory-policy', '--method', '--min-kv-quality', '--min-p',
@@ -426,6 +426,10 @@ class LaunchPlan:
     estimated_kv_bytes: int | None = None
     flash_kv_selection: str = "not evaluated"
     dual_gpu_selection: str = "single-tier GPU placement"
+    kv_auto: bool = False
+    kv_soft_limit: int | None = None
+    kv_bytes_per_token: int | None = None
+    kv_initial_ctx: int | None = None
 
     def command(self) -> tuple[str, ...]:
         return (str(self.binary), *self.arguments)
@@ -496,6 +500,12 @@ class LaunchPlan:
             },
             "dual_gpu": {
                 "selection": self.dual_gpu_selection,
+            },
+            "elastic_kv": {
+                "active": self.kv_auto,
+                "initial_ctx": self.kv_initial_ctx,
+                "soft_limit": self.kv_soft_limit,
+                "bytes_per_token": self.kv_bytes_per_token,
             },
             "arguments": list(self.arguments),
             "command": list(self.command()),
@@ -1893,6 +1903,68 @@ def estimate_kv_bytes(model: ModelInfo, context: int, kv_type: str) -> int | Non
     return int(round(total))
 
 
+def prescan_kv_profile(
+    model: ModelInfo,
+    hardware: HardwareInfo,
+    kv_type: str,
+    *,
+    policy: str = "resident",
+    reserve_vram: int = GIB,
+    slots: int = 1,
+    expert_vram_cache: int | None = None,
+) -> dict[str, Any]:
+    """Prescan GGUF metadata + available VRAM to derive an Elastic KV soft context ceiling."""
+    est_4k = estimate_kv_bytes(model, 4096, kv_type)
+    bytes_per_token = int(math.ceil(est_4k / 4096.0)) if est_4k else None
+    arch = model.architecture
+    model_ctx = _first_positive_int(
+        model.metadata,
+        (f"{arch}.context_length", "llama.context_length"),
+    ) if arch else None
+
+    n_gpus = len(hardware.gpus)
+    if n_gpus > 0:
+        compute_headroom = sum(min(512 * MIB, g.total_bytes // 16) for g in hardware.gpus)
+        if policy == "resident":
+            weights_vram = model.total_bytes
+            extra_vram = 0
+        else:
+            if model.non_expert_bytes is not None and model.non_expert_bytes > 0:
+                weights_vram = min(model.total_bytes, model.non_expert_bytes)
+            else:
+                weights_vram = min(model.total_bytes, max(model.total_bytes // 4, 256 * MIB))
+            extra_vram = (
+                (expert_vram_cache if expert_vram_cache is not None else _kv_headroom_expert_floor(hardware, reserve_vram))
+                * n_gpus
+                if policy in ("hybrid", "cache", "stream")
+                else 0
+            )
+        available_kv_vram = max(
+            0,
+            hardware.free_vram - weights_vram - extra_vram - reserve_vram * n_gpus - compute_headroom,
+        )
+    else:
+        available_kv_vram = max(0, hardware.host.available_bytes // 4)
+
+    min_init = max(4096, int(slots) * 2048)
+    cap_ctx = min(model_ctx, 262_144) if model_ctx else 131_072
+    if bytes_per_token and bytes_per_token > 0 and available_kv_vram > 0:
+        raw_soft = int((available_kv_vram * 0.85) // bytes_per_token)
+        raw_soft = (raw_soft // 256) * 256
+        soft_limit = max(min_init, min(cap_ctx, raw_soft)) if raw_soft >= 2048 else min_init
+    else:
+        soft_limit = min(cap_ctx, max(min_init, 32_768))
+    initial_ctx = min(soft_limit, ((min_init + 255) // 256) * 256)
+    return {
+        "kv_type": kv_type,
+        "bytes_per_token": bytes_per_token,
+        "available_kv_vram_bytes": available_kv_vram,
+        "initial_ctx": initial_ctx,
+        "soft_limit": soft_limit,
+        "model_context_length": model_ctx,
+    }
+
+
 _KV_BLOCK_SIZES: dict[str, int] = {
     "q8_0": 32,
     "q4_0": 32,
@@ -2037,6 +2109,9 @@ def build_launch_plan(
     flash_kv_stream: bool = False,
     auto_flash_kv: bool = True,
     dual_gpu: bool = False,
+    kv_auto: bool = False,
+    kv_max_ctx: int | None = None,
+    kv_grow_step: int | None = None,
     jinja: bool | None = None,
     extra_args: Sequence[str] = (),
 ) -> LaunchPlan:
@@ -2155,6 +2230,34 @@ def build_launch_plan(
         kv,
     ])
     extra_set = set(placement.extra_args)
+    kv_auto_effective = bool(kv_auto or "--kv-auto" in extra_set or "--kv-elastic" in extra_set or kv_max_ctx is not None)
+    kv_prescan: dict[str, Any] = prescan_kv_profile(
+        model,
+        hardware,
+        kv,
+        policy=selected_policy,
+        reserve_vram=reserve_vram,
+        slots=slots,
+        expert_vram_cache=expert_vram_cache,
+    )
+    resolved_kv_soft_limit = (
+        int(kv_max_ctx)
+        if kv_max_ctx is not None and kv_max_ctx > 0
+        else kv_prescan.get("soft_limit")
+    )
+    resolved_kv_initial_ctx = kv_prescan.get("initial_ctx")
+    if kv_auto_effective:
+        if "--kv-auto" not in extra_set and "--kv-elastic" not in extra_set:
+            args.append("--kv-auto")
+        if kv_max_ctx is not None and kv_max_ctx > 0 and "--kv-max-ctx" not in extra_set:
+            args.extend(("--kv-max-ctx", str(int(kv_max_ctx))))
+        if kv_grow_step is not None and kv_grow_step > 0 and "--kv-grow-step" not in extra_set:
+            args.extend(("--kv-grow-step", str(int(kv_grow_step))))
+        # Replace fixed -c with initial auto-start size when --kv-auto is active so VRAM starts tiny
+        for idx_arg in range(len(args) - 1):
+            if args[idx_arg] == "-c":
+                args[idx_arg + 1] = "0"
+                break
     has_explicit_ngram = any(
         arg in ("--ngram-file", "--ple")
         or arg.startswith("--ngram-file=")
@@ -2564,6 +2667,10 @@ def build_launch_plan(
         estimated_kv_bytes=estimated_kv,
         flash_kv_selection=flash_kv_selection,
         dual_gpu_selection=str(dual_plan.get("reason", "single-tier GPU placement")),
+        kv_auto=kv_auto_effective,
+        kv_soft_limit=resolved_kv_soft_limit,
+        kv_bytes_per_token=kv_prescan.get("bytes_per_token"),
+        kv_initial_ctx=resolved_kv_initial_ctx if kv_auto_effective else context,
     )
 
 
@@ -3527,6 +3634,27 @@ def _add_plan_arguments(parser: argparse.ArgumentParser) -> None:
         help="KV cache format (bc5_tmu uses GPU hardware TMU texture compression at ~4.1-bit; bc6h is experimental)",
     )
     parser.add_argument(
+        "--kv-auto",
+        "--kv-elastic",
+        dest="kv_auto",
+        action="store_true",
+        help="enable Elastic KV (boot tiny and grow live in VRAM up to a GGUF + free-VRAM prescanned soft limit)",
+    )
+    parser.add_argument(
+        "--kv-max-ctx",
+        type=int,
+        default=None,
+        metavar="N",
+        help="override the prescanned soft context ceiling when using --kv-auto",
+    )
+    parser.add_argument(
+        "--kv-grow-step",
+        type=int,
+        default=None,
+        metavar="N",
+        help="token chunk size for each Elastic KV growth step when using --kv-auto",
+    )
+    parser.add_argument(
         "--reserve-vram",
         type=parse_size,
         default=GIB,
@@ -3889,6 +4017,9 @@ def _plan_from_args(
         flash_kv_stream=getattr(args, "flash_kv_stream", False),
         auto_flash_kv=not getattr(args, "no_auto_flash_kv", False),
         dual_gpu=getattr(args, "dual_gpu", False),
+        kv_auto=getattr(args, "kv_auto", False),
+        kv_max_ctx=getattr(args, "kv_max_ctx", None),
+        kv_grow_step=getattr(args, "kv_grow_step", None),
         jinja=getattr(args, "jinja", None),
         extra_args=args.extra,
     )
@@ -3929,6 +4060,8 @@ _AGENT_TRIGGER_FLAGS = frozenset(
         "--print",
         "--prompt",
         "--swarm",
+        "--dynamic-swarm",
+        "--hot-slots",
         "--race",
         "--think",
         "--evolve",

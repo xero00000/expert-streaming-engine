@@ -669,6 +669,12 @@ extern "C" {
         // Store DeltaNet SSM recurrence state matrix (S_t) in BF16 (~47.5% less recurrent state VRAM
         // per concurrent slot) while keeping conv_state, PLE conv state, and all kernel math in F32.
         bool ssm_state_bf16;
+        // ESE Elastic KV ("Don't worry about KV"): start physical KV small and grow live on demand
+        // via zero-copy CUDA VMM slabs (linear KV / indexers) + GPU-direct cudaArray grow (bc5_tmu),
+        // soft-capped by exact GGUF + free-VRAM prescanning.
+        bool     kv_elastic;
+        uint32_t kv_elastic_max_ctx; // 0 = auto-prescanned VRAM-safe soft limit
+        uint32_t kv_elastic_step;    // 0 = auto smooth growth step
     };
 
     enum llama_expert_hybrid_guard_status {
@@ -1352,6 +1358,12 @@ extern "C" {
     // exceed the immutable load-time context limit. On success llama_n_ctx()
     // reports the new active graph/KV geometry.
     LLAMA_API bool llama_kv_cache_resize(struct llama_context * ctx, uint32_t size);
+
+    // ESE Elastic KV ("Don't worry about KV"): query prescanned limits & grow live on demand.
+    LLAMA_API uint32_t llama_kv_cache_elastic_max_size(const struct llama_context * ctx);
+    LLAMA_API uint32_t llama_kv_cache_elastic_soft_limit(const struct llama_context * ctx);
+    LLAMA_API uint64_t llama_kv_cache_bytes_per_token(const struct llama_context * ctx);
+    LLAMA_API bool     llama_kv_cache_elastic_grow(struct llama_context * ctx, uint32_t min_size);
 
     // ESE FlashKV: 4 KiB-aligned 3-tier paged KV prefix store (VRAM <-> Pinned RAM <-> NVMe io_uring).
     struct llama_flash_kv_params {
@@ -2576,6 +2588,16 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
         uint64_t kvbits_codec_bytes;
         uint64_t kvbits_encode_calls;
         uint64_t kvbits_attn_calls;
+
+        bool     elastic_kv_active;
+        uint32_t elastic_kv_size;
+        uint32_t elastic_kv_soft_limit;
+        uint32_t elastic_kv_max_size;
+        uint64_t elastic_kv_mapped_bytes;
+        uint64_t elastic_kv_reserved_bytes;
+        uint64_t elastic_kv_bytes_per_token;
+        uint64_t elastic_kv_grow_count;
+        double   elastic_kv_grow_total_ms;
     };
 
     LLAMA_API void llama_get_ese_telemetry(const struct llama_context * ctx, struct llama_ese_telemetry * out);

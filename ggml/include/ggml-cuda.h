@@ -81,6 +81,8 @@ GGML_API GGML_CALL bool ggml_backend_cuda_vmm_slab_resize(
         struct ggml_cuda_vmm_slab * slab, size_t new_bytes);
 GGML_API GGML_CALL size_t ggml_backend_cuda_vmm_slab_mapped_bytes(
         const struct ggml_cuda_vmm_slab * slab);
+GGML_API GGML_CALL bool ggml_backend_cuda_vmm_slab_zero_range(
+        struct ggml_cuda_vmm_slab * slab, size_t offset, size_t nbytes);
 GGML_API GGML_CALL void ggml_backend_cuda_vmm_slab_destroy(
         struct ggml_cuda_vmm_slab * slab);
 GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_wrap_vmm_slab_buffer(
@@ -155,6 +157,26 @@ GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors
         struct ggml_context * ctx,
         int device,
         struct ggml_cuda_tmu_alloc_stats * out_stats);
+
+// Elastic single-copy TMU KV allocation: reserves virtual address spans for `max_rows`
+// (fixing texture width_u4 once) while physically allocating cudaArray + d_scales only
+// for `init_rows` so KV can grow GPU-direct in ~1 ms without reloading or re-quantizing.
+GGML_API GGML_CALL ggml_backend_buffer_t ggml_backend_cuda_alloc_tmu_ctx_tensors_elastic(
+        struct ggml_context * ctx,
+        int device,
+        uint32_t init_rows,
+        uint32_t max_rows,
+        struct ggml_cuda_tmu_alloc_stats * out_stats);
+
+// Grow a virtual TMU KV tensor in-place (same base_ptr) via GPU-direct cudaMemcpy2DArrayToArray.
+// Preserves 100% bit-exact BC5/BC6H blocks, FP16 scales, and RoPE-safe bounding boxes.
+GGML_API GGML_CALL bool ggml_cuda_tmu_kv_resize_virtual(
+        int device,
+        void * base_ptr,
+        size_t new_nbytes,
+        int32_t new_n_rows,
+        size_t * out_array_bytes,
+        size_t * out_scale_bytes);
 
 // Configure RoPE-safe low-frequency bounding-box index + adaptive sparse KV decode
 // for a BC5_TMU key cache tensor (activated when ESE_TMU_SPARSE_KV=1 / --tmu-sparse-kv).

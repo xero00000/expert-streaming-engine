@@ -18,6 +18,15 @@ bool ggml_cuda_tmu_kv_register_virtual(
         size_t * out_array_bytes,
         size_t * out_scale_bytes);
 
+bool ggml_cuda_tmu_kv_register_virtual_elastic(
+        int device,
+        ggml_type type,
+        void * base_ptr,
+        size_t init_nbytes,
+        size_t max_nbytes,
+        size_t * out_array_bytes,
+        size_t * out_scale_bytes);
+
 void ggml_cuda_tmu_kv_unregister_range(
         int device,
         void * range_start,

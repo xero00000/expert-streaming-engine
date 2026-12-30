@@ -112,6 +112,8 @@ class SwarmWorker:
         pause_event: asyncio.Event | None = None,
         on_update: Callable[[dict[str, Any]], Any] | None = None,
         temperature: float = 0.2,
+        kv_scheduler: Any | None = None,
+        ctx_budget: int | None = None,
     ) -> None:
         self.name = name
         self.role = role
@@ -128,6 +130,8 @@ class SwarmWorker:
         self.pause_event = pause_event
         self.on_update = on_update
         self.temperature = temperature
+        self.kv_scheduler = kv_scheduler
+        self.ctx_budget = ctx_budget
 
         self.slot_id: int = -1
         self._last_msg_id: int = 0
@@ -394,6 +398,8 @@ class SwarmWorker:
                     self.name, prefix_hash=prefix_hash, pin=True
                 ) as acquired_slot:
                     self.slot_id = acquired_slot
+                    if self.kv_scheduler is not None:
+                        await self.kv_scheduler.ensure_hot(self.name, acquired_slot)
                     self._emit_state(status="working", current_task=task.id, current_tool=f"llm:slot{acquired_slot}")
                     resp = await self.client.chat_complete(
                         messages,

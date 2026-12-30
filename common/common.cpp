@@ -1042,6 +1042,9 @@ void gpt_params_parse_from_env(gpt_params & params) {
     get_env("LLAMA_ARG_V_CACHE_HADAMARD", params.v_cache_hadamard);
     get_env("LLAMA_ARG_SSM_STATE_BF16",   params.ssm_state_bf16);
     get_env("ESE_SSM_STATE_BF16",         params.ssm_state_bf16);
+    get_env("ESE_KV_ELASTIC",             params.kv_elastic);
+    get_env("ESE_KV_AUTO",                params.kv_elastic);
+    get_env("ESE_KV_MAX_CTX",             params.kv_elastic_max_ctx);
 
 }
 
@@ -2183,6 +2186,26 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     }
     if (arg == "--no-ssm-state-bf16") {
         params.ssm_state_bf16 = false;
+        return true;
+    }
+    if (arg == "--kv-auto" || arg == "--kv-elastic") {
+        params.kv_elastic = true;
+        return true;
+    }
+    if (arg == "--no-kv-elastic" || arg == "--no-kv-auto") {
+        params.kv_elastic = false;
+        return true;
+    }
+    if (arg == "--kv-max-ctx") {
+        CHECK_ARG
+        params.kv_elastic = true;
+        params.kv_elastic_max_ctx = std::max(0, std::stoi(argv[i]));
+        return true;
+    }
+    if (arg == "--kv-grow-step") {
+        CHECK_ARG
+        params.kv_elastic = true;
+        params.kv_elastic_step = std::max(0, std::stoi(argv[i]));
         return true;
     }
     if (arg == "-ctk-first" || arg == "--cache-type-k-first") {
@@ -4071,6 +4094,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --flash-kv-sparse",        "shorthand for --flash-kv-top-k-pages 128 (2,048 active tokens/layer during sparse live decode)" });
     options.push_back({ "*",           "       --flash-kv-mgf",           "use Phase 6D Gaussian MGF variance-aware page scoring in FlashKV GPU sparse cache (env: ESE_FLASH_KV_MGF=1)" });
     options.push_back({ "*",           "       --tmu-sparse-kv",          "enable RoPE-safe low-frequency bounding-box + participation-ratio adaptive sparse decode for --cache-type-k bc5_tmu (env: ESE_TMU_SPARSE_KV=1)" });
+    options.push_back({ "*",           "       --kv-auto, --kv-elastic",  "enable dynamic growing KV cache (zero-copy CUDA VMM + TMU grow) with automatic GGUF + free-VRAM soft limit prescan (env: ESE_KV_ELASTIC=1)" });
+    options.push_back({ "*",           "       --kv-max-ctx N",           "override automatic soft KV ceiling for --kv-auto / --kv-elastic (0 = auto-prescan)" });
+    options.push_back({ "*",           "       --kv-grow-step N",         "token growth chunk for --kv-auto / --kv-elastic (0 = auto)" });
     options.push_back({ "*",           "       --kvbits PATH|auto",       "enable KVBits (2,052 B/tok) shared INT4 cyclic-ring KV runtime with a .kvbits codec sidecar ('auto' searches alongside model; off by default)" });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
@@ -6237,6 +6263,9 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
         ? GGML_TYPE_COUNT : kv_cache_type_from_str(params.cache_type_v_swa);
     cparams.idx_type_k = kv_cache_type_from_str(params.indexer_cache_type_k);
     cparams.ssm_state_bf16 = params.ssm_state_bf16;
+    cparams.kv_elastic         = params.kv_elastic;
+    cparams.kv_elastic_max_ctx = params.kv_elastic_max_ctx;
+    cparams.kv_elastic_step    = params.kv_elastic_step;
     cparams.type_reduce = ggml_type_from_str(params.reduce_type);
     cparams.type_graph_attn = ggml_type_from_str(params.graph_attn_precision);
     cparams.type_k_first    = kv_cache_type_from_str(params.type_k_first);

@@ -23,6 +23,13 @@ from ese_agent.ese.client import ESEClient
 from ese_agent.ese.slot_pool import SlotPool
 from ese_agent.memory.store import MemoryStore
 from ese_agent.swarm.blackboard import Blackboard, BlackboardSnapshot
+from ese_agent.swarm.router import (
+    DynamicSwarmPlan,
+    DynamicSwarmRouter,
+    KVPrescanProfile,
+    KVPriorityScheduler,
+    prescan_from_telemetry,
+)
 from ese_agent.swarm.worker import SwarmWorker
 from ese_agent.swarm.worktree import MergeResult, WorktreeManager
 from ese_agent.tools.verify import run_verifier
@@ -41,6 +48,8 @@ class SwarmOutcome:
     snapshot: BlackboardSnapshot
     merge_results: list[MergeResult] = field(default_factory=list)
     summary: str = ""
+    dynamic_plan: DynamicSwarmPlan | None = None
+    kv_scheduler_summary: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -92,6 +101,9 @@ class SwarmCoordinator:
         max_heal_rounds: int = 3,
         verify_cmd: str = "",
         on_update: Callable[[BlackboardSnapshot], Any] | None = None,
+        auto_route: bool = False,
+        hot_slots: int | None = None,
+        prefer_gdn_cartridge: bool | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.client = client
@@ -104,10 +116,15 @@ class SwarmCoordinator:
         self.max_heal_rounds = max(1, int(max_heal_rounds))
         self.verify_cmd = verify_cmd
         self.on_update = on_update
+        self.auto_route = bool(auto_route)
+        self.hot_slots = hot_slots
+        self.prefer_gdn_cartridge = prefer_gdn_cartridge
 
         self.run_id = uuid.uuid4().hex[:8]
         self.blackboard: Blackboard | None = None
         self.worktree_mgr: WorktreeManager | None = None
+        self.dynamic_plan: DynamicSwarmPlan | None = None
+        self.kv_scheduler: KVPriorityScheduler | None = None
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._stop_event = asyncio.Event()
@@ -161,6 +178,8 @@ class SwarmCoordinator:
             max_heal_rounds=self.max_heal_rounds,
             pause_event=self._pause_event,
             on_update=self._handle_worker_update,
+            kv_scheduler=self.kv_scheduler,
+            ctx_budget=self.dynamic_plan.ctx_per_agent if self.dynamic_plan else None,
         )
         self._workers.append(worker)
         if not self._stop_event.is_set():
@@ -315,6 +334,42 @@ class SwarmCoordinator:
         bb_path = self.workspace_root / ".ese-agent" / f"swarm_{self.run_id}.db"
         self.blackboard = Blackboard(bb_path, goal=goal)
         self.worktree_mgr = WorktreeManager(self.workspace_root, run_id=self.run_id)
+        self.dynamic_plan = None
+        self.kv_scheduler = None
+
+        # Dynamic swarm sizing & DAG-priority Hot/Warm/Cold/Cartridge KV scheduler
+        if self.auto_route or self.hot_slots is not None:
+            kv_profile = await self._probe_kv_profile()
+            router = DynamicSwarmRouter()
+            self.dynamic_plan = router.plan_swarm(
+                goal,
+                kv_profile=kv_profile,
+                explicit_builders=(None if self.auto_route else self.max_builders),
+                explicit_hot_slots=self.hot_slots,
+            )
+            if self.auto_route:
+                self.max_builders = self.dynamic_plan.max_builders
+                if self.dynamic_plan.complexity == "simple" and custom_dag is None:
+                    self.enable_reviewer = False
+            use_gdn = (
+                self.prefer_gdn_cartridge
+                if self.prefer_gdn_cartridge is not None
+                else self.dynamic_plan.prefer_gdn_cartridge
+            )
+            self.kv_scheduler = KVPriorityScheduler(
+                self.blackboard,
+                self.slot_pool,
+                client=self.client,
+                hot_slot_budget=self.dynamic_plan.hot_slot_budget,
+                prefer_gdn_cartridge=use_gdn,
+                snapshot_prefix=f"swarm_{self.run_id}",
+            )
+            self.blackboard.add_fact(
+                "dynamic_swarm_plan",
+                self.dynamic_plan.reason,
+                author="coordinator",
+                tags="kv,routing",
+            )
 
         dag = custom_dag if custom_dag is not None else await self._plan_dag(goal)
         for item in dag:
@@ -333,6 +388,7 @@ class SwarmCoordinator:
         builder_count = max(1, min(self.max_builders, n_builder_tasks))
         use_wt = self.use_worktrees and self.worktree_mgr.is_git_repo
 
+        ctx_budget = self.dynamic_plan.ctx_per_agent if self.dynamic_plan else None
         # Construct concurrent workers across roles
         scout = SwarmWorker(
             "scout",
@@ -346,6 +402,8 @@ class SwarmCoordinator:
             use_leases=False,
             pause_event=self._pause_event,
             on_update=self._handle_worker_update,
+            kv_scheduler=self.kv_scheduler,
+            ctx_budget=ctx_budget,
         )
         builders: list[SwarmWorker] = []
         for idx in range(1, builder_count + 1):
@@ -365,6 +423,8 @@ class SwarmCoordinator:
                     max_heal_rounds=self.max_heal_rounds,
                     pause_event=self._pause_event,
                     on_update=self._handle_worker_update,
+                    kv_scheduler=self.kv_scheduler,
+                    ctx_budget=ctx_budget,
                 )
             )
         verifier = SwarmWorker(
@@ -380,6 +440,8 @@ class SwarmCoordinator:
             max_heal_rounds=self.max_heal_rounds,
             pause_event=self._pause_event,
             on_update=self._handle_worker_update,
+            kv_scheduler=self.kv_scheduler,
+            ctx_budget=ctx_budget,
         )
         self._workers = [scout, *builders, verifier]
         if any(item["role"] == "reviewer" for item in dag):
@@ -395,6 +457,8 @@ class SwarmCoordinator:
                 use_leases=False,
                 pause_event=self._pause_event,
                 on_update=self._handle_worker_update,
+                kv_scheduler=self.kv_scheduler,
+                ctx_budget=ctx_budget,
             )
             self._workers.append(reviewer)
 
@@ -424,6 +488,10 @@ class SwarmCoordinator:
         if self.on_update is not None:
             self.on_update(self.blackboard.snapshot())
 
+        rebalance_task: asyncio.Task[None] | None = None
+        if self.kv_scheduler is not None:
+            rebalance_task = asyncio.create_task(self._rebalance_loop())
+
         try:
             coros = [
                 w.run_until_mission_done(
@@ -437,6 +505,12 @@ class SwarmCoordinator:
                 await asyncio.gather(*self._dynamic_tasks, return_exceptions=True)
         finally:
             self._stop_event.set()
+            if rebalance_task is not None:
+                rebalance_task.cancel()
+                try:
+                    await rebalance_task
+                except asyncio.CancelledError:
+                    pass
             if self.worktree_mgr is not None:
                 self.worktree_mgr.cleanup_all()
 
@@ -478,7 +552,55 @@ class SwarmCoordinator:
             snapshot=snap,
             merge_results=merge_results,
             summary="\n".join(summary_lines),
+            dynamic_plan=self.dynamic_plan,
+            kv_scheduler_summary=self.kv_scheduler.summary() if self.kv_scheduler is not None else {},
         )
+
+    async def _probe_kv_profile(self) -> KVPrescanProfile:
+        telemetry: dict[str, Any] | None = None
+        props: dict[str, Any] | None = None
+        try:
+            if hasattr(self.client, "ese_telemetry"):
+                telemetry = await self.client.ese_telemetry()
+            elif hasattr(self.client, "get_ese_telemetry"):
+                telemetry = await self.client.get_ese_telemetry()
+        except Exception:
+            telemetry = None
+        try:
+            if hasattr(self.client, "props"):
+                props = await self.client.props()
+            elif hasattr(self.client, "get_props"):
+                props = await self.client.get_props()
+        except Exception:
+            props = None
+        return prescan_from_telemetry(
+            telemetry,
+            props=props,
+            total_slots=self.slot_pool.total_slots,
+            gdn_capable=bool(self.prefer_gdn_cartridge),
+        )
+
+    async def _rebalance_loop(self, interval_s: float = 0.25) -> None:
+        assert self.kv_scheduler is not None
+        while not self._stop_event.is_set():
+            try:
+                active = {s.owner for s in self.slot_pool.snapshot() if s.busy and s.owner}
+                pressure = 0.0
+                tel_fn = getattr(self.client, "ese_telemetry", None) or getattr(self.client, "get_ese_telemetry", None)
+                if tel_fn is not None:
+                    try:
+                        tel = await tel_fn()
+                        pressure = prescan_from_telemetry(
+                            tel, total_slots=self.slot_pool.total_slots
+                        ).pressure_ratio
+                    except Exception:
+                        pressure = 0.0
+                await self.kv_scheduler.rebalance(kv_pressure=pressure, active_agents=active)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(interval_s)
 
     # ------------------------------------------------------------------
     # Competitive Race Mode (`--race N`)

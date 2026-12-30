@@ -3405,6 +3405,60 @@ void server_context::kv_cache_clear() {
     clean_kv_cache = false;
 }
 
+bool server_context::try_grow_elastic_kv(int32_t needed_slot_tokens, server_slot * requesting_slot) {
+    if (!ctx || needed_slot_tokens <= 0) {
+        return false;
+    }
+    const uint32_t max_ctx = llama_kv_cache_elastic_max_size(ctx);
+    if (max_ctx == 0) {
+        return false;
+    }
+    const int32_t n_slots = std::max<int32_t>(1, (int32_t) slots.size());
+    int64_t used_other = 0;
+    for (const auto & s : slots) {
+        if (&s == requesting_slot) continue;
+        used_other += std::max<int64_t>((int64_t) s.n_past, (int64_t) s.cache_tokens.size());
+    }
+    // Check if the requesting slot can already borrow existing unused pool headroom.
+    if (requesting_slot != nullptr &&
+        (int64_t) needed_slot_tokens + used_other <= (int64_t) n_ctx &&
+        needed_slot_tokens > requesting_slot->n_ctx) {
+        requesting_slot->n_ctx = std::min<int32_t>(n_ctx, needed_slot_tokens);
+        return true;
+    }
+    if ((uint32_t) n_ctx >= max_ctx) {
+        return false;
+    }
+    int64_t target_total = std::max<int64_t>(
+        (int64_t) needed_slot_tokens * (int64_t) n_slots,
+        (int64_t) needed_slot_tokens + used_other);
+    if (target_total > (int64_t) max_ctx) {
+        target_total = std::min<int64_t>((int64_t) max_ctx, std::max<int64_t>((int64_t) needed_slot_tokens + used_other, (int64_t) n_ctx + 4096));
+    }
+    if (target_total <= (int64_t) n_ctx) {
+        return false;
+    }
+    if (!llama_kv_cache_elastic_grow(ctx, (uint32_t) target_total)) {
+        return false;
+    }
+    n_ctx = (int32_t) llama_n_ctx(ctx);
+    n_ctx_published.store(n_ctx, std::memory_order_release);
+    const int32_t even_slot = std::max<int32_t>(1, n_ctx / n_slots);
+    for (auto & s : slots) {
+        s.n_ctx = std::min<int32_t>(n_ctx, std::max<int32_t>(s.n_ctx, even_slot));
+    }
+    if (requesting_slot != nullptr && requesting_slot->n_ctx < needed_slot_tokens &&
+        (int64_t) needed_slot_tokens + used_other <= (int64_t) n_ctx) {
+        requesting_slot->n_ctx = std::min<int32_t>(n_ctx, needed_slot_tokens);
+    }
+    LOG_INFO("elastic KV grew live", {
+        {"n_ctx",      n_ctx},
+        {"max_ctx",    (int32_t) max_ctx},
+        {"slot_n_ctx", requesting_slot ? requesting_slot->n_ctx : even_slot},
+    });
+    return true;
+}
+
 static inline int server_decode(llama_context * ctx, const llama_batch & batch) {
 #if 0
     static int64_t tot_time = 0;
@@ -4710,6 +4764,17 @@ void server_context::process_single_task(server_task&& task) {
                     {"codec_bytes",       tel.kvbits_codec_bytes},
                     {"encode_calls",      tel.kvbits_encode_calls},
                     {"attn_calls",        tel.kvbits_attn_calls},
+                }},
+                {"elastic_kv", {
+                    {"active",            tel.elastic_kv_active},
+                    {"size",              tel.elastic_kv_size},
+                    {"soft_limit",        tel.elastic_kv_soft_limit},
+                    {"max_size",          tel.elastic_kv_max_size},
+                    {"mapped_bytes",      tel.elastic_kv_mapped_bytes},
+                    {"reserved_bytes",    tel.elastic_kv_reserved_bytes},
+                    {"bytes_per_token",   tel.elastic_kv_bytes_per_token},
+                    {"grow_count",        tel.elastic_kv_grow_count},
+                    {"grow_total_ms",     tel.elastic_kv_grow_total_ms},
                 }},
             };
 
@@ -6033,6 +6098,10 @@ void server_context::context_shift() {
     for (server_slot& slot : slots) {
         if (slot.ga_n == 1) {
             if (slot.is_processing() && (int)system_tokens.size() + slot.n_past >= slot.n_ctx - 1) {
+                if (try_grow_elastic_kv((int)system_tokens.size() + slot.n_past + 4096, &slot) &&
+                    (int)system_tokens.size() + slot.n_past < slot.n_ctx - 1) {
+                    continue;
+                }
                 if (!params_base.ctx_shift) {
                     // this check is redundant (for good)
                     // we should never get here, because generation should already stopped in process_token()
@@ -7153,6 +7222,11 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     else {
                         // if input prompt is too big, truncate it (if group attention self-extend is disabled)
                         // context shift for prompt processing
+                        if (slot.ga_n == 1 && slot.n_prompt_tokens >= slot.n_ctx) {
+                            const int32_t grow_headroom = slot.params.n_predict > 0
+                                ? std::min<int32_t>(slot.params.n_predict, 2048) : 1024;
+                            try_grow_elastic_kv(slot.n_prompt_tokens + std::max<int32_t>(512, grow_headroom), &slot);
+                        }
                         if (slot.ga_n == 1 && slot.n_prompt_tokens >= slot.n_ctx) {
                             if (!params_base.ctx_shift) {
                                 slot.state = SLOT_STATE_PROCESSING;

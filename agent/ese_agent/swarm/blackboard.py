@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS workers (
     tokens INTEGER NOT NULL DEFAULT 0,
     last_output TEXT NOT NULL DEFAULT '',
     worktree_path TEXT NOT NULL DEFAULT '',
+    kv_tier TEXT NOT NULL DEFAULT 'hot',
+    dag_priority REAL NOT NULL DEFAULT 0.0,
     updated_at REAL NOT NULL
 );
 
@@ -159,6 +161,8 @@ class WorkerState:
     last_output: str
     worktree_path: str
     updated_at: float
+    kv_tier: str = "hot"
+    dag_priority: float = 0.0
 
 
 @dataclass
@@ -193,6 +197,14 @@ class Blackboard:
         conn = self._connect()
         try:
             conn.executescript(_BLACKBOARD_SCHEMA)
+            # Backwards-compatible migration for existing swarm SQLite boards
+            existing_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(workers)").fetchall()
+            }
+            if "kv_tier" not in existing_cols:
+                conn.execute("ALTER TABLE workers ADD COLUMN kv_tier TEXT NOT NULL DEFAULT 'hot'")
+            if "dag_priority" not in existing_cols:
+                conn.execute("ALTER TABLE workers ADD COLUMN dag_priority REAL NOT NULL DEFAULT 0.0")
             now = time.time()
             if goal:
                 conn.execute("BEGIN IMMEDIATE")
@@ -737,6 +749,8 @@ class Blackboard:
         tokens: int | None = None,
         last_output: str | None = None,
         worktree_path: str | None = None,
+        kv_tier: str | None = None,
+        dag_priority: float | None = None,
     ) -> None:
         now = time.time()
         conn = self._connect()
@@ -746,8 +760,8 @@ class Blackboard:
             if existing is None:
                 conn.execute(
                     """
-                    INSERT INTO workers (name, role, slot_id, status, current_task, current_tool, tok_s, tokens, last_output, worktree_path, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO workers (name, role, slot_id, status, current_task, current_tool, tok_s, tokens, last_output, worktree_path, kv_tier, dag_priority, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         name,
@@ -760,6 +774,8 @@ class Blackboard:
                         int(tokens or 0),
                         (last_output or "")[:300],
                         worktree_path or "",
+                        kv_tier or "hot",
+                        float(dag_priority or 0.0),
                         now,
                     ),
                 )
@@ -769,7 +785,7 @@ class Blackboard:
                     UPDATE workers SET
                         role = ?, slot_id = ?, status = ?, current_task = ?,
                         current_tool = ?, tok_s = ?, tokens = ?, last_output = ?,
-                        worktree_path = ?, updated_at = ?
+                        worktree_path = ?, kv_tier = ?, dag_priority = ?, updated_at = ?
                     WHERE name = ?
                     """,
                     (
@@ -782,6 +798,8 @@ class Blackboard:
                         int(tokens) if tokens is not None else int(existing["tokens"]),
                         last_output[:300] if last_output is not None else str(existing["last_output"]),
                         worktree_path if worktree_path is not None else str(existing["worktree_path"]),
+                        kv_tier if kv_tier is not None else str(existing["kv_tier"]),
+                        float(dag_priority) if dag_priority is not None else float(existing["dag_priority"]),
                         now,
                         name,
                     ),
@@ -789,6 +807,115 @@ class Blackboard:
             conn.execute("COMMIT")
         finally:
             conn.close()
+
+    def compute_dag_priorities(self) -> dict[str, dict[str, Any]]:
+        """Compute transitive downstream fan-out, critical-path depth, and KV priority per task & worker."""
+        snap = self.snapshot(message_limit=50, event_limit=5)
+        tasks_by_id = {t.id: t for t in snap.tasks}
+        children: dict[str, list[str]] = {t.id: [] for t in snap.tasks}
+        for t in snap.tasks:
+            for dep in t.deps:
+                if dep in children:
+                    children[dep].append(t.id)
+
+        def _transitive_descendants(tid: str, seen: set[str] | None = None) -> set[str]:
+            if seen is None:
+                seen = set()
+            for ch in children.get(tid, []):
+                if ch not in seen:
+                    seen.add(ch)
+                    _transitive_descendants(ch, seen)
+            return seen
+
+        depth_cache: dict[str, int] = {}
+
+        def _critical_depth(tid: str, stack: set[str] | None = None) -> int:
+            if tid in depth_cache:
+                return depth_cache[tid]
+            st = stack or set()
+            if tid in st:
+                return 0
+            st = st | {tid}
+            best = 0
+            for ch in children.get(tid, []):
+                t_ch = tasks_by_id.get(ch)
+                if t_ch is not None and t_ch.status != "done":
+                    best = max(best, 1 + _critical_depth(ch, st))
+            depth_cache[tid] = best
+            return best
+
+        task_scores: dict[str, dict[str, Any]] = {}
+        for t in snap.tasks:
+            desc = [d for d in _transitive_descendants(t.id) if tasks_by_id[d].status != "done"]
+            cdepth = _critical_depth(t.id)
+            deps_done = all(
+                (tasks_by_id[d].status == "done") for d in t.deps if d in tasks_by_id
+            )
+            is_blocked = (t.status == "pending" and not deps_done) or t.status == "blocked"
+            score = (
+                (1000.0 if t.status == "in_progress" else 0.0)
+                + 250.0 * float(len(desc))
+                + 100.0 * float(cdepth)
+                - (200.0 if is_blocked else 0.0)
+                - (500.0 if t.status == "done" else 0.0)
+            )
+            task_scores[t.id] = {
+                "task_id": t.id,
+                "owner": t.owner,
+                "role": t.role,
+                "status": t.status,
+                "downstream_dependents": len(desc),
+                "critical_depth": cdepth,
+                "is_blocked": is_blocked,
+                "priority_score": score,
+            }
+
+        # Count recent peer @mentions per worker
+        mentions: dict[str, int] = {}
+        for m in snap.messages:
+            r = m.recipient.lstrip("@")
+            if r and r != "all":
+                mentions[r] = mentions.get(r, 0) + 1
+
+        worker_scores: dict[str, dict[str, Any]] = {}
+        for w in snap.workers:
+            owned_tasks = [
+                ts for ts in task_scores.values()
+                if ts["owner"] == w.name or (w.current_task and ts["task_id"] == w.current_task)
+            ]
+            if not owned_tasks:
+                # Match unassigned tasks for this worker's role
+                owned_tasks = [
+                    ts for ts in task_scores.values()
+                    if not ts["owner"] and ts["role"] == w.role and ts["status"] != "done"
+                ]
+            if owned_tasks:
+                best_t = max(owned_tasks, key=lambda x: float(x["priority_score"]))
+                base_score = float(best_t["priority_score"])
+                down = int(best_t["downstream_dependents"])
+                cdepth = int(best_t["critical_depth"])
+                is_blocked = bool(best_t["is_blocked"])
+            else:
+                base_score = -400.0 if w.status in ("done", "idle") else 100.0
+                down = 0
+                cdepth = 0
+                is_blocked = w.status in ("idle", "waiting", "blocked", "done")
+
+            mention_bonus = min(150.0, 50.0 * float(mentions.get(w.name, 0)))
+            running_bonus = 200.0 if w.status in ("running", "working", "thinking") else 0.0
+            worker_scores[w.name] = {
+                "worker": w.name,
+                "role": w.role,
+                "slot_id": w.slot_id,
+                "status": w.status,
+                "kv_tier": w.kv_tier,
+                "downstream_dependents": down,
+                "critical_depth": cdepth,
+                "is_blocked": is_blocked,
+                "priority_score": base_score + mention_bonus + running_bonus,
+            }
+
+        return {"tasks": task_scores, "workers": worker_scores}
 
     def snapshot(self, *, message_limit: int = 20, event_limit: int = 20) -> BlackboardSnapshot:
         now = time.time()
@@ -839,6 +966,8 @@ class Blackboard:
                     last_output=str(r["last_output"]),
                     worktree_path=str(r["worktree_path"]),
                     updated_at=float(r["updated_at"]),
+                    kv_tier=str(r["kv_tier"]) if "kv_tier" in r.keys() else "hot",
+                    dag_priority=float(r["dag_priority"]) if "dag_priority" in r.keys() else 0.0,
                 )
                 for r in conn.execute("SELECT * FROM workers ORDER BY name ASC").fetchall()
             ]

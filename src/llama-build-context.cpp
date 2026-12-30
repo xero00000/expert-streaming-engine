@@ -218,9 +218,12 @@ ggml_cgraph * llm_build_context::build_k_shift() {
         ? LLAMA_ROPE_TYPE_NEOX
         : hparams.rope_type;
 
-    const float yarn_attn_factor_shift = model.arch == LLM_ARCH_DEEPSEEK2 || llm_arch_is_dsv4(model.arch) || model.arch == LLM_ARCH_MISTRAL4
-        ? 1.0f / (1.0f + 0.1f * logf(1.0f / freq_scale))
-        : cparams.yarn_attn_factor;
+    // Cached K already carries the magnitude factor of its first RoPE; a shift must only rotate it.
+    // With ext_factor != 0, ggml_rope_ext multiplies by attn_factor * (1 + 0.1 * log(1 / freq_scale)),
+    // so cancel that YaRN factor cleanly per layer (upstream ggml-org/llama.cpp#36012).
+    const auto calc_shift_attn_factor = [&](float fscale) -> float {
+        return ext_factor != 0.0f ? 1.0f / (1.0f + 0.1f * logf(1.0f / fscale)) : 1.0f;
+    };
 
     lctx.inp_K_shift = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_ctx);
     cb(lctx.inp_K_shift, "K_shift", -1);
@@ -263,6 +266,7 @@ ggml_cgraph * llm_build_context::build_k_shift() {
 
         struct ggml_tensor * tmp;
         const int hadamard_size = k_cache_hadamard ? model.hadamard_size_k(il) : 0;
+        const float yarn_attn_factor_shift = calc_shift_attn_factor(freq_scale_l);
         if (ggml_is_quantized(k->type) || hadamard_size > 0) {
             // dequantize to f32 -> RoPE -> quantize back
             tmp = ggml_cast(ctx0, k, GGML_TYPE_F32);

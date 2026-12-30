@@ -1343,7 +1343,6 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
     constexpr int rows_per_warp = WARP_SIZE / SUBWARP_SIZE;
     constexpr int threads_per_block_x = qi / vdr;
-    constexpr int blocks_per_subwarp  = SUBWARP_SIZE / threads_per_block_x;
 
     const int warp_row0  = packed_rows
         ? rows_per_warp * (blockIdx.x * (n_tokens_moe == 1 ? blockDim.y : (blockDim.y >> 1))
@@ -1378,22 +1377,26 @@ static __global__ void mul_mat_vec_q_moe_subwarp(
 
     const int row_clamped = min(row, nrows_x - 1);
     float tmp = 0.0f;
-    for (int kbx = sub_lane / threads_per_block_x; kbx < blocks_per_row_x; kbx += blocks_per_subwarp) {
+    // Host subwarp dispatch guarantees blocks_per_row_x * threads_per_block_x <= SUBWARP_SIZE
+    // (blocks_per_row_x <= blocks_per_subwarp), so each thread performs at most one K iteration
+    // (upstream ggml-org/llama.cpp#36163 single-iter small-K optimization).
+    const int kbx = sub_lane / threads_per_block_x;
+    if (kbx < blocks_per_row_x) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (sub_lane % threads_per_block_x);
         const int row_kbx = row_clamped * blocks_per_row_x + kbx;
         if constexpr (type == GGML_TYPE_IQ3_XXS) {
-            tmp += vec_dot_iq3_xxs_q8_1_smem(cx, &y[kby], row_kbx, kqs, s_grid);
+            tmp = vec_dot_iq3_xxs_q8_1_smem(cx, &y[kby], row_kbx, kqs, s_grid);
         } else if constexpr (type == GGML_TYPE_IQ3_S) {
-            tmp += vec_dot_iq3_s_q8_1_smem(cx, &y[kby], row_kbx, kqs, s_grid);
+            tmp = vec_dot_iq3_s_q8_1_smem(cx, &y[kby], row_kbx, kqs, s_grid);
         } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
-            tmp += vec_dot_iq2_xxs_q8_1_grid<false>(cx, &y[kby], row_kbx, kqs, nullptr);
+            tmp = vec_dot_iq2_xxs_q8_1_grid<false>(cx, &y[kby], row_kbx, kqs, nullptr);
         } else if constexpr (type == GGML_TYPE_IQ2_XS) {
-            tmp += vec_dot_iq2_xs_q8_1_grid<false>(cx, &y[kby], row_kbx, kqs, nullptr);
+            tmp = vec_dot_iq2_xs_q8_1_grid<false>(cx, &y[kby], row_kbx, kqs, nullptr);
         } else if constexpr (type == GGML_TYPE_IQ2_S) {
-            tmp += vec_dot_iq2_s_q8_1_grid<false>(cx, &y[kby], row_kbx, kqs, nullptr);
+            tmp = vec_dot_iq2_s_q8_1_grid<false>(cx, &y[kby], row_kbx, kqs, nullptr);
         } else {
-            tmp += vec_dot_q_cuda(cx, &y[kby], row_kbx, kqs);
+            tmp = vec_dot_q_cuda(cx, &y[kby], row_kbx, kqs);
         }
     }
 
@@ -2282,6 +2285,11 @@ static __device__ __forceinline__ void k_moe_grouped_cols2(
                 const int rr = min(row0 + r, nrows_x - 1);
                 k_mmvq_accum_ptrs<type, COLS>(cx, y_cols, rr, blocks_per_row_x, kbx, kby, kqs, tmp[r], s_grid, s_grid2);
             }
+        }
+        // Host subwarp dispatch guarantees blocks_per_row_x <= blocks_per_subwarp when SUBWARP_SIZE < WARP_SIZE
+        // (upstream ggml-org/llama.cpp#36163 single-iter small-K optimization).
+        if constexpr (SUBWARP_SIZE < WARP_SIZE) {
+            break;
         }
     }
 

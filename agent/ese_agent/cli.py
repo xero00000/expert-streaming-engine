@@ -64,6 +64,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-p", "--print", dest="print_prompt", default=None, help="Run a one-shot prompt and exit.")
     parser.add_argument("--swarm", action="store_true", help="Run the prompt with the Single-Task Swarm Engine.")
+    parser.add_argument(
+        "--dynamic-swarm",
+        action="store_true",
+        help="Auto-route swarm agent count, per-agent context budget, and DAG-priority Hot/Warm/Cold/Cartridge KV tiering.",
+    )
+    parser.add_argument(
+        "--hot-slots",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Max swarm agents kept HOT in GPU VRAM simultaneously before spilling idle/blocked peers to GDN cartridges or slot snapshots.",
+    )
     parser.add_argument("--workers", type=int, default=None, help="Parallel swarm builder count.")
     parser.add_argument("--worktrees", action="store_true", default=None, help="Isolate swarm builders in git worktrees.")
     parser.add_argument("--no-worktrees", dest="worktrees", action="store_false", help="Use shared workspace with atomic file leases.")
@@ -258,8 +270,8 @@ async def _run_async(args: argparse.Namespace) -> int:
             console.print(f"[bold {pal.error}]Race finished without a merged winner.[/] {outcome.merge_error}")
             return 1
 
-        # Single-Task Swarm one-shot (`ese --swarm "..."`)
-        if args.swarm and prompt_text:
+        # Single-Task Swarm one-shot (`ese --swarm "..."` or `ese --dynamic-swarm "..."`)
+        if (args.swarm or args.dynamic_swarm) and prompt_text:
             dashboard = SwarmDashboard(console, theme=pal, total_slots=slot_pool.total_slots)
             coord = SwarmCoordinator(
                 config.repo_root,
@@ -272,6 +284,8 @@ async def _run_async(args: argparse.Namespace) -> int:
                 max_heal_rounds=config.swarm_max_heal_rounds,
                 verify_cmd=args.verify_cmd,
                 on_update=dashboard.update,
+                auto_route=bool(args.dynamic_swarm),
+                hot_slots=args.hot_slots,
             )
             dashboard.start()
             try:

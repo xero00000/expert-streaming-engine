@@ -30,6 +30,8 @@ class SlotAllocation:
     in_use: bool = False
     acquired_at: float = 0.0
     hits: int = 0
+    priority: float = 0.0
+    kv_tier: str = "hot"
 
 
 class SlotPool:
@@ -106,6 +108,27 @@ class SlotPool:
     def slot_for(self, owner: str) -> int | None:
         return self._owner_to_slot.get(owner)
 
+    def set_owner_priority(self, owner: str, priority: float, *, kv_tier: str | None = None) -> None:
+        """Update DAG dependency priority & KV tier for an agent's slot."""
+        sid = self._owner_to_slot.get(owner)
+        if sid is not None and sid in self._slots:
+            alloc = self._slots[sid]
+            alloc.priority = float(priority)
+            if kv_tier is not None:
+                alloc.kv_tier = kv_tier
+
+    def lowest_priority_idle_slot(self, exclude_owners: set[str] | None = None) -> int | None:
+        """Pick the lowest DAG-priority idle slot for eviction when oversubscribed."""
+        excl = exclude_owners or set()
+        candidates = [
+            a for a in self._slots.values()
+            if not a.in_use and a.owner not in excl
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda a: (0 if not a.owner else 1, a.priority, a.acquired_at))
+        return candidates[0].slot_id
+
     async def release_owner(self, owner: str) -> None:
         async with self._cond:
             sid = self._owner_to_slot.pop(owner, None)
@@ -168,13 +191,9 @@ class SlotPool:
                             candidate_sid = sid
                             self._rr_cursor = (sid + 1) % self._total_slots
                             break
-                # 3. If still none, allow reusing an idle pinned slot of another owner if oversubscribed
+                # 3. If still none, pick lowest DAG-priority idle slot when oversubscribed
                 if candidate_sid is None and pinned_sid is None:
-                    for sid in range(self._total_slots):
-                        a = self._slots[sid]
-                        if not a.in_use:
-                            candidate_sid = sid
-                            break
+                    candidate_sid = self.lowest_priority_idle_slot()
 
                 if candidate_sid is not None:
                     alloc = self._slots[candidate_sid]
@@ -231,6 +250,8 @@ class SlotPool:
                     "in_use": a.in_use,
                     "prefix_hash": a.prefix_hash,
                     "kv_hits": a.hits,
+                    "priority": round(a.priority, 2),
+                    "kv_tier": a.kv_tier,
                 }
             )
         return out

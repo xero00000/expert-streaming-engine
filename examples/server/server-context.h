@@ -355,6 +355,7 @@ struct server_context {
 
     void kv_cache_clear();
     void invalidate_failed_decode_context();
+    bool try_grow_elastic_kv(int32_t needed_slot_tokens, server_slot * requesting_slot = nullptr);
 
     void system_prompt_update();
 

@@ -193,6 +193,7 @@ struct ggml_cuda_tmu_entry {
     ggml_type           type              = GGML_TYPE_COUNT;
     uintptr_t           base_addr         = 0;
     size_t              nbytes            = 0;
+    size_t              max_nbytes        = 0; // reserved virtual span for elastic growth (>= nbytes)
     int64_t             n_blocks          = 0; // BC5_TMU: 128-elem blocks; BC6H: 48-elem blocks
     int64_t             n_u4              = 0; // BC5_TMU: n_blocks * 4; BC6H: n_blocks
     uint32_t            width_u4          = 0; // power of 2 in [64 .. 8192]
@@ -396,14 +397,24 @@ static ggml_cuda_tmu_entry * tmu_create_entry_locked(
         ggml_type type,
         void * base_ptr,
         size_t nbytes,
-        bool is_virtual) {
+        bool is_virtual,
+        size_t max_nbytes = 0) {
     GGML_ASSERT(ggml_cuda_tmu_kv_type_supported(type));
     const size_t type_size = (type == GGML_TYPE_BC5_TMU) ? GGML_TMU_BC5_BLOCK_BYTES : GGML_TMU_BC6H_BLOCK_BYTES;
+    const size_t eff_max   = std::max(nbytes, max_nbytes);
     const int64_t n_blocks = std::max<int64_t>(1, static_cast<int64_t>(nbytes / type_size));
     const int64_t n_u4     = (type == GGML_TYPE_BC5_TMU) ? (n_blocks * 4) : n_blocks;
+    const int64_t max_blks = std::max<int64_t>(n_blocks, static_cast<int64_t>(eff_max / type_size));
+    const int64_t max_u4   = (type == GGML_TYPE_BC5_TMU) ? (max_blks * 4) : max_blks;
 
     uint32_t w = 0, h = 0, wshift = 0, wmask = 0;
-    tmu_choose_grid_u4(n_u4, w, h, wshift, wmask);
+    if (eff_max > nbytes) {
+        uint32_t max_h = 0;
+        tmu_choose_grid_u4(max_u4, w, max_h, wshift, wmask);
+        h = std::max<uint32_t>(1u, static_cast<uint32_t>((n_u4 + w - 1) / w));
+    } else {
+        tmu_choose_grid_u4(n_u4, w, h, wshift, wmask);
+    }
 
     ggml_cuda_set_device(device);
 
@@ -471,6 +482,7 @@ static ggml_cuda_tmu_entry * tmu_create_entry_locked(
     e->type              = type;
     e->base_addr         = reinterpret_cast<uintptr_t>(base_ptr);
     e->nbytes            = nbytes;
+    e->max_nbytes        = eff_max;
     e->n_blocks          = n_blocks;
     e->n_u4              = n_u4;
     e->width_u4          = w;
@@ -499,7 +511,8 @@ static ggml_cuda_tmu_entry * tmu_find_entry_locked(int device, const void * ptr)
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     const auto & vec = g_tmu_entries[device];
     for (ggml_cuda_tmu_entry * e : vec) {
-        if (addr >= e->base_addr && addr < e->base_addr + e->nbytes) {
+        const size_t span = std::max(e->nbytes, e->max_nbytes);
+        if (addr >= e->base_addr && addr < e->base_addr + span) {
             return e;
         }
     }
@@ -557,12 +570,205 @@ bool ggml_cuda_tmu_kv_register_virtual(
         size_t nbytes,
         size_t * out_array_bytes,
         size_t * out_scale_bytes) {
+    return ggml_cuda_tmu_kv_register_virtual_elastic(
+        device, type, base_ptr, nbytes, nbytes, out_array_bytes, out_scale_bytes);
+}
+
+bool ggml_cuda_tmu_kv_register_virtual_elastic(
+        int device,
+        ggml_type type,
+        void * base_ptr,
+        size_t init_nbytes,
+        size_t max_nbytes,
+        size_t * out_array_bytes,
+        size_t * out_scale_bytes) {
     ggml_cuda_tmu_kv_ensure_tables(device);
     std::lock_guard<std::mutex> lock(g_tmu_mutex);
-    ggml_cuda_tmu_entry * e = tmu_create_entry_locked(device, type, base_ptr, nbytes, /*is_virtual=*/true);
+    ggml_cuda_tmu_entry * e = tmu_create_entry_locked(
+        device, type, base_ptr, init_nbytes, /*is_virtual=*/true, std::max(init_nbytes, max_nbytes));
     if (!e) return false;
     tmu_zero_entry_on_stream(e, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (out_array_bytes) *out_array_bytes = e->array_bytes;
+    if (out_scale_bytes) *out_scale_bytes = e->scale_bytes;
+    return true;
+}
+
+extern "C" GGML_CALL bool ggml_cuda_tmu_kv_resize_virtual(
+        int device,
+        void * base_ptr,
+        size_t new_nbytes,
+        int32_t new_n_rows,
+        size_t * out_array_bytes,
+        size_t * out_scale_bytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || base_ptr == nullptr || new_nbytes == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_tmu_mutex);
+    ggml_cuda_tmu_entry * e = tmu_find_entry_locked(device, base_ptr);
+    if (!e || !e->is_virtual || new_nbytes > e->max_nbytes) {
+        return false;
+    }
+    if (new_nbytes <= e->nbytes) {
+        if (out_array_bytes) *out_array_bytes = e->array_bytes;
+        if (out_scale_bytes) *out_scale_bytes = e->scale_bytes;
+        return true;
+    }
+
+    const size_t  type_size    = (e->type == GGML_TYPE_BC5_TMU) ? GGML_TMU_BC5_BLOCK_BYTES : GGML_TMU_BC6H_BLOCK_BYTES;
+    const int64_t new_n_blocks = std::max<int64_t>(1, static_cast<int64_t>(new_nbytes / type_size));
+    const int64_t new_n_u4     = (e->type == GGML_TYPE_BC5_TMU) ? (new_n_blocks * 4) : new_n_blocks;
+    const uint32_t w           = e->width_u4;
+    const uint32_t new_h       = std::max<uint32_t>(e->height_u4, static_cast<uint32_t>((new_n_u4 + w - 1) / w));
+
+    ggml_cuda_set_device(device);
+
+    cudaChannelFormatDesc ch_u4 = cudaCreateChannelDesc(32, 32, 32, 32, cudaChannelFormatKindUnsigned);
+    cudaArray_t new_arr = nullptr;
+    cudaError_t err = cudaMallocArray(&new_arr, &ch_u4, w, new_h, cudaArraySurfaceLoadStore);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    cudaResourceDesc res = {};
+    res.resType = cudaResourceTypeArray;
+    res.res.array.array = new_arr;
+
+    cudaSurfaceObject_t new_surf = 0;
+    err = cudaCreateSurfaceObject(&new_surf, &res);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFreeArray(new_arr);
+        return false;
+    }
+
+    cudaTextureDesc tdesc = {};
+    tdesc.addressMode[0]   = cudaAddressModeClamp;
+    tdesc.addressMode[1]   = cudaAddressModeClamp;
+    tdesc.filterMode       = cudaFilterModePoint;
+    tdesc.readMode         = cudaReadModeElementType;
+    tdesc.normalizedCoords = 0;
+
+    cudaResourceViewDesc vdesc = {};
+    vdesc.format = (e->type == GGML_TYPE_BC5_TMU)
+        ? cudaResViewFormatSignedBlockCompressed5
+        : cudaResViewFormatSignedBlockCompressed6H;
+    vdesc.width  = static_cast<size_t>(w) * 4u;
+    vdesc.height = static_cast<size_t>(new_h) * 4u;
+
+    cudaTextureObject_t new_tex = 0;
+    err = cudaCreateTextureObject(&new_tex, &res, &tdesc, &vdesc);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaDestroySurfaceObject(new_surf);
+        cudaFreeArray(new_arr);
+        return false;
+    }
+
+    half * new_d_scales = nullptr;
+    size_t new_scale_bytes = 0;
+    if (e->type == GGML_TYPE_BC5_TMU) {
+        new_scale_bytes = static_cast<size_t>(new_n_blocks) * sizeof(half);
+        err = cudaMalloc(&new_d_scales, new_scale_bytes);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            cudaDestroyTextureObject(new_tex);
+            cudaDestroySurfaceObject(new_surf);
+            cudaFreeArray(new_arr);
+            return false;
+        }
+    }
+
+    // Optional RoPE-safe sparse bounding-box resize (atomic: rollback on OOM)
+    int32_t * new_d_min = nullptr;
+    int32_t * new_d_max = nullptr;
+    int32_t new_n_pages = e->bbox_n_pages;
+    const bool resize_bbox = (e->d_bbox_min_i != nullptr && new_n_rows > e->bbox_n_rows &&
+                              e->bbox_n_head_kv > 0 && e->bbox_head_dim > 0);
+    if (resize_bbox) {
+        new_n_pages = (new_n_rows + TMU_SPARSE_BLOCK_SIZE - 1) / TMU_SPARSE_BLOCK_SIZE;
+        if (new_n_pages > TMU_SPARSE_MAX_BLOCKS) {
+            new_n_pages = e->bbox_n_pages;
+        } else if (new_n_pages > e->bbox_n_pages) {
+            const size_t new_bbox_bytes = static_cast<size_t>(new_n_pages) * e->bbox_n_head_kv * e->bbox_head_dim * sizeof(int32_t);
+            if (cudaMalloc(&new_d_min, new_bbox_bytes) != cudaSuccess ||
+                cudaMalloc(&new_d_max, new_bbox_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (new_d_min) (void) cudaFree(new_d_min);
+                if (new_d_max) (void) cudaFree(new_d_max);
+                if (new_d_scales) (void) cudaFree(new_d_scales);
+                cudaDestroyTextureObject(new_tex);
+                cudaDestroySurfaceObject(new_surf);
+                cudaFreeArray(new_arr);
+                return false;
+            }
+        }
+    }
+
+    // Zero new array, then GPU-direct copy [0 .. old_h) bit-exact (width_u4 unchanged!)
+    const dim3 blk(16, 16);
+    const dim3 grd((w + 15u) / 16u, (new_h + 15u) / 16u);
+    k_tmu_fill_surface<<<grd, blk, 0, cudaStreamPerThread>>>(new_surf, w, new_h, make_uint4(0u, 0u, 0u, 0u));
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    CUDA_CHECK(cudaMemcpy2DArrayToArray(
+        new_arr, 0, 0,
+        e->arr,  0, 0,
+        static_cast<size_t>(w) * sizeof(uint4),
+        e->height_u4,
+        cudaMemcpyDeviceToDevice));
+
+    if (new_d_scales != nullptr) {
+        if (e->d_scales != nullptr && e->scale_bytes > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(new_d_scales, e->d_scales, e->scale_bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        }
+        if (new_scale_bytes > e->scale_bytes) {
+            CUDA_CHECK(cudaMemsetAsync(
+                reinterpret_cast<uint8_t *>(new_d_scales) + e->scale_bytes,
+                0, new_scale_bytes - e->scale_bytes, cudaStreamPerThread));
+        }
+    }
+
+    if (new_d_min != nullptr && new_d_max != nullptr) {
+        const int64_t new_elems = static_cast<int64_t>(new_n_pages) * e->bbox_n_head_kv * e->bbox_head_dim;
+        const int64_t old_elems = static_cast<int64_t>(e->bbox_n_pages) * e->bbox_n_head_kv * e->bbox_head_dim;
+        const int nblk = static_cast<int>((new_elems + 255) / 256);
+        k_tmu_bbox_fill_init<<<nblk, 256, 0, cudaStreamPerThread>>>(new_d_min, new_d_max, new_elems);
+        if (old_elems > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(new_d_min, e->d_bbox_min_i, static_cast<size_t>(old_elems) * sizeof(int32_t), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            CUDA_CHECK(cudaMemcpyAsync(new_d_max, e->d_bbox_max_i, static_cast<size_t>(old_elems) * sizeof(int32_t), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+    // Commit new handles & free old backing
+    if (e->tex != 0) CUDA_CHECK(cudaDestroyTextureObject(e->tex));
+    if (e->surf != 0) CUDA_CHECK(cudaDestroySurfaceObject(e->surf));
+    if (e->arr != nullptr) CUDA_CHECK(cudaFreeArray(e->arr));
+    if (e->d_scales != nullptr) CUDA_CHECK(cudaFree(e->d_scales));
+    if (new_d_min != nullptr && new_d_max != nullptr) {
+        CUDA_CHECK(cudaFree(e->d_bbox_min_i));
+        CUDA_CHECK(cudaFree(e->d_bbox_max_i));
+        e->d_bbox_min_i = new_d_min;
+        e->d_bbox_max_i = new_d_max;
+        e->bbox_n_pages = new_n_pages;
+        e->bbox_n_rows  = new_n_rows;
+    } else if (resize_bbox && new_n_rows > e->bbox_n_rows && new_n_pages == e->bbox_n_pages) {
+        // Exceeded TMU_SPARSE_MAX_BLOCKS -> gracefully fall back to exact dense for this layer
+        e->bbox_valid = false;
+    }
+
+    e->arr         = new_arr;
+    e->surf        = new_surf;
+    e->tex         = new_tex;
+    e->d_scales    = new_d_scales;
+    e->nbytes      = new_nbytes;
+    e->n_blocks    = new_n_blocks;
+    e->n_u4        = new_n_u4;
+    e->height_u4   = new_h;
+    e->array_bytes = static_cast<size_t>(w) * static_cast<size_t>(new_h) * sizeof(uint4);
+    e->scale_bytes = new_scale_bytes;
+
     if (out_array_bytes) *out_array_bytes = e->array_bytes;
     if (out_scale_bytes) *out_scale_bytes = e->scale_bytes;
     return true;
