@@ -38,7 +38,8 @@ Built on `ik_llama.cpp` and `llama.cpp`, ESE turns mismatched consumer GPUs, reg
 
 Most local inference engines hit a hard wall as soon as a model or conversation outgrows a single card's VRAM. ESE removes that wall on normal consumer hardware:
 
-- **Continual Learning Cartridges, RoPE-Safe Sparse `bc5_tmu` (`2.60×` @ 64K) & Multi-GPU `io_uring` GGUF Loader (New in `v2.17.0`):** Mount **`30.00 MiB` O(1) native GDN state cartridges** (`--gdn-cartridge`, `49 ms` save / `101.5 ms` mount, `0` KV tokens) or **`482.6 KiB` KL-anchored native `.lora.gguf` TTT cartridges** (`7.27×` / `6.36×` unseen API PPL cut at `n_past = 0`), accelerate long-context texture KV decode up to **`2.60×` at 64K** (`--tmu-sparse-kv`, `3/3` NIAH & `0.000 ΔPPL` @ 32K vs unfiltered Quest fail), load multi-GPU GGUFs **`1.41–1.44×` faster** via `cachestat` + `io_uring` `O_DIRECT` (`load_all_data_multi`, 100% bit-exact), and let local teacher models self-hibernate VRAM for GPU training (`ese hibernate` / `gpu_handoff_run`).
+- **Native Elastic Growing KV (`--kv-auto`), 126K `bc5_tmu` NIAH (6/6 PASS) & Dynamic DAG-Priority Swarms (New in `v2.18.0`):** Stop guessing `-c` or restarting `llama-server` when context fills up — `--kv-auto` prescans post-weight VRAM to compute a safe ceiling (`177K–184K` tok on `Qwen4-35B`), boots at **`40.6 MiB`** mapped KV (`4K` tok), and grows live in **`4.85–20.30 ms`** (including mid-generation boundary crossings) via zero-copy CUDA VMM slabs or GPU-direct `bc5_tmu` array copy. Verified **6/6 PASS at `126K` single-stream `bc5_tmu` NIAH** (dense & `--tmu-sparse-kv`, `1.37–1.47K` pp / `45.2–48.9` tg in `22.1 GiB` VRAM), plus **`--dynamic-swarm` / `--hot-slots`** dependency-aware peer swarms (`63 ms` `30 MiB` `.gdn` spill / `98 ms` restore) and **`+6.3%`** 16-stream MoE decode (`314.3 → 334.1 tok/s`, bit-exact).
+- **Continual Learning Cartridges, RoPE-Safe Sparse `bc5_tmu` (`2.60×` @ 64K) & Multi-GPU `io_uring` GGUF Loader (`v2.17.0`):** Mount **`30.00 MiB` O(1) native GDN state cartridges** (`--gdn-cartridge`, `49 ms` save / `101.5 ms` mount, `0` KV tokens) or **`482.6 KiB` KL-anchored native `.lora.gguf` TTT cartridges** (`7.27×` / `6.36×` unseen API PPL cut at `n_past = 0`), accelerate long-context texture KV decode up to **`2.60×` at 64K** (`--tmu-sparse-kv`, `3/3` NIAH & `0.000 ΔPPL` @ 32K vs unfiltered Quest fail), load multi-GPU GGUFs **`1.41–1.44×` faster** via `cachestat` + `io_uring` `O_DIRECT` (`load_all_data_multi`, 100% bit-exact), and let local teacher models self-hibernate VRAM for GPU training (`ese hibernate` / `gpu_handoff_run`).
 - **Single-user swarms, multi-slot GPU MTP & 64× Thought Collapse (`v2.16.0`):** Run **shared single-context multi-slot native GPU `MTP` (`-np 2..32`)** with **zero-replay BF16 SSM rollback (`0.2 ms`)** and **parallel multi-core speculative sampling** (`59.9 tok/s/stream` at `-np 4`, `326.5–336.2 tok/s` at `-np 16` with `72–73%` accept), plus **fused 1-launch multi-run DeltaNet/Conv CUDA kernels** (`11.6×` faster 63-slot Radix fan-out, up to **`587.8 tok/s`** gen at `-np 64` in `23.8 GiB` VRAM) and **2.95× faster 64× Parallel Thought Collapse** (`24.2 min → 8.2 min`).
 - **Put idle gaming & laptop silicon to work (`--kv bc5_tmu` on CUDA & Vulkan, `v2.15.0`):** Every modern GPU has dedicated hardware texture units (TMUs) that sit 100% idle during AI inference. ESE wires them on **both NVIDIA CUDA and Desktop Vulkan** (zero-copy mutable views + staging fallback for older GPUs, `33/33` Vulkan parity) to compress and decode your KV cache on the fly (`3.88×` smaller than FP16, `8.3%` smaller than `q4_0`, `0 MiB` duplicate VRAM on CUDA) — tracking FP16 tightly on full WikiText-2 (`297K` tokens: `6.0238` vs `6.0083` FP16, Mean KLD `0.01257`, `95.05%` same top-1), passing 26.3K & 34.5K needle recall, and decoding **faster than `q4_0`** at 26K (`71.83` vs `70.10 tok/s`). Plus custom non-DP4A coalesced `uvec4` laptop matvec shaders (`330.9 tok/s` `pp512` on a `1 GiB` Maxwell Surface Book) and **`--dual-gpu` (`dGPU + iGPU`)** planning.
 - **Serve 64 simultaneous streams on consumer GPUs:** Run **64 concurrent streams of `Qwen4-35B-Alembic-v5` (`128K` total context) at `788.4 tok/s`** (`12.3 tok/s/stream`, `24.2 GiB` VRAM) or **64 streams of `Gemma-4-26B` at `674.2` sustained / `960` peak tok/s** (`19.4 GiB` VRAM, `13.8 GiB` RAM) on three mismatched sub-$400 cards.
@@ -214,16 +215,16 @@ Native Android app (Tauri v2) featuring **Saved Per-Model Profiles**, **AI Hotsp
 
 ### Desktop Installers (ESE Studio + Launcher + Native Runtime)
 
-1. **Choose your package** from the [v2.17.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.17.0) using the [installation guide](docs/install.md).
+1. **Choose your package** from the [v2.18.0 release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.18.0) using the [installation guide](docs/install.md).
 2. **Add a model** via Studio's Model Hub or point Studio at an existing GGUF folder.
 3. **Start chatting** — or follow the [beginner guide](docs/START_HERE.md) for your first launch.
 
-**Release:** the v2.17.0 desktop installers include ESE Studio, the launcher, bundled `ese_agent`, and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.17.0). Always verify checksums for the exact version you download.
+**Release:** the v2.18.0 desktop installers include ESE Studio, the launcher, bundled `ese_agent`, and matching native runtimes. Get the packages and checksums from the [versioned release page](https://github.com/xero00000/expert-streaming-engine/releases/tag/v2.18.0). Always verify checksums for the exact version you download.
 
-| Your system | v2.17.0 package |
+| Your system | v2.18.0 package |
 | --- | --- |
-| Windows x64 | `ESE-Studio_2.17.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes (with automatic legacy-driver / CPU / Vulkan fallback) |
-| Linux x86_64, CPU | `ESE-Studio_2.17.0_linux-x86_64_cpu.AppImage`, DEB or RPM (includes optional Vulkan fallback runtime) |
+| Windows x64 | `ESE-Studio_2.18.0_windows-x64-setup.exe` or MSI; both include CPU and CUDA runtimes (with automatic legacy-driver / CPU / Vulkan fallback) |
+| Linux x86_64, CPU | `ESE-Studio_2.18.0_linux-x86_64_cpu.AppImage`, DEB or RPM (includes optional Vulkan fallback runtime) |
 | Linux x86_64, NVIDIA | The matching `_cuda` AppImage, DEB or RPM; compatible NVIDIA driver required |
 
 Windows installation, CPU fallback and signed NSIS update checks pass locally. Physical Windows NVIDIA inference is deferred and remains unqualified. Windows installers lack Authenticode signatures; updater signatures are separate. [Installation and update details →](docs/install.md)
@@ -298,7 +299,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 
 ## A Few Things to Know
 
-- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.17.0 release notes](docs/releases/v2.17.0.md).
+- **Real hardware matters.** Every benchmark above was measured on specific hardware and quants — use `ese plan`, live `/v1/ese/telemetry`, and Studio's Config Sweeper to measure your own PC. See the [Technical Paper](docs/paper/ese_paper.md), [reference benchmarks](docs/ESE_BENCHMARKS.md), and [v2.18.0 release notes](docs/releases/v2.18.0.md).
 - **Local chat stays local.** Model searches and downloads contact Hugging Face; update checks contact GitHub. Optional benchmark sharing is off by default and sends sanitized summaries only, never prompts or responses.
 - **Platform qualification.** Linux CPU and Linux NVIDIA CUDA are tested end-to-end; Windows CPU installation and fallback pass locally, while physical Windows NVIDIA inference, AMD/Intel GPUs, and macOS remain unqualified. [Check your PC](docs/WHAT_CAN_MY_PC_RUN.md).
 
@@ -308,6 +309,7 @@ Windows source users can use `ese.cmd`; installed Windows packages include `ese.
 [Local MoE Trainer (`ese-moe-trainer`)](https://github.com/xero00000/ese-moe-trainer) ·
 [Bit-Exact INT4 RL (`ZeroDrift-IntRL`)](https://github.com/xero00000/zerodrift-intrl) ·
 [Technical Paper](docs/paper/ese_paper.md) ·
+[v2.18.0 Release Notes](docs/releases/v2.18.0.md) ·
 [v2.17.0 Release Notes](docs/releases/v2.17.0.md) ·
 [v2.16.0 Release Notes](docs/releases/v2.16.0.md) ·
 [v2.15.0 Release Notes](docs/releases/v2.15.0.md) ·

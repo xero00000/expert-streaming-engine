@@ -6,6 +6,26 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.18.0] - 2026-12-30
+
+### Added
+
+- **Native Elastic Growing KV Cache (`--kv-auto` / `--kv-elastic`) + GGUF/VRAM Prescan** (`ggml/include/ggml-cuda.h`, `ggml/src/ggml-cuda.cu`, `ggml/src/ggml-cuda/tmu-kv.{cuh,cu}`, `include/llama.h`, `src/{llama-context.h,llama-cparams.h,llama.cpp}`, `common/{common.h,common.cpp}`, `examples/server/{server-context.h,server-context.cpp}`, `tools/ese.py`):
+  - Eliminates fixed `-c` context guesswork and server restarts: prescans model KV footprint (including hybrid GDN/QSA layers, sparse RoPE bounding boxes, and compute-buffer headroom) against actual post-weight free VRAM to set a safe `soft_limit` automatically, booting at `4,096` tokens (`40.6 MiB` mapped KV on `bc5_tmu`, `100.0 MiB` on `q8_0`) and growing live on demand via zero-copy CUDA VMM slabs (`f16`/`q8_0`/`q4_0`) or GPU-direct `cudaMemcpy2DArrayToArrayAsync` (`bc5_tmu`).
+  - Live verified on `Qwen4-35B-Alembic-v6-UD-IQ4_XS` (3 consumer GPUs, zero `-c` flag): `4K → 12K` in `4.85–5.00 ms`, `12K → 28K` in `7.37–8.36 ms`, `28K → 56K` in `10.37 ms`, **mid-generation boundary crossing** (`57,344 → 90,112` in `16.24 ms`, zero truncation), one-jump `4K → 128K` in `18.45–20.30 ms`, and **`6/6` PASS on `126,152`-token single-stream `bc5_tmu` NIAH** (10/50/90% depth, dense `1.37–1.42K pp / 45.2–48.7 tg` & `--tmu-sparse-kv` `1.43–1.47K pp / 46.5–48.9 tg` in `22.1–22.2 GiB` VRAM).
+- **Dynamic DAG-Priority Peer-to-Peer Swarm (`--dynamic-swarm`, `--hot-slots N`)** (`agent/ese_agent/swarm/{router.py,blackboard.py,coordinator.py,worker.py}`, `agent/ese_agent/ese/slot_pool.py`, `agent/ese_agent/cli.py`, `agent/tests/test_dynamic_swarm_kv.py`):
+  - Auto-sizes swarm worker count and per-task context budget from task DAG structure and server telemetry, prioritizing critical-path active peers in `HOT` VRAM slots while transparently spilling blocked peers to `30.00 MiB` `.gdn` cartridges (`63.17 ms` spill / `97.94 ms` restore verified live on GPU; `50/50` pytest passing).
+
+### Changed
+
+- **Verified Upstream `llama.cpp` CUDA & KV Speedups (`+6.3%` 16-Stream MoE Decode, 100% Bit-Exact)** (`ggml/src/ggml-cuda/{multiadd.cu,mmvq-templates.cuh}`, `src/llama-build-context.cpp`):
+  - Ports 16-byte `float4` vectorized `multi_add` for Qwen4 mHC pre-mix (adapted from `#36036`) and single-iteration loop elimination for small-K subwarp & grouped MoE MMVQ (adapted from `#36163`), lifting `Qwen4-35B` `-np 16` `bc5_tmu` aggregate decode **`314.34 → 334.10 tok/s` (`+6.3%`)**, `-np 16` prefill **`1,203.32 → 1,220.95 tok/s` (`+1.5%`)**, and single-stream `tg128` **`92.75 → 94.08 tok/s` (`+1.4%`)** with bit-exact greedy parity.
+
+### Fixed
+
+- **RoPE K-Shift Magnitude Guard (`src/llama-build-context.cpp`, upstream `#36012`):** Avoids re-applying the RoPE magnitude scaling factor on KV K-shift rotations.
+- **Elastic VMM Buffer Clear Bound (`ggml/src/ggml-cuda.cu`):** Bounds `ggml_backend_cuda_buffer_clear` to `mapped_bytes` rather than the full reserved VA span when clearing elastic VMM KV buffers.
+
 ## [2.17.0] - 2026-12-29
 
 ### Added
