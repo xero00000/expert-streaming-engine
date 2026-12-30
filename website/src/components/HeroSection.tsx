@@ -63,26 +63,26 @@ const VERIFIED_PILLARS = [
   },
 ];
 
-const V216_HIGHLIGHTS = [
+const V217_HIGHLIGHTS = [
   {
-    metric: 'Shared Multi-Slot GPU MTP',
-    sub: '-np 2..32 · 59.9 tok/s/stream @ 4x · 326.5-336.2 tok/s @ 16x',
-    label: 'Single shared ctx_mtp, batched GPU argmax drafting, zero-copy Radix CoW MTP prefix sharing & parallel CPU speculative sampling',
+    metric: 'GDN & 482 KiB TTT Cartridges',
+    sub: '30 MiB O(1) GDN (49 ms save) · 482.6 KiB KL-LoRA (7.27x PPL cut)',
+    label: 'Native 0-KV continual learning cartridges (--gdn-cartridge) & KL-anchored live hot-swappable .lora.gguf adapters',
   },
   {
-    metric: 'Zero-Replay SSM Rollback',
-    sub: '0.2 ms GPU commit · +112 MiB/GPU @ -np 32 · F32 & BF16',
-    label: 'Compact deferred DeltaNet/Conv/PLE updates unlock 32/32 ok speculative decoding with zero replay decode & 2.67x faster -np 16 SAM',
+    metric: 'RoPE-Safe Sparse bc5_tmu',
+    sub: '2.60x @ 64K (59.94 tok/s) · 3/3 NIAH & 0.000 dPPL @ 32K',
+    label: 'SM-saturated 2-kernel selector filters high-freq RoPE channels & adapts per-head budget via Participation Ratio (--tmu-sparse-kv)',
   },
   {
-    metric: 'Fused Multi-Run DeltaNet',
-    sub: '11.6x faster 63-slot fan-out · 587.8 tok/s gen @ -np 64',
-    label: '1-launch multi-run CUDA kernels, batched Radix prompt-tail co-batching & --ese-ple-mode mmap in 23.79 GiB VRAM',
+    metric: 'Multi-GPU io_uring Loader',
+    sub: '1.41-1.44x cold NVMe (12.3s) · 100% bit-exact parity',
+    label: 'Linux cachestat + zero-dependency io_uring O_DIRECT coalesced parallel DMA across all discrete GPUs simultaneously',
   },
   {
-    metric: 'Turbo 64x Thought Collapse',
-    sub: '2.95x faster wall time · 491.3 tok/s peak · 1,029 Radix hits',
-    label: 'Radix CoW branch prompt fix, live background early-exit, straggler cutoff & smart qwen4exp auto-planning',
+    metric: 'Local-Teacher GPU Handoff',
+    sub: '0 MiB VRAM hibernate · 100% KV/SSM hit on wake',
+    label: 'Self-hibernating agent tools (gpu_handoff_run / ese hibernate) free full VRAM for GPU training & resume exact slot cache',
   },
 ];
 
@@ -468,32 +468,34 @@ export function HeroSection({ release, detectedOS }: HeroSectionProps) {
           </div>
         </div>
 
-        {/* What's New in v2.16.0 */}
+        {/* What's New in v2.17.0 */}
         <div className="econ-card">
           <div className="econ-card-header">
             <div>
               <span className="section-kicker mono">
-                NEW IN V2.16.0 · MULTI-SLOT GPU MTP, ZERO-REPLAY SSM &amp; TURBO 64x COLLAPSE
+                NEW IN V2.17.0 · CONTINUAL CARTRIDGES, SPARSE TMU KV &amp; PARALLEL IO_URING LOADER
               </span>
               <h2 className="econ-card-title">
-                Single-User Multi-Agent Swarms &amp; 64x Parallel Thinking at Full Speed
+                0-KV Continual Learning Cartridges, 2.60x Faster 64K Sparse Texture KV &amp; Parallel Multi-GPU Loading
               </h2>
               <p className="econ-card-subtitle">
-                Run shared multi-slot native GPU MTP (<code className="inline-code">-np 2..32</code>)
-                with zero-replay DeltaNet/Conv/PLE rollback, cut 63-slot Radix fan-out 11.6x with
-                fused 1-launch CUDA kernels, and accelerate 64x Parallel Thought Collapse 2.95x with
-                live early-exit and smart <code className="inline-code">qwen4exp</code>{' '}
-                auto-planning.
+                Mount <code className="inline-code">30 MiB</code> native GDN or{' '}
+                <code className="inline-code">482.6 KiB</code> KL-anchored TTT-LoRA cartridges at{' '}
+                <code className="inline-code">n_past=0</code>, decode 64K{' '}
+                <code className="inline-code">bc5_tmu</code> 2.60x faster with RoPE-safe PR-adaptive
+                sparsity (<code className="inline-code">--tmu-sparse-kv</code>), and boot 3-GPU
+                models up to 1.44x faster via <code className="inline-code">cachestat</code> +{' '}
+                <code className="inline-code">io_uring O_DIRECT</code>.
               </p>
             </div>
             <div className="econ-hero-badge mono">
-              <span className="econ-hero-num text-emerald">2.95x Faster</span>
-              <span className="econ-hero-cap">64x Thought Collapse · 587.8 tok/s @ -np 64</span>
+              <span className="econ-hero-num text-emerald">2.60x @ 64K</span>
+              <span className="econ-hero-cap">RoPE-Safe Sparse bc5_tmu · 0.000 dPPL</span>
             </div>
           </div>
 
           <div className="pillars-grid">
-            {V216_HIGHLIGHTS.map((item) => (
+            {V217_HIGHLIGHTS.map((item) => (
               <div key={item.metric} className="pillar-card">
                 <div className="pillar-metric mono">{item.metric}</div>
                 <div className="pillar-sub mono">{item.sub}</div>

@@ -14,7 +14,7 @@ This foundation includes:
 - configurable 1/2/4-session concurrent serving for both dense and GPU-cached MoE + FlashKV models, with total
   context divided visibly across independent local clients;
 - a live **Mission Control Telemetry HUD** polling `/v1/ese/telemetry` with real-time 3-tier L1/L2/L3 expert gauges, Radix CoW zero-copy KV savings, `-np` slot activity, and a `16 GB PC FIT` Peak Host RSS badge;
-- FlashKV Phase 6C/6D & `v2.16.0` controls including `--auto-vram` Elastic VMM, `--expert-l2-ram-mib` 3-tier RAM cap, `--radix-prefix-sharing`, `--chunked-prefill-tokens`, Hardware Texture KV (`bc5_tmu` on CUDA & Vulkan), `TurboKV` (`turbo4_0` / `turbo3_tcq`) KV precision, shared multi-slot native GPU `MTP` with zero-replay SSM rollback, Workspace-Prewarmed `SAM` (`--spec-sam-corpus`), a dedicated **Desktop LAN Server** (with Desktop-only Vulkan GPU and Hybrid `dGPU + iGPU` modes), and a native **Desktop ESE Agent & Swarm UI** for local and remote LAN rigs;
+- FlashKV Phase 6C/6D & `v2.17.0` controls including `--auto-vram` Elastic VMM, `--expert-l2-ram-mib` 3-tier RAM cap, `--radix-prefix-sharing`, `--chunked-prefill-tokens`, Hardware Texture KV (`bc5_tmu` on CUDA & Vulkan + `--tmu-sparse-kv`), native GDN & KL-anchored TTT-LoRA cartridges (`--gdn-cartridge`), multi-GPU parallel `io_uring` GGUF loading, `TurboKV` (`turbo4_0` / `turbo3_tcq`) KV precision, shared multi-slot native GPU `MTP` with zero-replay SSM rollback, Workspace-Prewarmed `SAM` (`--spec-sam-corpus`), a dedicated **Desktop LAN Server** (with Desktop-only Vulkan GPU and Hybrid `dGPU + iGPU` modes), and a native **Desktop ESE Agent & Swarm UI** for local and remote LAN rigs;
 - Quick, Standard, and Exhaustive measured sweeps (including `turbo4_0` KV and `SAM` speculation) with a safe 90% context promotion default;
 - an advanced concurrency objective that verifies simultaneous slot occupancy
   and ranks aggregate throughput before saving a session count;
@@ -60,7 +60,7 @@ are recognized rather than overwritten. Use `HF_TOKEN` or
 
 The AppImage, DEB and RPM packages contain both Studio and ESE, with separate
 CPU and CUDA variants. New users can follow the [first conversation guide](../docs/START_HERE.md).
-The v2.16.0 candidate AppImage signatures and local installation/recovery checks
+The v2.17.0 candidate AppImage signatures and local installation/recovery checks
 were verified before publication. AppImage and Windows NSIS packages use signed
 automatic updates; DEB/RPM use their package manager. See the
 [installation guide](../docs/install.md) for exact filenames and verification limits.

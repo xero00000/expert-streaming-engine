@@ -44,7 +44,7 @@ class MCPStdioClient:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "ese-agent", "version": "2.16.0"},
+                "clientInfo": {"name": "ese-agent", "version": "2.17.0"},
             },
             timeout=timeout,
         )

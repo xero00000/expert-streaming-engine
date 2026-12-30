@@ -6,8 +6,18 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-29
+
 ### Added
 
+- **Native GDN Continual Learning Cartridges (`30.00 MiB`, O(1) State, `0` KV)** (`include/llama.h`, `src/{llama-context.h,llama-delta-net.cpp,llama-kda.cpp,llama.cpp}`, `common/{common.h,common.cpp}`, `examples/server/{server-context.h,server-context.cpp,server-task.h,server.cpp}`, `agent/ese_agent/ese/{client.py,cartridge.py}`, `agent/ese_agent/cli.py`, `agent/tests/test_cartridge.py`):
+  - Adds `--gdn-cartridge`, `/slots/{id}?action=save-gdn|restore-gdn|clear-gdn`, and `ese cartridge` CLI commands to export/mount fixed-size BF16-portable `30.00 MiB` recurrent-state cartridges at `n_past = 0` (`49 ms` save / `101.5 ms` mount, cross-compatible between F32 and `--ssm-state-bf16`, beating `S=0` and `S=wrong` on unseen code & synthetic APIs with exact `diff = 0.000000` repeatability; `44/44` pytest passing).
+- **KL-Anchored `482.6 KiB` Native GGUF TTT-LoRA Cartridges** (`tools/ttt_lora_cartridge.py`, `agent/ese_agent/cli.py`):
+  - Builds native `482.6 KiB` `.lora.gguf` cartridges hot-swappable on live `llama-server --lora` at `n_past = 0` using a surprisal-weighted KL-anchored objective (`--kl-weight 3.0` default) that cuts unseen API answer PPL **`7.27×`** (single API) and **`6.36×`** (4 APIs packed in one `482.6 KiB` adapter) while keeping unrelated code generation byte-for-byte identical.
+- **RoPE-Safe Bounding-Box + Participation-Ratio Adaptive Sparse `bc5_tmu` KV Decode (`--tmu-sparse-kv`)** (`ggml/include/ggml-cuda.h`, `ggml/src/ggml-cuda/{tmu-kv.cuh,tmu-kv.cu}`, `src/llama.cpp`, `common/common.cpp`):
+  - Adds an SM-saturated 2-kernel sparse block selector filtering high-frequency RoPE channels ($\theta_j (B-1) \ge \pi/2$) with Participation-Ratio (`PR`) dynamic budget sizing: **`2.60×`** decode speedup at 64K (`23.08 -> 59.94 tok/s`, `1.76×` @ 32K, `1.29×` @ 16K on 36-layer `Qwen3-4B-MoE`) and **`+17.4%`** decode with **`3/3` NIAH PASS & `0.000 ΔPPL`** at 32K on `Qwen3.6-35B` (vs unfiltered Quest `2/3` NIAH fail).
+- **Multi-GPU Parallel `cachestat` + `io_uring` `O_DIRECT` GGUF Loader (`load_all_data_multi`)** (`src/{llama-model-loader.h,llama-model-loader.cpp,llama.cpp}`):
+  - Probes active GPU byte ranges via Linux `SYS_cachestat` (syscall 451), coalesces adjacent tensors (`gap <= 256 KiB`, up to `16 MiB` extents), and loads all discrete GPUs + host contexts simultaneously via zero-dependency `io_uring` `O_DIRECT` (cold) or parallel warm page-cache copies into per-GPU CUDA-pinned double-buffers (`1.41–1.44×` faster cold NVMe 3-GPU boot `17.4–17.8s -> 12.3s`, `1.33×` faster warm RAM boot `13.84s -> 10.38s`, 100% bit-exact greedy parity; `ESE_FAST_LOAD=0` legacy fallback).
 - **Local-Teacher GPU Handoff / Self-Hibernate (`agent/ese_agent/ese/hibernate.py`, `agent/ese_agent/tools/gpu_handoff.py`, `agent/ese_agent/ese/client.py`, `agent/ese_agent/{cli.py,ui/tui.py,core/agent.py}`, `tools/ese.py`):**
   - Lets a locally hosted model safely save its exact KV/SSM cache (`POST /slots/{id}?action=save`), unload weights to `0 MiB` inference VRAM, run GPU training/eval/quantization jobs with full VRAM, reload weights, restore the exact KV/SSM cache (`POST /slots/{id}?action=restore`), and continue directly from the returned logs & `summary_files` (verified live on 3-GPU `Qwen4-35B` `bc5_tmu`: `1,579/1,579` = `100%` `cached_tokens` hit after full unload/reload).
   - Exposes self-teaching agent tools (`gpu_handoff_run`, `gpu_handoff_status`) + immutable system prompt guidance, TUI commands (`/hibernate`, `/wake`, `/train <cmd>`), CLI subcommands (`ese hibernate`, `ese wake`, `ese gpu-handoff`, `ese --resume-hibernate`), and default `--slot-save-path` on `ese serve`.
