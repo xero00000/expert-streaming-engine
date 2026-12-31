@@ -12498,7 +12498,13 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 float * row_p = wh_host.data() + (size_t) (g * 64 + s) * (size_t) n_exp;
                 for (int64_t e = 0; e < n_exp; ++e) {
                     const uint32_t c_idx = (uint32_t) ((e + g * 13) & 63);
-                    const int par = __builtin_parity(r_idx & c_idx);
+                    uint32_t v_par = r_idx & c_idx;
+                    v_par ^= v_par >> 16;
+                    v_par ^= v_par >> 8;
+                    v_par ^= v_par >> 4;
+                    v_par ^= v_par >> 2;
+                    v_par ^= v_par >> 1;
+                    const int par = (int) (v_par & 1u);
                     row_p[e] = par ? -swarm_div_val : +swarm_div_val;
                 }
             }
