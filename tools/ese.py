@@ -3833,7 +3833,7 @@ def _make_parser() -> argparse.ArgumentParser:
             "Run bare `ese` (no subcommand) to launch the interactive ESE Agent TUI."
         ),
     )
-    parser.add_argument("--version", action="version", version="ese 2.18.0")
+    parser.add_argument("--version", action="version", version="ese 2.19.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser(

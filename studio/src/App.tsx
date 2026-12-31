@@ -5,16 +5,17 @@ import { getBundleType, getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronUp, CloudDownload, Download, Gauge, HardDrive, Heart, Library, MessageSquare, Play, Plus, RefreshCw, RotateCcw, Search, Send, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareTerminal, StopCircle, Trash2, User, Wifi, X } from "lucide-react";
+import { Activity, AppWindow, Bot, Box, Bug, ChevronDown, ChevronRight, ChevronUp, CloudDownload, Download, Gauge, HardDrive, Heart, Library, MessageSquare, Monitor, Play, Plus, RefreshCw, RotateCcw, Search, Send, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareTerminal, StopCircle, Trash2, User, Wifi, X } from "lucide-react";
 import { TerminalPane } from "./components/TerminalPane";
 import { MissionControlPane } from "./components/MissionControlPane";
 import { HotspotPane } from "./components/HotspotPane";
 import { AgentPane } from "./components/AgentPane";
+import { RemoteAgentPane, type RemotePcSummary } from "./components/RemoteAgentPane";
 import { ModelConfigDrawer } from "./components/ModelConfigDrawer";
 import { buildFlashKvArgs, DEFAULT_FLASH_KV_SETTINGS, FLASH_KV_STORAGE_KEY, parseFlashKvSettings, summarizeFlashKv, type ExpertVramCacheMode, type FlashKvSettings, type FlashKvStreamMode, type JinjaTemplateMode, type KvCacheType, type SelfSpecMode } from "./flash-kv";
 import { buildEseLaunchArgs, buildLaunchProfileTxt, DEFAULT_MODEL_LAUNCH_CONFIG, deriveModelLaunchConfig, extractConfiguredContext, type ModelLaunchConfig } from "./launch-config";
 import { privacySafeError } from "./privacy";
-import { formatDisplayPath, getChatViewMeta, getServerViewMeta } from "./platform-ui";
+import { formatDisplayPath, getChatViewMeta, getRemoteAgentViewMeta, getServerViewMeta } from "./platform-ui";
 import { checkPackageUpdate, manualUpdateInstructions } from "./update-policy";
 import type { AppProfile, ChatStatus, DownloadStatus, HotspotStatus, HubModel, HubModelDetails, LaunchFlagsFile, ModelProfile, StudioSnapshot, SweepPlan, SweepStatus, TerminalTab, View } from "./types";
 import "./App.css";
@@ -40,6 +41,7 @@ const demoSnapshot: StudioSnapshot = {
 const nav: Array<{ id: View; label: string; shortLabel: string; icon: typeof Library; mobilePrimary?: boolean }> = [
   { id: "models", label: "Models", shortLabel: "Models", icon: Library, mobilePrimary: true },
   { id: "chat", label: "Chat", shortLabel: "Chat", icon: MessageSquare, mobilePrimary: true },
+  { id: "remote", label: "PC Agent", shortLabel: "PC Agent", icon: Monitor, mobilePrimary: true },
   { id: "hotspot", label: "AI Hotspot", shortLabel: "Hotspot", icon: Wifi, mobilePrimary: true },
   { id: "telemetry", label: "Mission Control", shortLabel: "Control", icon: Activity, mobilePrimary: true },
   { id: "hub", label: "Model hub", shortLabel: "Hub", icon: CloudDownload, mobilePrimary: true },
@@ -181,7 +183,7 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
   const urlParams = useMemo(() => new URLSearchParams(globalThis.location?.search ?? ""), []);
   const initialView = ((): View => {
     const requested = urlParams.get("view");
-    return requested === "telemetry" || requested === "chat" || requested === "models" || requested === "hub" || requested === "apps" || requested === "sweeper" || requested === "settings"
+    return requested === "telemetry" || requested === "chat" || requested === "remote" || requested === "hotspot" || requested === "models" || requested === "hub" || requested === "apps" || requested === "sweeper" || requested === "settings"
       ? requested
       : "models";
   })();
@@ -199,6 +201,11 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
   const [quantFilter, setQuantFilter] = useState("");
   const [showUnavailable, setShowUnavailable] = useState(false);
   const [hotspotStatus, setHotspotStatus] = useState<HotspotStatus>();
+  const [remotePcSummary, setRemotePcSummary] = useState<RemotePcSummary>({
+    connected: false,
+    running: false,
+    pendingApprovals: 0,
+  });
   const [expandedFamilies, setExpandedFamilies] = useState<Set<string>>(() => new Set());
   const [selectedId, setSelectedId] = useState<string>();
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
@@ -273,7 +280,7 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
   const [chatDraft, setChatDraft] = useState("");
   const [chatRunning, setChatRunning] = useState(false);
   const [chatRequestId, setChatRequestId] = useState<string>();
-  const [appVersion, setAppVersion] = useState("2.18.0");
+  const [appVersion, setAppVersion] = useState("2.19.0");
   const [pendingUpdate, setPendingUpdate] = useState<Update>();
   const [updateState, setUpdateState] = useState<UpdateState>("idle");
   const [updateDetail, setUpdateDetail] = useState("Check GitHub Releases for a signed ESE Studio and runtime update.");
@@ -871,9 +878,11 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
   const isAndroid = snapshot.platform === "android";
   const serverView = getServerViewMeta(snapshot.platform);
   const chatView = getChatViewMeta(snapshot.platform);
+  const remoteView = getRemoteAgentViewMeta(snapshot.platform);
   const viewTitle =
     view === "models" ? "Models"
     : view === "chat" ? chatView.title
+    : view === "remote" ? remoteView.title
     : view === "hotspot" ? serverView.title
     : view === "telemetry" ? "Mission Control"
     : view === "hub" ? "Hugging Face models"
@@ -883,6 +892,7 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
   const viewSubtitle =
     view === "models" ? "Discover, configure, and start local GGUF models."
     : view === "chat" ? chatView.subtitle
+    : view === "remote" ? remoteView.subtitle
     : view === "hotspot" ? serverView.subtitle
     : view === "telemetry" ? "Live 3-tier VRAM / Pinned-RAM / NVMe telemetry, Radix CoW prefix sharing, and multi-session monitor."
     : view === "hub" ? "Find GGUF models and choose a hardware-matched quantization."
@@ -903,11 +913,19 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
         <div className="mobile-header-actions">
           <button
             type="button"
-            className={`mobile-status-pill ${hotspotStatus?.ready || chatStatus.ready ? "ready" : hotspotStatus?.active || chatStatus.active ? "starting" : "offline"}`}
-            onClick={() => navigateTo("hotspot")}
+            className={`mobile-status-pill ${remotePcSummary.connected ? (remotePcSummary.running ? "starting" : "ready") : hotspotStatus?.ready || chatStatus.ready ? "ready" : hotspotStatus?.active || chatStatus.active ? "starting" : "offline"}`}
+            onClick={() => navigateTo(remotePcSummary.connected ? "remote" : "hotspot")}
           >
             <i />
-            {hotspotStatus?.ready ? "LAN Live" : hotspotStatus?.active ? "Starting" : chatStatus.ready ? "Ready" : serverView.shortLabel}
+            {remotePcSummary.connected
+              ? (remotePcSummary.running ? "PC Working" : remotePcSummary.pcName || "PC Live")
+              : hotspotStatus?.ready
+                ? "LAN Live"
+                : hotspotStatus?.active
+                  ? "Starting"
+                  : chatStatus.ready
+                    ? "Ready"
+                    : serverView.shortLabel}
           </button>
           <button type="button" className="icon-button" onClick={() => void refresh()} aria-label="Refresh">
             <RefreshCw size={16} className={loading ? "spin" : ""} />
@@ -923,12 +941,13 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
         <nav aria-label="Primary">
           {nav.map(({ id, label, icon: Icon }) => {
             const NavIcon = id === "chat" && !isAndroid ? Bot : Icon;
-            const navText = id === "hotspot" ? serverView.navLabel : id === "chat" ? chatView.navLabel : label;
+            const navText = id === "hotspot" ? serverView.navLabel : id === "chat" ? chatView.navLabel : id === "remote" ? remoteView.navLabel : label;
             return (
               <button key={id} className={view === id ? "active" : ""} onClick={() => navigateTo(id)}>
                 <NavIcon size={16} />
                 {navText}
                 {id === "hotspot" && hotspotStatus?.ready && <span className="nav-live-dot" />}
+                {id === "remote" && remotePcSummary.connected && <span className="nav-live-dot" />}
               </button>
             );
           })}
@@ -959,6 +978,14 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
           })()}
 
           {view === "hotspot" && <HotspotPane native={native} platform={snapshot.platform} models={snapshot.models} selectedModel={selected} onStatusChange={setHotspotStatus} />}
+
+          {view === "remote" && (
+            <RemoteAgentPane
+              native={native}
+              platform={snapshot.platform}
+              onConnectionChange={setRemotePcSummary}
+            />
+          )}
 
           {view === "chat" && (isAndroid ? <div className="chat-layout">
             <div className="chat-statusbar"><span className={`chat-model-state ${chatStatus.ready ? "ready" : chatStatus.active ? "starting" : "offline"}`}><i />{chatStatus.ready ? "Model connected" : chatStatus.active ? "Model starting" : "No active model"}</span><code title={chatStatus.modelId}>{chatStatus.modelId ?? "Start a model from Models to begin"}</code><div><button onClick={regenerateChat} disabled={chatRunning || !chatStatus.ready || !chatMessages.some((message) => message.role === "user")} aria-label="Regenerate last response" title="Regenerate last response"><RotateCcw size={14} />Regenerate</button><button onClick={() => setChatMessages([])} disabled={chatRunning || chatMessages.length === 0} aria-label="Clear conversation" title="Clear conversation"><Trash2 size={14} />Clear</button></div></div>
@@ -1232,12 +1259,13 @@ function App({ initialPlatform }: { initialPlatform?: string } = {}) {
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
         {nav.filter((item) => item.mobilePrimary).map(({ id, shortLabel, icon: Icon }) => {
           const MobileIcon = id === "chat" && !isAndroid ? Bot : Icon;
-          const mobileText = id === "hotspot" ? serverView.shortLabel : id === "chat" ? chatView.shortLabel : shortLabel;
+          const mobileText = id === "hotspot" ? serverView.shortLabel : id === "chat" ? chatView.shortLabel : id === "remote" ? remoteView.shortLabel : shortLabel;
           return (
             <button key={id} type="button" className={view === id ? "active" : ""} onClick={() => navigateTo(id)}>
               <span className="mobile-nav-icon">
-                <MobileIcon size={20} />
+                <MobileIcon size={19} />
                 {id === "hotspot" && hotspotStatus?.ready && <i className="nav-live-dot" />}
+                {id === "remote" && remotePcSummary.connected && <i className="nav-live-dot" />}
               </span>
               <span>{mobileText}</span>
             </button>

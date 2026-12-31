@@ -2,6 +2,7 @@ import { CuratedModelItem } from '../types';
 
 const PUBLIC_REPO_ALLOW_TOKENS = [
   'alembic-v',
+  'alembic-flash',
   'palimpsest',
   'ese-mobile',
   'nemochonk',
@@ -45,6 +46,36 @@ export const ALEMBIC_V6_PREVIEW = {
 };
 
 export const CURATED_MODELS: CuratedModelItem[] = [
+  {
+    id: 'xero0000/Qwen4-Alembic-Flash-10B',
+    name: 'Qwen4-Alembic-Flash-10B',
+    kind: 'hf-model',
+    url: 'https://huggingface.co/xero0000/Qwen4-Alembic-Flash-10B',
+    category: 'Alembic Series',
+    downloads: 0,
+    likes: 1,
+    sizeLabel: '4.85-6.51 GiB + Zero-VRAM Engram',
+    highlightMetric: '256 Streams (1.05M ctx) · 135.6 tok/s MTP',
+    summary:
+      'Swarm-native 64-expert 10.2B/A3.1B coder bundling zero-VRAM mmap 11 GiB PLE Engram, embedded LastKV (38.8x w/ bc5_tmu), Block-40 MTP, and sculpted 30 MB .gdn cartridge. Leads 8B-12B peers on Systems Gauntlet (4/6 -> 5/6) and runs 256 live streams in 22.25 GiB VRAM.',
+    tags: ['qwen4', 'alembic-flash', 'engram', '256-swarm', 'lastkv', '8gb-gpu'],
+    featured: true,
+  },
+  {
+    id: 'xero0000/Qwen4-35B-Alembic-v6',
+    name: 'Qwen4-35B-Alembic-v6',
+    kind: 'hf-model',
+    url: 'https://huggingface.co/xero0000/Qwen4-35B-Alembic-v6',
+    category: 'Alembic Series',
+    downloads: 0,
+    likes: 1,
+    sizeLabel: 'UD-IQ4_XS + 7.8 MB Dynamic Loop',
+    highlightMetric: '50% KernelBench L2 · 8.8x Loop Selectivity',
+    summary:
+      'Dynamic per-token looping MoE (mHC-LoopMoE v2) + 6-round online RLVR trained 100% locally on 26 GB consumer VRAM.',
+    tags: ['qwen4', 'moe', 'mhc-loop-moe', 'rlvr'],
+    featured: true,
+  },
   {
     id: 'xero0000/Qwen4-35B-Alembic-v5',
     name: 'Qwen4-35B-Alembic-v5',

@@ -6,6 +6,18 @@ authoritative historical record for each tag.
 
 ## [Unreleased]
 
+## [2.19.0] - 2026-12-31
+
+### Added
+
+- **Native Embedded `LastKV` (`10L -> 1L` Donor KV, `38.8×` Compression w/ `bc5_tmu`) & `Q8_0` GDN State (`--ssm-state-q8`)** (`src/{llama-lastkv.h,llama-lastkv.cpp,llama-delta-net.cpp,llama-model-loader.cpp,llama.cpp}`, `src/graphs/build_qwen4exp.cpp`, `ggml/src/ggml-cuda/delta-net.cu`, `common/{common.h,common.cpp}`):
+  - Loads embedded `DualSubspaceKVAdapter` weights (`lastkv.*`) so consumer QSA layers project far-context KV from a single donor layer (`L27`) plus a `128`-token sliding window (`--lastkv [auto|on|off]`), and halves 30-layer CUDA GatedDeltaNet recurrent state (`30 MiB -> 15 MiB/slot` via `--ssm-state-q8`).
+  - Live verified with **[`Qwen4-Alembic-Flash-10B`](https://huggingface.co/xero0000/Qwen4-Alembic-Flash-10B)** (`64E`, `10.2B` / `3.1B` active): runs **`256` simultaneous live coding streams (`80 + 80 + 96` slots × `4,096` ctx = `1.05M` aggregate context) at `484.1 tok/s` in `22.25 GiB` VRAM** across 3 consumer GPUs (`RTX 3060 Ti 8G + RTX 2080S 8G + RTX 3080 10G`), hits **`127.4`–`135.6 tok/s`** single-stream MTP decode on `RTX 3060 Ti`, leads `8B–12B` peer models on `flash_eval_32` (`34.4%` `pass@1` / `50.0%` `pass@8`) and live-compiled Systems Gauntlet (`4/6` 1-shot → `5/6` Swarm vs. `0/6` peers), and runs **`65.40 tok/s` prefill / `14.36 tok/s` decode** in `85.59 MiB` KV+GDN state on a `12 GB` Galaxy S25 Ultra (`--no-mmap`).
+- **Inference Top-K Expansion (`--moe-topk-alpha`) & Swarm Expert Diversity (`ESE_SWARM_EXPERT_DIV`)** (`src/graphs/build_qwen4exp.cpp`, `src/llama-mhc-loop.{h,cpp}`):
+  - Expands inference MoE routing (`top-8 -> top-12`, held-out `val_code_ppl`: `1.5138 -> 1.5114`) and adds deterministic per-slot router diversity for multi-agent swarms.
+- **ESE Studio Android → PC LAN Remote Agent Control & Mobile Viewport Scaling** (`studio/src-tauri/src/{lan_client.rs,lan_remote.rs,hotspot.rs,agent.rs,lib.rs}`, `studio/src/components/{RemoteAgentPane.tsx,HotspotPane.tsx,AgentPane.tsx}`, `studio/src/{App.tsx,App.css,lan-remote-client.ts,platform-ui.ts}`, `studio/index.html`, `studio/tests/remote-pc-agent-ui.test.mjs`):
+  - Enables Android ESE Studio to pair over LAN with a Desktop ESE Studio workstation for remote coding-agent/swarm control, and fixes mobile responsive pane scaling and accidental pinch-zoom drift (`3/3` UI tests passing).
+
 ## [2.18.0] - 2026-12-30
 
 ### Added
