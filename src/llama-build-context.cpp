@@ -149,6 +149,8 @@ void llm_build_context::init() {
         lctx.inp_s_seq_qnext = nullptr;
         lctx.inp_delta_net_seq_ids = nullptr;
         lctx.inp_delta_net_runs = nullptr;
+        lctx.inp_swarm_slot     = nullptr;
+        lctx.inp_swarm_wh       = nullptr;
         lctx.inp_ssm_ids     = nullptr;
         lctx.inp_pos_bucket    = nullptr;
         lctx.inp_rel_pos       = nullptr;
@@ -171,6 +173,10 @@ void llm_build_context::init() {
         lctx.inp_qwen4exp_qsa_block_map = nullptr;
         lctx.qwen4exp_attention_inputs.clear();
         lctx.inp_qwen4exp_phys_kv_idx = nullptr;
+        lctx.inp_lastkv_ring_dst      = nullptr;
+        lctx.inp_lastkv_loc_idx       = nullptr;
+        lctx.inp_lastkv_don_idx       = nullptr;
+        lctx.lastkv_don_cols          = 0;
         lctx.inp_mtp_carry     = nullptr;
         lctx.inp_qsa.clear();
         lctx.dflash.inputs.target_features = nullptr;
@@ -2036,6 +2042,26 @@ llm_expert_gating_func_type   gating_op,
     if (exp_probs_b != nullptr) {
         selection_probs = ggml_add(ctx, lctx.model.hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
+    }
+
+    // Swarm-Orthogonal Walsh-Hadamard Expert Routing (ESE_SWARM_EXPERT_DIV > 0):
+    // Slot 0 stays 100% unperturbed (row 0 == 0); Slots >= 1 add zero-mean orthogonal +/-delta
+    // Walsh-Hadamard offsets ONLY for top-k selection on layers >= min_layer (default 12),
+    // while keeping true unperturbed `probs` for expert combination weights!
+    if (lctx.inp_swarm_slot != nullptr && lctx.inp_swarm_wh != nullptr &&
+        il < (int) lctx.model.hparams.n_layer && lctx.inp_swarm_wh->ne[0] >= n_expert) {
+        static const int swarm_min_layer = []() {
+            const char * e = std::getenv("ESE_SWARM_MIN_LAYER");
+            return (e && *e) ? std::max(0, std::atoi(e)) : 12;
+        }();
+        if (il >= swarm_min_layer) {
+            const size_t phase_off = (size_t) (il & 7) * 64 * lctx.inp_swarm_wh->nb[1];
+            ggml_tensor * wh_phase = ggml_view_2d(ctx, lctx.inp_swarm_wh, n_expert, 64, lctx.inp_swarm_wh->nb[1], phase_off);
+            ggml_tensor * wh_bias  = ggml_get_rows(ctx, wh_phase, lctx.inp_swarm_slot); // [n_expert, n_tokens]
+            ggml_tensor * base_sel = (exp_probs_b != nullptr && lctx.model.hparams.router_bias_on_logits) ? selection_probs : logits;
+            selection_probs = ggml_add(ctx, base_sel, wh_bias);
+            cb(selection_probs, "ffn_moe_swarm_wh_logits", il);
+        }
     }
 
     // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k

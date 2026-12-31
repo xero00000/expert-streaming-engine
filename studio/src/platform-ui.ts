@@ -75,6 +75,23 @@ export function getChatViewMeta(platform: string): ServerViewMeta {
   };
 }
 
+export function getRemoteAgentViewMeta(platform: string): ServerViewMeta {
+  if (isAndroidPlatform(platform)) {
+    return {
+      navLabel: "PC Agent",
+      shortLabel: "PC Agent",
+      title: "Remote PC Agent",
+      subtitle: "Pair with your Desktop PC over LAN to drive ESE Agent & Swarm with live GPU telemetry.",
+    };
+  }
+  return {
+    navLabel: "Remote PC",
+    shortLabel: "Remote PC",
+    title: "Remote PC Agent",
+    subtitle: "Connect to another Desktop ESE Studio instance over LAN for remote agent and swarm control.",
+  };
+}
+
 export function defaultHotspotBackend(platform: string): HotspotBackend {
   return isAndroidPlatform(platform) ? "tri" : "auto";
 }

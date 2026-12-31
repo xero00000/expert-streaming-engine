@@ -92,11 +92,13 @@ struct llama_cparams {
     std::string kvbits_path;
     bool     kvbits_enabled = false;
     bool     ssm_state_bf16 = false;
+    bool     ssm_state_q8   = false;
     bool     kv_elastic = false;
     uint32_t kv_elastic_max_ctx = 0;
     uint32_t kv_elastic_soft_limit = 0;
     uint32_t kv_elastic_step = 0;
     uint64_t kv_elastic_bpt = 0;
+    bool     use_lastkv = false;
 
     enum ggml_type reduce_type;
     enum ggml_type graph_attn_precision;

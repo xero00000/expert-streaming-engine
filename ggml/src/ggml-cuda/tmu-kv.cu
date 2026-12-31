@@ -2132,7 +2132,8 @@ static __device__ __forceinline__ void tmu_bc5_flash_attn_decode_impl(
         int32_t ne33, size_t nb31, size_t nb33,
         int32_t n_idx, int32_t idx_ne2, int32_t idx_ne3,
         size_t idx_nb1, size_t idx_nb2, size_t idx_nb3,
-        int32_t n_splits) {
+        int32_t n_splits,
+        int32_t dst_stride) {
     constexpr int D       = 128 * N_BLK;
     constexpr int N_WARPS = 4;
 
@@ -2401,10 +2402,11 @@ static __device__ __forceinline__ void tmu_bc5_flash_attn_decode_impl(
                 const float new_m = (l_tot > 0.0f) ? fmaxf(m_tot, sv) : sv;
                 const float r_old = (l_tot > 0.0f) ? expf(m_tot - new_m) : 0.0f;
                 l_tot   = fmaf(l_tot, r_old, expf(sv - new_m));
+                m_tot   = new_m;
                 o_scale = r_old;
             }
             const float inv_l = (l_tot > 0.0f) ? (o_scale / l_tot) : 0.0f;
-            float * out_row = dst + qh_idx * D;
+            float * out_row = dst + qh_idx * dst_stride;
 #pragma unroll
             for (int blk = 0; blk < N_BLK; ++blk) {
                 const int d = blk * 128 + tid;
@@ -2417,6 +2419,9 @@ static __device__ __forceinline__ void tmu_bc5_flash_attn_decode_impl(
                 } else {
                     out_row[d] = merged;
                 }
+            }
+            if (dst_stride == D + 1 && tid == 0) {
+                out_row[D] = (l_tot > 0.0f) ? (m_tot + logf(l_tot)) : -1.0e30f;
             }
         }
         __syncthreads();
@@ -2445,12 +2450,13 @@ k_tmu_bc5_flash_attn_decode_std(
         size_t nb21, size_t nb22, size_t nb23,
         int32_t ne33, size_t nb31, size_t nb33,
         int32_t n_idx, int32_t idx_ne2, int32_t idx_ne3, size_t idx_nb1, size_t idx_nb2, size_t idx_nb3,
-        int32_t n_splits) {
+        int32_t n_splits,
+        int32_t dst_stride) {
     tmu_bc5_flash_attn_decode_impl<K_MODE, V_MODE, N_BLK, G_MAX>(
         q_data, k_lin_data, v_lin_data, k_tmu, v_tmu, mask_data, sinks, kv_idx_data, active_n_keys,
         dst, partial_v, partial_ml, scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         ne01, ne02, ne03, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb13, nb21, nb22, nb23,
-        ne33, nb31, nb33, n_idx, idx_ne2, idx_ne3, idx_nb1, idx_nb2, idx_nb3, n_splits);
+        ne33, nb31, nb33, n_idx, idx_ne2, idx_ne3, idx_nb1, idx_nb2, idx_nb3, n_splits, dst_stride);
 }
 
 template<int N_BLK, int G_MAX>
@@ -2474,12 +2480,13 @@ k_tmu_bc5_flash_attn_decode_cutlass(
         size_t nb21, size_t nb22, size_t nb23,
         int32_t ne33, size_t nb31, size_t nb33,
         int32_t n_idx, int32_t idx_ne2, int32_t idx_ne3, size_t idx_nb1, size_t idx_nb2, size_t idx_nb3,
-        int32_t n_splits) {
+        int32_t n_splits,
+        int32_t dst_stride) {
     tmu_bc5_flash_attn_decode_impl<TMU_MODE_BC5, TMU_MODE_BC5, N_BLK, G_MAX>(
         q_data, k_lin_data, v_lin_data, k_tmu, v_tmu, mask_data, sinks, kv_idx_data, active_n_keys,
         dst, partial_v, partial_ml, scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         ne01, ne02, ne03, nb01, nb02, nb03, ne11, ne12, nb11, nb12, nb13, nb21, nb22, nb23,
-        ne33, nb31, nb33, n_idx, idx_ne2, idx_ne3, idx_nb1, idx_nb2, idx_nb3, n_splits);
+        ne33, nb31, nb33, n_idx, idx_ne2, idx_ne3, idx_nb1, idx_nb2, idx_nb3, n_splits, dst_stride);
 }
 
 // BC6H_SF16 Fused Hardware-TMU Decode Kernel:
@@ -2765,7 +2772,8 @@ k_tmu_flash_attn_reduce(
         float * __restrict__ dst,
         int32_t ne01, int32_t ne02, int32_t ne03,
         int32_t D,
-        int32_t n_splits) {
+        int32_t n_splits,
+        int32_t dst_stride) {
     const int query = blockIdx.x;
     const int hs    = blockIdx.y;
     const int blk   = blockIdx.z;
@@ -2802,13 +2810,17 @@ k_tmu_flash_attn_reduce(
             const float new_m = (l_tot > 0.0f) ? fmaxf(m_tot, sv) : sv;
             const float r_old = (l_tot > 0.0f) ? expf(m_tot - new_m) : 0.0f;
             l_tot   = fmaf(l_tot, r_old, expf(sv - new_m));
+            m_tot   = new_m;
             o_scale = r_old;
         }
         const float inv_l = (l_tot > 0.0f) ? (o_scale / l_tot) : 0.0f;
         __shared__ float s_buf[128];
         s_buf[tid] = acc * inv_l;
         __syncthreads();
-        dst[qh_idx * D + d] = tmu_rotate_inverse_128(s_buf, tid);
+        dst[qh_idx * dst_stride + d] = tmu_rotate_inverse_128(s_buf, tid);
+        if (dst_stride == D + 1 && blk == 0 && tid == 0) {
+            dst[qh_idx * dst_stride + D] = (l_tot > 0.0f) ? (m_tot + logf(l_tot)) : -1.0e30f;
+        }
     } else {
         for (int s = 0; s < n_splits; ++s) {
             const float2 ml = ml_base[s];
@@ -2822,6 +2834,7 @@ k_tmu_flash_attn_reduce(
             const float new_m = (l_tot > 0.0f) ? fmaxf(m_tot, sv) : sv;
             const float r_old = (l_tot > 0.0f) ? expf(m_tot - new_m) : 0.0f;
             l_tot   = fmaf(l_tot, r_old, expf(sv - new_m));
+            m_tot   = new_m;
             o_scale = r_old;
         }
         const float inv_l = (l_tot > 0.0f) ? (o_scale / l_tot) : 0.0f;
@@ -2833,7 +2846,10 @@ k_tmu_flash_attn_reduce(
                     acc = fmaf(v_base[static_cast<int64_t>(s) * D + d], expf(ml.x - m_tot), acc);
                 }
             }
-            dst[qh_idx * D + d] = acc * inv_l;
+            dst[qh_idx * dst_stride + d] = acc * inv_l;
+        }
+        if (dst_stride == D + 1 && tid == 0) {
+            dst[qh_idx * dst_stride + D] = (l_tot > 0.0f) ? (m_tot + logf(l_tot)) : -1.0e30f;
         }
     }
 }
@@ -3256,7 +3272,10 @@ static bool tmu_bc5_decode_supported(const ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const int km = tmu_mode_for_type(k->type);
     const int vm = tmu_mode_for_type(v->type);
-    if (km != TMU_MODE_BC5 && vm != TMU_MODE_BC5) return false;
+    const bool want_lse = (dst->ne[0] == v->ne[0] + 1);
+    const bool linear_lse_ok = want_lse && (km == vm) &&
+        (km == TMU_MODE_F16 || km == TMU_MODE_Q8_0 || km == TMU_MODE_Q4_0);
+    if (km != TMU_MODE_BC5 && vm != TMU_MODE_BC5 && !linear_lse_ok) return false;
     if (km == TMU_MODE_UNSUPPORTED || vm == TMU_MODE_UNSUPPORTED) return false;
     if (km == TMU_MODE_BC6H || vm == TMU_MODE_BC6H) return false;
     return q->ne[0] == k->ne[0] && k->ne[0] == v->ne[0] &&
@@ -3291,13 +3310,17 @@ bool ggml_cuda_tmu_kv_fattn_is_supported(const ggml_tensor * dst) {
     const ggml_tensor * mask   = dst->src[3];
     const ggml_tensor * kv_idx = dst->src[5];
 
+    const bool want_lse = (dst->ne[0] == v->ne[0] + 1);
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
-    if (dst->ne[0] != v->ne[0]) return false;
+    if (dst->ne[0] != v->ne[0] && !want_lse) return false;
     if (k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[3] != v->ne[3]) return false;
     if (q->ne[2] % k->ne[2] != 0) return false;
     if (kv_idx && (kv_idx->type != GGML_TYPE_I32 || kv_idx->ne[1] < q->ne[1])) return false;
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1])) return false;
 
+    if (want_lse) {
+        return tmu_bc5_decode_supported(dst);
+    }
     const bool sparse_direct = (kv_idx != nullptr) && (mask == nullptr);
     const bool is_decode_batch = (q->ne[1] <= 64) || sparse_direct;
     if (is_decode_batch && (tmu_bc5_decode_supported(dst) || tmu_bc6h_decode_supported(dst))) {
@@ -3924,6 +3947,7 @@ static void launch_tmu_bc5_decode_typed(
         partial_ml.alloc(total_qh * static_cast<size_t>(n_splits));
     }
 
+    const int32_t dst_stride = static_cast<int32_t>(dst->ne[0]);
     const dim3 blocks(static_cast<int>(q->ne[1]), groups_y, n_splits);
     if constexpr (K_MODE == TMU_MODE_BC5 && V_MODE == TMU_MODE_BC5) {
         if (use_cutlass_name) {
@@ -3944,7 +3968,7 @@ static void launch_tmu_bc5_decode_typed(
                 v->nb[1], v->nb[2], v->nb[3],
                 mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
                 eff_n_idx, eff_idx_ne2, eff_idx_ne3, eff_idx_nb1, eff_idx_nb2, eff_idx_nb3,
-                n_splits);
+                n_splits, dst_stride);
         } else {
             k_tmu_bc5_flash_attn_decode_std<K_MODE, V_MODE, N_BLK, G_MAX><<<blocks, 128, 0, ctx.stream()>>>(
                 static_cast<const char *>(q->data),
@@ -3963,7 +3987,7 @@ static void launch_tmu_bc5_decode_typed(
                 v->nb[1], v->nb[2], v->nb[3],
                 mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
                 eff_n_idx, eff_idx_ne2, eff_idx_ne3, eff_idx_nb1, eff_idx_nb2, eff_idx_nb3,
-                n_splits);
+                n_splits, dst_stride);
         }
     } else {
         GGML_UNUSED(use_cutlass_name);
@@ -3984,7 +4008,7 @@ static void launch_tmu_bc5_decode_typed(
             v->nb[1], v->nb[2], v->nb[3],
             mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
             eff_n_idx, eff_idx_ne2, eff_idx_ne3, eff_idx_nb1, eff_idx_nb2, eff_idx_nb3,
-            n_splits);
+            n_splits, dst_stride);
     }
     CUDA_CHECK(cudaGetLastError());
 
@@ -3994,7 +4018,7 @@ static void launch_tmu_bc5_decode_typed(
             partial_v.get(), partial_ml.get(),
             sinks ? static_cast<const float *>(sinks->data) : nullptr,
             static_cast<float *>(dst->data),
-            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), 128 * N_BLK, n_splits);
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), 128 * N_BLK, n_splits, dst_stride);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -4082,7 +4106,7 @@ static void launch_tmu_bc6h_decode_typed(
             partial_v.get(), partial_ml.get(),
             sinks ? static_cast<const float *>(sinks->data) : nullptr,
             static_cast<float *>(dst->data),
-            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), 48 * N_BLK6, n_splits);
+            int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), 48 * N_BLK6, n_splits, 48 * N_BLK6);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -4177,7 +4201,7 @@ void ggml_cuda_tmu_kv_flash_attn(
     }
 
 #if ESE_TMU_KV_HAS_MMA
-    if (tmu_mma_prefill_supported(dst)) {
+    if (dst->ne[0] == v->ne[0] && tmu_mma_prefill_supported(dst)) {
         if (k->type == GGML_TYPE_BC6H) {
             if (q->ne[0] == 144) launch_tmu_mma_prefill<true, 144>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
             else                 launch_tmu_mma_prefill<true, 288>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
@@ -4208,6 +4232,9 @@ void ggml_cuda_tmu_kv_flash_attn(
         else if (km == TMU_MODE_F16  && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_F16,  TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
         else if (km == TMU_MODE_Q4_0 && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_Q4_0, TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
         else if (km == TMU_MODE_Q8_0 && vm == TMU_MODE_BC5)  dispatch_tmu_bc5_dim<TMU_MODE_Q8_0, TMU_MODE_BC5 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_F16  && vm == TMU_MODE_F16)  dispatch_tmu_bc5_dim<TMU_MODE_F16,  TMU_MODE_F16 >(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_Q8_0 && vm == TMU_MODE_Q8_0) dispatch_tmu_bc5_dim<TMU_MODE_Q8_0, TMU_MODE_Q8_0>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
+        else if (km == TMU_MODE_Q4_0 && vm == TMU_MODE_Q4_0) dispatch_tmu_bc5_dim<TMU_MODE_Q4_0, TMU_MODE_Q4_0>(ctx, dst, k_tmu, v_tmu, ek, scale, max_bias, m0, m1, n_head_log2, logit_softcap, false);
         else GGML_ABORT("unsupported TMU BC5 K/V mode pair (%d, %d)", km, vm);
         return;
     }
@@ -4269,7 +4296,7 @@ static void tmu_kv_bench_cutlass_ab_impl(
             nullptr, nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
             scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
             1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
-            n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
+            n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits, head_dim);
     }
     CUDA_CHECK(cudaDeviceSynchronize());
     // Timed ABBA (std -> cutlass -> cutlass -> std) in locked P0 clocks to eliminate order bias
@@ -4282,7 +4309,7 @@ static void tmu_kv_bench_cutlass_ab_impl(
                 nullptr, nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
                 scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
                 1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
-                n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
+                n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits, head_dim);
         }
         CUDA_CHECK(cudaEventRecord(t1));
         CUDA_CHECK(cudaEventSynchronize(t1));
@@ -4298,7 +4325,7 @@ static void tmu_kv_bench_cutlass_ab_impl(
                 nullptr, nullptr, nullptr, nullptr, static_cast<float *>(d_o), d_pv, d_pml,
                 scale, 0.0f, 1.0f, 1.0f, nh_log2, 0.0f,
                 1, n_head_q, 1, head_dim * sizeof(float), head_dim * sizeof(float), 0,
-                n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits);
+                n_kv, n_head_kv, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, n_splits, head_dim);
         }
         CUDA_CHECK(cudaEventRecord(t1));
         CUDA_CHECK(cudaEventSynchronize(t1));

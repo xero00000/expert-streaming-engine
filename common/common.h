@@ -582,9 +582,11 @@ struct gpt_params {
     std::string cache_type_v_swa = "inherit"; // separate SWA KV cache data type for V ("inherit" uses cache_type_v)
     std::string indexer_cache_type_k = "f16"; // indexer K-cache data type
     bool ssm_state_bf16 = false; // store DeltaNet SSM state matrix in BF16 (conv/PLE & kernel math stay F32)
+    bool ssm_state_q8   = false; // store DeltaNet SSM state matrix in Q8_0 (~47% smaller than BF16; ~16 MiB/slot)
     bool kv_elastic     = false; // ESE Elastic KV ("Don't worry about KV"): dynamic growing KV cache
     uint32_t kv_elastic_max_ctx = 0; // optional elastic KV hard ceiling (0 = auto-prescanned soft limit)
     uint32_t kv_elastic_step    = 0; // optional elastic KV growth chunk (0 = auto)
+    int32_t  lastkv_mode        = 0; // 0 = auto (VRAM-pressure), 1 = force on (--lastkv), -1 = force off (--no-lastkv)
 
     std::string reduce_type = "f16";
     std::string graph_attn_precision = "f16";

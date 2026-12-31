@@ -2653,6 +2653,19 @@ extern "C" {
             float                 max_bias,
             float                 softcap);
 
+    // Same as ggml_flash_attn_ext, but emits [v->ne[0] + 1, q->ne[2], q->ne[1], q->ne[3]]
+    // where element v->ne[0] stores the exact natural-log softmax normalizer LSE = m + log(l)
+    // (or -1e30f when no keys are visible). Used by LastKV exact 2-zone online-softmax merge.
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_lse(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            float                 scale,
+            float                 max_bias,
+            float                 softcap);
+
     // Backend hint stored in ggml_flash_attn_ext op_params slot 4.
     // Negative values request the generic implementation instead of IQK FA.
     #define GGML_FLASH_ATTN_EXT_IQK_DISABLED (-1)

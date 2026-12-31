@@ -26,11 +26,15 @@ mod agent;
 mod gguf;
 mod hotspot;
 mod hub;
+mod lan_client;
+mod lan_remote;
 mod sweep;
 mod telemetry;
 use agent::{AgentBridgeManager, AgentConfigureRequest, RemoteProbeResult};
 use hotspot::{HotspotManager, HotspotStartRequest, HotspotStatus};
 use hub::{DownloadManager, DownloadRequest, DownloadStatus, HubModel, HubModelDetails};
+use lan_client::LanClientManager;
+use lan_remote::{LanRemoteManager, LanRemoteStartRequest, LanRemoteStatus};
 use sweep::{SweepManager, SweepPlan, SweepRequest, SweepStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,20 +239,22 @@ struct TerminalSession {
 }
 
 #[derive(Clone)]
-struct ManagedModel {
+pub(crate) struct ManagedModel {
     session_id: String,
     request: LaunchRequest,
-    endpoint: ModelEndpoint,
+    pub(crate) endpoint: ModelEndpoint,
 }
 
 #[derive(Default)]
-struct StudioState {
+pub(crate) struct StudioState {
     terminals: Mutex<HashMap<String, TerminalSession>>,
-    active_model: Mutex<Option<ManagedModel>>,
-    hotspot: HotspotManager,
+    pub(crate) active_model: Mutex<Option<ManagedModel>>,
+    pub(crate) hotspot: HotspotManager,
     sweep: SweepManager,
     downloads: DownloadManager,
-    agent: AgentBridgeManager,
+    pub(crate) agent: AgentBridgeManager,
+    pub(crate) lan_remote: LanRemoteManager,
+    pub(crate) lan_client: LanClientManager,
     chat_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -2155,7 +2161,7 @@ fn server_props(base_url: &str) -> Option<serde_json::Value> {
     server_get_json(base_url, "/props")
 }
 
-fn server_get_json(base_url: &str, path: &str) -> Option<serde_json::Value> {
+pub(crate) fn server_get_json(base_url: &str, path: &str) -> Option<serde_json::Value> {
     let authority = base_url
         .strip_prefix("http://")?
         .split('/')
@@ -2968,7 +2974,28 @@ fn start_hotspot(
     let ese_binary = locate_ese(Some(&app));
     let status = state
         .hotspot
-        .start(request.clone(), ese_binary.as_deref(), app)?;
+        .start(request.clone(), ese_binary.as_deref(), app.clone())?;
+    #[cfg(not(target_os = "android"))]
+    if request.remote_agent_enabled {
+        let remote_port =
+            if request.remote_control_port == 0 || request.remote_control_port == request.port {
+                if request.port == lan_remote::DEFAULT_LAN_REMOTE_PORT {
+                    request.port.saturating_add(1)
+                } else {
+                    lan_remote::DEFAULT_LAN_REMOTE_PORT
+                }
+            } else {
+                request.remote_control_port
+            };
+        let _ = state.lan_remote.start_desktop(
+            LanRemoteStartRequest {
+                port: remote_port,
+                host: request.host.clone(),
+                api_key: request.api_key.clone(),
+            },
+            app.clone(),
+        );
+    }
     if let Ok(mut active) = state.active_model.lock() {
         let model_id = request.model_path.to_string_lossy().into_owned();
         *active = Some(ManagedModel {
@@ -3053,8 +3080,7 @@ fn agent_configure(
     app: AppHandle,
     state: State<'_, StudioState>,
 ) -> Result<(), String> {
-    let command = agent::build_configure_command(&request);
-    state.agent.send_command(&app, &command)
+    state.agent.configure(&app, &request)
 }
 
 #[tauri::command]
@@ -3064,11 +3090,10 @@ fn agent_send(
     app: AppHandle,
     state: State<'_, StudioState>,
 ) -> Result<(), String> {
-    if prompt.trim().is_empty() {
-        return Err("Agent prompt cannot be empty.".into());
-    }
-    let command = agent::build_send_command(&id, &prompt);
-    state.agent.send_command(&app, &command)
+    state
+        .agent
+        .start_turn(&app, None, Some(id), prompt, None)
+        .map(|_| ())
 }
 
 #[tauri::command]
@@ -3078,20 +3103,17 @@ fn agent_approve(
     app: AppHandle,
     state: State<'_, StudioState>,
 ) -> Result<(), String> {
-    let command = agent::build_approve_command(&id, allow);
-    state.agent.send_command(&app, &command)
+    state.agent.approve_tool(&app, &id, allow)
 }
 
 #[tauri::command]
 fn agent_cancel(app: AppHandle, state: State<'_, StudioState>) -> Result<(), String> {
-    let command = agent::build_simple_command("cancel");
-    state.agent.send_command(&app, &command)
+    state.agent.cancel_turn(&app)
 }
 
 #[tauri::command]
 fn agent_clear(app: AppHandle, state: State<'_, StudioState>) -> Result<(), String> {
-    let command = agent::build_simple_command("clear");
-    state.agent.send_command(&app, &command)
+    state.agent.new_session(&app, None).map(|_| ())
 }
 
 #[tauri::command]
@@ -3109,6 +3131,79 @@ fn agent_clear_memory(app: AppHandle, state: State<'_, StudioState>) -> Result<(
 #[tauri::command]
 fn agent_stop(state: State<'_, StudioState>) -> Result<(), String> {
     state.agent.stop()
+}
+
+#[tauri::command]
+fn get_lan_remote_status(state: State<'_, StudioState>) -> LanRemoteStatus {
+    state.lan_remote.status()
+}
+
+#[tauri::command]
+fn start_lan_remote(
+    request: LanRemoteStartRequest,
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<LanRemoteStatus, String> {
+    state.lan_remote.start_desktop(request, app)
+}
+
+#[tauri::command]
+fn stop_lan_remote(state: State<'_, StudioState>) -> Result<LanRemoteStatus, String> {
+    state.lan_remote.stop()
+}
+
+#[tauri::command]
+fn rotate_lan_remote_pin(state: State<'_, StudioState>) -> LanRemoteStatus {
+    state.lan_remote.rotate_pin()
+}
+
+#[tauri::command]
+fn revoke_lan_remote_clients(state: State<'_, StudioState>) -> LanRemoteStatus {
+    state.lan_remote.revoke_clients()
+}
+
+#[tauri::command]
+async fn lan_remote_ping(base_url: String) -> Result<serde_json::Value, String> {
+    lan_client::lan_remote_ping_async(base_url).await
+}
+
+#[tauri::command]
+async fn lan_remote_pair(
+    base_url: String,
+    pin: String,
+    device_name: String,
+) -> Result<serde_json::Value, String> {
+    lan_client::lan_remote_pair_async(base_url, pin, device_name).await
+}
+
+#[tauri::command]
+async fn lan_remote_request(
+    base_url: String,
+    path: String,
+    method: String,
+    token: Option<String>,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    lan_client::lan_remote_request_async(base_url, path, method, token, body).await
+}
+
+#[tauri::command]
+fn lan_remote_stream_start(
+    stream_id: String,
+    base_url: String,
+    token: String,
+    since: u64,
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<(), String> {
+    state
+        .lan_client
+        .start_stream(stream_id, base_url, token, since, app)
+}
+
+#[tauri::command]
+fn lan_remote_stream_stop(stream_id: String, state: State<'_, StudioState>) {
+    state.lan_client.stop_stream(&stream_id);
 }
 
 #[tauri::command]
@@ -3188,7 +3283,17 @@ pub fn run() {
             agent_clear_memory,
             agent_stop,
             probe_remote_endpoint,
-            pick_agent_workspace
+            pick_agent_workspace,
+            get_lan_remote_status,
+            start_lan_remote,
+            stop_lan_remote,
+            rotate_lan_remote_pin,
+            revoke_lan_remote_clients,
+            lan_remote_ping,
+            lan_remote_pair,
+            lan_remote_request,
+            lan_remote_stream_start,
+            lan_remote_stream_stop
         ])
         .build(tauri::generate_context!())
         .expect("error while building ESE Studio")
@@ -3197,6 +3302,8 @@ pub fn run() {
                 let state = app_handle.state::<StudioState>();
                 state.sweep.cancel();
                 let _ = state.hotspot.stop();
+                let _ = state.lan_remote.stop();
+                state.lan_client.stop_all();
                 let _ = state.agent.stop();
                 let ids: Vec<String> = state
                     .terminals

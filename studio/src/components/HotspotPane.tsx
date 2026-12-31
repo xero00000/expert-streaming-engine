@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Bookmark, Check, Copy, Cpu, ExternalLink, KeyRound, Moon, Play, Radio, RefreshCw, Shield, Sparkles, Square, Terminal, Trash2, Wifi, Zap } from "lucide-react";
+import { Bookmark, Check, Copy, Cpu, ExternalLink, KeyRound, Moon, Play, Radio, RefreshCw, Shield, ShieldAlert, Smartphone, Sparkles, Square, Terminal, Trash2, Wifi, Zap } from "lucide-react";
 import {
   defaultHotspotBackend,
   defaultHotspotKvCacheType,
@@ -11,7 +11,7 @@ import {
   normalizeHotspotBackend,
   normalizeHotspotKvCacheType,
 } from "../platform-ui";
-import type { HotspotBackend, HotspotKvCacheType, HotspotModelProfile, HotspotStartRequest, HotspotStatus, ModelProfile } from "../types";
+import type { HotspotBackend, HotspotKvCacheType, HotspotModelProfile, HotspotStartRequest, HotspotStatus, LanRemoteStatus, ModelProfile } from "../types";
 
 interface HotspotPaneProps {
   native: boolean;
@@ -78,6 +78,23 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const [error, setError] = useState<string>();
   const [copiedKey, setCopiedKey] = useState<string>();
+  const [remoteAgentEnabled, setRemoteAgentEnabled] = useState<boolean>(() => !isAndroid);
+  const [remoteControlPort, setRemoteControlPort] = useState<number>(8765);
+  const [lanRemoteStatus, setLanRemoteStatus] = useState<LanRemoteStatus>(() => ({
+    active: false,
+    host: "0.0.0.0",
+    port: 8765,
+    lanIps: ["127.0.0.1"],
+    controlUrl: "http://127.0.0.1:8765",
+    pairingPin: "------",
+    pairingCode: "ese-lan://pair?host=127.0.0.1&port=8765&pin=------",
+    pairedClients: [],
+    pairedCount: 0,
+    apiKeyLinked: false,
+    pcName: "Desktop PC",
+  }));
+  const [remoteBusy, setRemoteBusy] = useState<boolean>(false);
+  const [remoteError, setRemoteError] = useState<string>();
 
   useEffect(() => {
     if (status.active) return;
@@ -245,6 +262,69 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
     } catch {
       // Ignore transient poll errors.
     }
+    if (!isAndroid) {
+      try {
+        const remoteNext = await invoke<LanRemoteStatus>("get_lan_remote_status");
+        setLanRemoteStatus(remoteNext);
+      } catch {
+        // Ignore transient poll errors.
+      }
+    }
+  };
+
+  const startRemoteControl = async () => {
+    if (!native || isAndroid) return;
+    setRemoteBusy(true);
+    setRemoteError(undefined);
+    try {
+      const next = await invoke<LanRemoteStatus>("start_lan_remote", {
+        request: {
+          port: Math.max(1024, Math.min(65535, remoteControlPort || 8765)),
+          host: "0.0.0.0",
+          apiKey: apiKey.trim() || undefined,
+        },
+      });
+      setLanRemoteStatus(next);
+      setRemoteAgentEnabled(true);
+    } catch (err) {
+      setRemoteError(String(err));
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const stopRemoteControl = async () => {
+    if (!native || isAndroid) return;
+    setRemoteBusy(true);
+    setRemoteError(undefined);
+    try {
+      const next = await invoke<LanRemoteStatus>("stop_lan_remote");
+      setLanRemoteStatus(next);
+    } catch (err) {
+      setRemoteError(String(err));
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const rotateRemotePin = async () => {
+    if (!native || isAndroid) return;
+    try {
+      const next = await invoke<LanRemoteStatus>("rotate_lan_remote_pin");
+      setLanRemoteStatus(next);
+    } catch (err) {
+      setRemoteError(String(err));
+    }
+  };
+
+  const revokeRemoteClients = async () => {
+    if (!native || isAndroid) return;
+    try {
+      const next = await invoke<LanRemoteStatus>("revoke_lan_remote_clients");
+      setLanRemoteStatus(next);
+    } catch (err) {
+      setRemoteError(String(err));
+    }
   };
 
   useEffect(() => {
@@ -287,11 +367,18 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
       specMode,
       rootBoost: isAndroid && Boolean(status.rootAvailable) && rootBoost,
       trimBackgroundApps: isAndroid && Boolean(status.rootAvailable) && rootBoost && trimBackgroundApps,
+      remoteAgentEnabled: !isAndroid && remoteAgentEnabled,
+      remoteControlPort: Math.max(1024, Math.min(65535, remoteControlPort || 8765)),
     };
     try {
       const next = await invoke<HotspotStatus>("start_hotspot", { request });
       setStatus(next);
       onStatusChange?.(next);
+      if (!isAndroid && remoteAgentEnabled) {
+        void invoke<LanRemoteStatus>("get_lan_remote_status")
+          .then(setLanRemoteStatus)
+          .catch(() => {});
+      }
       // Auto-persist updates if this model already has a saved profile.
       if (savedProfiles.some((p) => p.modelPath === modelPath)) {
         void invoke<HotspotModelProfile[]>("save_hotspot_profile", {
@@ -697,6 +784,22 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
             </span>
           </label>
 
+          {!isAndroid && (
+            <label className="hotspot-toggle-row">
+              <input
+                type="checkbox"
+                checked={remoteAgentEnabled}
+                onChange={(e) => setRemoteAgentEnabled(e.target.checked)}
+              />
+              <span>
+                <strong><Smartphone size={13} /> Remote Agent Control over LAN</strong>
+                <small>
+                  Auto-start the PIN-authenticated Remote Agent Control API (port {remoteControlPort}) when LAN Server starts so paired phones &amp; laptops can drive ESE Agent &amp; Swarm.
+                </small>
+              </span>
+            </label>
+          )}
+
           {isAndroid && (
             <>
               <label className="hotspot-toggle-row">
@@ -772,22 +875,156 @@ export function HotspotPane({ native, platform, models, selectedModel, onStatusC
               {hermesNotice && <div className="hotspot-hermes-notice">{hermesNotice}</div>}
             </div>
           ) : (
-            <div className="hotspot-curl-box hotspot-hermes-box">
-              <div className="hotspot-curl-head">
-                <span>
-                  <Sparkles size={12} /> OpenAI API / Coding Agent Quick-Connect
-                </span>
-                <div className="hotspot-hermes-actions">
-                  <button type="button" onClick={() => void copyText("agent-cfg", desktopQuickConnectSnippet)}>
-                    {copiedKey === "agent-cfg" ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Copy</>}
-                  </button>
+            <>
+              <div className={`hotspot-curl-box lan-remote-card ${lanRemoteStatus.active ? "live" : ""}`}>
+                <div className="hotspot-curl-head">
+                  <span>
+                    <Smartphone size={12} /> <strong>Remote Agent Control</strong>{" "}
+                    <span className={`lan-remote-pill ${lanRemoteStatus.active ? "online" : "offline"}`}>
+                      <i />
+                      {lanRemoteStatus.active ? "Paired LAN API Live" : "Standby"}
+                    </span>
+                  </span>
+                  <div className="hotspot-hermes-actions">
+                    {lanRemoteStatus.active ? (
+                      <button
+                        type="button"
+                        className="lan-remote-stop-btn"
+                        onClick={() => void stopRemoteControl()}
+                        disabled={remoteBusy || !native}
+                      >
+                        <Square size={11} fill="currentColor" /> Disable
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => void startRemoteControl()}
+                        disabled={remoteBusy || !native}
+                      >
+                        <Play size={11} fill="currentColor" /> Enable Remote Control
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="lan-remote-body">
+                  <p className="hotspot-hermes-guide">
+                    Pair your phone or companion device over LAN to dispatch <strong>ESE Agent &amp; Swarm</strong> tasks, stream live thoughts/tool diffs, approve writes, and inspect live PC GPU telemetry. Works with both LAN Server and Models tab servers.
+                  </p>
+
+                  {remoteError && (
+                    <div className="hotspot-error" role="alert">
+                      {remoteError}
+                    </div>
+                  )}
+
+                  <div className="lan-remote-pair-grid">
+                    <div className="lan-remote-pin-box">
+                      <small>6-Digit Pairing PIN</small>
+                      <div className="lan-remote-pin-row">
+                        <strong className="lan-remote-pin-digits">
+                          {lanRemoteStatus.pairingPin.length === 6
+                            ? `${lanRemoteStatus.pairingPin.slice(0, 3)} ${lanRemoteStatus.pairingPin.slice(3)}`
+                            : lanRemoteStatus.pairingPin}
+                        </strong>
+                        <button
+                          type="button"
+                          onClick={() => void copyText("lan-pin", lanRemoteStatus.pairingPin)}
+                          disabled={!lanRemoteStatus.active}
+                        >
+                          {copiedKey === "lan-pin" ? <Check size={12} /> : <Copy size={12} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void rotateRemotePin()}
+                          disabled={!native}
+                          title="Generate a new 6-digit pairing PIN"
+                        >
+                          <RefreshCw size={12} /> Rotate PIN
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="lan-remote-port-box">
+                      <small>Control Endpoint (Port)</small>
+                      <div className="lan-remote-endpoint-row">
+                        <input
+                          type="number"
+                          min={1024}
+                          max={65535}
+                          value={remoteControlPort}
+                          disabled={lanRemoteStatus.active}
+                          onChange={(e) => setRemoteControlPort(Number(e.target.value) || 8765)}
+                          aria-label="Remote Agent Control port"
+                        />
+                        <code title={lanRemoteStatus.controlUrl}>{lanRemoteStatus.controlUrl}</code>
+                        <button
+                          type="button"
+                          onClick={() => void copyText("lan-ctrl", lanRemoteStatus.controlUrl)}
+                          aria-label="Copy Remote Control URL"
+                        >
+                          {copiedKey === "lan-ctrl" ? <Check size={12} /> : <Copy size={12} />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="lan-remote-code-row">
+                    <code title={lanRemoteStatus.pairingCode}>{lanRemoteStatus.pairingCode}</code>
+                    <button
+                      type="button"
+                      onClick={() => void copyText("lan-pair-code", lanRemoteStatus.pairingCode)}
+                    >
+                      {copiedKey === "lan-pair-code" ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Copy Pairing Code</>}
+                    </button>
+                  </div>
+
+                  <div className="lan-remote-clients-row">
+                    <span>
+                      Paired devices: <strong>{lanRemoteStatus.pairedCount}</strong>
+                      {lanRemoteStatus.pairedClients.length > 0 && (
+                        <> ({lanRemoteStatus.pairedClients.map((c) => `${c.deviceName} · ${c.remoteIp}`).join(", ")})</>
+                      )}
+                    </span>
+                    {lanRemoteStatus.pairedCount > 0 && (
+                      <button
+                        type="button"
+                        className="lan-remote-revoke-btn"
+                        onClick={() => void revokeRemoteClients()}
+                        disabled={!native}
+                      >
+                        Revoke All
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="lan-remote-security-note">
+                    <ShieldAlert size={14} />
+                    <span>
+                      <strong>LAN Security Notice:</strong> Only pair trusted devices on your local network. Paired clients can run ESE Agent tasks on this PC under your configured tool approval policy (defaults to Ask on Writes). Revoke paired devices anytime to invalidate tokens immediately.
+                    </span>
+                  </div>
                 </div>
               </div>
-              <p className="hotspot-hermes-guide">
-                Point <strong>ese agent</strong>, <strong>Cursor</strong>, <strong>Cline</strong>, <strong>Open WebUI</strong>, or <strong>Hermes Agent</strong> at <code>{status.baseUrl}</code> — click <strong>Copy</strong> for ready-to-use environment variables and YAML config.
-              </p>
-              <pre>{desktopQuickConnectSnippet}</pre>
-            </div>
+
+              <div className="hotspot-curl-box hotspot-hermes-box">
+                <div className="hotspot-curl-head">
+                  <span>
+                    <Sparkles size={12} /> OpenAI API / Coding Agent Quick-Connect
+                  </span>
+                  <div className="hotspot-hermes-actions">
+                    <button type="button" onClick={() => void copyText("agent-cfg", desktopQuickConnectSnippet)}>
+                      {copiedKey === "agent-cfg" ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Copy</>}
+                    </button>
+                  </div>
+                </div>
+                <p className="hotspot-hermes-guide">
+                  Point <strong>ese agent</strong>, <strong>Cursor</strong>, <strong>Cline</strong>, <strong>Open WebUI</strong>, or <strong>Hermes Agent</strong> at <code>{status.baseUrl}</code> — click <strong>Copy</strong> for ready-to-use environment variables and YAML config.
+                </p>
+                <pre>{desktopQuickConnectSnippet}</pre>
+              </div>
+            </>
           )}
 
           <div className="hotspot-curl-box">

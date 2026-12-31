@@ -61,8 +61,58 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         ? n_layer
         : ((mhc_is_prelude || mhc_is_loop_step) ? mhc_loop_end : n_trunk);
 
+    const auto * lastkv = (!is_mtp && !fs_branched_q4 && flash_attn &&
+            model.lastkv != nullptr && model.lastkv->is_valid() &&
+            !kv_self.lastkv_ring_k_l.empty() && !kv_self.lastkv_ring_v_l.empty())
+        ? model.lastkv.get() : nullptr;
+
+    // Per-layer non-uniform expert counts (layer.ffn_gate_inp->ne[1]) + per-layer active top-k
+    // (ESE_MOE_EXPERTS_ARR env override -> cparams.moe_n_expert_used CLI override -> hparams.n_expert_used_layer(il)).
+    std::array<int32_t, LLAMA_MAX_LAYERS> env_moe_arr = {};
+    if (const char * e = std::getenv("ESE_MOE_EXPERTS_ARR"); e && *e) {
+        size_t idx = 0;
+        const char * p = e;
+        while (*p && idx < LLAMA_MAX_LAYERS) {
+            char * endp = nullptr;
+            const long v = std::strtol(p, &endp, 10);
+            if (endp == p) break;
+            env_moe_arr[idx++] = (int32_t) std::max<long>(0, v);
+            p = (*endp == ',') ? (endp + 1) : endp;
+        }
+    }
+    auto get_layer_moe_counts = [&](int il_q, const llama_layer & lyr_q, bool is_mtp_q) -> std::pair<int64_t, int64_t> {
+        const int64_t l_n_exp = (lyr_q.ffn_gate_inp != nullptr) ? lyr_q.ffn_gate_inp->ne[1] : (int64_t) n_expert;
+        if (cparams.warmup && cparams.expert_hybrid_gpu_experts == 0 && !lctx.gpu_expert_cache.active) {
+            return {l_n_exp, l_n_exp};
+        }
+        int64_t l_k = (il_q >= 0 && il_q < LLAMA_MAX_LAYERS && env_moe_arr[(size_t) il_q] > 0)
+            ? (int64_t) env_moe_arr[(size_t) il_q]
+            : ((cparams.moe_n_expert_used > 0 && cparams.moe_n_expert_used <= (int32_t) l_n_exp)
+                ? (int64_t) cparams.moe_n_expert_used
+                : (int64_t) hparams.n_expert_used_layer((uint32_t) std::max(0, il_q)));
+        if (l_k <= 0) {
+            l_k = n_expert_used;
+        }
+        if (is_mtp_q && l_k >= 6) {
+            static const int64_t mtp_k = []() -> int64_t {
+                const char * e = std::getenv("ESE_MTP_EXPERTS");
+                if (e && e[0]) {
+                    const int v = std::atoi(e);
+                    return v > 0 ? (int64_t) v : 0;
+                }
+                return 0;
+            }();
+            if (mtp_k > 0 && mtp_k < l_k) {
+                l_k = mtp_k;
+            }
+        }
+        l_k = std::clamp<int64_t>(l_k, 1, std::max<int64_t>(1, l_n_exp));
+        return {l_n_exp, l_k};
+    };
+
     bool has_ple = false;
     bool has_recurrent = false;
+    bool has_lastkv_consumer = false;
     int64_t qsa_ratio = 0;
     int il_qsa = -1;
     for (int il = il_begin; il < il_end; ++il) {
@@ -71,6 +121,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         }
         if (hparams.is_recurrent(il)) {
             has_recurrent = true;
+        } else if (lastkv != nullptr && lastkv->is_consumer(il)) {
+            has_lastkv_consumer = true;
         } else if (qsa_ratio == 0) {
             qsa_ratio = hparams.qwen4exp_compress_ratios[il];
             il_qsa = il;
@@ -79,7 +131,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
     ggml_tensor * inp_out_ids = (!mhc_is_prelude && !mhc_is_loop_step && n_tokens > 1 && n_outputs > 0 && n_outputs < n_tokens)
         ? build_inp_out_ids() : nullptr;
-    ggml_tensor * inp_pos = (!mhc_is_split || qsa_ratio > 0) ? build_inp_pos() : nullptr;
+    ggml_tensor * inp_pos = (!mhc_is_split || qsa_ratio > 0 || has_lastkv_consumer) ? build_inp_pos() : nullptr;
     ggml_tensor * KQ_mask = nullptr;
 
     std::optional<delta_net> delta;
@@ -127,6 +179,26 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         cb(lctx.inp_delta_net_seq_ids, "inp_delta_net_seq_ids", -1);
         ggml_set_input(lctx.inp_delta_net_seq_ids);
 
+        static const float swarm_div_cfg = []() {
+            const char * e = std::getenv("ESE_SWARM_EXPERT_DIV");
+            return (e && *e) ? std::strtof(e, nullptr) : 0.0f;
+        }();
+        int64_t max_layer_n_expert = n_expert;
+        for (int il_chk = 0; il_chk < n_layer; ++il_chk) {
+            if (model.layers[il_chk].ffn_gate_inp != nullptr) {
+                max_layer_n_expert = std::max<int64_t>(max_layer_n_expert, model.layers[il_chk].ffn_gate_inp->ne[1]);
+            }
+        }
+        if (!is_mtp && !mhc_is_split && cparams.n_seq_max > 1 && swarm_div_cfg > 0.0f && max_layer_n_expert > 1) {
+            lctx.inp_swarm_slot = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            cb(lctx.inp_swarm_slot, "inp_swarm_slot", -1);
+            ggml_set_input(lctx.inp_swarm_slot);
+
+            lctx.inp_swarm_wh = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, max_layer_n_expert, 64 * 8);
+            cb(lctx.inp_swarm_wh, "inp_swarm_wh", -1);
+            ggml_set_input(lctx.inp_swarm_wh);
+        }
+
         bool any_ms_deferred = false;
         if (kv_self.ckpt.ms_allocated && !kv_self.ckpt.ms_deferred_active.empty()) {
             const bool explicit_seqs = batch.n_seq_id != nullptr && batch.seq_id != nullptr;
@@ -172,6 +244,125 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         cb(lctx.inp_qwen4exp_ple, "inp_qwen4exp_ple", -1);
         ggml_set_input(lctx.inp_qwen4exp_ple);
     }
+    if (has_lastkv_consumer) {
+        GGML_ASSERT(lastkv != nullptr && lastkv->is_valid());
+        lctx.inp_lastkv_ring_dst = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        cb(lctx.inp_lastkv_ring_dst, "inp_lastkv_ring_dst", -1);
+        ggml_set_input(lctx.inp_lastkv_ring_dst);
+
+        lctx.inp_lastkv_loc_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, lastkv->window, n_tokens);
+        cb(lctx.inp_lastkv_loc_idx, "inp_lastkv_loc_idx", -1);
+        ggml_set_input(lctx.inp_lastkv_loc_idx);
+
+        const int64_t don_cols = llama_lastkv_compute_don_cols(lctx, batch, worst_case);
+        lctx.inp_lastkv_don_idx = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, don_cols, n_tokens);
+        cb(lctx.inp_lastkv_don_idx, "inp_lastkv_don_idx", -1);
+        ggml_set_input(lctx.inp_lastkv_don_idx);
+        lctx.lastkv_don_cols = don_cols;
+    }
+
+    auto build_lastkv_consumer_attn = [&](int il_c, ggml_tensor * attn_in_c, bool read_only) -> ggml_tensor * {
+        GGML_ASSERT(lastkv != nullptr && lastkv->is_consumer(il_c));
+        const auto & lyr = model.layers[il_c];
+        const auto * adp_l = lastkv->layer(il_c);
+        GGML_ASSERT(adp_l != nullptr && adp_l->mk != nullptr && adp_l->mv != nullptr);
+        const int32_t donor = lastkv->donor_layer;
+        GGML_ASSERT(donor >= 0 && (size_t) donor < kv_self.k_l.size() && kv_self.k_l[donor] != nullptr && kv_self.v_l[donor] != nullptr);
+        GGML_ASSERT((size_t) il_c < kv_self.lastkv_ring_k_l.size() && kv_self.lastkv_ring_k_l[il_c] != nullptr && kv_self.lastkv_ring_v_l[il_c] != nullptr);
+
+        const int64_t n_head_c    = hparams.n_head(il_c);
+        const int64_t n_head_kv_c = hparams.n_head_kv(il_c);
+        const int64_t gqa_c       = n_head_c / n_head_kv_c;
+        const int64_t D_k         = hparams.n_embd_head_k(il_c);
+        const int64_t D_v         = hparams.n_embd_head_v(il_c);
+        const float kq_scale_c    = hparams.f_attention_scale == 0.0f
+            ? 1.0f / sqrtf(float(D_k))
+            : hparams.f_attention_scale;
+
+        auto [Qcur, Kcur, Vcur, gate] = llm_build_mul_mat_qkv_gated(
+                gf, attn_in_c, lyr.wq, lyr.wk, lyr.wv, lyr.attn_q_norm, lyr.attn_k_norm, il_c);
+        ggml_tensor * text_pos_c = ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
+        if (n_rot > 0) {
+            Qcur = ggml_rope_ext(ctx0, Qcur, text_pos_c, nullptr, n_rot, rope_type, n_ctx_orig,
+                    freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+            Kcur = ggml_rope_ext(ctx0, Kcur, text_pos_c, nullptr, n_rot, rope_type, n_ctx_orig,
+                    freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
+        }
+        cb(Qcur, "lastkv_Qcur", il_c);
+        cb(Kcur, "lastkv_Kcur", il_c);
+
+        // Update tiny per-slot local FP16 ring buffer (skipped on read-only loop refinement passes).
+        ggml_tensor * ring_k = kv_self.lastkv_ring_k_l[il_c];
+        ggml_tensor * ring_v = kv_self.lastkv_ring_v_l[il_c];
+        ggml_tensor * ring_k_use = ring_k;
+        ggml_tensor * ring_v_use = ring_v;
+        if (!read_only) {
+            ggml_tensor * k_flat = ggml_reshape_2d(ctx0, Kcur, D_k * n_head_kv_c, n_tokens);
+            ring_k_use = ggml_set_rows(ctx0, ring_k, k_flat, lctx.inp_lastkv_ring_dst);
+            ring_v_use = ggml_set_rows(ctx0, ring_v, Vcur,   lctx.inp_lastkv_ring_dst);
+            ggml_build_forward_expand(gf, ring_k_use);
+            ggml_build_forward_expand(gf, ring_v_use);
+        }
+
+        // Zone 1: Local window [max(0, pos - W + 1) .. pos] from own FP16 ring buffer -> (O_loc, LSE_loc)
+        ggml_tensor * q_loc = ggml_permute(ctx0, Qcur, 0, 2, 1, 3);
+        ggml_tensor * k_loc = ggml_view_3d(ctx0, ring_k_use, D_k, ring_k->ne[1], n_head_kv_c,
+                ring_k->nb[1], ggml_row_size(ring_k->type, D_k), 0);
+        ggml_tensor * v_loc = ggml_view_3d(ctx0, ring_v_use, D_v, ring_v->ne[1], n_head_kv_c,
+                ring_v->nb[1], ggml_row_size(ring_v->type, D_v), 0);
+        ggml_tensor * o_loc_lse = ggml_flash_attn_ext_lse(ctx0, q_loc, k_loc, v_loc, nullptr, kq_scale_c, 0.0f, 0.0f);
+        o_loc_lse->src[5] = lctx.inp_lastkv_loc_idx;
+        cb(o_loc_lse, "lastkv_o_loc_lse", il_c);
+
+        // Zone 2: Far past [0 .. pos - W] from Donor L27 global KV (BC5_TMU / F16 / Q8_0 / Q4_0) via DualSubspaceAdapter
+        ggml_tensor * q_4d = ggml_reshape_4d(ctx0, Qcur, D_k, gqa_c, n_head_kv_c, n_tokens);
+        ggml_tensor * q_past_4d = ggml_mul_mat(ctx0, adp_l->mk, q_4d);
+        ggml_tensor * q_past = ggml_permute(ctx0, ggml_reshape_3d(ctx0, q_past_4d, D_k, n_head_c, n_tokens), 0, 2, 1, 3);
+
+        ggml_tensor * k_don_cache = kv_self.k_l[donor];
+        ggml_tensor * v_don_cache = kv_self.v_l[donor];
+        const int64_t k_don_w  = k_don_cache->ne[0];
+        const int64_t v_cap_r  = kv_self.rows(donor);
+        const int64_t v_don_w  = v_don_cache->ne[0] / v_cap_r / n_head_kv_c;
+        const int64_t n_kv_don = v_cap_r;
+        ggml_tensor * k_don = ggml_view_3d(ctx0, k_don_cache, k_don_w, n_kv_don, n_head_kv_c,
+                ggml_row_size(k_don_cache->type, k_don_w) * n_head_kv_c,
+                ggml_row_size(k_don_cache->type, k_don_w), 0);
+        ggml_tensor * v_don = ggml_view_3d(ctx0, v_don_cache, v_don_w, n_kv_don, n_head_kv_c,
+                ggml_row_size(v_don_cache->type, v_don_w) * n_head_kv_c,
+                ggml_row_size(v_don_cache->type, v_don_w), 0);
+        ggml_tensor * o_don_lse = ggml_flash_attn_ext_lse(ctx0, q_past, k_don, v_don, nullptr, kq_scale_c, 0.0f, 0.0f);
+        o_don_lse->src[5] = lctx.inp_lastkv_don_idx;
+        cb(o_don_lse, "lastkv_o_don_lse", il_c);
+
+        ggml_tensor * o_don_raw = ggml_cont(ctx0, ggml_view_3d(ctx0, o_don_lse, D_v, n_head_c, n_tokens,
+                o_don_lse->nb[1], o_don_lse->nb[2], 0));
+        ggml_tensor * o_don_4d = ggml_mul_mat(ctx0, adp_l->mv,
+                ggml_reshape_4d(ctx0, o_don_raw, D_v, gqa_c, n_head_kv_c, n_tokens));
+        ggml_tensor * o_don = ggml_reshape_3d(ctx0, o_don_4d, D_v, n_head_c, n_tokens);
+
+        // Exact 2-zone online-softmax merge: O = O_loc + sigmoid(LSE_don - LSE_loc) * (O_don - O_loc)
+        ggml_tensor * o_loc   = ggml_cont(ctx0, ggml_view_3d(ctx0, o_loc_lse, D_v, n_head_c, n_tokens,
+                o_loc_lse->nb[1], o_loc_lse->nb[2], 0));
+        ggml_tensor * lse_loc = ggml_cont(ctx0, ggml_view_3d(ctx0, o_loc_lse, 1, n_head_c, n_tokens,
+                o_loc_lse->nb[1], o_loc_lse->nb[2], size_t(D_v) * sizeof(float)));
+        ggml_tensor * lse_don = ggml_cont(ctx0, ggml_view_3d(ctx0, o_don_lse, 1, n_head_c, n_tokens,
+                o_don_lse->nb[1], o_don_lse->nb[2], size_t(D_v) * sizeof(float)));
+        ggml_tensor * w_don   = ggml_sigmoid(ctx0, ggml_sub(ctx0, lse_don, lse_loc));
+        ggml_tensor * o_mrg   = ggml_add(ctx0, o_loc, ggml_mul(ctx0, ggml_sub(ctx0, o_don, o_loc), w_don));
+
+        ggml_tensor * cur_c = ggml_reshape_2d(ctx0, o_mrg, D_v * n_head_c, n_tokens);
+        cur_c = ggml_fused_mul_unary(ctx0, gate, cur_c, GGML_UNARY_OP_SIGMOID);
+        cb(cur_c, "lastkv_qkv_gated", il_c);
+        const char * ar_env = std::getenv("ESE_QWEN4EXP_EXPERT_F32");
+        const auto wo_prec = (ar_env && std::strcmp(ar_env, "1") == 0) ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
+        cur_c = llm_build_lora_mm(lctx, ctx0, lyr.wo, cur_c, wo_prec);
+        if (lyr.bo) {
+            cur_c = ggml_add(ctx0, cur_c, lyr.bo);
+        }
+        cb(cur_c, "lastkv_attn_out", il_c);
+        return cur_c;
+    };
 
     ggml_tensor * mhc_loop_h_in_0 = nullptr;
     std::vector<ggml_tensor *> mhc_loop_gdn_out_0((size_t) std::max(0, n_trunk), nullptr);
@@ -179,7 +370,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
     std::vector<ggml_tensor *> mhc_loop_x_prev((size_t) std::max(0, n_trunk), nullptr);
 
     bool qwen4exp_gpu_sparse_decode = false;
-    if (qsa_ratio > 0 && !is_mtp && !fs_branched_q4 && !mhc_is_split && n_tokens >= 1 && n_tokens <= 8 && lctx.cparams.cb_eval == nullptr &&
+    if (lastkv == nullptr && qsa_ratio > 0 && !is_mtp && !fs_branched_q4 && !mhc_is_split && n_tokens >= 1 && n_tokens <= 8 && lctx.cparams.cb_eval == nullptr &&
         kv_self.has_streamed_layers() && kv_self.stream.sparse != nullptr &&
         kv_head >= 0 && (size_t) kv_head < kv_self.cells.size()) {
         const uint32_t ptoks  = kv_self.stream.sparse->page_tokens();
@@ -466,6 +657,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                     : nullptr;
                 attn_out_r = delta->build_qwen4exp_attn_linear_readonly(
                         ctx0, gf, attn_in_r, il_r, cb, conv_pre_il);
+            } else if (lastkv != nullptr && lastkv->is_consumer(il_r)) {
+                attn_out_r = build_lastkv_consumer_attn(il_r, attn_in_r, /*read_only=*/true);
             } else {
                 for (auto & input : lctx.qwen4exp_attention_inputs) {
                     if (input.use_compact_mask) {
@@ -530,12 +723,13 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             if (router_delta != nullptr) {
                 cb(router_delta, "mhc_loop_router_delta", il_r);
             }
+            const auto [l_n_exp_r, l_k_r] = get_layer_moe_counts(il_r, lyr, false);
             ggml_tensor * ffn_out_r = llm_build_std_moe_ffn(ctx0, lctx, nullptr, ffn_in_r,
                     lyr.ffn_gate_inp, router_delta,
                     lyr.ffn_up_exps, nullptr, lyr.ffn_gate_exps, nullptr,
                     lyr.ffn_down_exps, nullptr, nullptr,
                     lyr.ffn_up_shexp, nullptr, lyr.ffn_gate_shexp, nullptr,
-                    lyr.ffn_down_shexp, nullptr, n_expert, n_expert_used,
+                    lyr.ffn_down_shexp, nullptr, l_n_exp_r, l_k_r,
                     LLM_FFN_SILU, true, false, 0.0f,
                     LLM_EXPERT_GATING_FUNC_SOFTMAX, LLM_FFN_SILU,
                     cb, il_r, gf, false, nullptr, nullptr, lyr.ffn_gate_inp_shexp);
@@ -845,6 +1039,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             if (mhc_active_loops > 0 && il >= mhc_loop_start && il < mhc_loop_end) {
                 mhc_loop_gdn_out_0[(size_t) il] = block_output;
             }
+        } else if (lastkv != nullptr && lastkv->is_consumer(il)) {
+            block_output = build_lastkv_consumer_attn(il, attn_gr.mixed_input, mhc_loop_ro_commit);
         } else {
             const int64_t ratio = hparams.qwen4exp_compress_ratios[il];
             GGML_ASSERT(ratio == qsa_ratio && ratio > 0);
@@ -1214,26 +1410,13 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 }
             }
         }
-        int64_t layer_n_expert_used = n_expert_used;
-        if (is_mtp && n_expert_used >= 6) {
-            static const int64_t mtp_k = []() -> int64_t {
-                const char * e = std::getenv("ESE_MTP_EXPERTS");
-                if (e && e[0]) {
-                    const int v = std::atoi(e);
-                    return v > 0 ? (int64_t) v : 0;
-                }
-                return 0; // Full experts by default on fine-grained 256-expert models; opt-in ESE_MTP_EXPERTS=4 for CPU-only
-            }();
-            if (mtp_k > 0 && mtp_k < n_expert_used) {
-                layer_n_expert_used = mtp_k;
-            }
-        }
+        const auto [layer_n_expert, layer_n_expert_used] = get_layer_moe_counts(il, layer, is_mtp);
         block_output = llm_build_std_moe_ffn(ctx0, lctx, nullptr, ffn_gr.mixed_input,
                 layer.ffn_gate_inp, nullptr,
                 layer.ffn_up_exps, nullptr, layer.ffn_gate_exps, nullptr,
                 layer.ffn_down_exps, nullptr, nullptr,
                 layer.ffn_up_shexp, nullptr, layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr, n_expert, layer_n_expert_used,
+                layer.ffn_down_shexp, nullptr, layer_n_expert, layer_n_expert_used,
                 LLM_FFN_SILU, true, false, 0.0f,
                 LLM_EXPERT_GATING_FUNC_SOFTMAX, LLM_FFN_SILU,
                 cb, il, gf, false, nullptr, nullptr, layer.ffn_gate_inp_shexp);
@@ -1308,6 +1491,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                                     attn_out_r = delta->build_qwen4exp_attn_linear(
                                             ctx0, gf, attn_in_r, nullptr, il_r, cb, nullptr, true);
                                 }
+                            } else if (lastkv != nullptr && lastkv->is_consumer(il_r)) {
+                                attn_out_r = build_lastkv_consumer_attn(il_r, attn_in_r, /*read_only=*/true);
                             } else {
                                 const float kq_scale_r = hparams.f_attention_scale == 0.0f
                                     ? 1.0f / sqrtf(float(hparams.n_embd_head_k(il_r)))
@@ -1335,12 +1520,13 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                             }
                             ggml_tensor * router_delta = llama_mhc_loop_build_router_delta(
                                     ctx0, *loop_adp, il_r, ffn_in_r, mhc_loop_x_prev[(size_t) il_r]);
+                            const auto [l_n_exp_r2, l_k_r2] = get_layer_moe_counts(il_r, lyr, false);
                             ggml_tensor * ffn_out_r = llm_build_std_moe_ffn(ctx0, lctx, nullptr, ffn_in_r,
                                     lyr.ffn_gate_inp, router_delta,
                                     lyr.ffn_up_exps, nullptr, lyr.ffn_gate_exps, nullptr,
                                     lyr.ffn_down_exps, nullptr, nullptr,
                                     lyr.ffn_up_shexp, nullptr, lyr.ffn_gate_shexp, nullptr,
-                                    lyr.ffn_down_shexp, nullptr, n_expert, layer_n_expert_used,
+                                    lyr.ffn_down_shexp, nullptr, l_n_exp_r2, l_k_r2,
                                     LLM_FFN_SILU, true, false, 0.0f,
                                     LLM_EXPERT_GATING_FUNC_SOFTMAX, LLM_FFN_SILU,
                                     cb, il_r, gf, false, nullptr, nullptr, lyr.ffn_gate_inp_shexp);
@@ -1416,6 +1602,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                                 attn_out_r = delta->build_qwen4exp_attn_linear(
                                         ctx0, gf, attn_in_r, nullptr, il_r, cb, nullptr, true);
                             }
+                        } else if (lastkv != nullptr && lastkv->is_consumer(il_r)) {
+                            attn_out_r = build_lastkv_consumer_attn(il_r, attn_in_r, /*read_only=*/true);
                         } else {
                             // Read-only QSA attention over Loop-0's committed KV + cached QSA sparse indices (0 KV writes!)
                             const float kq_scale_r = hparams.f_attention_scale == 0.0f
@@ -1442,12 +1630,13 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                         if (lw && (size_t) r < lw->ffn_embd.size() && lw->ffn_embd[(size_t) r] != nullptr) {
                             ffn_in_r = ggml_add(ctx0, ffn_in_r, lw->ffn_embd[(size_t) r]);
                         }
+                        const auto [l_n_exp_r1, l_k_r1] = get_layer_moe_counts(il_r, lyr, false);
                         ggml_tensor * ffn_out_r = llm_build_std_moe_ffn(ctx0, lctx, nullptr, ffn_in_r,
                                 lyr.ffn_gate_inp, nullptr,
                                 lyr.ffn_up_exps, nullptr, lyr.ffn_gate_exps, nullptr,
                                 lyr.ffn_down_exps, nullptr, nullptr,
                                 lyr.ffn_up_shexp, nullptr, lyr.ffn_gate_shexp, nullptr,
-                                lyr.ffn_down_shexp, nullptr, n_expert, layer_n_expert_used,
+                                lyr.ffn_down_shexp, nullptr, l_n_exp_r1, l_k_r1,
                                 LLM_FFN_SILU, true, false, 0.0f,
                                 LLM_EXPERT_GATING_FUNC_SOFTMAX, LLM_FFN_SILU,
                                 cb, il_r, gf, false, nullptr, nullptr, lyr.ffn_gate_inp_shexp);

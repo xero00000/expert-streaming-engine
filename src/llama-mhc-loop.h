@@ -52,9 +52,13 @@ struct llama_mhc_loop_bridge_weights {
     ggml_tensor * vel_norm   = nullptr; // [H * S] F32 RMSNorm weight on (H_{k-1} - H_{k-2}) (v2 only)
     ggml_tensor * vel_gamma  = nullptr; // [H * S] (or [S] or [1]) F32 velocity scale (v2 only)
     ggml_tensor * stream_mix = nullptr; // [S, S]  F32 cross-stream mixer (init = I_S)
-    ggml_tensor * down       = nullptr; // [H, R_b] F32/F16 channel down-projection (optional)
-    ggml_tensor * up         = nullptr; // [R_b, H] F32/F16 channel up-projection (zero-init)
-    ggml_tensor * alpha      = nullptr; // [S]     F32 per-stream gate (zero-init, applied via tanh)
+    ggml_tensor * down          = nullptr; // [H, R_b] F32/F16 channel down-projection (optional)
+    ggml_tensor * up            = nullptr; // [R_b, H] F32/F16 channel up-projection (zero-init)
+    ggml_tensor * alpha         = nullptr; // [S]      F32 per-stream gate (zero-init, applied via tanh)
+    // Optional Blockwise Conformal Depth-RoPE ("Rotate the Loop", arXiv:2610.14030):
+    // precomputed c_{g(i)} * cos(theta_i) and c_{g(i)} * sin(theta_i) across P = H / 2 2D planes.
+    ggml_tensor * conformal_cos = nullptr; // [H / 2]  F32
+    ggml_tensor * conformal_sin = nullptr; // [H / 2]  F32
 };
 
 // Schedule-agnostic PonderNet Adaptive HaltHead weights (v2 only).
@@ -134,6 +138,9 @@ struct llama_mhc_loop_adapter {
     // v2 Schedule-agnostic PonderNet Adaptive HaltHead
     llama_mhc_loop_halt_weights halt;
 
+    // Optional per-core-layer learned soft expert-exclusion penalty [n_core] F32
+    ggml_tensor * expert_excl_beta = nullptr;
+
     // Backing GGML storage (placed on target backend buffer, e.g. GPU of start_layer or CPU)
     ggml_context        * ggml_ctx = nullptr;
     ggml_backend_buffer_t buffer   = nullptr;
@@ -147,6 +154,10 @@ struct llama_mhc_loop_adapter {
 
     bool is_v2() const noexcept {
         return version >= 2u;
+    }
+
+    bool has_conformal_rot() const noexcept {
+        return bridge_v2.conformal_cos != nullptr && bridge_v2.conformal_sin != nullptr;
     }
 
     bool has_gate_head() const noexcept {

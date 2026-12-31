@@ -274,6 +274,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         mask = &dense_causal_M;
     };
 
+    if (dst->ne[0] == V->ne[0] + 1) {
+        materialize_implicit_causal_if_needed();
+        GGML_ASSERT(ggml_cuda_tmu_kv_fattn_is_supported(dst));
+        ggml_cuda_tmu_kv_flash_attn(ctx, dst);
+        return;
+    }
+
     ggml_cuda_pool_alloc<half> idx_mask(ctx.pool());
     ggml_tensor idx_dst, Mi;
     if (dst->src[5]) {
@@ -527,6 +534,9 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
     const int32_t precision = KQV->op_params[3];
     const int32_t n_swa = KQV->op_params[4];
 
+    if (dst->ne[0] == V->ne[0] + 1) {
+        return ggml_cuda_tmu_kv_fattn_is_supported(dst);
+    }
     if (is_turbo_kv_type(K->type) || is_turbo_kv_type(V->type)) {
         if ((is_turbo_kv_type(K->type) && K->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS != 0) ||
             (is_turbo_kv_type(V->type) && V->ne[0] % GGML_TURBO_KV_BLOCK_ELEMENTS != 0)) {

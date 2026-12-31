@@ -1042,6 +1042,8 @@ void gpt_params_parse_from_env(gpt_params & params) {
     get_env("LLAMA_ARG_V_CACHE_HADAMARD", params.v_cache_hadamard);
     get_env("LLAMA_ARG_SSM_STATE_BF16",   params.ssm_state_bf16);
     get_env("ESE_SSM_STATE_BF16",         params.ssm_state_bf16);
+    get_env("LLAMA_ARG_SSM_STATE_Q8",     params.ssm_state_q8);
+    get_env("ESE_SSM_STATE_Q8",           params.ssm_state_q8);
     get_env("ESE_KV_ELASTIC",             params.kv_elastic);
     get_env("ESE_KV_AUTO",                params.kv_elastic);
     get_env("ESE_KV_MAX_CTX",             params.kv_elastic_max_ctx);
@@ -2182,10 +2184,20 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
     }
     if (arg == "--ssm-state-bf16") {
         params.ssm_state_bf16 = true;
+        params.ssm_state_q8   = false;
         return true;
     }
     if (arg == "--no-ssm-state-bf16") {
         params.ssm_state_bf16 = false;
+        return true;
+    }
+    if (arg == "--ssm-state-q8") {
+        params.ssm_state_q8   = true;
+        params.ssm_state_bf16 = false;
+        return true;
+    }
+    if (arg == "--no-ssm-state-q8") {
+        params.ssm_state_q8 = false;
         return true;
     }
     if (arg == "--kv-auto" || arg == "--kv-elastic") {
@@ -2206,6 +2218,25 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         CHECK_ARG
         params.kv_elastic = true;
         params.kv_elastic_step = std::max(0, std::stoi(argv[i]));
+        return true;
+    }
+    if (arg == "--lastkv") {
+        if (i + 1 < argc && (std::string(argv[i + 1]) == "auto" || std::string(argv[i + 1]) == "on" || std::string(argv[i + 1]) == "off" || std::string(argv[i + 1]) == "1" || std::string(argv[i + 1]) == "0")) {
+            const std::string v = argv[++i];
+            if (v == "auto") {
+                params.lastkv_mode = 0;
+            } else if (v == "on" || v == "1") {
+                params.lastkv_mode = 1;
+            } else {
+                params.lastkv_mode = -1;
+            }
+        } else {
+            params.lastkv_mode = 1;
+        }
+        return true;
+    }
+    if (arg == "--no-lastkv") {
+        params.lastkv_mode = -1;
         return true;
     }
     if (arg == "-ctk-first" || arg == "--cache-type-k-first") {
@@ -4097,6 +4128,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "       --kv-auto, --kv-elastic",  "enable dynamic growing KV cache (zero-copy CUDA VMM + TMU grow) with automatic GGUF + free-VRAM soft limit prescan (env: ESE_KV_ELASTIC=1)" });
     options.push_back({ "*",           "       --kv-max-ctx N",           "override automatic soft KV ceiling for --kv-auto / --kv-elastic (0 = auto-prescan)" });
     options.push_back({ "*",           "       --kv-grow-step N",         "token growth chunk for --kv-auto / --kv-elastic (0 = auto)" });
+    options.push_back({ "*",           "       --lastkv [auto|on|off]",   "control embedded LastKV 10L->1L donor KV (default: auto = Full-10L when VRAM fits, auto-engage under VRAM pressure or -np >= 128; env: ESE_LASTKV=1 / ESE_LASTKV_OFF=1)" });
+    options.push_back({ "*",           "       --no-lastkv",              "force Full-10L KV even if model embeds LastKV adapters (env: ESE_LASTKV_OFF=1)" });
     options.push_back({ "*",           "       --kvbits PATH|auto",       "enable KVBits (2,052 B/tok) shared INT4 cyclic-ring KV runtime with a .kvbits codec sidecar ('auto' searches alongside model; off by default)" });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });
@@ -4289,6 +4322,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-ctk,  --cache-type-k TYPE",    "KV cache data type for K (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq, bc5_tmu, bc6h [experimental]; default: %s)", params.cache_type_k.c_str() });
     options.push_back({ "*",           "-ictk, --indexer-cache-type-k TYPE", "indexer K-cache data type (default: %s)", params.indexer_cache_type_k.c_str() });
     options.push_back({ "*",           "       --ssm-state-bf16",      "store DeltaNet SSM state in BF16 (~47.5%% less recurrent state VRAM; conv & kernel math stay F32)" });
+    options.push_back({ "*",           "       --ssm-state-q8",        "store DeltaNet SSM state in Q8_0 (~72%% less recurrent state VRAM than F32; conv & kernel math stay F32)" });
     options.push_back({ "*",           "       --no-ssm-state-bf16",   "store DeltaNet SSM state in F32 (default)" });
     options.push_back({ "*",           "-ctv,  --cache-type-v TYPE",    "KV cache data type for V (e.g. f16, q8_0, q4_0, turbo4_0, turbo3_tcq, bc5_tmu, bc6h [experimental]; default: %s)", params.cache_type_v.c_str() });
     options.push_back({ "*",           "       --kv TYPE",              "shorthand to set both -ctk and -ctv to TYPE (e.g. bc5_tmu, turbo4_0, turbo3_tcq, q4_0, f16; bc6h experimental)" });
@@ -5817,6 +5851,7 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
             if (s == "auto")    return LLAMA_MHC_LOOP_GATE_AUTO;
             return LLAMA_MHC_LOOP_GATE_OFF;
         };
+        bool loop_adapter_loaded = false;
         if (!params.loop_adapter.empty()) {
             if (llama_mhc_loop_load_adapter(lctx, params.loop_adapter.c_str()) < 0) {
                 fprintf(stderr, "%s: error: failed to load mHC-LoopMoE adapter '%s'\n", __func__, params.loop_adapter.c_str());
@@ -5824,6 +5859,16 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
                 llama_free_model(model);
                 return iparams;
             }
+            loop_adapter_loaded = true;
+        } else if (!(params.loop_gate_set && params.loop_gate == "off") && params.loop_start_layer < 0) {
+            const int32_t emb_rc = llama_mhc_loop_load_embedded(lctx);
+            if (emb_rc < 0) {
+                fprintf(stderr, "%s: warning: embedded mHC-LoopMoE adapter failed to load; continuing without loop\n", __func__);
+            } else if (emb_rc > 0) {
+                loop_adapter_loaded = true;
+            }
+        }
+        if (loop_adapter_loaded) {
             if (params.loop_gate_set || params.loop_gate != "off" || params.loop_max > 0 ||
                 params.loop_max_passes >= 1 || params.loop_halt_thresh >= 0.0f ||
                 params.loop_gate_thresh_set || params.loop_prefill || params.loop_start_layer >= 0) {
@@ -6263,9 +6308,16 @@ struct llama_context_params common_context_params_to_llama(const gpt_params & pa
         ? GGML_TYPE_COUNT : kv_cache_type_from_str(params.cache_type_v_swa);
     cparams.idx_type_k = kv_cache_type_from_str(params.indexer_cache_type_k);
     cparams.ssm_state_bf16 = params.ssm_state_bf16;
+    cparams.ssm_state_q8   = params.ssm_state_q8;
+    if (cparams.ssm_state_q8 && (params.has_mtp || params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP))) {
+        LOG_WRN("%s: --ssm-state-q8 is incompatible with MTP speculative state rollback; switching to --ssm-state-bf16 for full MTP acceptance\n", __func__);
+        cparams.ssm_state_q8   = false;
+        cparams.ssm_state_bf16 = true;
+    }
     cparams.kv_elastic         = params.kv_elastic;
     cparams.kv_elastic_max_ctx = params.kv_elastic_max_ctx;
     cparams.kv_elastic_step    = params.kv_elastic_step;
+    cparams.lastkv_mode        = params.lastkv_mode;
     cparams.type_reduce = ggml_type_from_str(params.reduce_type);
     cparams.type_graph_attn = ggml_type_from_str(params.graph_attn_precision);
     cparams.type_k_first    = kv_cache_type_from_str(params.type_k_first);

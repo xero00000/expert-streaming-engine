@@ -1,4 +1,4 @@
-export type View = "models" | "chat" | "hotspot" | "telemetry" | "hub" | "apps" | "sweeper" | "settings";
+export type View = "models" | "chat" | "remote" | "hotspot" | "telemetry" | "hub" | "apps" | "sweeper" | "settings";
 
 export type HotspotBackend = "auto" | "cpu" | "gpu" | "vulkan" | "dual_gpu" | "npu" | "tri";
 export type HotspotKvCacheType = "turbo4_0" | "bc5_tmu" | "q4_0" | "q8_0" | "f16" | "turbo3_tcq";
@@ -21,6 +21,8 @@ export interface HotspotStartRequest {
   specMode?: "off" | "mtp" | "sam";
   rootBoost?: boolean;
   trimBackgroundApps?: boolean;
+  remoteAgentEnabled?: boolean;
+  remoteControlPort?: number;
 }
 
 export interface HotspotModelProfile {
@@ -275,16 +277,209 @@ export interface AgentMemoryItem {
 
 export type AgentBridgeEvent =
   | { type: "ready"; version: string; workspace: string; endpoint: string; mode: AgentMode; memory_count: number }
+  | { type: "user_message"; id: string; turn_id: string; session_id?: string; prompt: string; mode: AgentMode }
   | { type: "turn_start"; id: string; mode: AgentMode }
   | { type: "thinking_delta"; id: string; delta: string }
   | { type: "content_delta"; id: string; delta: string }
   | { type: "tool_approval_request"; id: string; turn_id: string; tool: string; args: Record<string, unknown>; summary: string; risk: "read" | "write" | "exec" }
+  | { type: "tool_approval_resolved"; id: string; turn_id: string; allow: boolean }
   | { type: "tool_start"; id: string; turn_id: string; tool: string; args: Record<string, unknown> }
   | { type: "tool_result"; id: string; turn_id: string; tool: string; ok: boolean; output: string; diff: string; exit_code: number | null }
   | { type: "swarm_status"; turn_id: string; workers: AgentSwarmWorker[]; board: AgentSwarmBoardMessage[]; tasks?: AgentSwarmTask[]; progress: number; phase: string }
   | { type: "memory_list"; items: AgentMemoryItem[] }
+  | { type: "session_changed"; session_id: string; title: string }
   | { type: "turn_done"; id: string; tokens: number; tok_per_sec: number; elapsed_s: number; cancelled: boolean }
   | { type: "error"; id: string; message: string };
+
+export interface PairedLanClient {
+  id: string;
+  deviceName: string;
+  remoteIp: string;
+  pairedAtMs: number;
+  lastSeenMs: number;
+}
+
+export interface LanRemoteStatus {
+  active: boolean;
+  host: string;
+  port: number;
+  lanIps: string[];
+  controlUrl: string;
+  pairingPin: string;
+  pairingCode: string;
+  pairedClients: PairedLanClient[];
+  pairedCount: number;
+  apiKeyLinked: boolean;
+  pcName: string;
+  error?: string;
+}
+
+export interface LanRemotePingResult {
+  ok: boolean;
+  service: string;
+  version: string;
+  pcName: string;
+  platform: string;
+  remoteAgentEnabled: boolean;
+  requiresPairing: boolean;
+  port: number;
+}
+
+export interface LanRemotePairResult {
+  ok: boolean;
+  token: string;
+  clientId: string;
+  deviceName: string;
+  pcName: string;
+  platform: string;
+  version: string;
+  port: number;
+  capabilities: string[];
+}
+
+export interface LanGpuTelemetry {
+  name: string;
+  vramUsedMib: number;
+  vramTotalMib: number;
+  utilizationPct?: number | null;
+  temperatureC?: number | null;
+}
+
+export interface LanHardwareTelemetry {
+  hostname: string;
+  platform: string;
+  logicalCpus: number;
+  ramTotalBytes: number;
+  ramAvailableBytes: number;
+  gpus: LanGpuTelemetry[];
+}
+
+export interface LanServerSummary {
+  active: boolean;
+  ready: boolean;
+  modelId?: string | null;
+  modelName?: string | null;
+  baseUrl?: string | null;
+  lanBaseUrl?: string | null;
+  port?: number | null;
+  context?: number | null;
+  kvType?: string | null;
+  slots?: number | null;
+  backend?: string | null;
+  uptimeSeconds: number;
+}
+
+export interface LanPendingApproval {
+  id: string;
+  turnId: string;
+  sessionId: string;
+  tool: string;
+  args: Record<string, unknown>;
+  summary: string;
+  risk: "read" | "write" | "exec";
+  requestedAtMs: number;
+}
+
+export interface LanAgentTurnTelemetry {
+  tokens: number;
+  tokPerSec: number;
+  elapsedS: number;
+}
+
+export interface LanAgentSnapshotStatus {
+  bridgeReady: boolean;
+  bridgeVersion: string;
+  running: boolean;
+  activeTurnId?: string | null;
+  activeSessionId: string;
+  workspace: string;
+  recentWorkspaces: string[];
+  endpoint: string;
+  model: string;
+  mode: AgentMode;
+  approval: AgentApprovalMode;
+  swarmWorkers: number;
+  memoryCount: number;
+  pendingApprovals: LanPendingApproval[];
+  lastTelemetry: LanAgentTurnTelemetry;
+  swarm?: AgentSwarmState | null;
+  latestSeq: number;
+}
+
+export interface LanAgentStatusResponse {
+  ok: boolean;
+  pcName: string;
+  platform: string;
+  version: string;
+  agent: LanAgentSnapshotStatus;
+  server: LanServerSummary;
+  hardware: LanHardwareTelemetry;
+  eseTelemetry?: EseTelemetrySnapshot | null;
+  availableModes: AgentMode[];
+  availableApprovals: AgentApprovalMode[];
+  availableModels: string[];
+}
+
+export interface LanTelemetryResponse {
+  ok: boolean;
+  timestampMs: number;
+  pcName: string;
+  platform: string;
+  server: LanServerSummary;
+  hardware: LanHardwareTelemetry;
+  eseTelemetry?: EseTelemetrySnapshot | null;
+}
+
+export interface LanAgentSessionSummary {
+  id: string;
+  title: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  workspace: string;
+  mode: AgentMode;
+  model: string;
+  messageCount: number;
+  running: boolean;
+  active: boolean;
+}
+
+export interface LanAgentSessionMessage {
+  id: string;
+  role: "user" | "assistant";
+  mode?: AgentMode;
+  content: string;
+  reasoning: string;
+  tools: AgentToolCallEntry[];
+  tokens?: number;
+  tokPerSec?: number;
+  elapsedS?: number;
+  cancelled?: boolean;
+  error?: string;
+  createdAtMs?: number;
+}
+
+export interface LanAgentSessionDetail {
+  id: string;
+  title: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  workspace: string;
+  mode: AgentMode;
+  approval: AgentApprovalMode;
+  swarmWorkers: number;
+  model: string;
+  endpoint: string;
+  messages: LanAgentSessionMessage[];
+  swarm?: AgentSwarmState | null;
+  lastTelemetry?: LanAgentTurnTelemetry;
+}
+
+export interface LanSequencedEvent {
+  seq: number;
+  timestampMs: number;
+  sessionId: string;
+  event: AgentBridgeEvent;
+}
 
 export type ModelCapabilityState = "supported" | "experimental" | "validation-pending" | "unsupported";
 

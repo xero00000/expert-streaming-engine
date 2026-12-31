@@ -2235,14 +2235,19 @@ bool create_tensors_helper::create_qwen4exp_tensors(const LLM_TN & tn) {
                 {hparams.indexer_head_size}, layer_flags);
         }
 
+        const auto * gate_inp_meta = ml.get_tensor_meta(
+            tn(LLM_TENSOR_FFN_GATE_INP, "weight", layer_index).c_str());
+        const int64_t layer_n_expert = (gate_inp_meta && gate_inp_meta->ne[1] > 0)
+            ? gate_inp_meta->ne[1]
+            : n_expert;
         layer.ffn_gate_inp = create_tensor(ctx_layer,
-            tn(LLM_TENSOR_FFN_GATE_INP, "weight", layer_index), {n_embd, n_expert}, layer_flags);
+            tn(LLM_TENSOR_FFN_GATE_INP, "weight", layer_index), {n_embd, layer_n_expert}, layer_flags);
         layer.ffn_gate_exps = create_tensor(ctx_split,
-            tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", layer_index), {n_embd, hparams.n_ff_exp, n_expert}, layer_flags);
+            tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", layer_index), {n_embd, hparams.n_ff_exp, layer_n_expert}, layer_flags);
         layer.ffn_up_exps = create_tensor(ctx_split,
-            tn(LLM_TENSOR_FFN_UP_EXPS, "weight", layer_index), {n_embd, hparams.n_ff_exp, n_expert}, layer_flags);
+            tn(LLM_TENSOR_FFN_UP_EXPS, "weight", layer_index), {n_embd, hparams.n_ff_exp, layer_n_expert}, layer_flags);
         layer.ffn_down_exps = create_tensor(ctx_split,
-            tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", layer_index), {hparams.n_ff_exp, n_embd, n_expert}, layer_flags);
+            tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", layer_index), {hparams.n_ff_exp, n_embd, layer_n_expert}, layer_flags);
         layer.ffn_gate_inp_shexp = create_tensor(ctx_layer,
             tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", layer_index), {n_embd}, layer_flags);
         layer.ffn_gate_shexp = create_tensor(ctx_split,

@@ -4419,6 +4419,49 @@ inline static __m128 ggml_v_softcap(__m128 x, float s_before, float s_after) {
     return _mm_mul_ps(th, _mm_set1_ps(s_after));
 }
 
+inline static void ggml_vec_sigmoid_mul_f32(int n, const float * x, const float * y, float * z) {
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 one  = _mm_set1_ps(1.0f);
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        __m128 vx = _mm_loadu_ps(x + i);
+        __m128 vy = _mm_loadu_ps(y + i);
+        __m128 denom = _mm_add_ps(one, ggml_v_expf(_mm_sub_ps(zero, vx)));
+        _mm_storeu_ps(z + i, _mm_div_ps(vy, denom));
+    }
+    for (; i < n; ++i) {
+        z[i] = y[i] / (1.0f + expf(-x[i]));
+    }
+}
+
+inline static void ggml_vec_simd_sigmoid_f32(int n, const float * x, float * y) {
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 one  = _mm_set1_ps(1.0f);
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        __m128 vx = _mm_loadu_ps(x + i);
+        __m128 denom = _mm_add_ps(one, ggml_v_expf(_mm_sub_ps(zero, vx)));
+        _mm_storeu_ps(y + i, _mm_div_ps(one, denom));
+    }
+    for (; i < n; ++i) {
+        y[i] = 1.0f / (1.0f + expf(-x[i]));
+    }
+}
+
+#else
+
+inline static void ggml_vec_sigmoid_mul_f32(int n, const float * x, const float * y, float * z) {
+    for (int i = 0; i < n; ++i) {
+        z[i] = y[i] / (1.0f + expf(-x[i]));
+    }
+}
+
+inline static void ggml_vec_simd_sigmoid_f32(int n, const float * x, float * y) {
+    for (int i = 0; i < n; ++i) {
+        y[i] = 1.0f / (1.0f + expf(-x[i]));
+    }
+}
+
 #endif // __ARM_NEON / __AVX2__ / __SSE2__
 
 static void ggml_vec_silu_f32(const int n, float * y, const float * x) {
@@ -11239,7 +11282,7 @@ struct ggml_tensor * ggml_delta_net(
     GGML_ASSERT(v->type == GGML_TYPE_F32);
     GGML_ASSERT(g->type == GGML_TYPE_F32);
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
-    GGML_ASSERT(state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_BF16);
+    GGML_ASSERT(state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_BF16 || state->type == GGML_TYPE_Q8_0);
 
     const int64_t S_k      = q->ne[0];
     const int64_t n_tokens = q->ne[1];
@@ -11355,7 +11398,7 @@ struct ggml_tensor * ggml_delta_net_indexed(
     GGML_ASSERT(conv_silu->type == GGML_TYPE_F32);
     GGML_ASSERT(g->type == GGML_TYPE_F32);
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
-    GGML_ASSERT(state_all->type == GGML_TYPE_F32 || state_all->type == GGML_TYPE_BF16);
+    GGML_ASSERT(state_all->type == GGML_TYPE_F32 || state_all->type == GGML_TYPE_BF16 || state_all->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(seq_ids->type == GGML_TYPE_I32);
     GGML_ASSERT(head_k_dim > 0 && head_k_dim == head_v_dim && num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads) == 0);
     const int32_t head_dim = head_v_dim;
@@ -11401,7 +11444,7 @@ struct ggml_tensor * ggml_delta_net_indexed_runs(
     GGML_ASSERT(conv_silu->type == GGML_TYPE_F32);
     GGML_ASSERT(g->type == GGML_TYPE_F32);
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
-    GGML_ASSERT(state_all->type == GGML_TYPE_F32 || state_all->type == GGML_TYPE_BF16);
+    GGML_ASSERT(state_all->type == GGML_TYPE_F32 || state_all->type == GGML_TYPE_BF16 || state_all->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(runs->type == GGML_TYPE_I32 && (runs->ne[0] % 3) == 0 && runs->ne[0] >= 3);
     GGML_ASSERT(dn_log == NULL || dn_log->type == GGML_TYPE_F32);
     GGML_ASSERT(head_k_dim > 0 && head_k_dim == head_v_dim && num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads) == 0);
@@ -12176,6 +12219,45 @@ struct ggml_tensor * ggml_flash_attn_ext(
 
     result->op   = GGML_OP_FLASH_ATTN_EXT;
     result->grad = is_node ? ggml_dup_tensor(ctx, result) : NULL;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = mask;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_flash_attn_ext_lse(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * mask,
+        float                 scale,
+        float                 max_bias,
+        float                 softcap) {
+    GGML_ASSERT(ggml_can_mul_mat(k, q));
+
+    if (mask) {
+        GGML_ASSERT(mask->ne[2] == 1);
+        GGML_ASSERT(mask->ne[3] == 1);
+        GGML_ASSERT(mask->ne[1] >= GGML_PAD(q->ne[1], GGML_KQ_MASK_PAD) &&
+                "the Flash-Attention kernel requires the mask to be padded to GGML_KQ_MASK_PAD and at least n_queries big");
+    }
+
+    if (max_bias > 0.0f) {
+        GGML_ASSERT(mask);
+    }
+
+    int64_t ne[4] = { v->ne[0] + 1, q->ne[2], q->ne[1], q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    float params[] = { scale, max_bias, softcap };
+    ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_i32(result, 4, 0);
+
+    result->op     = GGML_OP_FLASH_ATTN_EXT;
+    result->grad   = NULL;
     result->src[0] = q;
     result->src[1] = k;
     result->src[2] = v;
@@ -27555,8 +27637,9 @@ int ggml_delta_net_find_state_cpy(const struct ggml_cgraph * cgraph, int i) {
         const bool dst_matches_src = (dst->data == dn->src[5]->data) ||
             (!is_gdp && dn->op_params[1] == 1 && dn->src[6] && dn->src[6]->data && dst->data == dn->src[6]->data);
         const bool dst_type_ok = (dst->type == GGML_TYPE_F32) ||
-            (!is_gdp && dst->type == GGML_TYPE_BF16 && dn->src[5]->type == GGML_TYPE_BF16 && dst->data == dn->src[5]->data);
-        const size_t expected_dst_bytes = dst->type == GGML_TYPE_BF16 ? (state_size / 2) : state_size;
+            (!is_gdp && (dst->type == GGML_TYPE_BF16 || dst->type == GGML_TYPE_Q8_0) &&
+             dn->src[5]->type == dst->type && dst->data == dn->src[5]->data);
+        const size_t expected_dst_bytes = ggml_row_size(dst->type, state_size / sizeof(float));
         if (!dst_type_ok || !dst->data || !ggml_is_contiguous(dst) ||
             ggml_nbytes(dst) != expected_dst_bytes || !dst_matches_src) {
             return -1;

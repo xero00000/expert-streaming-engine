@@ -669,12 +669,18 @@ extern "C" {
         // Store DeltaNet SSM recurrence state matrix (S_t) in BF16 (~47.5% less recurrent state VRAM
         // per concurrent slot) while keeping conv_state, PLE conv state, and all kernel math in F32.
         bool ssm_state_bf16;
+        bool ssm_state_q8;
         // ESE Elastic KV ("Don't worry about KV"): start physical KV small and grow live on demand
         // via zero-copy CUDA VMM slabs (linear KV / indexers) + GPU-direct cudaArray grow (bc5_tmu),
         // soft-capped by exact GGUF + free-VRAM prescanning.
         bool     kv_elastic;
         uint32_t kv_elastic_max_ctx; // 0 = auto-prescanned VRAM-safe soft limit
         uint32_t kv_elastic_step;    // 0 = auto smooth growth step
+        // LastKV 10L->1L donor KV mode for models carrying embedded `lastkv.*` tensors:
+        //   0 = auto (Full-10L when VRAM fits; auto-engage LastKV under VRAM pressure / -np >= 128)
+        //   1 = force on (--lastkv / ESE_LASTKV=1)
+        //  -1 = force off (--no-lastkv / ESE_LASTKV_OFF=1)
+        int32_t  lastkv_mode;
     };
 
     enum llama_expert_hybrid_guard_status {
@@ -2506,6 +2512,10 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
     LLAMA_API int32_t llama_mhc_loop_load_adapter(
             struct llama_context * ctx,
             const char * path);
+
+    // Auto-detect and load an embedded mHC-LoopMoE adapter from the loaded model GGUF (`mhc_loop.version` KV).
+    // Returns 1 if loaded, 0 if the model has no embedded loop adapter, or -1 on error.
+    LLAMA_API int32_t llama_mhc_loop_load_embedded(struct llama_context * ctx);
 
     LLAMA_API void llama_mhc_loop_clear(struct llama_context * ctx);
 

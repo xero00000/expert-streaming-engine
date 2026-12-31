@@ -175,7 +175,10 @@ struct llama_kv_cache {
     std::vector<struct ggml_tensor *> k_l; // per layer
     std::vector<struct ggml_tensor *> v_l;
     std::vector<struct ggml_tensor *> s_l; // per layer recurrent state storage (Qwen3Next)
-    std::vector<struct ggml_tensor *> s_ssm_l; // optional separate BF16 SSM state matrix [ssm_state_dim, slots]
+    std::vector<struct ggml_tensor *> s_ssm_l; // optional separate BF16/Q8_0 SSM state matrix [ssm_state_dim, slots]
+    std::vector<struct ggml_tensor *> lastkv_ring_k_l; // LastKV consumer local FP16 ring [D*Hkv, ring_stride*slots]
+    std::vector<struct ggml_tensor *> lastkv_ring_v_l;
+    int32_t lastkv_ring_stride = 0; // W + ring_extra (guaranteed collision-free for ubatch <= ring_extra)
 
     // Persistent DSA indexer-key cache. One per indexer layer, MQA single head:
     // [indexer_head_size, kv_size]. Stores architecture-specific indexer keys in their
@@ -1090,6 +1093,8 @@ struct llama_context {
     struct ggml_tensor * inp_s_seq_qnext = nullptr; // I32 [1, n_batch]
     struct ggml_tensor * inp_delta_net_seq_ids = nullptr; // I32 [n_batch] (slot | (reset ? 0x40000000 : 0))
     struct ggml_tensor * inp_delta_net_runs = nullptr;    // I32 [3 * n_runs] ({tok_start, tok_len, raw_seq})
+    struct ggml_tensor * inp_swarm_slot = nullptr;        // I32 [n_batch] (0 for slot 0, 1..63 Walsh-Hadamard row for slots >= 1)
+    struct ggml_tensor * inp_swarm_wh   = nullptr;        // F32 [n_expert, 64 * 8] (zero-mean orthogonal Walsh-Hadamard router bias)
     struct ggml_tensor * inp_ssm_ids = nullptr;     // I32 [n_seqs] — ssm_scan source state ids (Mamba-2 / Nemotron-H)
     struct ggml_tensor * inp_ple_rows = nullptr; // I32 [ple_n_heads * n_batch], qwen4exp n-gram rows
     struct ggml_tensor * inp_pos_bucket = nullptr;    // I32 [n_batch|n_kv, n_batch]
@@ -1150,6 +1155,10 @@ struct llama_context {
     };
     std::vector<qwen4exp_attention_input> qwen4exp_attention_inputs;
     struct ggml_tensor * inp_qwen4exp_phys_kv_idx = nullptr; // I32 [K_sel, n_tokens] batched direct physical KV rows
+    struct ggml_tensor * inp_lastkv_ring_dst      = nullptr; // I32 [n_tokens] ring write slot = seq*R + (pos % R)
+    struct ggml_tensor * inp_lastkv_loc_idx       = nullptr; // I32 [W, n_tokens] local ring read slots (-1 pad)
+    struct ggml_tensor * inp_lastkv_don_idx       = nullptr; // I32 [don_cols, n_tokens] donor L27 physical rows (-1 pad)
+    int64_t              lastkv_don_cols          = 0;
 
     // Qwen sparse attention: everything that depends on cache layout is computed on the host,
     // so the graph only gathers, pools and scores. One entry per distinct compress ratio.
@@ -1302,6 +1311,10 @@ struct llama_context {
         ggml_tensor * inp_qwen4exp_ple            = nullptr;
         ggml_tensor * inp_qwen4exp_prefix_columns = nullptr;
         ggml_tensor * inp_qwen4exp_phys_kv_idx    = nullptr;
+        ggml_tensor * inp_lastkv_ring_dst         = nullptr;
+        ggml_tensor * inp_lastkv_loc_idx          = nullptr;
+        ggml_tensor * inp_lastkv_don_idx          = nullptr;
+        int64_t       lastkv_don_cols             = 0;
         std::vector<qwen4exp_attention_input> qwen4exp_attention_inputs;
         ggml_tensor * target_argmax_tensor        = nullptr;
         ggml_tensor * halt_out_tensor             = nullptr;
@@ -1330,6 +1343,8 @@ struct llama_context {
             qwen4exp_attention_inputs.clear();
             inp_tokens = inp_embd = inp_pos = inp_out_ids = inp_s_seq_qnext = inp_delta_net_seq_ids = inp_delta_net_runs = nullptr;
             inp_qwen4exp_ple = inp_qwen4exp_prefix_columns = inp_qwen4exp_phys_kv_idx = nullptr;
+            inp_lastkv_ring_dst = inp_lastkv_loc_idx = inp_lastkv_don_idx = nullptr;
+            lastkv_don_cols = 0;
             target_argmax_tensor = halt_out_tensor = nullptr;
             qwen4exp_kp_graph_non_sparse = false;
         }
@@ -1447,3 +1462,5 @@ std::vector<llama_context::qwen4exp_attention_input> llama_qwen4exp_attention_la
         const llama_context & context, const llama_batch & batch, int32_t reservation_rows = 0,
         bool populate_physical_rows = true);
 void llama_qwen4exp_set_attention_inputs(llama_context & context, const llama_batch & batch);
+int64_t llama_lastkv_compute_don_cols(const llama_context & context, const llama_batch & batch, bool worst_case);
+void llama_lastkv_set_inputs(llama_context & context, const llama_batch & batch);

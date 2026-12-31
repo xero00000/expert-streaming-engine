@@ -221,10 +221,42 @@ std::unique_ptr<llama_mhc_loop_adapter> llama_mhc_loop_adapter::load_from_gguf(
     } gguard{gctx};
 
     const std::string gtype = get_kv_str(gctx, "general.type", "");
-    if (!gtype.empty() && gtype != "mhc_loop") {
+    const bool has_loop_kv = gguf_find_key(gctx, "mhc_loop.version") >= 0;
+    if (!gtype.empty() && gtype != "mhc_loop" && !(gtype == "model" && has_loop_kv)) {
         ggml_free(meta_ctx);
         throw std::runtime_error("GGUF file is not an mhc_loop adapter (general.type=" + gtype + "): " + path);
     }
+
+    // Extract ONLY `mhc_loop.*` tensors into a clean dedicated ggml_context so loading an
+    // embedded native loop directly from a multi-GB model GGUF allocates only ~1-4 MiB!
+    const int64_t n_all_tensors = gguf_get_n_tensors(gctx);
+    std::vector<int64_t> loop_tensor_indices;
+    loop_tensor_indices.reserve(64);
+    for (int64_t i = 0; i < n_all_tensors; ++i) {
+        const char * tname = gguf_get_tensor_name(gctx, i);
+        if (tname != nullptr && std::strncmp(tname, "mhc_loop.", 9) == 0) {
+            loop_tensor_indices.push_back(i);
+        }
+    }
+    ggml_init_params lparams = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * (loop_tensor_indices.size() + 16),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * loop_ctx = ggml_init(lparams);
+    if (!loop_ctx) {
+        ggml_free(meta_ctx);
+        throw std::runtime_error("failed to allocate ggml_context for mHC-LoopMoE adapter: " + path);
+    }
+    for (int64_t idx : loop_tensor_indices) {
+        const char * tname = gguf_get_tensor_name(gctx, idx);
+        ggml_tensor * src_t = ggml_get_tensor(meta_ctx, tname);
+        if (!src_t) continue;
+        ggml_tensor * dst_t = ggml_dup_tensor(loop_ctx, src_t);
+        ggml_set_name(dst_t, tname);
+    }
+    ggml_free(meta_ctx);
+    meta_ctx = loop_ctx;
 
     auto adapter = std::make_unique<llama_mhc_loop_adapter>();
     adapter->ggml_ctx       = meta_ctx;
@@ -257,8 +289,7 @@ std::unique_ptr<llama_mhc_loop_adapter> llama_mhc_loop_adapter::load_from_gguf(
     }
 
     ggml_backend_buffer_type_t target_buft = buft ? buft : ggml_backend_cpu_buffer_type();
-    const int64_t n_tensors = gguf_get_n_tensors(gctx);
-    if (n_tensors > 0) {
+    if (!loop_tensor_indices.empty()) {
         adapter->buffer = ggml_backend_alloc_ctx_tensors_from_buft(meta_ctx, target_buft);
         if (!adapter->buffer) {
             throw std::runtime_error("failed to allocate backend buffer for mHC-LoopMoE adapter: " + path);
@@ -276,7 +307,7 @@ std::unique_ptr<llama_mhc_loop_adapter> llama_mhc_loop_adapter::load_from_gguf(
 
         const size_t data_offset = gguf_get_data_offset(gctx);
         std::vector<uint8_t> tmp;
-        for (int64_t i = 0; i < n_tensors; ++i) {
+        for (int64_t i : loop_tensor_indices) {
             const char * tname = gguf_get_tensor_name(gctx, i);
             ggml_tensor * t = ggml_get_tensor(meta_ctx, tname);
             if (!t) continue;
@@ -335,8 +366,20 @@ std::unique_ptr<llama_mhc_loop_adapter> llama_mhc_loop_adapter::load_from_gguf(
         b.vel_gamma  = find_tensor(meta_ctx, pfx + "vel_gamma");
         b.stream_mix = find_tensor(meta_ctx, pfx + "stream_mix");
         b.alpha      = find_tensor(meta_ctx, pfx + "alpha");
-        b.down       = find_tensor(meta_ctx, pfx + "down");
-        b.up         = find_tensor(meta_ctx, pfx + "up");
+        b.down          = find_tensor(meta_ctx, pfx + "down");
+        b.up            = find_tensor(meta_ctx, pfx + "up");
+        b.conformal_cos = find_tensor(meta_ctx, pfx + "conformal_cos");
+        b.conformal_sin = find_tensor(meta_ctx, pfx + "conformal_sin");
+        if ((b.conformal_cos != nullptr) != (b.conformal_sin != nullptr)) {
+            throw std::runtime_error("mHC-LoopMoE conformal_cos/conformal_sin must both be present or both absent");
+        }
+        if (b.conformal_cos && (b.conformal_cos->ne[0] != adapter->hidden_size / 2 || b.conformal_sin->ne[0] != adapter->hidden_size / 2)) {
+            throw std::runtime_error("mHC-LoopMoE conformal_cos/conformal_sin shape mismatch (expected hidden_size / 2)");
+        }
+        adapter->expert_excl_beta = find_tensor(meta_ctx, "mhc_loop.expert_excl_beta");
+        if (adapter->expert_excl_beta && adapter->expert_excl_beta->ne[0] != (adapter->end_layer - adapter->start_layer)) {
+            throw std::runtime_error("mHC-LoopMoE expert_excl_beta shape mismatch (expected end_layer - start_layer)");
+        }
         validate_bridge(b, pfx, true);
         if (b.down && adapter->bridge_rank == 0) {
             adapter->bridge_rank = int32_t(b.down->ne[1]);
@@ -584,8 +627,31 @@ ggml_tensor * llama_mhc_loop_build_bridge_v2(
 
     // 1. Anchored displacement delta = h_{k-1} - h_in_0 and velocity dh = h_{k-1} - h_{k-2}
     //    (when h_prev2 == nullptr, dh = delta, matching MHCStreamBridgeV2 with h_{-1} = h_in_0).
+    //    When Blockwise Conformal Depth-RoPE (`conformal_cos`, `conformal_sin`) is present, apply
+    //    blockdiag(c_{g(i)} R(theta_i)) across P = H / 2 coordinate pairs on every mHC stream!
+    auto apply_conformal_depth_rot = [&](ggml_tensor * x) -> ggml_tensor * {
+        const int64_t rot_pairs = hidden_size / 2;
+        ggml_tensor * x_4d   = ggml_reshape_4d(ctx, x, 2, rot_pairs, stream_count, n_tokens);
+        ggml_tensor * x_p2st = ggml_cont(ctx, ggml_permute(ctx, x_4d, 1, 0, 2, 3)); // [P, 2, S, T]
+        ggml_tensor * x0     = ggml_view_4d(ctx, x_p2st, rot_pairs, 1, stream_count, n_tokens,
+                                            x_p2st->nb[1], x_p2st->nb[2], x_p2st->nb[3], 0);
+        ggml_tensor * x1     = ggml_view_4d(ctx, x_p2st, rot_pairs, 1, stream_count, n_tokens,
+                                            x_p2st->nb[1], x_p2st->nb[2], x_p2st->nb[3], x_p2st->nb[1]);
+        ggml_tensor * cc     = ggml_reshape_4d(ctx, br.conformal_cos, rot_pairs, 1, 1, 1);
+        ggml_tensor * cs     = ggml_reshape_4d(ctx, br.conformal_sin, rot_pairs, 1, 1, 1);
+        ggml_tensor * y0     = ggml_sub(ctx, ggml_mul(ctx, x0, cc), ggml_mul(ctx, x1, cs));
+        ggml_tensor * y1     = ggml_add(ctx, ggml_mul(ctx, x0, cs), ggml_mul(ctx, x1, cc));
+        ggml_tensor * y_p2st = ggml_concat(ctx, y0, y1, 1);                         // [P, 2, S, T]
+        ggml_tensor * y_2pst = ggml_cont(ctx, ggml_permute(ctx, y_p2st, 1, 0, 2, 3)); // [2, P, S, T]
+        return ggml_reshape_2d(ctx, y_2pst, stream_width, n_tokens);
+    };
+
     ggml_tensor * delta = ggml_sub(ctx, h_prev, h_in_0);
     ggml_tensor * dh    = (h_prev2 != nullptr) ? ggml_sub(ctx, h_prev, h_prev2) : delta;
+    if (br.conformal_cos != nullptr && br.conformal_sin != nullptr) {
+        delta = apply_conformal_depth_rot(delta);
+        dh    = (h_prev2 != nullptr) ? apply_conformal_depth_rot(dh) : delta;
+    }
 
     ggml_tensor * u_delta = ggml_rms_norm(ctx, delta, adapter.rms_eps);
     if (br.norm != nullptr) {

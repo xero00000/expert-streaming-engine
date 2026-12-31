@@ -495,7 +495,7 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     const int64_t n_tok        = n_seq_tokens * n_seqs;
 
     const bool separate_ssm = (ssm_state_storage != nullptr);
-    const bool ssm_is_bf16  = separate_ssm && ssm_state_storage->type == GGML_TYPE_BF16;
+    const bool ssm_is_bf16  = separate_ssm && (ssm_state_storage->type == GGML_TYPE_BF16 || ssm_state_storage->type == GGML_TYPE_Q8_0);
 
     size_t state_row_size = 0;
     GGML_ASSERT(state_storage->type == GGML_TYPE_F32);
@@ -510,7 +510,7 @@ ggml_tensor * delta_net::build_qkv(ggml_context * ctx0, ggml_tensor * state_stor
     ggml_tensor * ssm_state_flat  = nullptr;
 
     if (separate_ssm) {
-        GGML_ASSERT(ssm_state_storage->type == GGML_TYPE_BF16 || ssm_state_storage->type == GGML_TYPE_F32);
+        GGML_ASSERT(ssm_state_storage->type == GGML_TYPE_BF16 || ssm_state_storage->type == GGML_TYPE_Q8_0 || ssm_state_storage->type == GGML_TYPE_F32);
         GGML_ASSERT(ssm_state_storage->ne[0] == ssm_state_dim);
         GGML_ASSERT((uint32_t) ssm_state_storage->ne[1] == qnext_state_slots);
 
@@ -1265,10 +1265,10 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
                 ? kv_self.s_ssm_l[il] : nullptr;
         ggml_tensor * ssm_all = nullptr;
         if (ssm_src != nullptr) {
-            const size_t elem_sz = ggml_element_size(ssm_src);
+            const size_t row_sz = ggml_row_size(ssm_src->type, head_v_dim);
             ssm_all = ggml_view_3d(ctx0, ssm_src,
                     head_v_dim, head_v_dim * num_v_heads, state_slots,
-                    (size_t) head_v_dim * elem_sz, ssm_src->nb[1], 0);
+                    row_sz, ssm_src->nb[1], 0);
         } else {
             const size_t elem_sz = ggml_element_size(state_storage);
             ssm_all = ggml_view_3d(ctx0, state_storage,
@@ -1314,10 +1314,10 @@ ggml_tensor * delta_net::build_qwen4exp_attn_linear(
                 ? kv_self.s_ssm_l[il] : nullptr;
         ggml_tensor * ssm_all = nullptr;
         if (ssm_src != nullptr) {
-            const size_t elem_sz = ggml_element_size(ssm_src);
+            const size_t row_sz = ggml_row_size(ssm_src->type, head_v_dim);
             ssm_all = ggml_view_3d(ctx0, ssm_src,
                     head_v_dim, head_v_dim * num_v_heads, state_slots,
-                    (size_t) head_v_dim * elem_sz, ssm_src->nb[1], 0);
+                    row_sz, ssm_src->nb[1], 0);
         } else {
             const size_t elem_sz = ggml_element_size(state_storage);
             ssm_all = ggml_view_3d(ctx0, state_storage,

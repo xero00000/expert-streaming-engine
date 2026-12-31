@@ -6,6 +6,7 @@
 #include "llama-expert-io.h"
 #include "llama-vocab.h"
 #include "llama-hparams.h"
+#include "llama-lastkv.h"
 #include "llama-deepseek-v41-model.h"
 
 #include "ggml-backend.h"
@@ -707,6 +708,9 @@ struct llama_model {
     llama_split_tensor split_output_norm;
 
     std::vector<llama_layer> layers;
+
+    // Optional LastKV 10L->1L Donor KV DualSubspaceKVAdapter (embedded `lastkv.*` or ESE_LASTKV_PATH).
+    std::unique_ptr<llama_lastkv_adapter> lastkv;
 
     llama_split_mode split_mode;
     int main_gpu;

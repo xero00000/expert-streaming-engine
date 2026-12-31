@@ -48,6 +48,18 @@ pub struct HotspotStartRequest {
     pub root_boost: bool,
     #[serde(default)]
     pub trim_background_apps: bool,
+    #[serde(default = "default_remote_agent_enabled")]
+    pub remote_agent_enabled: bool,
+    #[serde(default = "default_remote_control_port")]
+    pub remote_control_port: u16,
+}
+
+fn default_remote_agent_enabled() -> bool {
+    !cfg!(target_os = "android")
+}
+
+fn default_remote_control_port() -> u16 {
+    crate::lan_remote::DEFAULT_LAN_REMOTE_PORT
 }
 
 fn default_port() -> u16 {
@@ -1640,6 +1652,8 @@ mod tests {
             spec_mode: Some("off".into()),
             root_boost: false,
             trim_background_apps: false,
+            remote_agent_enabled: true,
+            remote_control_port: crate::lan_remote::DEFAULT_LAN_REMOTE_PORT,
         }
     }
 

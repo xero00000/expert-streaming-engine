@@ -473,6 +473,12 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
             break;
         }
         for (ggml_tensor * cur = ggml_get_first_tensor(tensor_ctx); cur; cur = ggml_get_next_tensor(tensor_ctx, cur)) {
+            if (std::strncmp(cur->name, "mhc_loop.", 9) == 0) {
+                continue; // Embedded mHC-LoopMoE adapter tensor; loaded by llama_mhc_loop_load_embedded()
+            }
+            if (std::strncmp(cur->name, "lastkv.", 7) == 0) {
+                continue; // Embedded LastKV DualSubspaceKVAdapter tensor; loaded by llama_lastkv_adapter::load_from_gguf()
+            }
             weights.emplace_back(files.back().get(), idx, cur->name, gguf_ctx, cur, tensor_ends);
         }
     };

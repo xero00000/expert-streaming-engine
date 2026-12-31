@@ -297,7 +297,7 @@ export function AgentPane({
     return saved === "remote" ? "remote" : "local";
   });
   const [remoteUrl, setRemoteUrl] = useState<string>(() =>
-    readStorage(STORAGE_KEYS.remoteUrl, "http://192.168.1.119:8080/v1"),
+    readStorage(STORAGE_KEYS.remoteUrl, "http://workstation.local:8080/v1"),
   );
   const [remoteApiKey, setRemoteApiKey] = useState<string>("");
   const [remoteModel, setRemoteModel] = useState<string>(() =>
@@ -448,6 +448,46 @@ export function AgentPane({
           if (payload.workspace) {
             setWorkspace((curr) => (curr.trim() ? curr : payload.workspace));
           }
+          break;
+        }
+        case "user_message": {
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === payload.turn_id)) {
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                id: payload.id || nextId("user"),
+                role: "user",
+                mode: payload.mode,
+                content: payload.prompt,
+                reasoning: "",
+                tools: [],
+              },
+              {
+                id: payload.turn_id,
+                role: "assistant",
+                mode: payload.mode,
+                content: "",
+                reasoning: "",
+                tools: [],
+              },
+            ];
+          });
+          setRunning(true);
+          setActiveTurnId(payload.turn_id);
+          break;
+        }
+        case "tool_approval_resolved": {
+          setMessages((prev) =>
+            prev.map((m) => ({
+              ...m,
+              tools: m.tools.map((t) =>
+                t.id === payload.id ? { ...t, status: payload.allow ? "running" : "denied" } : t,
+              ),
+            })),
+          );
           break;
         }
         case "turn_start": {
@@ -905,7 +945,7 @@ export function AgentPane({
                   void probeRemote();
                 }
               }}
-              placeholder="http://192.168.1.119:8080/v1"
+              placeholder="http://workstation.local:8080/v1"
               aria-label="Remote LAN endpoint URL"
             />
             <label className="agent-key-input" title="Optional Bearer API key">

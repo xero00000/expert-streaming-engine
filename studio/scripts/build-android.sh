@@ -5,13 +5,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STUDIO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$STUDIO_DIR/.." && pwd)"
 BUILD_ARM64="${ESE_ANDROID_BUILD_DIR:-$REPO_DIR/build_android_arm64}"
-QAIRT_ROOT="${QAIRT_ROOT:-/home/xero/Desktop/test/android-sdk-qairt/qairt/2.51.0.260929}"
-NDK_HOME="${NDK_HOME:-/home/xero/Android/Sdk/ndk/29.0.14206865}"
+QAIRT_ROOT="${QAIRT_ROOT:-$HOME/Desktop/test/android-sdk-qairt/qairt/2.51.0.260929}"
+NDK_HOME="${NDK_HOME:-$HOME/Android/Sdk/ndk/29.0.14206865}"
 STRIP="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 JNILIBS="$STUDIO_DIR/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
 
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-temurin-jdk}"
-export ANDROID_HOME="${ANDROID_HOME:-/home/xero/Android/Sdk}"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 export NDK_HOME
 export PATH="$HOME/.cargo/bin:$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 
