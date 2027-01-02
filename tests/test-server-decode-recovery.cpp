@@ -59,6 +59,14 @@ static void run_result_defaults() {
     std::puts("server result defaults: poisoned storage, direct copy and queued copy exact");
 }
 
+static size_t count_typed_results(const server_response & qr) {
+    size_t total = 0;
+    for (const auto & kv : qr.queue_results_by_id) {
+        total += kv.second.size();
+    }
+    return total;
+}
+
 static void run_slot_action_errors() {
     server_context server;
     int id = 1702;
@@ -69,13 +77,13 @@ static void run_slot_action_errors() {
             task.type = action;
             server.queue_results.add_waiting_task_id(task.id);
             server.send_error(task, "slot action failed", type);
-            check(server.queue_results.queue_results_legacy.size() == 1 && server.queue_results.queue_results.empty(),
+            check(server.queue_results.queue_results_legacy.size() == 1 && count_typed_results(server.queue_results) == 0,
                   "slot action error entered the wrong queue or was duplicated");
             const auto result = server.queue_results.recv(task.id);
             check(result.error && result.id == task.id && result.data == format_error_response("slot action failed", type),
                   "slot action error lost its identity or HTTP error payload");
             server.queue_results.remove_waiting_task_id(task.id);
-            check(server.queue_results.queue_results_legacy.empty() && server.queue_results.queue_results.empty(),
+            check(server.queue_results.queue_results_legacy.empty() && count_typed_results(server.queue_results) == 0,
                   "slot action error left an unused response");
         }
     }
@@ -84,13 +92,13 @@ static void run_slot_action_errors() {
     completion.type = SERVER_TASK_TYPE_COMPLETION;
     server.queue_results.add_waiting_task_id(id);
     server.send_error(completion, "completion failed", ERROR_TYPE_SERVER);
-    check(server.queue_results.queue_results_legacy.empty() && server.queue_results.queue_results.size() == 1,
+    check(server.queue_results.queue_results_legacy.empty() && count_typed_results(server.queue_results) == 1,
           "completion error changed response queues");
     auto result = server.queue_results.recv_with_timeout({id}, 1);
     check(result && result->is_error() && result->to_json() == format_error_response("completion failed", ERROR_TYPE_SERVER),
           "typed completion error lost its type or payload");
     server.queue_results.remove_waiting_task_id(id);
-    check(server.queue_results.queue_results.empty(), "typed error left an unused response");
+    check(count_typed_results(server.queue_results) == 0, "typed error left an unused response");
     std::puts("slot action errors: all three actions and error classes delivered once; typed completion unchanged");
 }
 
@@ -368,8 +376,11 @@ static void run(const fixture & file, int threshold, bool system, bool fail_syst
             "failed context retained cache/draft/rewind state");
     }
     check(server.prompt_cache->states.empty(), "failed context retained saved prompts");
-    check(server.queue_results.queue_results.size() == 1, "wrong requests received errors");
-    const auto * error = dynamic_cast<server_task_result_error *>(server.queue_results.queue_results[0].get());
+    check(count_typed_results(server.queue_results) == 1, "wrong requests received errors");
+    const auto it_err = server.queue_results.queue_results_by_id.find(100);
+    const auto * error = (it_err != server.queue_results.queue_results_by_id.end() && !it_err->second.empty())
+        ? dynamic_cast<server_task_result_error *>(it_err->second.front().get())
+        : nullptr;
     check(error && error->id == 100 && error->err_msg.find(fail_system ? "system prompt" : "graph was aborted")
         != std::string::npos, "graph abort reported as prompt capacity error");
     check(server.system_need_update == system, "system prefix replay flag lost");

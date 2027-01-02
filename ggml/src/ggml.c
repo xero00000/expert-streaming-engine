@@ -5372,6 +5372,31 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
     atomic_int * n_barrier_passed = &shared->n_barrier_passed;
 
     int n_threads = shared->n_threads;
+#if defined(_MSC_VER)
+    int passed_old = atomic_load(n_barrier_passed);
+
+    if (atomic_fetch_add(n_barrier, 1) == n_threads - 1) {
+        // last thread
+        atomic_store(n_barrier, 0);
+        atomic_fetch_add(n_barrier_passed, 1);
+    } else {
+        // wait for other threads
+        const int n_spin_before_sleep = 100000;
+        while (true) {
+            for (int i = 0; i < n_spin_before_sleep; i++) {
+                if (atomic_load(n_barrier_passed) != passed_old) {
+                    return;
+                }
+            #if defined(__SSE3__)
+                _mm_pause();
+            #elif defined(__aarch64__) || defined(__ARM_NEON)
+                __asm__ __volatile__("yield\n");
+            #endif
+            }
+            sched_yield();
+        }
+    }
+#else
     int passed_old = atomic_load_explicit(n_barrier_passed, memory_order_relaxed);
 
     if (atomic_fetch_add_explicit(n_barrier, 1, memory_order_acq_rel) == n_threads - 1) {
@@ -5395,6 +5420,7 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
             sched_yield();
         }
     }
+#endif
 }
 
 #ifdef GGML_USE_OPENMP
@@ -27340,7 +27366,7 @@ static void ggml_compute_forward_delta_net_indexed_f32(
 
     const int64_t total = n_seqs * num_v_heads;
     if (params->ith == 0) {
-        atomic_store_explicit(&params->shared->current_chunk, 0, memory_order_relaxed);
+        atomic_store(&params->shared->current_chunk, 0);
     }
     ggml_barrier(params->shared);
 
@@ -27351,7 +27377,7 @@ static void ggml_compute_forward_delta_net_indexed_f32(
     GGML_ASSERT(q_buf && k_buf && sr_tmp);
 
     for (;;) {
-        const int64_t idx = atomic_fetch_add_explicit(&params->shared->current_chunk, 1, memory_order_relaxed);
+        const int64_t idx = atomic_fetch_add(&params->shared->current_chunk, 1);
         if (idx >= total) break;
         const int64_t s_i = idx / num_v_heads;
         const int64_t hv  = idx % num_v_heads;
