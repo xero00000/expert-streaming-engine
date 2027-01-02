@@ -3,6 +3,9 @@
 
 #include <condition_variable>
 #include <deque>
+#include <memory>
+#include <unordered_map>
+#include <deque>
 #include <mutex>
 #include <unordered_set>
 
@@ -106,8 +109,9 @@ struct server_response {
     // for keeping track of all tasks waiting for the result
     std::set<int> waiting_task_ids;
 
-    // the main result queue (using ptr for polymorphism)
-    std::vector<server_task_result_ptr> queue_results;
+    // the main result queue (sharded by task id to avoid O(N^2) scans and notify_all thundering herds)
+    std::unordered_map<int, std::deque<server_task_result_ptr>> queue_results_by_id;
+    std::unordered_map<int, std::shared_ptr<std::condition_variable>> waiter_cvs;
 
     std::vector<server_task_result> queue_results_legacy;
 
@@ -148,5 +152,10 @@ struct server_response {
         std::unique_lock<std::mutex> lock(mutex_results);
         running = false;
         condition_results.notify_all();
+        for (auto & kv : waiter_cvs) {
+            if (kv.second) {
+                kv.second->notify_all();
+            }
+        }
     };
 };

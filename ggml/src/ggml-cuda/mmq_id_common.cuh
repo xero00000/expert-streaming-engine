@@ -3260,12 +3260,13 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
 
 #pragma unroll
         for (int l = 0; l < QR3_XXS; ++l) {
-            const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
+            const uint32_t g0 = __ldg(&iq3xxs_grid[q3[2*l+0]]);
+            const uint32_t g1 = __ldg(&iq3xxs_grid[q3[2*l+1]]);
 
-            const int * signs = (const int *)(ksigns64 + ((aux32 >> (7*l)) & 0x7F));
+            const uint32_t signs_packed = ggml_cuda_ksigns_packed((aux32 >> (7*l)) & 0x7Fu);
 
-            const int grid_l = __vsub4(grid_pos.x ^ signs[0], signs[0]);
-            const int grid_h = __vsub4(grid_pos.y ^ signs[1], signs[1]);
+            const int grid_l = ggml_cuda_apply_iq_signs_reg(g0, signs_packed);
+            const int grid_h = ggml_cuda_apply_iq_signs_reg(g1, signs_packed >> 4);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
             x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + 8*kqsx + (2*l + 0)] = grid_l;

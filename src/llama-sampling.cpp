@@ -57,8 +57,9 @@ static void llama_sort(llama_token_data_array * candidates, int32_t k) {
         constexpr float bucket_scale = nbuckets/(bucket_high - bucket_low);
         constexpr float bucker_inter = -bucket_low * bucket_scale;
 
-        std::vector<int> bucket_idx(candidates->size);
-        std::vector<int> histo(nbuckets, 0);
+        thread_local std::vector<int> bucket_idx;
+        bucket_idx.resize(candidates->size);
+        int histo[nbuckets] = { 0 };
 
         for (int i = 0; i < (int)candidates->size; ++i) {
             const float val = candidates->data[i].logit;
@@ -73,12 +74,13 @@ static void llama_sort(llama_token_data_array * candidates, int32_t k) {
             nhave += histo[ib];
             if (nhave >= k) break;
         }
-        std::vector<llama_token_data> tmp_tokens(nhave);
+        thread_local std::vector<llama_token_data> tmp_tokens;
+        tmp_tokens.resize(nhave);
         auto ptr = tmp_tokens.data();
-        std::vector<llama_token_data*> bucket_ptrs;
-        bucket_ptrs.reserve(nbuckets - ib);
+        llama_token_data * bucket_ptrs[nbuckets];
+        int n_bp = 0;
         for (int j = nbuckets - 1; j >= ib; --j) {
-            bucket_ptrs.push_back(ptr);
+            bucket_ptrs[n_bp++] = ptr;
             ptr += histo[j];
         }
         for (int i = 0; i < (int)candidates->size; ++i) {
@@ -193,7 +195,8 @@ void llama_sample_min_p_impl(struct llama_sampling * smpl, llama_token_data_arra
 
     // if the candidates aren't sorted, try the unsorted implementation first
     if (!candidates->sorted) {
-        std::vector<llama_token_data> filtered_tokens;
+        thread_local std::vector<llama_token_data> filtered_tokens;
+        filtered_tokens.clear();
 
         float max_logit = -FLT_MAX;
         for (size_t i = 0; i < candidates->size; ++i) {
@@ -247,8 +250,10 @@ void llama_sample_tail_free_impl(struct llama_sampling * smpl, llama_token_data_
     const int64_t t_start_sample_us = ggml_time_us();
 
     // Compute the first and second derivatives
-    std::vector<float> first_derivatives(candidates->size - 1);
-    std::vector<float> second_derivatives(candidates->size - 2);
+    thread_local std::vector<float> first_derivatives;
+    thread_local std::vector<float> second_derivatives;
+    first_derivatives.resize(candidates->size - 1);
+    second_derivatives.resize(candidates->size - 2);
 
     for (size_t i = 0; i < first_derivatives.size(); ++i) {
         first_derivatives[i] = candidates->data[i].p - candidates->data[i + 1].p;
@@ -316,13 +321,15 @@ void llama_sample_typical_impl(struct llama_sampling * smpl, llama_token_data_ar
     }
 
     // Compute the absolute difference between negative log probability and entropy for each candidate
-    std::vector<float> shifted_scores(candidates->size);
+    thread_local std::vector<float> shifted_scores;
+    shifted_scores.resize(candidates->size);
     for (size_t i = 0; i < candidates->size; ++i) {
         shifted_scores[i] = fabsf(-logf(candidates->data[i].p) - entropy);
     }
 
     // Sort tokens based on the shifted_scores and their corresponding indices
-    std::vector<size_t> indices(candidates->size);
+    thread_local std::vector<size_t> indices;
+    indices.resize(candidates->size);
     std::iota(indices.begin(), indices.end(), 0);
 
     std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
@@ -345,7 +352,8 @@ void llama_sample_typical_impl(struct llama_sampling * smpl, llama_token_data_ar
     }
 
     // Resize the output vector to keep only the locally typical tokens
-    std::vector<llama_token_data> new_candidates(last_idx);
+    thread_local std::vector<llama_token_data> new_candidates;
+    new_candidates.resize(last_idx);
     for (size_t i = 0; i < last_idx; ++i) {
         size_t idx = indices[i];
         new_candidates[i] = candidates->data[idx];
@@ -805,7 +813,6 @@ static void get_overlapping_token_sequences(const llama_vocab& vocab, const std:
                 }
                 if (match) {
                     auto tokenization = vocab.tokenize(str.substr(i), false, false);
-                    //std::vector<llama_token> tokenization = llama_tokenize_internal(vocab, str.substr(i), false, false);
                     if (max_tail_len >= 0 && tokenization.size() > (size_t)max_tail_len) {
                         tokenization.resize(max_tail_len);
                     }

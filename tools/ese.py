@@ -1707,11 +1707,24 @@ def _mib_nonnegative(value: int, option: str) -> str:
     return str((value + MIB - 1) // MIB)
 
 
-def _default_expert_ram_cache(hardware: HardwareInfo) -> int:
+def _default_expert_ram_cache(
+    hardware: HardwareInfo,
+    model: ModelInfo | None = None,
+    selected_policy: str = "cache",
+) -> int:
     available = hardware.host.available_bytes
     if available <= 0:
         return 512 * MIB
-    return max(MIB, min(4 * GIB, available // 8))
+    if selected_policy == "stream":
+        cap = int(available * 0.65)
+    else:
+        reserve = max(4 * GIB, min(8 * GIB, available // 5))
+        cap = min(max(512 * MIB, available - reserve), int(available * 0.80))
+    if model is not None and model.total_bytes > 0:
+        target = min(model.total_bytes, cap)
+    else:
+        target = min(4 * GIB, available // 8) if available < 16 * GIB else cap
+    return max(MIB, target)
 
 
 def _default_expert_vram_cache(hardware: HardwareInfo, reserve_vram: int) -> int:
@@ -2398,7 +2411,7 @@ def build_launch_plan(
             env["LLAMA_EXPERT_PREFETCH_TAIL"] = str(min(prefetch_tail, 32))
 
         ram_cache = (
-            _default_expert_ram_cache(hardware)
+            _default_expert_ram_cache(hardware, model=model, selected_policy=selected_policy)
             if expert_ram_cache is None
             else expert_ram_cache
         )
@@ -3833,7 +3846,7 @@ def _make_parser() -> argparse.ArgumentParser:
             "Run bare `ese` (no subcommand) to launch the interactive ESE Agent TUI."
         ),
     )
-    parser.add_argument("--version", action="version", version="ese 2.19.0")
+    parser.add_argument("--version", action="version", version="ese 2.20.0")
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser(

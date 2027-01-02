@@ -1027,6 +1027,46 @@ class LauncherTests(unittest.TestCase):
         policy, _ = select_policy(moe_model(), hardware(20))
         self.assertEqual(policy, "cache")
 
+    def test_default_ram_cache_scales_with_available_ram_issue_33(self) -> None:
+        # Regression test for GitHub #33: 8 GiB VRAM + 45 GiB free RAM with a 34.1 GiB
+        # Qwen4-35B-A3B MoE must size --expert-ram-cache-mib to fit the model within safe
+        # host RAM headroom rather than capping at 4096 MiB and thrashing during 20K prefill.
+        model_bytes = int(34.10 * GIB)
+        qwen4_model = ModelInfo(
+            requested_path=Path("/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),
+            shards=(Path("/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"),),
+            total_bytes=model_bytes,
+            metadata={
+                "general.architecture": "qwen4exp",
+                "qwen4exp.expert_count": 256,
+                "qwen4exp.expert_used_count": 8,
+                "qwen4exp.block_count": 41,
+            },
+        )
+        plan = build_launch_plan(
+            model=qwen4_model,
+            hardware=hardware(8, ram_available=45),
+            binary=Path("/server"),
+            policy="auto",
+            context=65536,
+        )
+        pos = plan.arguments.index("--expert-ram-cache-mib")
+        ram_cache_mib = int(plan.arguments[pos + 1])
+        self.assertGreaterEqual(ram_cache_mib, 34000)
+        self.assertLessEqual(ram_cache_mib, int(45 * 1024 * 0.80) + 1)
+
+        # Streaming policy (model > RAM) should also scale beyond 4 GiB safely.
+        stream_plan = build_launch_plan(
+            model=moe_model(70 * GIB),
+            hardware=hardware(8, ram_available=45),
+            binary=Path("/server"),
+            policy="auto",
+        )
+        spos = stream_plan.arguments.index("--expert-ram-cache-mib")
+        stream_ram_mib = int(stream_plan.arguments[spos + 1])
+        self.assertGreaterEqual(stream_ram_mib, 28000)
+        self.assertLessEqual(stream_ram_mib, int(45 * 1024 * 0.65) + 1)
+
     def test_launcher_delegates_limits_to_native_controller(self) -> None:
         plan = build_launch_plan(
             model=moe_model(),

@@ -2243,44 +2243,88 @@ static __device__ __forceinline__ void tmu_bc5_flash_attn_decode_impl(
         const float m_raw = mask ? __half2float(mask[key]) : 0.0f;
         if (mask && isinf(m_raw) && m_raw < 0.0f) continue;
 
-        float kv[N_BLK * 4];
-        float k_sc[N_BLK];
-        if constexpr (K_MODE == TMU_MODE_BC5) {
-            const int64_t k_row_blk = k_head_blk + key * k_tmu.nb1_blk;
+        float scores[G_MAX];
+        {
+            float kv[N_BLK * 4];
+            float k_sc[N_BLK];
+            if constexpr (K_MODE == TMU_MODE_BC5) {
+                const int64_t k_row_blk = k_head_blk + key * k_tmu.nb1_blk;
+                if constexpr (N_BLK == 2) {
+                    const half2 sc2 = __ldg(reinterpret_cast<const half2 *>(k_tmu.scales + k_row_blk));
+                    k_sc[0] = __low2float(sc2);
+                    k_sc[1] = __high2float(sc2);
+                }
 #pragma unroll
-            for (int blk = 0; blk < N_BLK; ++blk) {
-                const int64_t kb = k_row_blk + blk;
-                k_sc[blk] = __half2float(k_tmu.scales[kb]);
-                const uint32_t u4_0 = static_cast<uint32_t>(kb * 4 + b_half * 2);
-                const float fx = static_cast<float>(((u4_0 & k_tmu.wmask) << 2) + static_cast<uint32_t>(tx)) + 0.5f;
-                const float fy = static_cast<float>(((u4_0 >> k_tmu.wshift) << 2) + static_cast<uint32_t>(ty)) + 0.5f;
-                const float2 t0 = tex2D<float2>(k_tmu.tex, fx, fy);
-                const float2 t1 = tex2D<float2>(k_tmu.tex, fx + 4.0f, fy);
-                kv[blk * 4 + 0] = t0.x;
-                kv[blk * 4 + 1] = t0.y;
-                kv[blk * 4 + 2] = t1.x;
-                kv[blk * 4 + 3] = t1.y;
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    const int64_t kb = k_row_blk + blk;
+                    if constexpr (N_BLK != 2) {
+                        k_sc[blk] = __half2float(__ldg(&k_tmu.scales[kb]));
+                    }
+                    const uint32_t u4_0 = static_cast<uint32_t>(kb * 4 + b_half * 2);
+                    const float fx = static_cast<float>(((u4_0 & k_tmu.wmask) << 2) + static_cast<uint32_t>(tx)) + 0.5f;
+                    const float fy = static_cast<float>(((u4_0 >> k_tmu.wshift) << 2) + static_cast<uint32_t>(ty)) + 0.5f;
+                    const float2 t0 = tex2D<float2>(k_tmu.tex, fx, fy);
+                    const float2 t1 = tex2D<float2>(k_tmu.tex, fx + 4.0f, fy);
+                    kv[blk * 4 + 0] = t0.x;
+                    kv[blk * 4 + 1] = t0.y;
+                    kv[blk * 4 + 2] = t1.x;
+                    kv[blk * 4 + 3] = t1.y;
+                }
+            } else {
+                const char * k_row = k_lin_head + key * nb11;
+#pragma unroll
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    k_sc[blk] = 1.0f;
+                    kv[blk * 4 + 0] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off0);
+                    kv[blk * 4 + 1] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off1);
+                    kv[blk * 4 + 2] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off2);
+                    kv[blk * 4 + 3] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off3);
+                }
             }
-        } else {
-            const char * k_row = k_lin_head + key * nb11;
+
 #pragma unroll
-            for (int blk = 0; blk < N_BLK; ++blk) {
-                k_sc[blk] = 1.0f;
-                kv[blk * 4 + 0] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off0);
-                kv[blk * 4 + 1] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off1);
-                kv[blk * 4 + 2] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off2);
-                kv[blk * 4 + 3] = tmu_read_linear_elem<K_MODE>(k_row, blk * 128 + e_off3);
+            for (int g = 0; g < G_MAX; ++g) {
+                if (g >= g_cnt) break;
+                float dot = 0.0f;
+#pragma unroll
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    const float bdot = fmaf(s_q[g][blk * 4 + 0][lane], kv[blk * 4 + 0],
+                                       fmaf(s_q[g][blk * 4 + 1][lane], kv[blk * 4 + 1],
+                                       fmaf(s_q[g][blk * 4 + 2][lane], kv[blk * 4 + 2],
+                                            s_q[g][blk * 4 + 3][lane] * kv[blk * 4 + 3])));
+                    if constexpr (K_MODE == TMU_MODE_BC5) {
+                        dot = fmaf(bdot, k_sc[blk], dot);
+                    } else {
+                        dot += bdot;
+                    }
+                }
+                float score = warp_reduce_sum(dot);
+                if (logit_softcap != 0.0f) {
+                    score = logit_softcap * tanhf(score / logit_softcap);
+                }
+                if (mask) {
+                    score += slope[g] * m_raw;
+                }
+                scores[g] = score;
             }
         }
 
+        // Defer V loads until kv[] registers are dead -> cuts peak live registers by 8-16 floats/thread!
         float vv[N_BLK * 4];
         float v_sc[N_BLK];
         if constexpr (V_MODE == TMU_MODE_BC5) {
             const int64_t v_row_blk = v_head_blk + key * v_tmu.nb1_blk;
+            if constexpr (N_BLK == 2) {
+                const half2 sc2 = __ldg(reinterpret_cast<const half2 *>(v_tmu.scales + v_row_blk));
+                v_sc[0] = __low2float(sc2);
+                v_sc[1] = __high2float(sc2);
+            }
 #pragma unroll
             for (int blk = 0; blk < N_BLK; ++blk) {
                 const int64_t vb = v_row_blk + blk;
-                v_sc[blk] = __half2float(v_tmu.scales[vb]);
+                if constexpr (N_BLK != 2) {
+                    v_sc[blk] = __half2float(__ldg(&v_tmu.scales[vb]));
+                }
                 const uint32_t u4_0 = static_cast<uint32_t>(vb * 4 + b_half * 2);
                 const float fx = static_cast<float>(((u4_0 & v_tmu.wmask) << 2) + static_cast<uint32_t>(tx)) + 0.5f;
                 const float fy = static_cast<float>(((u4_0 >> v_tmu.wshift) << 2) + static_cast<uint32_t>(ty)) + 0.5f;
@@ -2306,27 +2350,7 @@ static __device__ __forceinline__ void tmu_bc5_flash_attn_decode_impl(
 #pragma unroll
         for (int g = 0; g < G_MAX; ++g) {
             if (g >= g_cnt) break;
-            float dot = 0.0f;
-#pragma unroll
-            for (int blk = 0; blk < N_BLK; ++blk) {
-                const float bdot = fmaf(s_q[g][blk * 4 + 0][lane], kv[blk * 4 + 0],
-                                   fmaf(s_q[g][blk * 4 + 1][lane], kv[blk * 4 + 1],
-                                   fmaf(s_q[g][blk * 4 + 2][lane], kv[blk * 4 + 2],
-                                        s_q[g][blk * 4 + 3][lane] * kv[blk * 4 + 3])));
-                if constexpr (K_MODE == TMU_MODE_BC5) {
-                    dot = fmaf(bdot, k_sc[blk], dot);
-                } else {
-                    dot += bdot;
-                }
-            }
-            float score = warp_reduce_sum(dot);
-            if (logit_softcap != 0.0f) {
-                score = logit_softcap * tanhf(score / logit_softcap);
-            }
-            if (mask) {
-                score += slope[g] * m_raw;
-            }
-
+            const float score = scores[g];
             if (score > m[g]) {
                 const float rescale = (l[g] > 0.0f) ? __expf(m[g] - score) : 0.0f;
                 m[g] = score;
@@ -2873,7 +2897,8 @@ k_tmu_flash_attn_mma_prefill(
         int32_t ne01, int32_t ne02, int32_t ne03, size_t nb01, size_t nb02, size_t nb03,
         int32_t ne11, int32_t ne12,
         int32_t ne33, size_t nb31, size_t nb33,
-        int32_t G_heads) {
+        int32_t G_heads,
+        int32_t dst_stride) {
 #if defined(INT8_MMA_AVAILABLE)
     using namespace ggml_cuda_mma;
     constexpr int D2     = D / 2;
@@ -3157,21 +3182,29 @@ k_tmu_flash_attn_mma_prefill(
 
     const float sink_v = sinks ? sinks[head] : 0.0f;
     float inv_l[2];
+    float lse_row[2];
 #pragma unroll
     for (int ri = 0; ri < 2; ++ri) {
         float l_fin   = l_row[ri];
         float o_scale = 1.0f;
+        float m_fin   = m_row[ri];
         if (sinks != nullptr) {
             const float new_max = (l_fin > 0.0f) ? fmaxf(m_row[ri], sink_v) : sink_v;
             const float rescale = (l_fin > 0.0f) ? expf(m_row[ri] - new_max) : 0.0f;
             l_fin   = fmaf(l_fin, rescale, expf(sink_v - new_max));
             o_scale = rescale;
+            m_fin   = new_max;
         }
-        inv_l[ri] = (l_fin > 0.0f) ? (o_scale / l_fin) : 0.0f;
+        inv_l[ri]   = (l_fin > 0.0f) ? (o_scale / l_fin) : 0.0f;
+        lse_row[ri] = (l_fin > 0.0f) ? (m_fin + logf(l_fin)) : -1.0e30f;
     }
 
     half2 * s_o_w = s_q + (warp_id * 16) * D2_PAD;
     const int c4  = lane & 3;
+    if (dst_stride == D + 1 && c4 == 0) {
+        s_rot_out[warp_id * 16 + r_local[0]] = lse_row[0];
+        s_rot_out[warp_id * 16 + r_local[1]] = lse_row[1];
+    }
 #pragma unroll
     for (int db = 0; db < D / 16; ++db) {
         const float2 f0 = __half22float2(o_acc[db].x[0]);
@@ -3200,14 +3233,17 @@ k_tmu_flash_attn_mma_prefill(
                 const half2 h = src_row[blk * 64 + (tid >> 1)];
                 s_rot_in[tid] = (tid & 1) ? __high2float(h) : __low2float(h);
                 __syncthreads();
-                dst[qh_idx * D + blk * 128 + tid] = tmu_rotate_inverse_128(s_rot_in, tid);
+                dst[qh_idx * dst_stride + blk * 128 + tid] = tmu_rotate_inverse_128(s_rot_in, tid);
                 __syncthreads();
             }
         } else {
             for (int d = tid; d < D; d += 128) {
                 const half2 h = src_row[d >> 1];
-                dst[qh_idx * D + d] = (d & 1) ? __high2float(h) : __low2float(h);
+                dst[qh_idx * dst_stride + d] = (d & 1) ? __high2float(h) : __low2float(h);
             }
+        }
+        if (dst_stride == D + 1 && tid == 0) {
+            dst[qh_idx * dst_stride + D] = s_rot_out[row];
         }
     }
 #else
@@ -3216,7 +3252,7 @@ k_tmu_flash_attn_mma_prefill(
     GGML_UNUSED(m0); GGML_UNUSED(m1); GGML_UNUSED(n_head_log2); GGML_UNUSED(logit_softcap);
     GGML_UNUSED(ne01); GGML_UNUSED(ne02); GGML_UNUSED(ne03); GGML_UNUSED(nb01); GGML_UNUSED(nb02);
     GGML_UNUSED(nb03); GGML_UNUSED(ne11); GGML_UNUSED(ne12); GGML_UNUSED(ne33);
-    GGML_UNUSED(nb31); GGML_UNUSED(nb33); GGML_UNUSED(G_heads);
+    GGML_UNUSED(nb31); GGML_UNUSED(nb33); GGML_UNUSED(G_heads); GGML_UNUSED(dst_stride);
 #endif
 }
 #endif
@@ -3251,6 +3287,9 @@ static bool tmu_mma_prefill_supported(const ggml_tensor * dst) {
         return q->ne[0] == 144 || q->ne[0] == 288;
     }
     if (k->type == GGML_TYPE_BC5_TMU && (q->ne[0] == 128 || q->ne[0] == 256)) {
+        if (dst->ne[0] == v->ne[0] + 1) {
+            return true;
+        }
         if (std::getenv("ESE_TMU_KV_ZERO_SCRATCH") != nullptr &&
             std::strcmp(std::getenv("ESE_TMU_KV_ZERO_SCRATCH"), "1") == 0) {
             return true;
@@ -4164,7 +4203,8 @@ static void launch_tmu_mma_prefill(
         int32_t(q->ne[1]), int32_t(q->ne[2]), int32_t(q->ne[3]), q->nb[1], q->nb[2], q->nb[3],
         int32_t(k->ne[1]), int32_t(k->ne[2]),
         mask ? int32_t(mask->ne[3]) : 1, mask ? mask->nb[1] : 0, mask ? mask->nb[3] : 0,
-        G_heads);
+        G_heads,
+        int32_t(dst->ne[0]));
     CUDA_CHECK(cudaGetLastError());
 }
 #endif
@@ -4201,7 +4241,7 @@ void ggml_cuda_tmu_kv_flash_attn(
     }
 
 #if ESE_TMU_KV_HAS_MMA
-    if (dst->ne[0] == v->ne[0] && tmu_mma_prefill_supported(dst)) {
+    if ((dst->ne[0] == v->ne[0] || dst->ne[0] == v->ne[0] + 1) && tmu_mma_prefill_supported(dst)) {
         if (k->type == GGML_TYPE_BC6H) {
             if (q->ne[0] == 144) launch_tmu_mma_prefill<true, 144>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap);
             else                 launch_tmu_mma_prefill<true, 288>(ctx, dst, k_tmu, v_tmu, scale, max_bias, m0, m1, n_head_log2, logit_softcap);

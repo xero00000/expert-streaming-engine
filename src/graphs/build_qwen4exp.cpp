@@ -973,8 +973,11 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
             }();
             const bool is_full_attn = !hparams.is_recurrent(il);
             const auto & ge_lay = lctx.gpu_expert_cache.layers[(size_t) il];
-            const bool auto_profitable = is_full_attn && ge_lay.bytes_per_slot >= (2ULL << 20) &&
-                                         (ge_lay.n_slots * 100u < (uint32_t) n_expert * 30u);
+            const bool auto_profitable =
+                (is_full_attn && ge_lay.bytes_per_slot >= (2ULL << 20) &&
+                 (ge_lay.n_slots * 100u < (uint32_t) n_expert * 30u)) ||
+                (!is_full_attn && ge_lay.bytes_per_slot >= (2ULL << 20) &&
+                 (ge_lay.n_slots * 100u < (uint32_t) n_expert * 25u));
             const bool layer_want_la = (lookahead_mode == 1 || lookahead_mode == 2) ||
                                        (lookahead_mode == 3 && is_full_attn) ||
                                        (lookahead_mode == -1 && auto_profitable);
@@ -1787,7 +1790,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
         lctx.mtp_argmax_tensor = argmax;
         return gf;
     }
-    if (!is_mtp && lctx.target_argmax_only && n_outputs >= 1 && n_outputs <= 128 && output->type == GGML_TYPE_F32) {
+    if (!is_mtp && lctx.target_argmax_only && n_outputs >= 1 && n_outputs <= (int64_t) llama_context::FUTURE_RELAY_MAX_TARGETS && output->type == GGML_TYPE_F32) {
         ggml_tensor * argmax = ggml_argmax(ctx0, output);
         cb(argmax, "result_target_argmax", -1);
         ggml_set_output(argmax);

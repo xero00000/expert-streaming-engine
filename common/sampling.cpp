@@ -613,6 +613,150 @@ static llama_token llama_sampling_sample_impl(
         return best_id;
     }
 
+    // Fast zero-allocation raw-float Top-K path for temp > 0:
+    // Streams const float * logits once into a tiny K-element threshold buffer (<= 256 items)
+    // instead of allocating, copying, and partial-sorting 248K llama_token_data structs (~3 MB).
+    if (temp > 0.0f &&
+        params.top_k > 0 && params.top_k <= 256 &&
+        mirostat == 0 &&
+        adaptive_target < 0.0f &&
+        params.dry_multiplier == 0.0f &&
+        ctx_cfg == nullptr &&
+        ctx_sampling->grammar == nullptr &&
+        ctx_sampling->rbudget == nullptr &&
+        params.n_probs == 0 &&
+        ctx_sampling->elb_states.size() <= ctx_sampling->elb_idx &&
+        (ctx_sampling->server_biases == nullptr ||
+         (int) ctx_sampling->server_biases->size() != llama_n_vocab(llama_get_model(ctx_main)))) {
+        size_t top_k_seq_idx = params.samplers_sequence.size();
+        for (size_t si = 0; si < params.samplers_sequence.size(); ++si) {
+            const auto st = params.samplers_sequence[si];
+            if (st == llama_sampler_type::DRY) {
+                continue;
+            }
+            if (st == llama_sampler_type::TOP_K) {
+                top_k_seq_idx = si;
+            }
+            break;
+        }
+        if (top_k_seq_idx < params.samplers_sequence.size()) {
+            const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
+            float * logits = llama_get_logits_ith(ctx_main, idx);
+
+            const int32_t penalty_last_n  = params.penalty_last_n < 0 ? params.n_prev : params.penalty_last_n;
+            const float   penalty_repeat  = params.penalty_repeat;
+            const float   penalty_freq    = params.penalty_freq;
+            const float   penalty_present = params.penalty_present;
+            const bool    has_penalties   = penalty_last_n != 0 &&
+                (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
+
+            std::vector<std::pair<llama_token, float>> saved_logits;
+            if (!params.logit_bias.empty() || has_penalties) {
+                saved_logits.reserve(params.logit_bias.size() + 64);
+                for (const auto & kv : params.logit_bias) {
+                    if (kv.first >= 0 && kv.first < n_vocab) {
+                        saved_logits.emplace_back(kv.first, logits[kv.first]);
+                        logits[kv.first] += kv.second;
+                    }
+                }
+                if (has_penalties) {
+                    const auto & penalty_tokens = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : ctx_sampling->prev;
+                    const int n_used = std::min((int) penalty_tokens.size(), penalty_last_n);
+                    if (n_used > 0) {
+                        const llama_token nl_token = params.penalize_nl ? LLAMA_TOKEN_NULL : llama_token_nl(llama_get_model(ctx_main));
+                        std::unordered_map<llama_token, int> token_count;
+                        token_count.reserve(n_used);
+                        const llama_token * ptr = penalty_tokens.data() + penalty_tokens.size() - n_used;
+                        for (int i = 0; i < n_used; ++i) {
+                            const llama_token tok = ptr[i];
+                            if (tok >= 0 && tok < n_vocab && tok != nl_token) {
+                                token_count[tok]++;
+                            }
+                        }
+                        for (const auto & kv : token_count) {
+                            const llama_token tok = kv.first;
+                            const int count = kv.second;
+                            saved_logits.emplace_back(tok, logits[tok]);
+                            float v = logits[tok];
+                            if (v <= 0.0f) {
+                                v *= penalty_repeat;
+                            } else {
+                                v /= penalty_repeat;
+                            }
+                            v -= float(count) * penalty_freq + float(count > 0) * penalty_present;
+                            logits[tok] = v;
+                        }
+                    }
+                }
+            }
+
+            const int k = std::min(std::max((int) params.top_k, 1), n_vocab);
+            llama_token_data topk[256];
+            int min_pos = 0;
+            float min_val = logits[0];
+            for (int i = 0; i < k; ++i) {
+                const float v = logits[i];
+                topk[i] = llama_token_data{i, v, 0.0f};
+                if (v < min_val) {
+                    min_val = v;
+                    min_pos = i;
+                }
+            }
+            for (int i = k; i < n_vocab; ++i) {
+                const float v = logits[i];
+                if (v > min_val) {
+                    topk[min_pos] = llama_token_data{i, v, 0.0f};
+                    min_val = topk[0].logit;
+                    min_pos = 0;
+                    for (int j = 1; j < k; ++j) {
+                        if (topk[j].logit < min_val) {
+                            min_val = topk[j].logit;
+                            min_pos = j;
+                        }
+                    }
+                }
+            }
+
+            for (auto it = saved_logits.rbegin(); it != saved_logits.rend(); ++it) {
+                logits[it->first] = it->second;
+            }
+
+            std::sort(topk, topk + k, [](const llama_token_data & a, const llama_token_data & b) {
+                return a.logit > b.logit;
+            });
+
+            ctx_sampling->cur.assign(topk, topk + k);
+            ctx_sampling->cur_p = { ctx_sampling->cur.data(), ctx_sampling->cur.size(), true };
+            llama_token_data_array & cur_p = ctx_sampling->cur_p;
+
+            const size_t min_keep = std::max<size_t>(1, params.min_keep > 0 ? size_t(params.min_keep) : size_t(1));
+            for (size_t si = top_k_seq_idx + 1; si < params.samplers_sequence.size(); ++si) {
+                switch (params.samplers_sequence[si]) {
+                    case llama_sampler_type::TOP_K      : llama_sample_top_k    (ctx_main, &cur_p, params.top_k,     min_keep); break;
+                    case llama_sampler_type::TFS_Z      : llama_sample_tail_free(ctx_main, &cur_p, params.tfs_z,     min_keep); break;
+                    case llama_sampler_type::TYPICAL_P  : llama_sample_typical  (ctx_main, &cur_p, params.typical_p, min_keep); break;
+                    case llama_sampler_type::TOP_P      : llama_sample_top_p    (ctx_main, &cur_p, params.top_p,     min_keep); break;
+                    case llama_sampler_type::MIN_P      : llama_sample_min_p    (ctx_main, &cur_p, params.min_p,     min_keep); break;
+                    case llama_sampler_type::XTC        : llama_sample_xtc      (ctx_main, &cur_p, params.xtc_probability, params.xtc_threshold, min_keep); break;
+                    case llama_sampler_type::TOP_N_SIGMA: llama_sample_top_n_sigma(ctx_main, &cur_p, params.top_n_sigma); break;
+                    case llama_sampler_type::DIST       : llama_sample_dist     (ctx_main, &cur_p); break;
+                    case llama_sampler_type::TEMPERATURE:
+                        if (params.dynatemp_range > 0) {
+                            float dynatemp_min = std::max(0.0f, temp - params.dynatemp_range);
+                            float dynatemp_max = std::max(0.0f, temp + params.dynatemp_range);
+                            llama_sample_entropy(ctx_main, &cur_p, dynatemp_min, dynatemp_max, params.dynatemp_exponent);
+                        } else {
+                            llama_sample_temp(ctx_main, &cur_p, temp);
+                        }
+                        break;
+                    default: break;
+                }
+            }
+            ctx_sampling->n_valid = 0;
+            return llama_sample_token(ctx_main, &cur_p);
+        }
+    }
+
     std::vector<float> original_logits;
     llama_sampling_prepare(ctx_sampling, ctx_main, ctx_cfg, idx, /* grammar_first= */ grammar_first, &original_logits);
     llama_token_data_array & cur_p = ctx_sampling->cur_p;

@@ -363,7 +363,7 @@ static __global__ void fused_rms_norm_f32(const src_t * x, const float * y, floa
     }
 }
 
-template <int block_size, bool strided_gate, bool emit_q8_1 = false>
+template <int block_size, bool strided_gate, bool emit_q8_1 = false, bool is_silu = false>
 static __global__ void fused_rms_norm_mul_sigmoid_f32(
         const float * __restrict__ x,
         const float * __restrict__ y,
@@ -416,7 +416,8 @@ static __global__ void fused_rms_norm_mul_sigmoid_f32(
     float * dr = dst + (size_t) row * ncols;
     if constexpr (emit_q8_1) {
         const float gv = gr[tid];
-        const float out = (scale * y[tid] * xi_reg) / (1.0f + expf(-gv));
+        const float g_act = is_silu ? (gv / (1.0f + expf(-gv))) : (1.0f / (1.0f + expf(-gv)));
+        const float out = (scale * y[tid] * xi_reg) * g_act;
         dr[tid] = out;
 
         const float amax = warp_reduce_max(fabsf(out));
@@ -433,7 +434,8 @@ static __global__ void fused_rms_norm_mul_sigmoid_f32(
     } else {
         for (int col = tid; col < ncols; col += block_size) {
             const float gv = gr[col];
-            dr[col] = (scale * y[col] * xr[col]) / (1.0f + expf(-gv));
+            const float g_act = is_silu ? (gv / (1.0f + expf(-gv))) : (1.0f / (1.0f + expf(-gv)));
+            dr[col] = (scale * y[col] * xr[col]) * g_act;
         }
     }
 }
@@ -2155,7 +2157,7 @@ void ggml_cuda_op_fused_rms_add(ggml_backend_cuda_context & ctx, ggml_tensor * a
 
 bool ggml_cuda_op_fused_rms_norm_mul_sigmoid(ggml_backend_cuda_context & ctx,
         const ggml_tensor * norm_node, const ggml_tensor * gate_src, ggml_tensor * dst,
-        void * q8_1_dst, bool * emitted_q8_1) {
+        void * q8_1_dst, bool * emitted_q8_1, bool is_silu) {
     if (emitted_q8_1) *emitted_q8_1 = false;
     if (!norm_node || !gate_src || !dst) return false;
     if (norm_node->op != GGML_OP_FUSED_RMS_NORM || norm_node->op_params[1] != 0) return false;
@@ -2186,38 +2188,41 @@ bool ggml_cuda_op_fused_rms_norm_mul_sigmoid(ggml_backend_cuda_context & ctx,
         if (ggml_nelements(gate_src) != ncols * nrows) return false;
     }
 
-    auto launch = [&](auto strided_tag) {
+    auto launch = [&](auto strided_tag, auto silu_tag) {
         constexpr bool S = decltype(strided_tag)::value;
+        constexpr bool L = decltype(silu_tag)::value;
         if (ncols == 128) {
             if (q8_1_dst != nullptr && WARP_SIZE == QK8_1) {
-                fused_rms_norm_mul_sigmoid_f32<128, S, true><<<(unsigned int)nrows, 128, 0, ctx.stream()>>>(
+                fused_rms_norm_mul_sigmoid_f32<128, S, true, L><<<(unsigned int)nrows, 128, 0, ctx.stream()>>>(
                         (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
                         (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps,
                         (block_q8_1 *)q8_1_dst);
                 if (emitted_q8_1) *emitted_q8_1 = true;
             } else {
-                fused_rms_norm_mul_sigmoid_f32<128, S, false><<<(unsigned int)nrows, 128, 0, ctx.stream()>>>(
+                fused_rms_norm_mul_sigmoid_f32<128, S, false, L><<<(unsigned int)nrows, 128, 0, ctx.stream()>>>(
                         (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
                         (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
             }
         } else if (ncols == 64) {
-            fused_rms_norm_mul_sigmoid_f32<64, S><<<(unsigned int)nrows, 64, 0, ctx.stream()>>>(
+            fused_rms_norm_mul_sigmoid_f32<64, S, false, L><<<(unsigned int)nrows, 64, 0, ctx.stream()>>>(
                     (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
                     (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
         } else if (ncols < 1024) {
-            fused_rms_norm_mul_sigmoid_f32<256, S><<<(unsigned int)nrows, 256, 0, ctx.stream()>>>(
+            fused_rms_norm_mul_sigmoid_f32<256, S, false, L><<<(unsigned int)nrows, 256, 0, ctx.stream()>>>(
                     (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
                     (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
         } else {
-            fused_rms_norm_mul_sigmoid_f32<1024, S><<<(unsigned int)nrows, 1024, 0, ctx.stream()>>>(
+            fused_rms_norm_mul_sigmoid_f32<1024, S, false, L><<<(unsigned int)nrows, 1024, 0, ctx.stream()>>>(
                     (const float *)x->data, (const float *)y->data, (const char *)gate_src->data,
                     (float *)dst->data, (int)ncols, heads_per_tok, gate_nb1, eps);
         }
     };
     if (strided) {
-        launch(std::true_type{});
+        if (is_silu) launch(std::true_type{}, std::true_type{});
+        else         launch(std::true_type{}, std::false_type{});
     } else {
-        launch(std::false_type{});
+        if (is_silu) launch(std::false_type{}, std::true_type{});
+        else         launch(std::false_type{}, std::false_type{});
     }
     return true;
 }

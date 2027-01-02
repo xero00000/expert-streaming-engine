@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { PlatformOS, ReleaseAsset, ReleaseSnapshot } from '../types';
 
 const REPO = 'xero00000/expert-streaming-engine';
-const FALLBACK_TAG = 'v2.17.0';
+const FALLBACK_TAG = 'v2.20.0';
 const FALLBACK_APK_TAG = 'v2.13.0';
 
 function assetUrl(tag: string, name: string): string {
@@ -11,48 +11,48 @@ function assetUrl(tag: string, name: string): string {
 
 const FALLBACK_RELEASE: ReleaseSnapshot = {
   tag: FALLBACK_TAG,
-  publishedAt: '2026-12-29',
+  publishedAt: '2027-01-02',
   releaseUrl: `https://github.com/${REPO}/releases/tag/${FALLBACK_TAG}`,
   checksumUrl: assetUrl(FALLBACK_TAG, 'SHA256SUMS'),
   windowsExe: {
-    name: 'ESE-Studio_2.17.0_windows-x64-setup.exe',
+    name: 'ESE-Studio_2.20.0_windows-x64-setup.exe',
     size: 783886542,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_windows-x64-setup.exe'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_windows-x64-setup.exe'),
   },
   windowsMsi: {
-    name: 'ESE-Studio_2.17.0_windows-x64.msi',
+    name: 'ESE-Studio_2.20.0_windows-x64.msi',
     size: 918360064,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_windows-x64.msi'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_windows-x64.msi'),
   },
   linuxCudaAppImage: {
-    name: 'ESE-Studio_2.17.0_linux-x86_64_cuda.AppImage',
+    name: 'ESE-Studio_2.20.0_linux-x86_64_cuda.AppImage',
     size: 1571662328,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_linux-x86_64_cuda.AppImage'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_linux-x86_64_cuda.AppImage'),
   },
   linuxCudaDeb: {
-    name: 'ESE-Studio_2.17.0_linux-x86_64_cuda.deb',
+    name: 'ESE-Studio_2.20.0_linux-x86_64_cuda.deb',
     size: 1547130160,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_linux-x86_64_cuda.deb'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_linux-x86_64_cuda.deb'),
   },
   linuxCudaRpm: {
-    name: 'ESE-Studio_2.17.0_linux-x86_64_cuda.rpm',
+    name: 'ESE-Studio_2.20.0_linux-x86_64_cuda.rpm',
     size: 2009613741,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_linux-x86_64_cuda.rpm'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_linux-x86_64_cuda.rpm'),
   },
   linuxCpuAppImage: {
-    name: 'ESE-Studio_2.17.0_linux-x86_64_cpu.AppImage',
+    name: 'ESE-Studio_2.20.0_linux-x86_64_cpu.AppImage',
     size: 98650616,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_linux-x86_64_cpu.AppImage'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_linux-x86_64_cpu.AppImage'),
   },
   linuxCpuDeb: {
-    name: 'ESE-Studio_2.17.0_linux-x86_64_cpu.deb',
+    name: 'ESE-Studio_2.20.0_linux-x86_64_cpu.deb',
     size: 24730238,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_linux-x86_64_cpu.deb'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_linux-x86_64_cpu.deb'),
   },
   linuxCpuRpm: {
-    name: 'ESE-Studio_2.17.0_linux-x86_64_cpu.rpm',
+    name: 'ESE-Studio_2.20.0_linux-x86_64_cpu.rpm',
     size: 70549553,
-    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.17.0_linux-x86_64_cpu.rpm'),
+    url: assetUrl(FALLBACK_TAG, 'ESE-Studio_2.20.0_linux-x86_64_cpu.rpm'),
   },
   androidApk: {
     name: 'ESE-Studio-2.13.0-android-arm64.apk',

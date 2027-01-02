@@ -5372,24 +5372,24 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
     atomic_int * n_barrier_passed = &shared->n_barrier_passed;
 
     int n_threads = shared->n_threads;
-    int passed_old = atomic_load(n_barrier_passed);
+    int passed_old = atomic_load_explicit(n_barrier_passed, memory_order_relaxed);
 
-    if (atomic_fetch_add(n_barrier, 1) == n_threads - 1) {
-        // last thread
-        atomic_store(n_barrier, 0);
-        atomic_fetch_add(n_barrier_passed, 1);
+    if (atomic_fetch_add_explicit(n_barrier, 1, memory_order_acq_rel) == n_threads - 1) {
+        // last thread: all prior writes from other threads are visible via acq_rel above
+        atomic_store_explicit(n_barrier, 0, memory_order_relaxed);
+        atomic_fetch_add_explicit(n_barrier_passed, 1, memory_order_release);
     } else {
         // wait for other threads
         const int n_spin_before_sleep = 100000;
         while (true) {
             for (int i = 0; i < n_spin_before_sleep; i++) {
-                if (atomic_load(n_barrier_passed) != passed_old) {
+                if (atomic_load_explicit(n_barrier_passed, memory_order_acquire) != passed_old) {
                     return;
                 }
             #if defined(__SSE3__)
                 _mm_pause();
-            #elif defined __ARM_NEON
-                __asm__ __volatile__("isb\n");
+            #elif defined(__aarch64__) || defined(__ARM_NEON)
+                __asm__ __volatile__("yield\n");
             #endif
             }
             sched_yield();
@@ -27126,6 +27126,193 @@ static void ggml_compute_forward_delta_net_gdp_f32(
     free(s_buf);
 }
 
+static inline void ggml_delta_net_row_step_simd(
+        char * st_row,
+        float * sr_tmp,
+        const float * q_buf,
+        const float * k_buf,
+        int64_t head_dim,
+        bool reset,
+        bool st_bf16,
+        bool read_only,
+        float v_r,
+        float beta_val,
+        float decay,
+        float scale,
+        float attn_score,
+        float * out_elem) {
+    float v_prime = 0.0f;
+    float out_val = 0.0f;
+    if (reset) {
+        if (!read_only) {
+            const float v_new = v_r * beta_val;
+            *out_elem = v_new * attn_score;
+            int64_t c = 0;
+#if defined(__ARM_NEON)
+            const float32x4_t vv_new = vdupq_n_f32(v_new);
+            const float32x4_t vlo    = vdupq_n_f32(-1e6f);
+            const float32x4_t vhi    = vdupq_n_f32( 1e6f);
+            for (; c + 3 < head_dim; c += 4) {
+                float32x4_t vs = vminq_f32(vmaxq_f32(vmulq_f32(vv_new, vld1q_f32(k_buf + c)), vlo), vhi);
+                if (st_bf16) {
+                    uint32x4_t vu = vreinterpretq_u32_f32(vs);
+                    uint32x4_t vbias = vaddq_u32(vdupq_n_u32(0x7FFFu), vandq_u32(vshrq_n_u32(vu, 16), vdupq_n_u32(1u)));
+                    uint16x4_t vbf = vshrn_n_u32(vaddq_u32(vu, vbias), 16);
+                    vst1_u16((uint16_t *) st_row + c, vbf);
+                } else {
+                    vst1q_f32((float *) st_row + c, vs);
+                }
+            }
+#elif defined(__AVX2__)
+            const __m256 vv_new = _mm256_set1_ps(v_new);
+            const __m256 vlo    = _mm256_set1_ps(-1e6f);
+            const __m256 vhi    = _mm256_set1_ps( 1e6f);
+            for (; c + 7 < head_dim; c += 8) {
+                __m256 vs = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(vv_new, _mm256_loadu_ps(k_buf + c)), vlo), vhi);
+                if (st_bf16) {
+                    float tmp8[8];
+                    _mm256_storeu_ps(tmp8, vs);
+                    for (int j = 0; j < 8; ++j) ((ggml_bf16_t *) st_row)[c + j] = GGML_FP32_TO_BF16(tmp8[j]);
+                } else {
+                    _mm256_storeu_ps((float *) st_row + c, vs);
+                }
+            }
+#endif
+            for (; c < head_dim; ++c) {
+                float s = fminf(fmaxf(v_new * k_buf[c], -1e6f), 1e6f);
+                if (st_bf16) ((ggml_bf16_t *) st_row)[c] = GGML_FP32_TO_BF16(s);
+                else         ((float *) st_row)[c] = s;
+            }
+        } else {
+            const float v_new = v_r * beta_val;
+            *out_elem = v_new * attn_score;
+        }
+        return;
+    }
+
+    int64_t c = 0;
+#if defined(__ARM_NEON)
+    float32x4_t v_vp0 = vdupq_n_f32(0.0f), v_vp1 = vdupq_n_f32(0.0f);
+    float32x4_t v_ov0 = vdupq_n_f32(0.0f), v_ov1 = vdupq_n_f32(0.0f);
+    for (; c + 7 < head_dim; c += 8) {
+        float32x4_t s0, s1;
+        if (st_bf16) {
+            uint16x8_t raw8 = vld1q_u16((const uint16_t *) st_row + c);
+            s0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw8), 16));
+            s1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw8), 16));
+            if (!read_only) {
+                vst1q_f32(sr_tmp + c + 0, s0);
+                vst1q_f32(sr_tmp + c + 4, s1);
+            }
+        } else {
+            s0 = vld1q_f32((const float *) st_row + c + 0);
+            s1 = vld1q_f32((const float *) st_row + c + 4);
+        }
+        v_vp0 = vfmaq_f32(v_vp0, s0, vld1q_f32(k_buf + c + 0));
+        v_vp1 = vfmaq_f32(v_vp1, s1, vld1q_f32(k_buf + c + 4));
+        v_ov0 = vfmaq_f32(v_ov0, s0, vld1q_f32(q_buf + c + 0));
+        v_ov1 = vfmaq_f32(v_ov1, s1, vld1q_f32(q_buf + c + 4));
+    }
+    v_prime = vaddvq_f32(vaddq_f32(v_vp0, v_vp1));
+    out_val = vaddvq_f32(vaddq_f32(v_ov0, v_ov1));
+#elif defined(__AVX2__)
+    __m256 v_vp = _mm256_setzero_ps();
+    __m256 v_ov = _mm256_setzero_ps();
+    for (; c + 7 < head_dim; c += 8) {
+        __m256 vs;
+        if (st_bf16) {
+            __m128i raw8 = _mm_loadu_si128((const __m128i *) ((const uint16_t *) st_row + c));
+            vs = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw8), 16));
+            if (!read_only) {
+                _mm256_storeu_ps(sr_tmp + c, vs);
+            }
+        } else {
+            vs = _mm256_loadu_ps((const float *) st_row + c);
+        }
+#if defined(__FMA__)
+        v_vp = _mm256_fmadd_ps(vs, _mm256_loadu_ps(k_buf + c), v_vp);
+        v_ov = _mm256_fmadd_ps(vs, _mm256_loadu_ps(q_buf + c), v_ov);
+#else
+        v_vp = _mm256_add_ps(v_vp, _mm256_mul_ps(vs, _mm256_loadu_ps(k_buf + c)));
+        v_ov = _mm256_add_ps(v_ov, _mm256_mul_ps(vs, _mm256_loadu_ps(q_buf + c)));
+#endif
+    }
+    {
+        __m128 lo = _mm256_castps256_ps128(v_vp);
+        __m128 hi = _mm256_extractf128_ps(v_vp, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        v_prime = _mm_cvtss_f32(s4);
+        lo = _mm256_castps256_ps128(v_ov);
+        hi = _mm256_extractf128_ps(v_ov, 1);
+        s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        out_val = _mm_cvtss_f32(s4);
+    }
+#endif
+    for (; c < head_dim; ++c) {
+        const float s = st_bf16 ? GGML_BF16_TO_FP32(((const ggml_bf16_t *) st_row)[c])
+                                : ((const float *) st_row)[c];
+        if (st_bf16 && !read_only) sr_tmp[c] = s;
+        v_prime += s * k_buf[c];
+        out_val += s * q_buf[c];
+    }
+
+    const float v_new = v_r * beta_val - v_prime * beta_val * decay;
+    *out_elem = out_val * decay * scale + v_new * attn_score;
+    if (read_only) return;
+
+    const float * sr_src = st_bf16 ? sr_tmp : (const float *) st_row;
+    c = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t vdec   = vdupq_n_f32(decay);
+    const float32x4_t vv_new = vdupq_n_f32(v_new);
+    const float32x4_t vlo    = vdupq_n_f32(-1e6f);
+    const float32x4_t vhi    = vdupq_n_f32( 1e6f);
+    const uint32x4_t  v7fff  = vdupq_n_u32(0x7FFFu);
+    const uint32x4_t  vone   = vdupq_n_u32(1u);
+    for (; c + 3 < head_dim; c += 4) {
+        float32x4_t vs = vfmaq_f32(vmulq_f32(vdec, vld1q_f32(sr_src + c)), vv_new, vld1q_f32(k_buf + c));
+        vs = vminq_f32(vmaxq_f32(vs, vlo), vhi);
+        if (st_bf16) {
+            uint32x4_t vu = vreinterpretq_u32_f32(vs);
+            uint32x4_t vbias = vaddq_u32(v7fff, vandq_u32(vshrq_n_u32(vu, 16), vone));
+            uint16x4_t vbf = vshrn_n_u32(vaddq_u32(vu, vbias), 16);
+            vst1_u16((uint16_t *) st_row + c, vbf);
+        } else {
+            vst1q_f32((float *) st_row + c, vs);
+        }
+    }
+#elif defined(__AVX2__)
+    const __m256 vdec   = _mm256_set1_ps(decay);
+    const __m256 vv_new = _mm256_set1_ps(v_new);
+    const __m256 vlo    = _mm256_set1_ps(-1e6f);
+    const __m256 vhi    = _mm256_set1_ps( 1e6f);
+    for (; c + 7 < head_dim; c += 8) {
+#if defined(__FMA__)
+        __m256 vs = _mm256_fmadd_ps(vv_new, _mm256_loadu_ps(k_buf + c), _mm256_mul_ps(vdec, _mm256_loadu_ps(sr_src + c)));
+#else
+        __m256 vs = _mm256_add_ps(_mm256_mul_ps(vdec, _mm256_loadu_ps(sr_src + c)), _mm256_mul_ps(vv_new, _mm256_loadu_ps(k_buf + c)));
+#endif
+        vs = _mm256_min_ps(_mm256_max_ps(vs, vlo), vhi);
+        if (st_bf16) {
+            float tmp8[8];
+            _mm256_storeu_ps(tmp8, vs);
+            for (int j = 0; j < 8; ++j) ((ggml_bf16_t *) st_row)[c + j] = GGML_FP32_TO_BF16(tmp8[j]);
+        } else {
+            _mm256_storeu_ps((float *) st_row + c, vs);
+        }
+    }
+#endif
+    for (; c < head_dim; ++c) {
+        float s = fminf(fmaxf(decay * sr_src[c] + v_new * k_buf[c], -1e6f), 1e6f);
+        if (st_bf16) ((ggml_bf16_t *) st_row)[c] = GGML_FP32_TO_BF16(s);
+        else         ((float *) st_row)[c] = s;
+    }
+}
+
 static void ggml_compute_forward_delta_net_indexed_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -27152,15 +27339,20 @@ static void ggml_compute_forward_delta_net_indexed_f32(
     float         * out_data  = (float *) dst->data;
 
     const int64_t total = n_seqs * num_v_heads;
-    const int64_t per_t = (total + params->nth - 1) / params->nth;
-    const int64_t h0    = per_t * params->ith;
-    const int64_t h1    = MIN(h0 + per_t, total);
+    if (params->ith == 0) {
+        atomic_store_explicit(&params->shared->current_chunk, 0, memory_order_relaxed);
+    }
+    ggml_barrier(params->shared);
 
-    float * q_buf = (float *) malloc(head_dim * sizeof(float));
-    float * k_buf = (float *) malloc(head_dim * sizeof(float));
-    GGML_ASSERT(q_buf && k_buf);
+    float q_stack[256], k_stack[256], sr_stack[256];
+    float * q_buf  = (head_dim <= 256) ? q_stack  : (float *) malloc(head_dim * sizeof(float));
+    float * k_buf  = (head_dim <= 256) ? k_stack  : (float *) malloc(head_dim * sizeof(float));
+    float * sr_tmp = (head_dim <= 256) ? sr_stack : (float *) malloc(head_dim * sizeof(float));
+    GGML_ASSERT(q_buf && k_buf && sr_tmp);
 
-    for (int64_t idx = h0; idx < h1; ++idx) {
+    for (;;) {
+        const int64_t idx = atomic_fetch_add_explicit(&params->shared->current_chunk, 1, memory_order_relaxed);
+        if (idx >= total) break;
         const int64_t s_i = idx / num_v_heads;
         const int64_t hv  = idx % num_v_heads;
         const int64_t hk  = (repeat_type == 0) ? (hv / gqa_ratio) : (hv % num_k_heads);
@@ -27197,40 +27389,16 @@ static void ggml_compute_forward_delta_net_indexed_f32(
 
         for (int64_t r = 0; r < head_dim; ++r) {
             char * st_row = st_base + r * src_st->nb[1];
-            float v_prime = 0.0f;
-            float out_val = 0.0f;
-            for (int64_t c = 0; c < head_dim; ++c) {
-                float s = 0.0f;
-                if (!reset) {
-                    s = st_bf16 ? GGML_BF16_TO_FP32(((const ggml_bf16_t *) st_row)[c])
-                                : ((const float *) st_row)[c];
-                }
-                v_prime += s * k_buf[c];
-                out_val += s * q_buf[c];
-            }
-            const float v_new = v_raw[r] * beta_val - v_prime * beta_val * decay;
-            out_t[r] = out_val * decay * scale + v_new * attn_score;
-            if (!read_only) {
-                for (int64_t c = 0; c < head_dim; ++c) {
-                    float s = 0.0f;
-                    if (!reset) {
-                        s = st_bf16 ? GGML_BF16_TO_FP32(((const ggml_bf16_t *) st_row)[c])
-                                    : ((const float *) st_row)[c];
-                    }
-                    s = decay * s + v_new * k_buf[c];
-                    s = fminf(fmaxf(s, -1e6f), 1e6f);
-                    if (st_bf16) {
-                        ((ggml_bf16_t *) st_row)[c] = GGML_FP32_TO_BF16(s);
-                    } else {
-                        ((float *) st_row)[c] = s;
-                    }
-                }
-            }
+            ggml_delta_net_row_step_simd(st_row, sr_tmp, q_buf, k_buf, head_dim,
+                    reset, st_bf16, read_only, v_raw[r], beta_val, decay, scale, attn_score, &out_t[r]);
         }
     }
 
-    free(q_buf);
-    free(k_buf);
+    if (head_dim > 256) {
+        free(q_buf);
+        free(k_buf);
+        free(sr_tmp);
+    }
 }
 
 static void ggml_compute_forward_delta_net_indexed_runs_f32(
@@ -27331,7 +27499,43 @@ static void ggml_compute_forward_delta_net_indexed_runs_f32(
             for (int64_t r = 0; r < head_dim; ++r) {
                 float * sr = s_buf + r * head_dim;
                 float sum1 = 0.0f, sum2 = 0.0f;
-                for (int64_t c = 0; c < head_dim; ++c) {
+                int64_t c = 0;
+#if defined(__ARM_NEON)
+                float32x4_t v_s1_0 = vdupq_n_f32(0.0f), v_s1_1 = vdupq_n_f32(0.0f);
+                float32x4_t v_s2_0 = vdupq_n_f32(0.0f), v_s2_1 = vdupq_n_f32(0.0f);
+                for (; c + 7 < head_dim; c += 8) {
+                    float32x4_t sr0 = vld1q_f32(sr + c + 0);
+                    float32x4_t sr1 = vld1q_f32(sr + c + 4);
+                    v_s1_0 = vfmaq_f32(v_s1_0, sr0, vld1q_f32(k_buf + c + 0));
+                    v_s1_1 = vfmaq_f32(v_s1_1, sr1, vld1q_f32(k_buf + c + 4));
+                    v_s2_0 = vfmaq_f32(v_s2_0, sr0, vld1q_f32(q_buf + c + 0));
+                    v_s2_1 = vfmaq_f32(v_s2_1, sr1, vld1q_f32(q_buf + c + 4));
+                }
+                sum1 = vaddvq_f32(vaddq_f32(v_s1_0, v_s1_1));
+                sum2 = vaddvq_f32(vaddq_f32(v_s2_0, v_s2_1));
+#elif defined(__AVX2__)
+                __m256 v_s1 = _mm256_setzero_ps();
+                __m256 v_s2 = _mm256_setzero_ps();
+                for (; c + 7 < head_dim; c += 8) {
+                    __m256 vsr = _mm256_loadu_ps(sr + c);
+#if defined(__FMA__)
+                    v_s1 = _mm256_fmadd_ps(vsr, _mm256_loadu_ps(k_buf + c), v_s1);
+                    v_s2 = _mm256_fmadd_ps(vsr, _mm256_loadu_ps(q_buf + c), v_s2);
+#else
+                    v_s1 = _mm256_add_ps(v_s1, _mm256_mul_ps(vsr, _mm256_loadu_ps(k_buf + c)));
+                    v_s2 = _mm256_add_ps(v_s2, _mm256_mul_ps(vsr, _mm256_loadu_ps(q_buf + c)));
+#endif
+                }
+                {
+                    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(v_s1), _mm256_extractf128_ps(v_s1, 1));
+                    s4 = _mm_hadd_ps(s4, s4); s4 = _mm_hadd_ps(s4, s4);
+                    sum1 = _mm_cvtss_f32(s4);
+                    s4 = _mm_add_ps(_mm256_castps256_ps128(v_s2), _mm256_extractf128_ps(v_s2, 1));
+                    s4 = _mm_hadd_ps(s4, s4); s4 = _mm_hadd_ps(s4, s4);
+                    sum2 = _mm_cvtss_f32(s4);
+                }
+#endif
+                for (; c < head_dim; ++c) {
                     sum1 += sr[c] * k_buf[c];
                     sum2 += sr[c] * q_buf[c];
                 }
@@ -27340,7 +27544,31 @@ static void ggml_compute_forward_delta_net_indexed_runs_f32(
                 if (log_head) {
                     log_head[128 + r] = sv_new;
                 }
-                for (int64_t c = 0; c < head_dim; ++c) {
+                c = 0;
+#if defined(__ARM_NEON)
+                const float32x4_t vdec = vdupq_n_f32(decay);
+                const float32x4_t vsv  = vdupq_n_f32(sv_new);
+                const float32x4_t vlo  = vdupq_n_f32(-1e6f);
+                const float32x4_t vhi  = vdupq_n_f32( 1e6f);
+                for (; c + 3 < head_dim; c += 4) {
+                    float32x4_t vs = vfmaq_f32(vmulq_f32(vdec, vld1q_f32(sr + c)), vsv, vld1q_f32(k_buf + c));
+                    vst1q_f32(sr + c, vminq_f32(vmaxq_f32(vs, vlo), vhi));
+                }
+#elif defined(__AVX2__)
+                const __m256 vdec = _mm256_set1_ps(decay);
+                const __m256 vsv  = _mm256_set1_ps(sv_new);
+                const __m256 vlo  = _mm256_set1_ps(-1e6f);
+                const __m256 vhi  = _mm256_set1_ps( 1e6f);
+                for (; c + 7 < head_dim; c += 8) {
+#if defined(__FMA__)
+                    __m256 vs = _mm256_fmadd_ps(vsv, _mm256_loadu_ps(k_buf + c), _mm256_mul_ps(vdec, _mm256_loadu_ps(sr + c)));
+#else
+                    __m256 vs = _mm256_add_ps(_mm256_mul_ps(vdec, _mm256_loadu_ps(sr + c)), _mm256_mul_ps(vsv, _mm256_loadu_ps(k_buf + c)));
+#endif
+                    _mm256_storeu_ps(sr + c, _mm256_min_ps(_mm256_max_ps(vs, vlo), vhi));
+                }
+#endif
+                for (; c < head_dim; ++c) {
                     sr[c] = fminf(fmaxf(decay * sr[c] + sv_new * k_buf[c], -1e6f), 1e6f);
                 }
             }

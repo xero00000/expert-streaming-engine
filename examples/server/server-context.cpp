@@ -7702,7 +7702,9 @@ void server_context::speculative_decoding_accept() {
                 slot_to_par_spec[job.slot_idx] = (int32_t) ji;
 
                 apply_server_biases(slot);
-                slot.ctx_sampling->generated_text = slot.generated_text;
+                if (slot.ctx_sampling->params.dry_multiplier > 0.0f) {
+                    slot.ctx_sampling->generated_text = slot.generated_text;
+                }
                 slot.ctx_sampling->playing_text.clear();
                 for (const auto & token : slot.token_buffer) {
                     slot.ctx_sampling->playing_text.append(token.text_to_send);
@@ -8351,7 +8353,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
         }();
         bool use_target_argmax = !disable_target_argmax &&
-            i == 0 && batch.n_tokens == n_tokens && n_tokens >= 1 && n_tokens <= 128;
+            i == 0 && batch.n_tokens == n_tokens && n_tokens >= 1 && n_tokens <= 2048;
         if (use_target_argmax) {
             int n_eligible_slots = 0;
             for (const auto & slot : slots) {
@@ -8562,7 +8564,9 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 
                 apply_server_biases(slot);
 
-                slot.ctx_sampling->generated_text = slot.generated_text;
+                if (slot.ctx_sampling->params.dry_multiplier > 0.0f) {
+                    slot.ctx_sampling->generated_text = slot.generated_text;
+                }
                 slot.ctx_sampling->playing_text.clear();
                 for (const auto & token : slot.token_buffer) {
                     slot.ctx_sampling->playing_text.append(token.text_to_send);

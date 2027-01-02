@@ -55,9 +55,9 @@ export const CURATED_MODELS: CuratedModelItem[] = [
     downloads: 0,
     likes: 1,
     sizeLabel: '4.85-6.51 GiB + Zero-VRAM Engram',
-    highlightMetric: '256 Streams (1.05M ctx) · 135.6 tok/s MTP',
+    highlightMetric: '256 Streams (1.05M ctx) · 897.7 live / 1,347.2 tok/s decode',
     summary:
-      'Swarm-native 64-expert 10.2B/A3.1B coder bundling zero-VRAM mmap 11 GiB PLE Engram, embedded LastKV (38.8x w/ bc5_tmu), Block-40 MTP, and sculpted 30 MB .gdn cartridge. Leads 8B-12B peers on Systems Gauntlet (4/6 -> 5/6) and runs 256 live streams in 22.25 GiB VRAM.',
+      'Swarm-native 64-expert 10.2B/A3.1B coder bundling zero-VRAM mmap 11 GiB PLE Engram, embedded LastKV MMA (38.8x w/ bc5_tmu), Block-40 MTP, and sculpted 30 MB .gdn cartridge. Leads 8B-12B peers on Systems Gauntlet (4/6 -> 5/6) and runs 256 live streams at 556.5 E2E / 897.7 all-live / 1,347.2 pure decode in 21.82 GiB VRAM.',
     tags: ['qwen4', 'alembic-flash', 'engram', '256-swarm', 'lastkv', '8gb-gpu'],
     featured: true,
   },

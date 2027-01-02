@@ -1488,7 +1488,10 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
     }
     static const bool enable_bf16_wire = []() {
         const char * e = std::getenv("ESE_CUDA_BF16_WIRE");
-        return e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0);
+        if (e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0)) {
+            return false;
+        }
+        return true;
     }();
     uint64_t event_recorded_mask = 0u;
     auto & info = ggml_cuda_info();
@@ -1513,7 +1516,7 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
                 if (inputs[j]->type != GGML_TYPE_F32 || input_copies[j]->type != GGML_TYPE_F32) continue;
                 if (!ggml_is_contiguous(inputs[j]) || !ggml_is_contiguous(input_copies[j])) continue;
                 const size_t nb = ggml_nbytes(inputs[j]);
-                if (nb < 262144u) continue;
+                if (nb < 16384u) continue;
                 const int src_device = ((ggml_backend_cuda_buffer_context *)inputs[j]->buffer->context)->device;
                 if (src_device == ctx.device || ese_cuda_devices_can_peer_cached(ctx.device, src_device)) continue;
                 const int64_t ne = ggml_nelements(inputs[j]);
@@ -1704,48 +1707,6 @@ GGML_CALL bool ggml_backend_cuda_copy_all_inputs_to_cpu(ggml_backend_sched_t sch
     return true;
 }
 
-#if 0
-GGML_CALL static bool ggml_backend_cuda_copy_experts(ggml_backend_t backend, const ggml_tensor * ids,
-        const ggml_tensor * src0_1, const ggml_tensor * src0_2, ggml_tensor * dst1, ggml_tensor * dst2) {
-    if (!backend || ggml_backend_is_cuda(backend)) return false;
-    if (!ids || !src0_1 || !ids->buffer || !src0_1->buffer || !dst1 || !dst1->buffer) return false;
-    if (!ggml_backend_buffer_is_cuda(ids->buffer)  ||
-        !ggml_backend_buffer_is_cuda(dst1->buffer) ||
-        !ggml_backend_buffer_is_host(src0_1->buffer)) return false;
-    if (src0_2) {
-        if (!src0_2->buffer || !dst2 || !dst2->buffer) return false;
-        if (!ggml_backend_buffer_is_cuda(dst2->buffer) ||
-            !ggml_backend_buffer_is_host(src0_2->buffer)) return false;
-    }
-    auto ctx_ids  = (ggml_backend_cuda_buffer_context *)ids->buffer->context;
-    auto ctx_dst1 = (ggml_backend_cuda_buffer_context *)dst1->buffer->context;
-    if (ctx_ids->device != ctx_dst1->device) return false;
-    ggml_backend_cuda_buffer_context * ctx_dst2 = nullptr;
-    if (dst2) {
-        ctx_dst2 = (ggml_backend_cuda_buffer_context *)dst2->buffer->context;
-        if (ctx_ids->device != ctx_dst2->device) return false;
-    }
-    auto & ctx = *(ggml_backend_cuda_context *)backend->context;
-    if (ctx.device != ctx_ids->device) return false;
-
-    const int64_t n_as = src0_1->ne[2];
-    const int64_t ne_get_rows = ids->ne[0] * ids->ne[1];
-    ggml_cuda_pool_alloc<int32_t> ids_device(ctx.pool(), ne_get_rows + ne_get_rows + n_as + 1);
-    auto ids_src1 = ids_device.get();
-    auto ids_dst  = ids_src1 + ne_get_rows;
-    auto expert_bounds = ids_dst + ne_get_rows;
-
-    ggml_cuda_set_device(ctx.device);
-
-    //compute_row_ids((const int32_t *)ids->data, ids_src1, ids_dst, expert_bounds,
-    //            src0_1->ne[2], ids->ne[1], ids->ne[0], ne11, nb11, nb12, ids->nb[1], ctx.stream());
-
-
-    if (src0_1 && src0_2) {
-    }
-    return true;
-}
-#endif
 
 static ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .get_name        = */ ggml_backend_cuda_buffer_get_name,
@@ -5848,7 +5809,7 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
                         dst->op_params[0] == GGML_PREC_DEFAULT &&
                         next_dst->op_params[0] == GGML_PREC_DEFAULT &&
                         (src0->ne[1] > 1 || next_src0->ne[1] > 1) &&
-                        total_nx <= 512 &&
+                        total_nx <= 1024 &&
                         on_ctx_dev(src0) && on_ctx_dev(src1) && on_ctx_dev(dst) &&
                         on_ctx_dev(next_src0) && on_ctx_dev(next_dst)) {
                         const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
@@ -6413,10 +6374,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     }
 
+    const int64_t mmvq_moe_max_slots_id = []() {
+        const char * e = std::getenv("ESE_MMVQ_MOE_MAX_SLOTS");
+        return (e && *e) ? (int64_t) std::atoi(e) : 0LL;
+    }();
+    const int64_t mmvq_slot_cap_id = mmvq_moe_max_slots_id > 0 ? mmvq_moe_max_slots_id : 512LL;
     const bool mmvq_sparse_ext_id = ggml_cuda_mmvq_moe_grouped_enabled() &&
         src1->ne[2] > MMVQ_MAX_BATCH_SIZE && src1->ne[2] <= 64 &&
         ids->ne[0] >= 1 && ids->ne[0] <= 16 &&
-        src1->ne[2] * ids->ne[0] <= 512 &&
+        src1->ne[2] * ids->ne[0] <= mmvq_slot_cap_id &&
         src1->ne[2] * ids->ne[0] <= 2 * src0->ne[2] &&
         ggml_cuda_mmvq_moe_grouped_supported(src0->type);
     if (((src1->ne[2] >= 1 && src1->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_moe_batched_supported(src0->type)) ||
@@ -6939,10 +6905,15 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         }
     }
 
+    const int64_t mmvq_moe_max_slots_ug = []() {
+        const char * e = std::getenv("ESE_MMVQ_MOE_MAX_SLOTS");
+        return (e && *e) ? (int64_t) std::atoi(e) : 0LL;
+    }();
+    const int64_t mmvq_slot_cap_ug = mmvq_moe_max_slots_ug > 0 ? mmvq_moe_max_slots_ug : 512LL;
     const bool mmvq_sparse_ext_ug = ggml_cuda_mmvq_moe_grouped_enabled() &&
         src1->ne[2] > 8 && src1->ne[2] <= 64 &&
         ids->ne[0] >= 1 && ids->ne[0] <= 16 &&
-        src1->ne[2] * ids->ne[0] <= 512 &&
+        src1->ne[2] * ids->ne[0] <= mmvq_slot_cap_ug &&
         src1->ne[2] * ids->ne[0] <= 2 * src0_1->ne[2] &&
         ggml_cuda_mmvq_moe_grouped_supported(src0_1->type) &&
         (!src0_2 || src0_1->type == src0_2->type);
@@ -8945,7 +8916,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     dst->op_params[1] == 0 &&
                     !(dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                     cgraph->nodes[i+1]->op == GGML_OP_FUSED_MUL_UNARY &&
-                    (ggml_unary_op)cgraph->nodes[i+1]->op_params[0] == GGML_UNARY_OP_SIGMOID &&
+                    ((ggml_unary_op)cgraph->nodes[i+1]->op_params[0] == GGML_UNARY_OP_SIGMOID ||
+                     (ggml_unary_op)cgraph->nodes[i+1]->op_params[0] == GGML_UNARY_OP_SILU) &&
                     cgraph->nodes[i+1]->src[1] == dst &&
                     ops_are_same_device(cgraph, i, i + 1)) {
                     ggml_tensor * mul_node = cgraph->nodes[i+1];
@@ -8982,7 +8954,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                             ? ggml_cuda_q8_1_cache_reserve_producer(ctx, q8_consumer, q8_cache, q8_buf)
                             : -1;
                         bool emitted_q8 = false;
-                        if (ggml_cuda_op_fused_rms_norm_mul_sigmoid(ctx, dst, gate_src, mul_node, q8_buf, &emitted_q8)) {
+                        const bool is_silu_gate = (ggml_unary_op)mul_node->op_params[0] == GGML_UNARY_OP_SILU;
+                        if (ggml_cuda_op_fused_rms_norm_mul_sigmoid(ctx, dst, gate_src, mul_node, q8_buf, &emitted_q8, is_silu_gate)) {
                             if (emitted_q8 && q8_slot >= 0) {
                                 ggml_cuda_q8_1_cache_commit_producer(q8_cache, q8_slot, q8_consumer, i, mul_idx);
                             }
@@ -13037,15 +13010,6 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     if (ggml_backend_is_cuda(event->backend)) {
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
     } else {
-#if 0
-        // untested
-        auto wait_fn = [](void * user_data) {
-            ggml_backend_event_t event = (ggml_backend_event_t)user_data;
-            ggml_backend_event_synchronize(event);
-        };
-
-        CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), wait_fn, event));
-#endif
         GGML_ABORT("fatal error");
     }
 }

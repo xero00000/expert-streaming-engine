@@ -1301,22 +1301,6 @@ void iqk_op_multiadd_unary_scale(struct ggml_tensor * dst, int ith, int nth) {
     auto y = (const float *)src1->data;
     auto z = (float *)dst->data;
     int ne0 = dst->ne[0];
-#if 0
-    if (int ne1 = dst->ne[1]; ne1 >= nth) {
-        int npt = (ne1 + nth - 1)/nth;
-        int first = ith*npt;
-        int last  = std::min(ne1, first + npt);
-        for (int ir = first; ir < last; ++ir) {
-            auto xr = x + ir*ne0*nused;
-            auto yr = y + ir*ne0*nused;
-            auto zr = z + ir*ne0;
-            for (int i = 0; i < ne0; i += 64) {
-                multi_add_unary_64(ne0, nused, xr + i, yr + i, zr + i, scale);
-            }
-        }
-        return;
-    }
-#endif
     int nelem = ggml_nelements(dst);
     int nblock = nelem / 64;
     int npt = (nblock + nth - 1)/nth;

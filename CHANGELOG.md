@@ -4,7 +4,24 @@ All notable user-visible changes to Expert Streaming Engine are recorded here.
 Release dates use UTC and the release notes under `docs/releases/` remain the
 authoritative historical record for each tag.
 
-## [Unreleased]
+## [2.20.0] - 2027-01-02
+
+### Added
+
+- **Hardware-Roofline Speedups (Waves 1–4) Across CUDA, Sampler, Server Swarm & ARMv9/x86 CPU** (`ggml/src/ggml-cuda/{vecdotq.cuh,mmq.cuh,mmq_id_common.cuh,norm.cu,norm.cuh,topk-moe.cu,tmu-kv.cu,expert-cache-gpu.cu}`, `ggml/src/{ggml-cuda.cu,ggml.c,ggml-moe-prefetch.cpp}`, `src/{llama.cpp,llama-context.h,llama-build-context.cpp,llama-sampling.cpp,llama-expert-cache.cpp,llama-dflash.cpp,llama-fusespec.cpp,llama-deepseek-v41-runtime.cpp}`, `src/graphs/build_qwen4exp.cpp`, `common/sampling.cpp`, `examples/server/{server-queue.h,server-queue.cpp,server-context.cpp}`):
+  - **256-Stream Swarm Speedup (`Qwen4-Alembic-Flash-10B`, 3 consumer GPUs):** Lifts full `1.05M`-context `80+80+96` live chat E2E (`81,428` tokens) from `484.1 → 556.5 tok/s` (`+15.0%`, **`897.7 tok/s`** all-live / **`998.0 tok/s`** peak) in `21.82 GiB` VRAM (`-440 MiB`), and hits **`1,347.2 tok/s`** pure decode (`temp=0.0`) / **`1,044.7 tok/s`** (`temp=0.7`) via sharded per-waiter `server_response` queues (`notify_one()`), uncapped `target_argmax_only <= 2048`, default-on `ESE_CUDA_BF16_WIRE` (`>= 16 KiB`), cached `inp_swarm_wh` upload, register-sign `IQ3_XXS`, 30-layer fused `SILU` `ssm_norm`, register-pipelined `BC5_TMU` decode, and Tensor-Core `LastKV + bc5_tmu` MMA LSE prefill (`1,318.4 tok/s`, 100% token-identical to `F16`).
+  - **Zero-Flag Single-GPU Auto-Pinning (`+51.6%`) & Pinned Zero-Alloc Raw-Float Top-K (`+37.9%`):** Automatically pins `split_mode = NONE` to the fastest fitting GPU when `n_seq_max <= 4` (`96.4 → 146.1 tok/s` on `UD-IQ4_XS`), allocates `buf_output` in pinned `CUDA_Host` memory, and streams raw `float*` logits into a stack Top-K buffer (`101.25 → 139.67 tok/s` on `--temp 0.7`, `2,581 → 2,833.5 tok/s` `pp1371`).
+  - **ARMv9 / CPU Edge Ceiling:** Replaces ARM `isb` barrier with `yield` + `acq_rel` atomics, adds zero-alloc NEON + AVX2 `ggml_delta_net_row_step_simd` with dynamic atomic head stealing, and auto-enables `repack_tensors` under `--no-mmap` on `__aarch64__`.
+
+### Changed
+
+- **Audited Dead-Code Purge & Website `v2.20.0` Refresh:** Removed `736` lines of pure `#if 0` dead code across 9 backend/runtime files (`llama.cpp`, `ggml-vulkan.cpp`, `solve_tri.cu`, `ggml-cuda.cu`, `softmax.cu`, `ggml-backend.cpp`, `iqk_cpu_ops.cpp`, `unary.cu`, `ggml-sycl.cpp`) and updated `website/` to `v2.20.0` with the new 256-stream optical-zoom hero showcase (`hero-256-streams.mp4`).
+
+### Fixed
+
+- **Planner 4 GiB `--expert-ram-cache-mib` Cap (`tools/ese.py`, GitHub `#33`):** Scaled default expert RAM cache capacity to fit the model within safe available host RAM headroom (`<= 80%` for `cache`, `<= 65%` for `stream`) instead of capping at `4096 MiB`, preventing heavy prefill eviction thrashing on multi-hundred-expert MoEs when ample host RAM is free.
+- **Windows `ESE Studio CI` Rust Clippy (`studio/src-tauri/src/lan_remote.rs`):** Gated Linux-only `fs` and `path::Path` imports with `#[cfg(target_os = "linux")]` so `-D warnings` passes cleanly on Windows targets.
+- **Latent `future_relay_ptr` Offset (`src/llama.cpp`):** Fixed `&ctx.future_relay_ptr[1]` → `[2]` matching the header offset layout.
 
 ## [2.19.0] - 2026-12-31
 

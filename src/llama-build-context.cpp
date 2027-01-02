@@ -5250,7 +5250,7 @@ ggml_cgraph * llm_build_context::llama_build_graph(
                 } else if (lctx.cparams.mtp_op_type == MTP_OP_NONE &&
                            lctx.target_argmax_only &&
                            lctx.target_argmax_tensor == nullptr &&
-                           llm.n_outputs >= 1 && llm.n_outputs <= 128 &&
+                           llm.n_outputs >= 1 && llm.n_outputs <= (int64_t) llama_context::FUTURE_RELAY_MAX_TARGETS &&
                            out->ne[1] == llm.n_outputs) {
                     ggml_tensor * argmax = ggml_argmax(llm.ctx0, out);
                     cb(argmax, "result_target_argmax", -1);

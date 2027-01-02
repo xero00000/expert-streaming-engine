@@ -2214,9 +2214,6 @@ static void llama_init_qwen4exp_ple(llama_context & ctx) {
     const char * mode_name = "auto";
     switch (model.qwen4exp_ple_mode) {
         case LLAMA_QWEN4EXP_PLE_AUTO:
-            // Prefer batched io_uring when the host permits it. Construction
-            // below probes the exact source and falls back to portable pread;
-            // explicit async remains fail-closed and never changes telemetry.
             backend = llama_expert_cache::read_backend::io_uring;
             mode_name = "auto";
             break;
@@ -2241,7 +2238,7 @@ static void llama_init_qwen4exp_ple(llama_context & ctx) {
         if (model.qwen4exp_ple_mode != LLAMA_QWEN4EXP_PLE_AUTO) {
             throw;
         }
-        LLAMA_LOG_INFO("%s: Qwen4Exp PLE io_uring unavailable, using pread: %s\n",
+        LLAMA_LOG_INFO("%s: Qwen4Exp PLE io_uring unavailable, falling back to pread: %s\n",
             __func__, error.what());
         backend = llama_expert_cache::read_backend::pread;
         source = std::make_shared<llama_expert_cache::file_source>(
@@ -4763,26 +4760,6 @@ static bool llama_kv_cache_init(
     GGML_UNUSED(nvme_meta_ctx);
 #endif
 
-#if 0
-    for (int il = 0; il < n_layer; ++il) {
-        if (cache.k_l[il]->extra) {
-            printf("Layer %2d, K-buffer: %p:", il, (void *)cache.k_l[il]->buffer);
-            auto split_kl = (ggml_split_tensor_t *)cache.k_l[il]->extra;
-            for (int id = 0; id < split_kl->n_device; ++id) {
-                if (split_kl->splits[id]) printf(" %p,%p", (void *)split_kl->splits[id]->data, (void *)split_kl->splits[id]->buffer);
-            }
-            printf("\n");
-        }
-        if (cache.v_l.size() > (size_t) il && cache.v_l[il] && cache.v_l[il]->extra) {
-            printf("Layer %2d, V-buffer: %p:", il, (void *)cache.v_l[il]->buffer);
-            auto split_vl = (ggml_split_tensor_t *)cache.v_l[il]->extra;
-            for (int id = 0; id < split_vl->n_device; ++id) {
-                if (split_vl->splits[id]) printf(" %p,%p", (void *)split_vl->splits[id]->data, (void *)split_vl->splits[id]->buffer);
-            }
-            printf("\n");
-        }
-    }
-#endif
 
     return true;
 }
@@ -10299,6 +10276,16 @@ static bool llm_load_tensors(
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
+#if defined(__aarch64__)
+        if (!params.use_mmap && !params.repack_tensors &&
+                (model.devices.empty() || params.n_gpu_layers == 0)) {
+            const char * no_auto_rtr = std::getenv("ESE_DISABLE_AUTO_REPACK");
+            if (no_auto_rtr == nullptr || std::strcmp(no_auto_rtr, "1") != 0) {
+                params.repack_tensors = true;
+                LLAMA_LOG_INFO("%s: ARM64 --no-mmap detected; auto-enabling -rtr weight repacking for NEON/i8mm throughput\n", __func__);
+            }
+        }
+#endif
         llama_model_loader ml(fname, params.ncmoe, params.use_mmap, params.check_tensors,
                 params.repack_tensors, params.use_thp, params.merge_qkv, params.merge_up_gate_exps,
                 params.defer_experts,
@@ -12491,25 +12478,32 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         ggml_backend_tensor_set(lctx.inp_swarm_slot, slot_host.data(), 0, slot_host.size() * sizeof(int32_t));
 
         const int64_t n_exp = lctx.inp_swarm_wh->ne[0];
-        std::vector<float> wh_host((size_t) (n_exp * 64 * 8), 0.0f);
-        for (int g = 0; g < 8; ++g) {
-            for (int s = 1; s < 64; ++s) {
-                const uint32_t r_idx = 1u + (uint32_t) (((s - 1) * 19 + g * 7) % 63);
-                float * row_p = wh_host.data() + (size_t) (g * 64 + s) * (size_t) n_exp;
-                for (int64_t e = 0; e < n_exp; ++e) {
-                    const uint32_t c_idx = (uint32_t) ((e + g * 13) & 63);
-                    uint32_t v_par = r_idx & c_idx;
-                    v_par ^= v_par >> 16;
-                    v_par ^= v_par >> 8;
-                    v_par ^= v_par >> 4;
-                    v_par ^= v_par >> 2;
-                    v_par ^= v_par >> 1;
-                    const int par = (int) (v_par & 1u);
-                    row_p[e] = par ? -swarm_div_val : +swarm_div_val;
+        if (lctx.swarm_wh_uploaded_ptr != lctx.inp_swarm_wh->data ||
+            lctx.swarm_wh_uploaded_n_exp != n_exp ||
+            lctx.swarm_wh_uploaded_val != swarm_div_val) {
+            std::vector<float> wh_host((size_t) (n_exp * 64 * 8), 0.0f);
+            for (int g = 0; g < 8; ++g) {
+                for (int s = 1; s < 64; ++s) {
+                    const uint32_t r_idx = 1u + (uint32_t) (((s - 1) * 19 + g * 7) % 63);
+                    float * row_p = wh_host.data() + (size_t) (g * 64 + s) * (size_t) n_exp;
+                    for (int64_t e = 0; e < n_exp; ++e) {
+                        const uint32_t c_idx = (uint32_t) ((e + g * 13) & 63);
+                        uint32_t v_par = r_idx & c_idx;
+                        v_par ^= v_par >> 16;
+                        v_par ^= v_par >> 8;
+                        v_par ^= v_par >> 4;
+                        v_par ^= v_par >> 2;
+                        v_par ^= v_par >> 1;
+                        const int par = (int) (v_par & 1u);
+                        row_p[e] = par ? -swarm_div_val : +swarm_div_val;
+                    }
                 }
             }
+            ggml_backend_tensor_set(lctx.inp_swarm_wh, wh_host.data(), 0, wh_host.size() * sizeof(float));
+            lctx.swarm_wh_uploaded_ptr   = lctx.inp_swarm_wh->data;
+            lctx.swarm_wh_uploaded_n_exp = n_exp;
+            lctx.swarm_wh_uploaded_val   = swarm_div_val;
         }
-        ggml_backend_tensor_set(lctx.inp_swarm_wh, wh_host.data(), 0, wh_host.size() * sizeof(float));
     }
 
     if (lctx.inp_delta_net_runs && lctx.inp_delta_net_runs->buffer) {
@@ -12809,7 +12803,25 @@ static size_t llama_output_reserve(
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
     if (!lctx.buf_output || prev_size < new_size) {
-        auto * prepared = ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), new_size);
+        ggml_backend_buffer_t prepared = nullptr;
+#ifdef GGML_USE_CUDA
+        bool has_cuda_backend = false;
+        for (const auto & b : lctx.backends) {
+            if (b && ggml_backend_is_cuda(b)) {
+                has_cuda_backend = true;
+                break;
+            }
+        }
+        if (has_cuda_backend && new_size <= (512ULL << 20)) {
+            ggml_backend_buffer_type_t hbuft = ggml_backend_cuda_host_buffer_type();
+            if (hbuft != nullptr) {
+                prepared = ggml_backend_buft_alloc_buffer(hbuft, new_size);
+            }
+        }
+#endif
+        if (!prepared) {
+            prepared = ggml_backend_buft_alloc_buffer(llama_default_buffer_type_cpu(true), new_size);
+        }
         if (!prepared) {
             LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size/(1024.0*1024.0));
             return 0;
@@ -15452,7 +15464,7 @@ static int llama_decode_internal(
         if (lctx.future_relay_buf == nullptr && (lctx.mtp_argmax_only || lctx.target_argmax_only)) {
             ggml_backend_buffer_type_t hbuft = ggml_backend_cuda_host_buffer_type();
             if (hbuft != nullptr) {
-                lctx.future_relay_buf = ggml_backend_buft_alloc_buffer(hbuft, 136u * sizeof(int32_t));
+                lctx.future_relay_buf = ggml_backend_buft_alloc_buffer(hbuft, llama_context::FUTURE_RELAY_TOTAL_INTS * sizeof(int32_t));
                 if (lctx.future_relay_buf != nullptr) {
                     lctx.future_relay_ptr = reinterpret_cast<int32_t *>(ggml_backend_buffer_get_base(lctx.future_relay_buf));
                 }
@@ -15480,7 +15492,7 @@ static int llama_decode_internal(
                     res = nullptr;
                 } else if (has_prob && n_rows_t == lctx.n_outputs &&
                            lctx.mtp_argmax_pairs.size() >= (size_t) n_outputs * 2u) {
-                    int32_t * dst_base = (lctx.future_relay_ptr != nullptr && (size_t) n_outputs * 2u <= 136u)
+                    int32_t * dst_base = (lctx.future_relay_ptr != nullptr && (size_t) n_outputs * 2u <= llama_context::FUTURE_RELAY_TOTAL_INTS)
                         ? lctx.future_relay_ptr
                         : lctx.mtp_argmax_pairs.data();
                     int32_t * dst_mtp = dst_base + (size_t) n_outputs_prev * 2u;
@@ -15495,7 +15507,8 @@ static int llama_decode_internal(
         }
         if (cparams.mtp_op_type == MTP_OP_NONE &&
             lctx.target_argmax_only && lctx.target_argmax_tensor != nullptr &&
-            n_outputs_prev == 0 && lctx.n_outputs >= 1 && lctx.n_outputs <= 128 &&
+            n_outputs_prev == 0 && lctx.n_outputs >= 1 &&
+            (size_t) lctx.n_outputs <= llama_context::FUTURE_RELAY_MAX_TARGETS &&
             lctx.target_argmax_tensor->ne[0] == lctx.n_outputs) {
             ggml_backend_t backend_argmax = ggml_backend_sched_get_tensor_backend(
                 lctx.sched, lctx.target_argmax_tensor);
@@ -17384,6 +17397,64 @@ struct llama_model * llama_model_load_from_file(
         params.n_gpu_layers = 0;
         LLAMA_LOG_INFO("CPU: using device CPU\n");
     } else {
+        // Topology-aware single-GPU auto-pinning:
+        // When a model fits comfortably inside one GPU's free VRAM and the user did not
+        // request an explicit multi-GPU tensor split or high-concurrency multi-slot layout,
+        // pinning to the single highest-capacity/fastest GPU eliminates cross-GPU PCIe x1/x4
+        // activation bounces and 66% layer-split pipeline bubbles.
+        if (model->devices.size() > 1 &&
+            params.split_mode == LLAMA_SPLIT_MODE_LAYER &&
+            params.n_gpu_layers != 0 &&
+            params.n_seq_max <= 4 &&
+            params_devices.empty() &&
+            !has_rpc) {
+            bool explicit_split = false;
+            if (params.tensor_split != nullptr) {
+                for (size_t d = 0; d < model->devices.size(); ++d) {
+                    if (params.tensor_split[d] > 0.0f) {
+                        explicit_split = true;
+                        break;
+                    }
+                }
+            }
+            const char * force_mgpu = std::getenv("ESE_FORCE_MULTI_GPU");
+            const bool forced = (force_mgpu != nullptr && force_mgpu[0] != '\0' && std::strcmp(force_mgpu, "0") != 0);
+            if (!explicit_split && !forced) {
+                std::error_code ec;
+                const uint64_t file_bytes = std::filesystem::file_size(path_model, ec);
+                if (!ec && file_bytes > 0) {
+                    const uint64_t needed_bytes = file_bytes + (1280ULL << 20);
+                    int best_sel = -1;
+                    uint64_t best_score = 0;
+                    uint64_t best_free  = 0;
+                    for (size_t selected = 0; selected < model->devices.size(); ++selected) {
+                        const int dev_id = model->devices[selected];
+                        const uint64_t free_b = (uint64_t) llama_get_device_memory(*model, dev_id);
+                        if (needed_bytes <= (free_b * 92ULL) / 100ULL) {
+                            uint64_t score = free_b;
+#ifdef GGML_USE_CUDA
+                            size_t c_free = 0, c_total = 0;
+                            ggml_backend_cuda_get_device_memory(dev_id, &c_free, &c_total);
+                            if (c_total > 0) {
+                                score = (uint64_t) c_total;
+                            }
+#endif
+                            if (score > best_score || (score == best_score && free_b > best_free)) {
+                                best_score = score;
+                                best_free  = free_b;
+                                best_sel   = (int) selected;
+                            }
+                        }
+                    }
+                    if (best_sel >= 0) {
+                        params.split_mode = LLAMA_SPLIT_MODE_NONE;
+                        params.main_gpu   = best_sel;
+                        LLAMA_LOG_INFO("%s: model (%.2f GiB) fits in single GPU %d (%.2f GiB free); auto-pinning split_mode=NONE (set ESE_FORCE_MULTI_GPU=1 or --tensor-split to override)\n",
+                            __func__, file_bytes / (1024.0 * 1024.0 * 1024.0), model->devices[best_sel], best_free / (1024.0 * 1024.0 * 1024.0));
+                    }
+                }
+            }
+        }
         for (size_t selected = 0; selected < model->devices.size(); ++selected) {
             if (params.split_mode == LLAMA_SPLIT_MODE_NONE && int(selected) != params.main_gpu) continue;
             const int i = model->devices[selected];
@@ -22043,8 +22114,8 @@ static enum llama_spec_ckpt_restore_result llama_qwen4exp_prefix_restore(
             if (!ctx.target_argmax_synced) {
                 llama_synchronize(&ctx);
                 if (ctx.future_relay_ptr != nullptr) {
-                    const size_t n_cpy = std::min<size_t>(ctx.target_argmax_tokens.size(), 8u);
-                    std::memcpy(ctx.target_argmax_tokens.data(), &ctx.future_relay_ptr[1], n_cpy * sizeof(int32_t));
+                    const size_t n_cpy = std::min<size_t>(ctx.target_argmax_tokens.size(), llama_context::FUTURE_RELAY_MAX_TARGETS);
+                    std::memcpy(ctx.target_argmax_tokens.data(), &ctx.future_relay_ptr[2], n_cpy * sizeof(int32_t));
                 }
                 ctx.target_argmax_synced = true;
             }
@@ -28794,7 +28865,7 @@ bool llama_get_mtp_argmax_token_prob_ith(llama_context * ctx, int32_t i, llama_t
         ctx->mtp_argmax_synced = true;
     }
     const int32_t * src = nullptr;
-    if (ctx->future_relay_ptr != nullptr && (size_t) ctx->mtp_argmax_n_outputs * 2u <= 136u) {
+    if (ctx->future_relay_ptr != nullptr && (size_t) ctx->mtp_argmax_n_outputs * 2u <= llama_context::FUTURE_RELAY_TOTAL_INTS) {
         src = ctx->future_relay_ptr;
     } else if (ctx->mtp_argmax_n_outputs == 1) {
         src = ctx->mtp_argmax_pair;
@@ -28846,7 +28917,7 @@ bool llama_get_target_argmax_token(llama_context * ctx, int32_t i, llama_token *
     if (!ctx->target_argmax_synced) {
         llama_synchronize(ctx);
         if (ctx->future_relay_ptr != nullptr) {
-            const size_t n_cpy = std::min<size_t>(ctx->target_argmax_tokens.size(), 128u);
+            const size_t n_cpy = std::min<size_t>(ctx->target_argmax_tokens.size(), llama_context::FUTURE_RELAY_MAX_TARGETS);
             std::memcpy(ctx->target_argmax_tokens.data(), &ctx->future_relay_ptr[2], n_cpy * sizeof(int32_t));
         }
         ctx->target_argmax_synced = true;

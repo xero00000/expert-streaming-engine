@@ -99,9 +99,9 @@ runtime_state::runtime_state(model_config model, uint32_t capacity, engram_hash_
                 "V4.1 Engram row format/cache geometry mismatch");
         max_row_bytes = std::max(max_row_bytes, bytes);
         layers_[i] = hash.layers[i].layer_id; formats_[i] = assets[i].format;
-        // Batch up to 64 rows per source io_uring_enter call (overlapping multi-token
+        // Batch up to 256 rows per source io_uring_enter call (overlapping multi-token
         // prefill/speculative verification batches across both Engram sidecar layers).
-        stores_[i] = std::make_unique<qwen4exp_ple_storage::row_store>(assets[i].source, assets[i].layout, 2, row_cache_bytes, 64);
+        stores_[i] = std::make_unique<qwen4exp_ple_storage::row_store>(assets[i].source, assets[i].layout, 2, row_cache_bytes, 256);
         decoded_[layers_[i]].reserve(24 * 256);
     }
     max_batch_tokens_ = std::max<size_t>(1, row_cache_bytes / (std::max<size_t>(1, max_row_bytes) * 24));

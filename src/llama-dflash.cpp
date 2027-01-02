@@ -598,7 +598,8 @@ bool llama_prepare_dflash_graph_inputs(
             ggml_backend_tensor_set(lctx.dflash.kv.cache_input_pos_ctx, update_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
         }
         if (lctx.model.hparams.dflash_dsv4) {
-            std::vector<int32_t> update_rows_idx((size_t) update_rows);
+            thread_local std::vector<int32_t> update_rows_idx;
+            update_rows_idx.resize((size_t) update_rows);
             for (int32_t i = 0; i < update_rows; ++i) {
                 update_rows_idx[(size_t) i] = (cache_write_start + i) % cross_ctx;
             }
@@ -647,7 +648,8 @@ bool llama_prepare_dflash_graph_inputs(
         }
     }
 
-    std::vector<int32_t> draft_tail_rows_data((size_t) n_tokens);
+    thread_local std::vector<int32_t> draft_tail_rows_data;
+    draft_tail_rows_data.resize((size_t) n_tokens);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         draft_tail_rows_data[(size_t) i] = cross_ctx + (int32_t) i;
     }
@@ -660,8 +662,10 @@ bool llama_prepare_dflash_graph_inputs(
     } else if (kq_mask->type == GGML_TYPE_F16) {
         const ggml_fp16_t h_inf = ggml_fp32_to_fp16(-INFINITY);
         const ggml_fp16_t h_zero = ggml_fp32_to_fp16(0.0f);
-        std::vector<ggml_fp16_t> mask_f16(mask_elems, h_inf);
-        std::vector<ggml_fp16_t> row_f16((size_t) n_kv_total, h_inf);
+        thread_local std::vector<ggml_fp16_t> mask_f16;
+        thread_local std::vector<ggml_fp16_t> row_f16;
+        mask_f16.assign(mask_elems, h_inf);
+        row_f16.assign((size_t) n_kv_total, h_inf);
         for (int32_t i = 0; i < cross_ctx; ++i) {
             if (lctx.dflash.kv.cache_slot_valid[(size_t) i]) {
                 row_f16[(size_t) i] = h_zero;
@@ -674,7 +678,8 @@ bool llama_prepare_dflash_graph_inputs(
         ggml_backend_tensor_set(kq_mask, mask_f16.data(), 0, ggml_nbytes(kq_mask));
     } else {
         lctx.dflash.target.kq_mask_data.assign(mask_elems, -INFINITY);
-        std::vector<float> row_f32((size_t) n_kv_total, -INFINITY);
+        thread_local std::vector<float> row_f32;
+        row_f32.assign((size_t) n_kv_total, -INFINITY);
         for (int32_t i = 0; i < cross_ctx; ++i) {
             if (lctx.dflash.kv.cache_slot_valid[(size_t) i]) {
                 row_f32[(size_t) i] = 0.0f;
@@ -697,7 +702,8 @@ bool llama_prepare_dflash_graph_inputs(
         if (kq_mask_swa->type == GGML_TYPE_F16) {
             const ggml_fp16_t h_inf = ggml_fp32_to_fp16(-INFINITY);
             const ggml_fp16_t h_zero = ggml_fp32_to_fp16(0.0f);
-            std::vector<ggml_fp16_t> mask_swa_f16(mask_elems, h_inf);
+            thread_local std::vector<ggml_fp16_t> mask_swa_f16;
+            mask_swa_f16.assign(mask_elems, h_inf);
             for (uint32_t j = 0; j < n_tokens; ++j) {
                 ggml_fp16_t * row = mask_swa_f16.data() + (size_t) j * (size_t) n_kv_total;
                 const int32_t q_pos = draft_pos_base + (int32_t) j;

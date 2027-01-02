@@ -405,7 +405,7 @@ static bool should_enable_bounce_graph(size_t max_expert_bytes) {
     const int mode = get_bounce_graph_mode();
     if (mode == 0) return false;
     if (mode == 2) return true;
-    return max_expert_bytes <= (8ULL << 20);
+    return max_expert_bytes <= (32ULL << 20);
 }
 
 // 0 = disabled, 1 = auto (enabled on slow-PCIe GPUs < 8.0 GB/s), 2 = force on all devices.
@@ -13561,7 +13561,7 @@ GGML_CALL bool ggml_backend_cuda_gpu_expert_cache_resize_layer(
         return false;
     }
     ggml_cuda_set_device(st.desc.device);
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(0));
 
     const uint32_t old_slots  = st.desc.n_slots;
     const uint32_t new_slots  = new_desc->n_slots;

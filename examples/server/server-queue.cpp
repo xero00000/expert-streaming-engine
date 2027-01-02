@@ -282,28 +282,53 @@ server_task_result server_response::recv(int id_task) {
 // if timeout is reached, nullptr is returned
 server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int>& id_tasks, int timeout) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
-    while (true) {
-        std::unique_lock<std::mutex> lock(mutex_results);
+    auto my_cv = std::make_shared<std::condition_variable>();
+    std::unique_lock<std::mutex> lock(mutex_results);
 
-        for (int i = 0; i < (int)queue_results.size(); i++) {
-            if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
-                server_task_result_ptr res = std::move(queue_results[i]);
-                queue_results.erase(queue_results.begin() + i);
+    auto unregister_waiter = [&]() {
+        for (int id : id_tasks) {
+            auto it = waiter_cvs.find(id);
+            if (it != waiter_cvs.end() && it->second == my_cv) {
+                waiter_cvs.erase(it);
+            }
+        }
+    };
+
+    for (int id : id_tasks) {
+        waiter_cvs[id] = my_cv;
+    }
+
+    while (true) {
+        for (int id : id_tasks) {
+            auto it = queue_results_by_id.find(id);
+            if (it != queue_results_by_id.end() && !it->second.empty()) {
+                server_task_result_ptr res = std::move(it->second.front());
+                it->second.pop_front();
+                if (it->second.empty()) {
+                    queue_results_by_id.erase(it);
+                }
+                unregister_waiter();
                 return res;
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (!running) {
             SRV_DBG("%s : queue result stop\n", __func__);
+            unregister_waiter();
+            return nullptr;
+        }
+
+        std::cv_status cr_res = my_cv->wait_until(lock, deadline);
+        if (!running) {
+            SRV_DBG("%s : queue result stop\n", __func__);
+            unregister_waiter();
             return nullptr;
         }
         if (cr_res == std::cv_status::timeout) {
+            unregister_waiter();
             return nullptr;
         }
     }
-
-    // should never reach here
 }
 
 bool server_response::is_running() {
@@ -317,6 +342,8 @@ void server_response::remove_waiting_task_ids(const std::unordered_set<int>& id_
     for (const auto& id_task : id_tasks) {
         SRV_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int)waiting_task_ids.size());
         waiting_task_ids.erase(id_task);
+        queue_results_by_id.erase(id_task);
+        waiter_cvs.erase(id_task);
     }
 }
 
@@ -346,16 +373,19 @@ void server_response::send(server_task_result result) {
 
 // Send a new result to a waiting id_task
 void server_response::send(server_task_result_ptr&& result) {
-    SRV_DBG("sending result for task id = %d\n", result->id);
+    const int task_id = result->id;
+    SRV_DBG("sending result for task id = %d\n", task_id);
 
     std::unique_lock<std::mutex> lock(mutex_results);
-    for (const auto& id_task : waiting_task_ids) {
-        if (result->id == id_task) {
-            SRV_DBG("task id = %d pushed to result queue\n", result->id);
+    if (waiting_task_ids.find(task_id) != waiting_task_ids.end()) {
+        SRV_DBG("task id = %d pushed to result queue\n", task_id);
 
-            queue_results.emplace_back(std::move(result));
-            condition_results.notify_all();
-            return;
+        queue_results_by_id[task_id].emplace_back(std::move(result));
+        auto cv_it = waiter_cvs.find(task_id);
+        if (cv_it != waiter_cvs.end() && cv_it->second) {
+            auto cv = cv_it->second;
+            lock.unlock();
+            cv->notify_one();
         }
     }
 }

@@ -15,7 +15,7 @@ const QUICKSTART_RECIPES = [
 ./ese serve /models/model.gguf --backend vulkan --dual-gpu --kv bc5_tmu
 
 # Drive a remote multi-GPU LAN workstation from your laptop
-./ese agent --endpoint http://192.168.1.50:8080/v1`,
+./ese agent --endpoint http://192.0.2.10:8080/v1`,
   },
   {
     id: 'cli-64stream-qwen4',

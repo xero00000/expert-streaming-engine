@@ -942,6 +942,14 @@ static __device__ __forceinline__ uint32_t ggml_cuda_ksigns_packed(const uint32_
     return idx7 | ((uint32_t)(__popc(idx7) & 1) << 7);
 }
 
+// Fast carry-free sign negation in registers for IQ2/IQ3 grid bytes (all grid magnitudes >= 1).
+static __device__ __forceinline__ int ggml_cuda_apply_iq_signs_reg(
+    const uint32_t grid_word, const uint32_t nibble) {
+    const uint32_t bits = ((nibble & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint32_t mask = bits * 0xFFu;
+    return (int)((grid_word ^ mask) + bits);
+}
+
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -957,13 +965,11 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
         const int * grid_pos = (const int *) (iq2xxs_grid + aux8[k0/2]);
         const uint32_t signs_packed = ggml_cuda_ksigns_packed((aux32 >> (7*k0/2)) & 0x7Fu);
 
-        const int signs0 = ggml_cuda_expand_4bits_sign(signs_packed);
-        const int grid0 = __vsub4(grid_pos[0] ^ signs0, signs0);
+        const int grid0 = ggml_cuda_apply_iq_signs_reg((uint32_t) grid_pos[0], signs_packed);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
         sumi = ggml_cuda_dp4a(grid0, u0, sumi);
 
-        const int signs1 = ggml_cuda_expand_4bits_sign(signs_packed >> 4);
-        const int grid1 = __vsub4(grid_pos[1] ^ signs1, signs1);
+        const int grid1 = ggml_cuda_apply_iq_signs_reg((uint32_t) grid_pos[1], signs_packed >> 4);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
     }
@@ -1083,11 +1089,9 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1_grid(
         const int2 grid_pos = make_int2(grid_lut[q3[l0 + 0]], grid_lut[q3[l0 + 1]]);
 
         const uint32_t signs_packed = ggml_cuda_ksigns_packed((aux32 >> (7*l0/2)) & 0x7Fu);
-        const int signs0 = ggml_cuda_expand_4bits_sign(signs_packed);
-        const int signs1 = ggml_cuda_expand_4bits_sign(signs_packed >> 4);
 
-        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+        const int grid_l = ggml_cuda_apply_iq_signs_reg((uint32_t) grid_pos.x, signs_packed);
+        const int grid_h = ggml_cuda_apply_iq_signs_reg((uint32_t) grid_pos.y, signs_packed >> 4);
 
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);

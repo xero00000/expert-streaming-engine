@@ -26,4 +26,4 @@ void ggml_cuda_op_fused_rms_add(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
 bool ggml_cuda_op_fused_rms_norm_mul_sigmoid(ggml_backend_cuda_context & ctx,
         const ggml_tensor * norm_node, const ggml_tensor * gate_src, ggml_tensor * dst,
-        void * q8_1_dst = nullptr, bool * emitted_q8_1 = nullptr);
+        void * q8_1_dst = nullptr, bool * emitted_q8_1 = nullptr, bool is_silu = false);

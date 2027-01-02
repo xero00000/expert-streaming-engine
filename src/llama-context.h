@@ -1260,10 +1260,16 @@ struct llama_context {
         int32_t final_hidden_rows = 0;
         int32_t final_hidden_embd = 0;
     } fusespec;
-    // ESE v2.3.0 R3 FutureRelay: pinned host relay buffer [0]=mtp_argmax, [1..8]=target_argmax[0..7]
+    // ESE v2.3.0 R3 FutureRelay: pinned host relay buffer [0..1]=mtp_argmax, [2..2050]=target_argmax
     // so ggml_backend_tensor_get_async executes as a true zero-stall async D2H DMA!
+    static constexpr size_t FUTURE_RELAY_MAX_TARGETS = 2048u;
+    static constexpr size_t FUTURE_RELAY_TOTAL_INTS  = FUTURE_RELAY_MAX_TARGETS + 8u;
     ggml_backend_buffer_t future_relay_buf = nullptr;
     int32_t * future_relay_ptr = nullptr;
+    // Cached static Walsh-Hadamard swarm diversity matrix upload state
+    const void * swarm_wh_uploaded_ptr = nullptr;
+    int64_t      swarm_wh_uploaded_n_exp = 0;
+    float        swarm_wh_uploaded_val = 0.0f;
     std::vector<uint8_t> qwen4exp_last_logits_argmax_only;
 
     void reset_scheduler();

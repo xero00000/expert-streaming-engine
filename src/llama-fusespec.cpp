@@ -492,7 +492,12 @@ void llama_fusespec_bigram_score_row(
     const int32_t P = adapter.hparams.bigram_proj_dim;
     const int32_t M = adapter.hparams.bigram_mlp_dim;
 
-    std::vector<float> zh((size_t) P), ze((size_t) P), zsum((size_t) P), h1((size_t) M), corr((size_t) P);
+    thread_local std::vector<float> zh, ze, zsum, h1, corr;
+    zh.resize((size_t) P);
+    ze.resize((size_t) P);
+    zsum.resize((size_t) P);
+    h1.resize((size_t) M);
+    corr.resize((size_t) P);
     linear_f32(draft_hidden, bg.w_h.data(), nullptr, H, P, zh.data());
     linear_f32(prev_tok_embd, bg.w_e.data(), nullptr, H, P, ze.data());
     for (int32_t i = 0; i < P; ++i) {
@@ -507,7 +512,7 @@ void llama_fusespec_bigram_score_row(
     // Algebraic transposition: (O_i @ W_o^T) @ corr == O_i @ (W_o^T @ corr).
     // Computing corr_h = W_o^T @ corr ONCE per slot cuts Bigram FLOPs by ~128x vs projecting all K candidates!
     const bool use_proj_cache_only = adapter.output_raw_host.empty() && !adapter.base_model && !adapter.proj_out_cache.empty();
-    std::vector<float> corr_h;
+    thread_local std::vector<float> corr_h;
     if (!use_proj_cache_only) {
         corr_h.assign((size_t) H, 0.0f);
         for (int32_t p = 0; p < P; ++p) {
@@ -520,7 +525,8 @@ void llama_fusespec_bigram_score_row(
         }
     }
 
-    std::vector<float> tmp_o((size_t) H);
+    thread_local std::vector<float> tmp_o;
+    tmp_o.resize((size_t) H);
     float max_s = -std::numeric_limits<float>::infinity();
     for (int32_t i = 0; i < K; ++i) {
         const llama_token tok = cand.ids[(size_t) i];

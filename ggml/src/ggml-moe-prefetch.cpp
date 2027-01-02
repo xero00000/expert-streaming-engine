@@ -153,12 +153,14 @@ struct prefetch_pool {
                 } // on failure the fault path takes over
             }
             if (j.tk) {
-                const int left = j.tk->pending.fetch_sub(1, std::memory_order_acq_rel);
-                std::lock_guard<std::mutex> lock(mtx);
-                if (done_read && j.tk->track_reads) {
+                const bool record_read = done_read && j.tk->track_reads;
+                if (record_read) {
+                    std::lock_guard<std::mutex> lock(mtx);
                     j.tk->read_chunks.emplace_back(j.addr, j.len);
                 }
+                const int left = j.tk->pending.fetch_sub(1, std::memory_order_acq_rel);
                 if (left == 1) {
+                    std::lock_guard<std::mutex> lock(mtx);
                     cv_done.notify_all();
                 }
             }

@@ -299,13 +299,10 @@ struct file_source::impl {
                 throw std::invalid_argument("ESE_EXPERT_FILE_ADVICE must be normal or random");
             if (std::strcmp(advice, "random") == 0 && ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) != 0)
                 throw std::runtime_error("cannot set random-access advice for expert source");
-        }
-#if defined(__ANDROID__)
-        else {
-            // Avoid 128 KiB kernel readahead amplification on 394 KiB random MoE expert reads over UFS 4.0.
+        } else {
+            // Avoid kernel readahead amplification on sparse random MoE expert reads across NVMe/SSD/UFS.
             (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
         }
-#endif
 
         if (source_backend == read_backend::mmap) {
             if (source_size > std::numeric_limits<size_t>::max()) {
