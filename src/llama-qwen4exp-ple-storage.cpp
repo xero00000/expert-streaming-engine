@@ -462,8 +462,8 @@ struct async_reader::impl {
           max_source_batch_width(requested_max_source_batch_width) {
         if (!source) throw std::invalid_argument("qwen4exp PLE async reader requires a source");
         if (worker_count == 0) throw std::invalid_argument("qwen4exp PLE async reader requires workers");
-        if (max_source_batch_width == 0 || max_source_batch_width > 64) {
-            throw std::invalid_argument("qwen4exp PLE source batch width must be between 1 and 64");
+        if (max_source_batch_width == 0 || max_source_batch_width > 256) {
+            throw std::invalid_argument("qwen4exp PLE source batch width must be between 1 and 256");
         }
         const auto identity = source->identity();
         if (identity.high == 0 && identity.low == 0) {

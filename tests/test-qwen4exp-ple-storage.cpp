@@ -359,7 +359,7 @@ int main() {
 
     bool invalid_width_rejected = false;
     try {
-        async_reader invalid_reader(source, 1, 8, 65);
+        async_reader invalid_reader(source, 1, 8, 257);
     } catch (const std::invalid_argument &) {
         invalid_width_rejected = true;
     }
